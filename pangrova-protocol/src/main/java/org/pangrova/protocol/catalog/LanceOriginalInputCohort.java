@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Reconstructs the canonical Blob input request and original Worker issuance evidence.
@@ -45,6 +46,14 @@ public final class LanceOriginalInputCohort {
         public long rows() { return wireRequest.getRows(); }
 
         public byte[] sha256() { return Sha256Digests.sha256().digest(wireRequest.toByteArray()); }
+
+        /** Reopen the exact parent already included in the canonical original request. */
+        public Optional<LanceBlobAppendParent> appendParent() {
+            if (!wireRequest.hasAppendBase()) return Optional.empty();
+            var parent = wireRequest.getAppendBase();
+            return Optional.of(LanceBlobAppendParent.decode(parent, parent.getSnapshot().getCatalog(), datasetUri,
+                    HexFormat.of().formatHex(parent.getSnapshot().getExactRevisionScopeSha256().toByteArray())));
+        }
     }
 
     /** One original canonical attempt and exact physical inventory for the durable join. */
@@ -90,7 +99,14 @@ public final class LanceOriginalInputCohort {
     public static ElectedInputs reopen(String tenant, String queryId, String qualifiedTable,
             byte[] writeBinding, List<byte[]> fragments, SourcePublicationReservation reservation,
             LanceBlobStageEvidence.Expected grant) {
-        var original = parseLanceCreateBinding(writeBinding, reservation);
+        return reopen(tenant, queryId, qualifiedTable, writeBinding, fragments, reservation, grant, Optional.empty());
+    }
+
+    /** The original accepted Blob parent is independently reopened from the catalog owner. */
+    public static ElectedInputs reopen(String tenant, String queryId, String qualifiedTable,
+            byte[] writeBinding, List<byte[]> fragments, SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, Optional<LanceBlobAppendParent> parent) {
+        var original = parseLanceBinding(writeBinding, reservation, parent);
         if (!original.hasOriginalInputAllocation() || original.hasOriginalInputTask()) {
             throw new IllegalStateException("Blob stage requires the durable original input allocation");
         }
@@ -140,28 +156,36 @@ public final class LanceOriginalInputCohort {
                         value.getTaskAttempt().getPartitionId()));
         var transaction = ByteBuffer.allocate(16).putLong(grant.transaction().getMostSignificantBits())
                 .putLong(grant.transaction().getLeastSignificantBits()).array();
-        var request = LanceBlobStageInputRequest.newBuilder()
+        var builder = LanceBlobStageInputRequest.newBuilder()
                 .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
                 .setTransactionUuid(ByteString.copyFrom(transaction)).setTimestampNanos(grant.timestampNanos())
                 .setStageBytes(grant.stageBytes()).setMetadataBytes(grant.metadataBytes())
-                .setAllocation(allocation).addAllWinners(winners).setRows(rows).setInputObjectBytes(bytes).build();
-        if (rows == 0 || request.getSerializedSize() > MAX_WIRE) {
+                .setAllocation(allocation).addAllWinners(winners).setRows(rows).setInputObjectBytes(bytes);
+        parent.ifPresent(value -> builder.setAppendBase(value.wire()));
+        var request = builder.build();
+        if (rows == 0 || rows > LanceBlobAppendParent.MAX_ROWS - parent.map(LanceBlobAppendParent::rows).orElse(0L)
+                || request.getSerializedSize() > MAX_WIRE) {
             throw new IllegalStateException("Original Arrow input stage request is empty or exceeds its bound");
         }
         return new ElectedInputs(new InputRequest(request, original.getDatasetUri()), issuances);
     }
 
-    private static LanceWriteBinding parseLanceCreateBinding(byte[] writeBinding,
-            SourcePublicationReservation reservation) {
+    private static LanceWriteBinding parseLanceBinding(byte[] writeBinding,
+            SourcePublicationReservation reservation, Optional<LanceBlobAppendParent> parent) {
         try {
             var binding = WriteOutputBinding.parseFrom(writeBinding);
             var lance = binding.getLance();
-            if (!binding.hasLance() || lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                    || lance.getExpectedReadVersion() != 0 || reservation.base().version() != 0
+            boolean originalOperation = parent.map(value ->
+                            lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                            && lance.getExpectedReadVersion() == reservation.base().version()
+                            && lance.getBaseSnapshot().equals(value.wire().getSnapshot()))
+                    .orElseGet(() -> lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                            && lance.getExpectedReadVersion() == 0 && reservation.base().version() == 0);
+            if (!binding.hasLance() || !originalOperation
                     || !lance.getSchemaFenceSha256().equals(Checksum.newBuilder()
                             .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                             .setDigest(ByteString.copyFrom(reservation.base().schemaSha256())).build())) {
-                throw new IllegalArgumentException("Managed Blob stage requires the original Lance CREATE");
+                throw new IllegalArgumentException("Managed Blob stage requires its original write operation");
             }
             return lance;
         } catch (InvalidProtocolBufferException malformed) {

@@ -246,11 +246,28 @@ public final class LanceMetadata implements ConnectorMetadata,
             ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
         var requested = requireTable(session, table);
         var current = store.get().load(requested.catalog(), requested.tenantId(), requested.table());
-        LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
+        NativeWriteOperation operation;
+        if (requested.version() == 0) {
+            LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
+            operation = NativeWriteOperation.CREATE;
+        } else {
+            // The private original-input route may append only to its current
+            // exact managed definition. Original V289 proof is independently
+            // reopened by the source publication owner before SDK preparation.
+            if (current == null || !current.datasetUri().startsWith("s3://")
+                    || !java.security.MessageDigest.isEqual(LanceCatalogStore.state(current).payload(),
+                            LanceCatalogStore.state(requested).payload())
+                    || current.rowCount() >= org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
+                    || limits.maximumRows() > org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
+                            - current.rowCount()) {
+                throw new IllegalArgumentException("Managed Blob APPEND requires its bounded current definition");
+            }
+            operation = NativeWriteOperation.APPEND;
+        }
         var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
         var observed = nativeControl().managedBlobInputSchema(session,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
-        var output = newOutput(current, NativeWriteOperation.CREATE, "INSERT");
+        var output = newOutput(current, operation, "INSERT");
         return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
                 limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
     }

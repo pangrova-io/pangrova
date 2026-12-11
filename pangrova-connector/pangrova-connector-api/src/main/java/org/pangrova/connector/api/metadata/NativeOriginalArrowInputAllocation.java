@@ -17,8 +17,10 @@ public record NativeOriginalArrowInputAllocation(
 
     public NativeOriginalArrowInputAllocation {
         Objects.requireNonNull(output, "output");
-        if (output.operation() != NativeWriteOperation.CREATE || output.readVersion() != 0) {
-            throw new IllegalArgumentException("Original Arrow allocation requires the original Dataset CREATE");
+        boolean create = output.operation() == NativeWriteOperation.CREATE && output.readVersion() == 0;
+        boolean append = output.operation() == NativeWriteOperation.APPEND && output.readVersion() > 0;
+        if (!create && !append) {
+            throw new IllegalArgumentException("Original Arrow allocation requires its original Dataset write");
         }
         Objects.requireNonNull(logicalSchemaIpc, "logicalSchemaIpc");
         if (logicalSchemaIpc.length == 0 || logicalSchemaIpc.length > MAX_SCHEMA_BYTES) {

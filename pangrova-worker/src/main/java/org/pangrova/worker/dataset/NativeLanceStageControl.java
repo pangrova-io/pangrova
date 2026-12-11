@@ -101,6 +101,13 @@ final class NativeLanceStageControl implements AutoCloseable {
                         authority.getRootUri(), authority.getExactRevisionScopeSha256(), lease.storageBinding());
                 for (var object : winner.getObjectsList()) lease.requireDatasetLocation(object.getOpaqueUri());
             }
+            if (request.getInput().hasAppendBase()) {
+                var parent = request.getInput().getAppendBase().getReceipts();
+                lease.requireDatasetLocation(request.getDatasetUri() + "/" + parent.getManifest().getRelativePath());
+                for (var member : parent.getObjectsList()) {
+                    lease.requireDatasetLocation(request.getDatasetUri() + "/" + member.getRelativePath());
+                }
+            }
             requireCurrent(request);
             granted = allocation.reserve(requested);
             if (granted != requested) throw new ControlAdmissionRejectedException();
@@ -200,6 +207,13 @@ final class NativeLanceStageControl implements AutoCloseable {
             for (var member : request.getSelection().getInventory().getMembersList()) {
                 lease.requireDatasetLocation(stage.getDatasetUri() + "/" + member.getRelativePath());
             }
+            if (request.getSelection().hasAppendBase()) {
+                var parent = request.getSelection().getAppendBase().getReceipts();
+                lease.requireDatasetLocation(stage.getDatasetUri() + "/" + parent.getManifest().getRelativePath());
+                for (var member : parent.getObjectsList()) {
+                    lease.requireDatasetLocation(stage.getDatasetUri() + "/" + member.getRelativePath());
+                }
+            }
             long requested = Math.addExact(request.getSelection().getMetadataBudgetBytes(),
                     LanceBlobCandidateCodec.DECODED_BYTES);
             long granted = allocation.reserve(requested);
@@ -238,7 +252,10 @@ final class NativeLanceStageControl implements AutoCloseable {
                 || request.getInput().getStageBytes() <= 0 || request.getInput().getStageBytes() > 256 * MIB) {
             throw new IllegalArgumentException("Original Blob stage exceeds local resource limits");
         }
-        return Math.addExact(input, metadata);
+        // Explicit aggregate SDK cache and bounded retained-read buffers are
+        // held by the original local execution owner until SDK retirement.
+        return Math.addExact(Math.addExact(input, metadata), 4 * MIB + 8 * MIB
+                + LanceBlobCandidateCodec.DECODED_BYTES);
     }
 
     private byte[] acknowledgeRetirement(LanceBlobStageControlRequest request) {

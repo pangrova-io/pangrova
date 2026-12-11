@@ -321,7 +321,7 @@ proto::RuntimeCommandResponse NativeDatasetControl::controlBlobStage(
         const auto deadline = request.deadline_epoch_ms();
         inventory = owner.prepare(invocation, input, request.catalog(), request.security().tenant_id(),
             command.worker_local_storage_bindings(), local, std::move(arrowPool), budget,
-            [now, deadline] { return deadline <= static_cast<uint64_t>(now()); });
+            [now, deadline] { return deadline <= static_cast<uint64_t>(now()); }, deadline);
         break;
       }
       case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:

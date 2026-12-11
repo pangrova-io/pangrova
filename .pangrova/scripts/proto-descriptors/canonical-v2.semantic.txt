@@ -5252,6 +5252,16 @@ file {
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
   }
   message_type {
+    name: "LanceBlobAppendBase"
+    field { name: "snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "snapshot" }
+    field { name: "receipts" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "receipts" }
+    field { name: "rows" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
+    field { name: "semantic_schema_sha256" number: 4 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "semanticSchemaSha256" }
+    field { name: "blob_field_id" number: 5 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
+    field { name: "field_rows_sha256" number: 6 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "fieldRowsSha256" }
+    oneof_decl { name: "_blob_field_id" }
+  }
+  message_type {
     name: "LanceBlobStageInputRequest"
     field { name: "publication_intent_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "publicationIntentSha256" }
     field { name: "transaction_uuid" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "transactionUuid" }
@@ -5262,6 +5272,7 @@ file {
     field { name: "winners" number: 7 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOriginalArrowInputFragment" json_name: "winners" }
     field { name: "rows" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rows" }
     field { name: "input_object_bytes" number: 9 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "inputObjectBytes" }
+    field { name: "append_base" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobAppendBase" json_name: "appendBase" }
   }
   message_type {
     name: "LanceBlobStageControlRequest"
@@ -5326,6 +5337,7 @@ file {
     field { name: "data_and_media" number: 4 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "dataAndMedia" }
     field { name: "retirement_response_sha256" number: 5 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "retirementResponseSha256" }
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "append_base" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceBlobAppendBase" json_name: "appendBase" }
   }
   message_type {
     name: "LanceBlobCandidateObserveRequest"

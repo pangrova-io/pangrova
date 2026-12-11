@@ -192,13 +192,41 @@ public final class LanceBlobStageEvidence {
         return report.getBlobFieldIdsCount() == 1 && report.getBlobFieldIds(0) >= 0;
     }
 
+    /** Check the actual newly closed inventory against its independently retained original parent. */
+    public void requireAppendParent(LanceBlobAppendParent parent) {
+        if (inventory.getVersion() != Math.addExact(parent.snapshot().version(), 1)
+                || inventory.getRows() <= parent.rows()
+                || !inventory.getPhysicalSchemaSha256().equals(parent.wire().getSnapshot()
+                        .getPhysicalSchemaSha256().getDigest())
+                || !inventory.getSemanticSchemaSha256().equals(parent.wire().getSemanticSchemaSha256())
+                || inventory.getBlobFieldIds(0) != parent.wire().getBlobFieldId()) {
+            throw new IllegalArgumentException("Native Blob APPEND inventory differs from its accepted parent");
+        }
+        long bytes = parent.memberBytes();
+        int count = parent.members().size();
+        var oldPaths = parent.members().stream().map(ExactReceipt::uri)
+                .collect(java.util.stream.Collectors.toSet());
+        for (var member : inventory.getMembersList()) {
+            if (member.getRole() == Member.Role.DATA || member.getRole() == Member.Role.MEDIA) {
+                if (oldPaths.contains(scope.tableRoot() + "/" + member.getRelativePath())) {
+                    throw new IllegalArgumentException("Blob APPEND newly staged member overlaps its original parent");
+                }
+                bytes = Math.addExact(bytes, member.getSizeBytes());
+                count++;
+            }
+        }
+        if (bytes > LanceBlobCandidateCodec.MAX_STAGE_BYTES || count > LanceBlobAppendParent.MAX_MEMBERS) {
+            throw new IllegalArgumentException("Blob APPEND exceeds its original complete inventory grant");
+        }
+    }
+
     /** Checks the staged inventory against the original publication and its bounds. */
     public static LanceBlobStageEvidence verify(SourcePublicationReservation reservation, Expected expected,
             byte[] originalResponse) {
         if (originalResponse == null || originalResponse.length == 0 || originalResponse.length > MAX_WIRE
-                || reservation.base().version() != 0 || reservation.baseSnapshot().isPresent()
+                || (reservation.base().version() == 0) != reservation.baseSnapshot().isEmpty()
                 || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())) {
-            throw new IllegalArgumentException("Managed Blob CREATE requires a bounded exact original candidate");
+            throw new IllegalArgumentException("Managed Blob requires a bounded exact original candidate");
         }
         LanceBlobStageInventory report;
         try {
@@ -212,12 +240,13 @@ public final class LanceBlobStageEvidence {
                     HexFormat.of().parseHex(reservation.fingerprint())))
                 || !report.getTransactionUuid().equals(ByteString.copyFrom(uuid.array()))
                 || report.getTimestampNanos() != expected.timestampNanos()
-                || report.getVersion() != 1 || report.getRows() <= 0 || report.getRows() > MAX_ROWS
+                || report.getVersion() != Math.addExact(reservation.base().version(), 1)
+                || report.getRows() <= reservation.base().rows() || report.getRows() > MAX_ROWS
                 || !qualifiedField(report)
                 || report.getInventorySha256().size() != 32 || report.getSemanticSchemaSha256().size() != 32
                 || !report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(reservation.base().schemaSha256()))
                 || report.getMembersCount() < 3 || report.getMembersCount() > MAX_MEMBERS) {
-            throw new IllegalArgumentException("Native managed Blob inventory differs from original CREATE");
+            throw new IllegalArgumentException("Native managed Blob inventory differs from its original write");
         }
         return verifyMembers(reservation, expected, report);
     }
@@ -289,7 +318,8 @@ public final class LanceBlobStageEvidence {
         String path = member.getRelativePath();
         return switch (member.getRole()) {
             case MANIFEST -> path.equals(reservation.manifestRelativePath());
-            case TRANSACTION -> path.equals("_transactions/0-" + expected.transaction() + ".txn");
+            case TRANSACTION -> path.equals("_transactions/" + reservation.base().version()
+                    + "-" + expected.transaction() + ".txn");
             case DATA -> path.startsWith("data/");
             case MEDIA -> path.startsWith("_blobs/");
             default -> false;

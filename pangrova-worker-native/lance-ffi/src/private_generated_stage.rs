@@ -3,12 +3,13 @@
 //! newly allocated local owner. The closed write ledger is not a provider
 //! receipt and must not be confused with SDK directory listing.
 use std::{
-    collections::BTreeMap, fmt::{Debug, Display, Formatter},
+    collections::{BTreeMap, HashSet}, fmt::{Debug, Display, Formatter},
     path::{Path as FsPath, PathBuf},
     sync::{Arc, Mutex},
 };
 use async_trait::async_trait;
 use futures::{FutureExt, stream::{self, BoxStream}};
+use crate::exact_object::ExactReadOnlyStore;
 use object_store::{
     path::Path, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
@@ -126,17 +127,7 @@ impl GeneratedStageStore {
         let relative = self.relative(object)?;
         // Sharing a local stage implementation never shares an allocation or
         // a format's authority. Ordinary COMPACT may only create data files.
-        let allowed = match self.kind {
-            OutputKind::ManagedBlob => relative.starts_with("data/") || relative.starts_with("_blobs/"),
-            OutputKind::OrdinaryRewrite => relative.strip_prefix("data/")
-                .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
-            // The approved first official full BTree build has exactly its
-            // independently allocated segment namespace, not source DATA.
-            OutputKind::ScalarIndex(index) => relative
-                .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
-                .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
-        };
-        if !allowed {
+        if !self.allows_relative_output(&relative) {
             return Err(error("SDK requested an unallocated generated output namespace"));
         }
         let mut ledger = self.ledger.lock().map_err(|_| error("Generated write ledger unavailable"))?;
@@ -145,6 +136,19 @@ impl GeneratedStageStore {
         }
         ledger.entries.insert(object.clone(), Entry::default());
         Ok(())
+    }
+
+    fn allows_relative_output(&self, relative: &str) -> bool {
+        match self.kind {
+            OutputKind::ManagedBlob => relative.starts_with("data/") || relative.starts_with("_blobs/"),
+            OutputKind::OrdinaryRewrite => relative.strip_prefix("data/")
+                .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
+            // The approved first official full BTree build has exactly its
+            // independently allocated segment namespace, not source DATA.
+            OutputKind::ScalarIndex(index) => relative
+                .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
+                .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
+        }
     }
 
     /// Freeze exactly successful SDK-written objects, not directory contents.
@@ -272,3 +276,72 @@ impl ObjectStore for GeneratedStageStore {
 }
 
 use futures::StreamExt;
+
+/// The SDK's original table-relative paths are mapped to the isolated stage
+/// on writes. Existing inputs are read only by exact receipt; a generated
+/// name can never replace an accepted or otherwise unselected source object.
+#[derive(Debug)]
+pub(crate) struct GeneratedStageOverlay {
+    source: Arc<ExactReadOnlyStore>,
+    selected: HashSet<Path>,
+    original: HashSet<Path>,
+    base: Path,
+    output: Arc<GeneratedStageStore>,
+}
+impl Display for GeneratedStageOverlay {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("PrivateGeneratedStageOverlay")
+    }
+}
+impl GeneratedStageOverlay {
+    pub(crate) fn new(source: Arc<ExactReadOnlyStore>, selected: HashSet<Path>,
+            original: HashSet<Path>, base: Path, output: Arc<GeneratedStageStore>) -> Self {
+        Self { source, selected, original, base, output }
+    }
+
+    fn local(&self, location: &Path) -> object_store::Result<Path> {
+        if self.original.contains(location) || self.selected.contains(location) {
+            return Err(error("Generated stage cannot change accepted input"));
+        }
+        let relative = location.as_ref().strip_prefix(self.base.as_ref())
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .filter(|name| self.output.allows_relative_output(name))
+            .ok_or_else(|| error("SDK file is outside its private generated output namespace"))?;
+        let path = Path::parse(relative)?;
+        Ok(Path::from_iter(self.output.root().parts().chain(path.parts())))
+    }
+}
+#[async_trait]
+impl ObjectStore for GeneratedStageOverlay {
+    async fn put_opts(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
+        self.output.put_opts(&self.local(path)?, payload, opts).await
+    }
+    async fn put_multipart_opts(&self, path: &Path, opts: PutMultipartOptions)
+            -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.output.put_multipart_opts(&self.local(path)?, opts).await
+    }
+    async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
+        if self.selected.contains(path) { return self.source.get_opts(path, opts).await; }
+        let mut result = self.output.get_opts(&self.local(path)?, opts).await?;
+        result.meta.location = path.clone();
+        Ok(result)
+    }
+    fn delete_stream(&self, _: BoxStream<'static, object_store::Result<Path>>)
+            -> BoxStream<'static, object_store::Result<Path>> {
+        // Even an SDK error cannot delete accepted data. The private owner
+        // retains its own generated directory until the local writers join.
+        stream::once(async { Err(error("Generated SDK cannot delete source or publish cleanup")) }).boxed()
+    }
+    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        stream::once(async { Err(error("Generated stage has no physical directory discovery")) }).boxed()
+    }
+    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
+        Err(error("Generated stage has no physical directory discovery"))
+    }
+    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
+        Err(error("Generated stage cannot copy source objects"))
+    }
+    async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> object_store::Result<()> {
+        Err(error("Generated stage cannot rename source objects"))
+    }
+}

@@ -10,14 +10,17 @@ use arrow_array::{Array, LargeBinaryArray, RecordBatch, RecordBatchIterator, Rec
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use futures::TryStreamExt;
 use lance::{blob::{BlobDescriptor, BlobDescriptorArrayBuilder, BlobFile, BlobWriteSources},
-    dataset::{InsertBuilder, WriteMode, WriteParams}, session::{Session, UnregisteredExternalBlobPolicy}};
+    dataset::{builder::DatasetBuilder, InsertBuilder, WriteMode, WriteParams},
+    session::{Session, UnregisteredExternalBlobPolicy}, Dataset};
 use lance_core::{datatypes::BlobV2Layout, Error, Result};
-use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+use lance_file::{reader::FileReaderOptions, version::{ConcreteFileVersion, LanceFileVersion},
+    writer::FileWriterOptions};
 use lance_io::object_store::ObjectStoreRegistry;
 use lance_table::{
     feature_flags::MANAGED_BLOBS_META_KEY,
     format::{pb, DataStorageFormat, Manifest, ManifestBuildConfig, RowIdMeta},
-    io::{commit::{write_manifest_file_to_path, RenameCommitHandler}, manifest::read_manifest},
+    io::{commit::{write_manifest_file_to_path, ManifestLocation, ManifestNamingScheme, RenameCommitHandler},
+        manifest::read_manifest},
     rowids::read_row_ids,
     transaction::{validate_operation, Operation, Transaction, TransactionBuilder},
 };
@@ -30,7 +33,8 @@ use crate::{
     blob_descriptor::BlobPlacement, control_metadata::observe,
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     managed_blob_stage_store::{ManagedBlobStageProvider, STAGE_URI},
-    private_generated_stage::GeneratedStageStore,
+    modern_managed_read::CatalogReadResolver,
+    private_generated_stage::{GeneratedStageOverlay, GeneratedStageStore},
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession},
     semantic_schema_v3::SemanticSchemaIdentityV3,
     storage_sdk::scoped_lance_store,
@@ -417,6 +421,95 @@ async fn sha256_exact_blob_range(object: &ExactObject, range: std::ops::Range<u6
     Ok(digest.finalize().into())
 }
 
+/// Exact accepted parent selected by the original V289 owner and reopened
+/// through independently retained versioned bytes. Never read current/latest.
+pub(crate) struct ManagedBlobParent {
+    pub(crate) root: Path,
+    pub(crate) manifest: Manifest,
+    pub(crate) manifest_object: ExactObject,
+    pub(crate) receipts: HashMap<(Option<u32>, Path), ExactObject>,
+    rows_digest: [u8; 32],
+    field_id: i32,
+}
+
+pub(crate) struct ManagedBlobParentExpectation<'a> {
+    pub(crate) membership: &'a str,
+    pub(crate) version: u64,
+    pub(crate) rows: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) physical_schema_sha256: [u8; 32],
+    pub(crate) semantic_schema_sha256: [u8; 32],
+    pub(crate) field_id: i32,
+    pub(crate) rows_digest: [u8; 32],
+    pub(crate) metadata_budget: u64,
+}
+
+impl ManagedBlobParent {
+    pub(crate) async fn reopen(root: Path, manifest_object: ExactObject,
+            receipts: HashMap<(Option<u32>, Path), ExactObject>,
+            original: &ManagedBlobParentExpectation<'_>) -> Result<Self> {
+        let bytes = receipts.values().try_fold(0u64, |sum, object| sum.checked_add(object.size()))
+            .ok_or_else(|| invalid("Managed Blob parent member size overflow"))?;
+        if original.version == 0 || original.rows == 0 || original.rows >= MAX_ROWS as u64
+            || original.field_id < 0 || receipts.is_empty() || receipts.len() >= 256
+            || bytes == 0 || bytes >= MAX_STAGE_BYTES
+            || manifest_object.size() > original.metadata_budget
+            || digest_object_window(&manifest_object, CHUNK).await? != original.manifest_sha256
+            || receipts.iter().any(|((base, path), object)| base.is_some() || path != object.location()
+                || !path.prefix_matches(&root)) {
+            return Err(invalid("Managed Blob parent differs from its original bounded receipt set"));
+        }
+        let sdk = scoped_lance_store(Arc::new(ExactReadOnlyStore::new(
+            manifest_object.clone(), original.metadata_budget)));
+        let manifest = read_manifest(&sdk, manifest_object.location(), Some(manifest_object.size())).await?;
+        let schema = Schema::from(&manifest.schema);
+        if manifest.version != original.version || manifest.tag.as_deref() != Some(original.membership)
+            || manifest.next_row_id != original.rows || !manifest.has_managed_blobs()
+            || !manifest.uses_stable_row_ids() || !manifest.uses_non_reusable_field_ids()
+            || !manifest.base_paths.is_empty() || manifest.index_section.is_some()
+            || manifest.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
+            || manifest.fragments.iter().any(|fragment| fragment.deletion_file.is_some()
+                || !fragment.overlays.is_empty() || fragment.files.iter().any(|file| file.base_id.is_some()))
+            || manifest.schema.fields.iter().filter(|field| field.is_blob_v2())
+                .map(|field| field.id).collect::<Vec<_>>() != vec![original.field_id]
+            || crate::physical_file::physical_shape_digest(&schema)? != original.physical_schema_sha256
+            || !SemanticSchemaIdentityV3::from_digest(original.semantic_schema_sha256).matches(&schema) {
+            return Err(invalid("Managed Blob parent differs from its original accepted manifest"));
+        }
+        require_managed_blob_table_policy(schema.metadata())?;
+        Ok(Self { root, manifest, manifest_object, receipts,
+            rows_digest: original.rows_digest, field_id: original.field_id })
+    }
+
+    fn overlay(&self, stage: Arc<GeneratedStageStore>, metadata_budget: u64)
+            -> Result<Arc<GeneratedStageOverlay>> {
+        let mut owners = self.receipts.values().map(|object| (object.location().clone(), object.clone()))
+            .collect::<HashMap<_, _>>();
+        owners.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        let selected = owners.keys().cloned().collect::<HashSet<_>>();
+        let original = selected.clone();
+        let exact = Arc::new(ExactReadOnlyStore::with_inventory(owners, metadata_budget)?);
+        Ok(Arc::new(GeneratedStageOverlay::new(exact, selected, original, self.root.clone(), stage)))
+    }
+
+    async fn dataset(&self, overlay: Arc<GeneratedStageOverlay>, session: Arc<Session>)
+            -> Result<Arc<Dataset>> {
+        let resolver = Arc::new(CatalogReadResolver::new(self.root.clone(), ManifestLocation {
+            version: self.manifest.version, path: self.manifest_object.location().clone(),
+            size: Some(self.manifest_object.size()), naming_scheme: ManifestNamingScheme::V2,
+            e_tag: None, identity: self.manifest.tag.clone(), last_modified: None,
+        }));
+        let dataset = DatasetBuilder::load_by_uri(session, Some(self.manifest.clone()),
+            Some(FileReaderOptions::default()), "pangrova-exact://selected/".to_owned(),
+            Some(self.manifest.version), Arc::new(scoped_lance_store(overlay)),
+            self.root.clone(), resolver, None, None).await?;
+        if dataset.version_id() != self.manifest.version || dataset.manifest().tag != self.manifest.tag {
+            return Err(invalid("Official Blob append differs from the original accepted parent"));
+        }
+        Ok(Arc::new(dataset))
+    }
+}
+
 /// Actual official uncommitted InsertBuilder produces the physical data
 /// files and managed Blob storage. The candidate writer retains original
 /// intent and deterministic version/transaction identity, not SDK retries.
@@ -438,6 +531,27 @@ async fn prepare_managed_blob_create_fields(
     parent: &FsPath, input: Box<dyn RecordBatchReader + Send>,
     input_budget: usize, stage_budget: u64, metadata_budget: u64,
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
+) -> Result<PreparedManagedBlob> {
+    prepare_managed_blob_fields(parent, input, input_budget, stage_budget, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, None).await
+}
+
+pub(crate) async fn prepare_managed_blob_append(
+    spill: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, parent: &ManagedBlobParent,
+) -> Result<PreparedManagedBlob> {
+    if managed_schema_fields(&input.schema())?.len() != 1 {
+        return Err(invalid("Managed Blob APPEND requires the original singleton field"));
+    }
+    prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, Some(parent)).await
+}
+
+async fn prepare_managed_blob_fields(
+    parent: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, base: Option<&ManagedBlobParent>,
 ) -> Result<PreparedManagedBlob> {
     if transaction_id.is_nil() || timestamp_nanos == 0 || intent_id.len() != 64
         || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -463,21 +577,35 @@ async fn prepare_managed_blob_create_fields(
     registry.insert("pangrova-blob-stage", Arc::new(ManagedBlobStageProvider(stage.clone())));
     let session = Arc::new(Session::new(0, metadata_budget as usize, registry)
         .with_unregistered_external_blob_policy(UnregisteredExternalBlobPolicy::Deny));
+    let overlay = base.map(|prior| prior.overlay(stage.clone(), metadata_budget)).transpose()?;
+    let logical_root = base.map(|prior| &prior.root).unwrap_or_else(|| stage.root());
     let params = WriteParams {
-        mode: WriteMode::Create,
-        session: Some(session),
+        mode: if base.is_some() { WriteMode::Append } else { WriteMode::Create },
+        session: Some(session.clone()),
         commit_handler: Some(Arc::new(RenameCommitHandler)),
         data_storage_version: Some(LanceFileVersion::V2_2),
         enable_stable_row_ids: true,
         allow_external_blob_outside_bases: false,
         max_rows_per_file: MAX_ROWS,
         max_rows_per_group: 64,
+        // The Worker reserves this aggregate cache separately from Arrow,
+        // retained-read IO and candidate metadata until original retirement.
+        file_writer_options: Some(FileWriterOptions {
+            data_cache_bytes: Some(4 * 1024 * 1024),
+            max_page_bytes: Some(1024 * 1024),
+            keep_original_array: Some(false),
+        }),
         ..Default::default()
     };
     let checked = CheckedInput { input, schema: schema.clone(), blobs: fields.clone(),
         facts: facts.clone(), input_budget };
-    let sdk = InsertBuilder::new(STAGE_URI).with_params(&params)
-        .execute_uncommitted_stream(RecordBatchIterator::new(checked, schema)).await?;
+    let stream = RecordBatchIterator::new(checked, schema);
+    let sdk = if let (Some(prior), Some(owner)) = (base, overlay.clone()) {
+        let dataset = prior.dataset(owner, session).await?;
+        InsertBuilder::new(dataset).with_params(&params).execute_uncommitted_stream(stream).await?
+    } else {
+        InsertBuilder::new(STAGE_URI).with_params(&params).execute_uncommitted_stream(stream).await?
+    };
     let (rows, expected) = {
         let mut facts = facts.lock().map_err(|_| invalid("Managed Blob input facts unavailable"))?;
         if !facts.complete || facts.rows == 0 || facts.media.len() != fields.len()
@@ -486,10 +614,18 @@ async fn prepare_managed_blob_create_fields(
         }
         (facts.rows, std::mem::take(&mut facts.media))
     };
-    if sdk.read_version != 0 { return Err(invalid("Managed Blob CREATE returned a nonzero source version")); }
+    let read_version = base.map(|prior| prior.manifest.version).unwrap_or(0);
+    let preceding_rows = base.map(|prior| prior.manifest.next_row_id).unwrap_or(0);
+    let total_rows = preceding_rows.checked_add(rows as u64).filter(|rows| *rows <= MAX_ROWS as u64)
+        .ok_or_else(|| invalid("Managed Blob candidate exceeds original total row grant"))?;
+    if sdk.read_version != read_version {
+        return Err(invalid("Managed Blob SDK returned a different original source version"));
+    }
     let operation = sdk.operation;
-    let Operation::Overwrite { fragments, schema, .. } = &operation else {
-        return Err(invalid("Managed Blob CREATE did not produce official overwrite transaction"));
+    let (fragments, schema) = match (&operation, base) {
+        (Operation::Overwrite { fragments, schema, .. }, None) => (fragments, schema),
+        (Operation::Append { fragments }, Some(prior)) => (fragments, &prior.manifest.schema),
+        _ => return Err(invalid("Managed Blob SDK operation differs from the original write")),
     };
     let staged_files = fragments.iter().flat_map(|fragment| fragment.files.iter())
         .map(|file| file.path.clone()).collect::<HashSet<_>>();
@@ -519,20 +655,21 @@ async fn prepare_managed_blob_create_fields(
     if expected_rows != rows || staged_files.is_empty() {
         return Err(invalid("Managed Blob SDK transaction differs from original media schema or rows"));
     }
-    validate_operation(None, &operation)?;
+    let base_manifest = base.map(|prior| &prior.manifest);
+    validate_operation(base_manifest, &operation)?;
     let uuid = transaction_id.hyphenated().to_string();
-    let transaction_file = format!("0-{uuid}.txn");
-    let transaction = TransactionBuilder::new(0, operation)
+    let transaction_file = format!("{read_version}-{uuid}.txn");
+    let transaction = TransactionBuilder::new(read_version, operation)
         .uuid(uuid).tag(Some(intent_id.to_owned())).build();
     let config = ManifestBuildConfig::new()
         .with_timestamp_nanos(timestamp_nanos).with_use_stable_row_ids(true)
         .with_activate_non_reusable_field_ids(true)
         .with_storage_format(DataStorageFormat::new(ConcreteFileVersion::V2_2))
         .with_disable_transaction_file(false);
-    let (mut manifest, indices) = transaction.build_manifest(None, vec![], &transaction_file, &config)?;
-    if !indices.is_empty() || manifest.version != 1 || !manifest.has_managed_blobs()
+    let (mut manifest, indices) = transaction.build_manifest(base_manifest, vec![], &transaction_file, &config)?;
+    if !indices.is_empty() || manifest.version != read_version + 1 || !manifest.has_managed_blobs()
         || !manifest.uses_stable_row_ids() || !manifest.uses_non_reusable_field_ids()
-        || manifest.next_row_id != rows as u64 || !manifest.base_paths.is_empty()
+        || manifest.next_row_id != total_rows || !manifest.base_paths.is_empty()
         || manifest.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
         || manifest.tag.as_deref() != Some(intent_id)
     {
@@ -546,7 +683,7 @@ async fn prepare_managed_blob_create_fields(
         .filter(|remaining| *remaining > 0).ok_or_else(|| invalid("Blob transaction exceeds metadata grant"))?;
     let transaction_bytes = proto.encode_to_vec();
     drop(proto);
-    let manifest_path = stage.root().clone().join("_pangrova").join("prepared").join(format!("{intent_id}.manifest"));
+    let manifest_path = logical_root.clone().join("_pangrova").join("prepared").join(format!("{intent_id}.manifest"));
     let metadata = Arc::new(crate::physical_stage::BoundedStore::private_metadata(manifest_path.clone(), manifest_budget));
     let metadata_store = scoped_lance_store(metadata.clone());
     let encoded_txn = lance_table::format::Transaction::try_from(&transaction)?;
@@ -566,7 +703,7 @@ async fn prepare_managed_blob_create_fields(
     // Reopen actual data/Blob output members through exact private stage
     // observations, then independently derive SDK-selected closure from
     // the candidate manifest and every bounded physical Blob descriptor.
-    let mut receipts = HashMap::new();
+    let mut receipts = base.map(|prior| prior.receipts.clone()).unwrap_or_default();
     let mut objects = BTreeMap::new();
     let mut members = Vec::new();
     let closed = stage.seal()?;
@@ -577,7 +714,15 @@ async fn prepare_managed_blob_create_fields(
         let relative = stage.relative(path)?;
         let digest = digest_object(&exact).await?;
         members.push(ManagedBlobMember { relative_path: relative.clone(), bytes: *size, sha256: digest });
-        receipts.insert((None, path.clone()), exact.clone());
+        let selected = if let Some(owner) = overlay.as_ref() {
+            let relative_path = Path::parse(&relative)?;
+            let target = Path::from_iter(logical_root.parts().chain(relative_path.parts()));
+            let observation = observe(owner.as_ref(), &target, None).await?;
+            ExactObject::new(owner.clone(), observation, (metadata_budget as usize).max(4 * 1024 * 1024))?
+        } else { exact.clone() };
+        if receipts.insert((None, selected.location().clone()), selected).is_some() {
+            return Err(invalid("Managed Blob APPEND cannot replace an original accepted member"));
+        }
         objects.insert(relative, exact);
     }
     // The external transaction is a separate exact object, not a replacement
@@ -585,7 +730,7 @@ async fn prepare_managed_blob_create_fields(
     // immutable-object observer used by an independently retained candidate.
     let transaction_sha256 = Sha256::digest(&transaction_bytes).into();
     let transaction_relative_path = format!("_transactions/{transaction_file}");
-    let transaction_path = stage.root().clone().join("_transactions").join(transaction_file.as_str());
+    let transaction_path = logical_root.clone().join("_transactions").join(transaction_file.as_str());
     let transaction_store = Arc::new(crate::physical_stage::BoundedStore::private_metadata(
         transaction_path.clone(), transaction_bytes.len() as u64));
     transaction_store.put(&transaction_path, transaction_bytes.clone().into()).await?;
@@ -593,13 +738,14 @@ async fn prepare_managed_blob_create_fields(
     let transaction_object = ExactObject::new(transaction_store, transaction_stat, metadata_budget as usize)?;
     let semantic_schema_sha256 = semantic.digest();
     let original = ManagedBlobCandidateExpectation {
-        intent: intent_id, transaction_id, timestamp_nanos, rows: rows as u64,
+        intent: intent_id, transaction_id, timestamp_nanos, rows: total_rows,
         manifest_sha256, transaction_sha256, physical_schema_sha256, semantic_schema_sha256,
         blob_field_ids: blob_field_ids.clone(), metadata_budget,
     };
-    let actual = observe_managed_blob_candidate(stage.root(), manifest_object,
-        transaction_object, receipts, &original).await?;
-    if actual.media != expected {
+    let actual = observe_managed_blob_candidate_with_parent(logical_root, manifest_object,
+        transaction_object, receipts, &original, base).await?;
+    if expected.iter().any(|(field, facts)| actual.media.get(field)
+            .is_none_or(|observed| &observed[preceding_rows as usize..] != facts.as_slice())) {
         return Err(invalid("Managed Blob actual payload or null/empty semantics differ from original input"));
     }
     let reopened = actual.manifest;
@@ -672,8 +818,21 @@ pub(crate) async fn observe_managed_blob_candidate(
     root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
     receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
 ) -> Result<ObservedManagedBlobCandidate> {
+    observe_managed_blob_candidate_with_parent(root, manifest_object, transaction_object,
+        receipts, original, None).await
+}
+
+pub(crate) async fn observe_managed_blob_candidate_with_parent(
+    root: &Path, manifest_object: ExactObject, transaction_object: ExactObject,
+    receipts: HashMap<(Option<u32>, Path), ExactObject>, original: &ManagedBlobCandidateExpectation<'_>,
+    parent: Option<&ManagedBlobParent>,
+) -> Result<ObservedManagedBlobCandidate> {
     let metadata_budget = original.metadata_budget;
-    if original.rows == 0 || original.rows > MAX_ROWS as u64
+    let read_version = parent.map(|prior| prior.manifest.version).unwrap_or(0);
+    let preceding_rows = parent.map(|prior| prior.manifest.next_row_id).unwrap_or(0);
+    let total_bytes = receipts.values().try_fold(0u64, |sum, object| sum.checked_add(object.size()))
+        .ok_or_else(|| invalid("Managed Blob candidate member size overflow"))?;
+    if original.rows <= preceding_rows || total_bytes > MAX_STAGE_BYTES || original.rows == 0 || original.rows > MAX_ROWS as u64
         || !media_fact_capacity(original.rows as usize, original.blob_field_ids.len())
         || original.blob_field_ids.iter().any(|id| *id < 0)
         || original.blob_field_ids.iter().copied().collect::<HashSet<_>>().len() != original.blob_field_ids.len()
@@ -686,7 +845,7 @@ pub(crate) async fn observe_managed_blob_candidate(
         return Err(invalid("Managed Blob candidate exceeds its original observation grant"));
     }
     let expected_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", original.intent));
-    let transaction_file = format!("0-{}.txn", original.transaction_id.hyphenated());
+    let transaction_file = format!("{read_version}-{}.txn", original.transaction_id.hyphenated());
     if manifest_object.location() != &expected_path
         || transaction_object.location() != &root.clone().join("_transactions").join(transaction_file.as_str())
         || digest_object(&manifest_object).await? != original.manifest_sha256
@@ -714,11 +873,11 @@ pub(crate) async fn observe_managed_blob_candidate(
     // Require that actual wire contract rather than expecting the decoded
     // transaction to contain the manifest's full table schema. The original
     // V3 semantic identity below covers the manifest's complete metadata.
-    let Some(pb::transaction::Operation::Overwrite(encoded_create)) = sidecar.operation.as_ref() else {
-        return Err(invalid("Managed Blob original CREATE is not its official overwrite transaction"));
-    };
-    if !encoded_create.schema_metadata.is_empty() {
-        return Err(invalid("Managed Blob CREATE differs from the pinned SDK transaction schema contract"));
+    match (sidecar.operation.as_ref(), parent) {
+        (Some(pb::transaction::Operation::Overwrite(encoded_create)), None)
+                if encoded_create.schema_metadata.is_empty() => (),
+        (Some(pb::transaction::Operation::Append(_)), Some(_)) => (),
+        _ => return Err(invalid("Managed Blob differs from the original official transaction contract")),
     }
     let transaction = Transaction::try_from(sidecar.clone())?;
     let sdk = scoped_lance_store(Arc::new(ExactReadOnlyStore::new(manifest_object.clone(), metadata_budget)));
@@ -727,27 +886,44 @@ pub(crate) async fn observe_managed_blob_candidate(
         .ok_or_else(|| invalid("Managed Blob candidate lacks its original embedded SDK transaction"))?;
     let reader = sdk.open_with_size(manifest_object.location(), manifest_object.size() as usize).await?;
     let embedded: pb::Transaction = lance_io::utils::read_message(reader.as_ref(), position).await?;
-    let Operation::Overwrite { fragments, schema, .. } = &transaction.operation else {
-        return Err(invalid("Managed Blob original CREATE is not its official overwrite transaction"));
+    let (fragments, schema_matches, original_fragments) = match (&transaction.operation, parent) {
+        (Operation::Overwrite { fragments, schema, .. }, None) =>
+            (fragments, actual.schema.fields == schema.fields && schema.metadata.is_empty(), 0),
+        (Operation::Append { fragments }, Some(prior)) => {
+            let size = prior.manifest.fragments.len();
+            if actual.fragments.len() < size
+                || !actual.fragments.iter().take(size).eq(prior.manifest.fragments.iter())
+                || original.blob_field_ids != vec![prior.field_id] {
+                return Err(invalid("Managed Blob APPEND did not preserve original accepted fragments"));
+            }
+            (fragments, actual.schema.fields == prior.manifest.schema.fields
+                && actual.schema.metadata == prior.manifest.schema.metadata, size)
+        },
+        _ => return Err(invalid("Managed Blob candidate differs from the original SDK operation")),
     };
-    if embedded != sidecar || transaction.read_version != 0
+    let first_new_id = parent.map(|prior| prior.manifest.fragments.iter().map(|fragment| fragment.id)
+        .max().and_then(|id| id.checked_add(1))).unwrap_or(Some(0))
+        .ok_or_else(|| invalid("Managed Blob APPEND fragment id overflow"))?;
+    if embedded != sidecar || transaction.read_version != read_version
         || transaction.uuid != original.transaction_id.hyphenated().to_string()
         || transaction.tag.as_deref() != Some(original.intent)
-        || actual.version != 1 || actual.timestamp_nanos != original.timestamp_nanos
+        || actual.version != read_version.checked_add(1).ok_or_else(|| invalid("Blob version overflow"))?
+        || actual.timestamp_nanos != original.timestamp_nanos
         || actual.tag.as_deref() != Some(original.intent)
         || actual.transaction_file.as_deref() != Some(transaction_file.as_str())
         || !actual.has_managed_blobs() || !actual.uses_stable_row_ids()
         || !actual.uses_non_reusable_field_ids() || actual.next_row_id != original.rows
         || !actual.base_paths.is_empty() || actual.index_section.is_some()
         || actual.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
-        || actual.schema.fields != schema.fields || !schema.metadata.is_empty()
-        || actual.fragments.len() != fragments.len()
-        || !actual.fragments.iter().zip(fragments).enumerate().all(|(index, (part, staged))| {
-            part.id == index as u64 && part.files == staged.files && part.physical_rows == staged.physical_rows
-                && part.row_id_meta.is_some() && part.created_at_version_meta.is_some()
-                && part.last_updated_at_version_meta.is_some() && part.deletion_file.is_none()
-        }) {
-        return Err(invalid("Managed Blob observed manifest and transaction differ from original CREATE"));
+        || !schema_matches || actual.fragments.len() != original_fragments + fragments.len()
+        || !actual.fragments.iter().skip(original_fragments).zip(fragments).enumerate()
+            .all(|(index, (part, staged))| {
+                first_new_id.checked_add(index as u64) == Some(part.id)
+                    && part.files == staged.files && part.physical_rows == staged.physical_rows
+                    && part.row_id_meta.is_some() && part.created_at_version_meta.is_some()
+                    && part.last_updated_at_version_meta.is_some() && part.deletion_file.is_none()
+            }) {
+        return Err(invalid("Managed Blob observed manifest and transaction differ from original write"));
     }
     let actual_schema = Schema::from(&actual.schema);
     // Full manifest table metadata, including the managed-Blob policy, is
@@ -838,6 +1014,12 @@ pub(crate) async fn observe_managed_blob_candidate(
     if seen.len() as u64 != original.rows || selected != closure {
         return Err(invalid("Official managed Blob dependency closure differs from exact retained members"));
     }
+    if let Some(prior) = parent {
+        let facts = media.get(&prior.field_id).ok_or_else(|| invalid("Missing original Blob field facts"))?;
+        if ObservedManagedBlobCandidate::rows_sha256(&facts[..preceding_rows as usize]) != prior.rows_digest {
+            return Err(invalid("Managed Blob APPEND differs from the independently observed inherited row seal"));
+        }
+    }
     Ok(ObservedManagedBlobCandidate { manifest: actual, media })
 }
 
@@ -880,6 +1062,67 @@ pub(crate) mod tests {
             Arc::new(Int64Array::from(vec![0, 1, 2, 3])), Arc::new(blob),
         ]).unwrap();
         Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    /// Exercise the same production uncommitted APPEND preparation against
+    /// actual exact local CREATE output, not a synthetic manifest. This
+    /// fixture is private SDK evidence; provider/PG ownership is separate.
+    #[test]
+    fn original_blob_append_preserves_exact_parent_members_and_row_facts() {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap();
+        runtime.block_on(async {
+            let old_intent = "1a".repeat(32);
+            let old_tx = Uuid::new_v4();
+            let old = prepare_managed_blob_create(&std::env::temp_dir(), ordinary_media(false),
+                8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024,
+                &old_intent, old_tx, 1000).await.unwrap();
+            let root = old.stage.root().clone();
+            let manifest_path = root.clone().join("_pangrova").join("prepared")
+                .join(format!("{old_intent}.manifest"));
+            let store = Arc::new(crate::physical_stage::BoundedStore::private_metadata(
+                manifest_path.clone(), old.manifest_bytes.len() as u64));
+            store.put(&manifest_path, old.manifest_bytes.clone().into()).await.unwrap();
+            let stat = observe(store.as_ref(), &manifest_path, None).await.unwrap();
+            let manifest = ExactObject::new(store, stat, 4 * 1024 * 1024).unwrap();
+            let retained = old.objects.values().map(|object| ((None, object.location().clone()), object.clone()))
+                .collect::<HashMap<_, _>>();
+            let row_facts = vec![
+                None, Some(MediaFact { size: 0, digest: Sha256::digest([]).into() }),
+                Some(MediaFact { size: 3, digest: Sha256::digest(b"abc").into() }),
+                Some(MediaFact { size: 2 * 1024 * 1024,
+                    digest: Sha256::digest(vec![7u8; 2 * 1024 * 1024]).into() }),
+            ];
+            let base_facts = ManagedBlobParentExpectation {
+                membership: &old_intent, version: 1, rows: 4, manifest_sha256: old.manifest_sha256,
+                physical_schema_sha256: old.physical_schema_sha256,
+                semantic_schema_sha256: old.semantic_schema_sha256,
+                field_id: old.qualified_blob_field_id().unwrap(),
+                rows_digest: ObservedManagedBlobCandidate::rows_sha256(&row_facts),
+                metadata_budget: 4 * 1024 * 1024,
+            };
+            let parent = ManagedBlobParent::reopen(root, manifest, retained, &base_facts).await.unwrap();
+            let next_intent = "2b".repeat(32);
+            let next = prepare_managed_blob_append(&std::env::temp_dir(), ordinary_media(false),
+                8 * 1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024, &next_intent,
+                Uuid::new_v4(), 2000, &parent).await.unwrap();
+            assert_eq!(next.manifest.version, 2);
+            assert_eq!(next.manifest.next_row_id, 8);
+            assert!(next.manifest.fragments.iter().take(old.manifest.fragments.len())
+                .eq(old.manifest.fragments.iter()));
+            assert_eq!(next.physical_schema_sha256, old.physical_schema_sha256);
+            assert_eq!(next.semantic_schema_sha256, old.semantic_schema_sha256);
+            assert!(next.transaction_relative_path.starts_with("_transactions/1-"));
+            assert!(next.members.iter().all(|member| old.members.iter()
+                .all(|prior| prior.relative_path != member.relative_path)));
+            assert_eq!(parent.manifest.version, 1);
+            // Source owner is still independent and re-openable after the
+            // new candidate is generated. No provider commit is attempted.
+            for member in &old.members {
+                let actual = old.objects.get(&member.relative_path).unwrap();
+                assert_eq!(digest_object(actual).await.unwrap(), member.sha256);
+            }
+        });
     }
 
     /// Isolated official SDK proof for a completed payload larger than the entire

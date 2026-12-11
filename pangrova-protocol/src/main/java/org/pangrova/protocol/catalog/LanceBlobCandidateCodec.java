@@ -12,6 +12,8 @@ import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 
 import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Optional;
 
 /** Bounded original retired candidate observation. It creates no accepted snapshot or write grant. */
 public final class LanceBlobCandidateCodec {
@@ -39,17 +41,45 @@ public final class LanceBlobCandidateCodec {
                 || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob candidate");
         }
-        requireInventory(selection.getInventory(), stage.getPublicationIntentSha256());
+        var parent = selection.hasAppendBase()
+                ? Optional.of(LanceBlobAppendParent.decode(selection.getAppendBase(), stage.getCatalog(),
+                        stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256()
+                                .toByteArray())))
+                : Optional.<LanceBlobAppendParent>empty();
+        requireInventory(selection.getInventory(), stage.getPublicationIntentSha256(), parent);
+        if (parent.isPresent()) {
+            var prior = parent.orElseThrow();
+            if (!prior.snapshot().tenant().equals(stage.getSecurity().getTenantId())
+                    || prior.members().size() + selection.getDataAndMediaCount() > MAX_DATA_MEMBERS
+                    || selection.getDataAndMediaList().stream()
+                            .mapToLong(member -> member.getRevision().getSizeBytes())
+                            .reduce(prior.memberBytes(), Math::addExact) > MAX_STAGE_BYTES) {
+                throw new IllegalArgumentException("Blob APPEND candidate exceeds its original accepted cohort");
+            }
+            var oldPaths = prior.members().stream().map(CatalogObjectMembership.ExactReceipt::uri)
+                    .collect(java.util.stream.Collectors.toSet());
+            if (selection.getDataAndMediaList().stream().anyMatch(member ->
+                    oldPaths.contains(stage.getDatasetUri() + "/" + member.getRelativePath()))) {
+                throw new IllegalArgumentException("Blob APPEND cannot replace an original accepted object");
+            }
+        }
         requireMembers(request);
     }
 
-    private static void requireInventory(LanceBlobStageInventory inventory, ByteString intent) {
+    private static void requireInventory(LanceBlobStageInventory inventory, ByteString intent,
+            Optional<LanceBlobAppendParent> parent) {
         if (inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
                 || inventory.getPhysicalSchemaSha256().size() != 32 || inventory.getSemanticSchemaSha256().size() != 32
                 || !inventory.getPublicationIntentSha256().equals(intent)
                 || inventory.getInventorySha256().size() != 32 || !LanceBlobStageEvidence.qualifiedField(inventory)
                 || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
-                || inventory.getVersion() != 1) {
+                || inventory.getVersion() != Math.addExact(parent.map(value -> value.snapshot().version())
+                        .orElse(0L), 1)
+                || parent.map(value -> inventory.getRows() <= value.rows()
+                        || !inventory.getPhysicalSchemaSha256().equals(value.wire().getSnapshot()
+                                .getPhysicalSchemaSha256().getDigest())
+                        || !inventory.getSemanticSchemaSha256().equals(value.wire().getSemanticSchemaSha256())
+                        || inventory.getBlobFieldIds(0) != value.wire().getBlobFieldId()).orElse(false)) {
             throw new IllegalArgumentException("Invalid bounded original retired Blob inventory");
         }
     }
@@ -137,10 +167,18 @@ public final class LanceBlobCandidateCodec {
     /** Stable selection reconstructed solely from the original durable stage and RETIRE proof. */
     public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
             LanceBlobStageEvidence.Expected grant, byte[] retirement) {
-        return new OriginalSelection(LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
+        return selection(candidate, grant, retirement, Optional.empty());
+    }
+
+    /** Freeze precisely the original durable candidate and, for APPEND, its accepted parent evidence. */
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent) {
+        var builder = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
                 .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
                 .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
-                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest()).build());
+                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest());
+        parent.ifPresent(value -> builder.setAppendBase(value.wire()));
+        return new OriginalSelection(builder.build());
     }
 
     /** Reopen canonical original response bytes, preserving its precise selected candidate. */

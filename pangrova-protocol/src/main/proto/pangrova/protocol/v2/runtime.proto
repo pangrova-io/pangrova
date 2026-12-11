@@ -911,6 +911,18 @@ message LanceBlobReadResult {
 // Bounded, pre-publication observation of one official SDK managed Blob CREATE.
 // No object payloads, local paths, authority tokens, or provider PUT receipts.
 // No part of this message moves a catalog head or authorizes a write.
+// Original accepted managed Blob APPEND base. Identical full retained
+// membership is independently reopened by the stage and candidate observer.
+// This is evidence selected by the existing source owner, not a new grant.
+message LanceBlobAppendBase {
+  AcceptedSourceSnapshotRef snapshot = 1;
+  LancePartitionReadReceipts receipts = 2;
+  uint64 rows = 3;
+  bytes semantic_schema_sha256 = 4;
+  optional int32 blob_field_id = 5;
+  bytes field_rows_sha256 = 6; // Original independently observed stable-row media facts.
+}
+
 // Original elected input set reopened from the write and task journals.
 // Its canonical bytes bind the V269 stage dispatch to the actual receipts.
 message LanceBlobStageInputRequest {
@@ -923,6 +935,8 @@ message LanceBlobStageInputRequest {
   repeated LanceOriginalArrowInputFragment winners = 7;
   uint64 rows = 8;
   uint64 input_object_bytes = 9;
+  // Absent for original CREATE; APPEND requires this exact accepted cohort.
+  LanceBlobAppendBase append_base = 10;
 }
 
 // Private control of an already-issued V269 stage. PREPARE alone includes
@@ -990,6 +1004,8 @@ message LanceBlobCandidateSelection {
   repeated LanceReadObjectReceipt data_and_media = 4;
   bytes retirement_response_sha256 = 5;
   uint64 metadata_budget_bytes = 6;
+  // Independent observation also reopens the same original accepted parent.
+  LanceBlobAppendBase append_base = 7;
 }
 message LanceBlobCandidateObserveRequest {
   LanceBlobStageControlRequest stage = 1;

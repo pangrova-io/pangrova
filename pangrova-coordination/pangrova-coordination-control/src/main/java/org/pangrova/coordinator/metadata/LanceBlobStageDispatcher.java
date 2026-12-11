@@ -308,7 +308,10 @@ final class LanceBlobStageDispatcher {
         LanceBlobStageRetirement.verify(issued.invocation(), proof.orElseThrow());
         var candidate = authority.reopenBlobInventory(reservation).orElseThrow()
                 .candidate(authority.verifiedBlobStage(reservation));
-        var selection = LanceBlobCandidateCodec.selection(candidate, issued.expected(), proof.orElseThrow());
+        var parent = reservation.base().version() == 0
+                ? Optional.<org.pangrova.protocol.catalog.LanceBlobAppendParent>empty()
+                : authority.originalBlobInputRequest(reservation, issued.expected()).appendParent();
+        var selection = LanceBlobCandidateCodec.selection(candidate, issued.expected(), proof.orElseThrow(), parent);
         var request = LanceBlobCandidateObserveRequest.newBuilder().setStage(request(reservation, issued, execution))
                 .setSelection(selection.wireSelection()).build();
         LanceBlobCandidateCodec.requireRequest(request);

@@ -5,6 +5,8 @@ import org.pangrova.protocol.v2.LanceBlobStageControlRequest;
 import org.pangrova.protocol.v2.LanceBlobStageControlResult;
 import org.pangrova.protocol.v2.RuntimeCommandType;
 
+import java.util.HexFormat;
+
 /** Canonical private V269 invocation envelope, distinct from original input and publication evidence. */
 public final class LanceBlobStageControlCodec {
     private LanceBlobStageControlCodec() {}
@@ -34,6 +36,16 @@ public final class LanceBlobStageControlCodec {
                 || !request.getRequestSha256().equals(ProtocolChecksums.sha256(request.getInput().toByteArray())
                         .getDigest()))) {
             throw new IllegalArgumentException("Blob stage control differs from its originally issued input");
+        }
+        if (prepare && request.getInput().hasAppendBase()) {
+            var parent = LanceBlobAppendParent.decode(request.getInput().getAppendBase(), request.getCatalog(),
+                    request.getDatasetUri(), HexFormat.of().formatHex(request.getExactRevisionScopeSha256()
+                            .toByteArray()));
+            if (!parent.snapshot().tenant().equals(request.getSecurity().getTenantId())
+                    || request.getInput().getRows() <= 0
+                    || request.getInput().getRows() > LanceBlobAppendParent.MAX_ROWS - parent.rows()) {
+                throw new IllegalArgumentException("Blob APPEND stage differs from its original accepted parent");
+            }
         }
     }
 

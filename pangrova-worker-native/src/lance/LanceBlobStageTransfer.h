@@ -4,6 +4,7 @@
 #include <array>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <vector>
 #include "engine/resource/ScopedArtifactStorage.h"
 #include "lance_c_ffi.h"
@@ -68,7 +69,8 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 // One task, one process. Never serialize a pointer or a private spill path.
 class LanceBlobStageTransfer final {
  public:
-  LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options);
+  LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
+      const LanceCStorage* parentStorage = nullptr, std::string_view parentProof = {}, uint64_t deadlineEpochMs = 0);
   // Read the exact ordered V269 cohort reopened by the publisher. Each
   // producer retains its independent immutable storage scope. The Worker
   // host supplies its own catalog, tenant, resource grant and private spill
@@ -81,7 +83,7 @@ class LanceBlobStageTransfer final {
       const LanceCBlobStageOptions& localGrant,
       std::shared_ptr<arrow::MemoryPool> pool,
       std::shared_ptr<resource::TaskObjectReadBudget> readBudget,
-      std::function<bool()> stopped);
+      std::function<bool()> stopped, uint64_t deadlineEpochMs = 0);
   // Metadata and schema preflight of the complete bounded elected cohort.
   // Does not open objects, resolve storage credentials or grant a stage.
   static LanceBlobInputSchema requireElectedInput(

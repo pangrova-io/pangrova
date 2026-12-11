@@ -6,8 +6,7 @@ use super::*;
 use super::ordinary_compaction_descriptor::{hash_frame, DescriptorBuilder, OriginalGroupFacts};
 pub(crate) use super::ordinary_compaction_descriptor::OrdinaryCompactionDescriptor;
 use std::path::Path as FsPath;
-use async_trait::async_trait;
-use futures::{stream::{self, BoxStream}, StreamExt};
+use futures::{stream::BoxStream, StreamExt};
 use lance::{
     dataset::{builder::DatasetBuilder, optimize::{
         plan_compaction, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,
@@ -22,14 +21,11 @@ use lance_table::{
     transaction::{Operation, RewriteGroup, Transaction, TransactionBuilder},
 };
 use prost::Message;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions,
-};
+use object_store::ObjectStore;
 use crate::{
     modern_managed_read::CatalogReadResolver,
     modern_snapshot_change::{build_ordinary_rewrite, PreparedSnapshotChange},
-    private_generated_stage::GeneratedStageStore,
+    private_generated_stage::{GeneratedStageOverlay, GeneratedStageStore},
 };
 
 const TRANSFER_CHUNK: usize = 64 * 1024;
@@ -210,77 +206,6 @@ async fn exact_digest(object: &ExactObject) -> Result<[u8; 32]> {
     }
     if observed != object.size() { return Err(invalid("Closed rewrite output is incomplete")); }
     Ok(digest.finalize().into())
-}
-
-fn denied(message: &'static str) -> object_store::Error {
-    object_store::Error::Generic {
-        store: "private ordinary compaction",
-        source: std::io::Error::other(message).into(),
-    }
-}
-
-/// The SDK's original table-relative paths are mapped to the isolated stage
-/// on writes. Existing inputs are read only by exact receipt; a generated
-/// name can never replace an accepted or otherwise unselected source object.
-#[derive(Debug)]
-struct RewriteStore {
-    source: Arc<ExactReadOnlyStore>,
-    selected: HashSet<Path>,
-    original: HashSet<Path>,
-    base: Path,
-    output: Arc<GeneratedStageStore>,
-}
-impl std::fmt::Display for RewriteStore {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str("PrivateOrdinaryRewriteStore")
-    }
-}
-impl RewriteStore {
-    fn local(&self, location: &Path) -> object_store::Result<Path> {
-        if self.original.contains(location) || self.selected.contains(location) {
-            return Err(denied("Ordinary rewrite cannot change accepted input"));
-        }
-        let relative = location.as_ref().strip_prefix(self.base.as_ref())
-            .and_then(|suffix| suffix.strip_prefix('/'))
-            .and_then(|suffix| suffix.strip_prefix("data/"))
-            .filter(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance"))
-            .ok_or_else(|| denied("SDK file is outside the private rewrite output namespace"))?;
-        Ok(self.output.root().clone().join("data").join(relative))
-    }
-}
-#[async_trait]
-impl ObjectStore for RewriteStore {
-    async fn put_opts(&self, path: &Path, payload: PutPayload, opts: PutOptions) -> object_store::Result<PutResult> {
-        self.output.put_opts(&self.local(path)?, payload, opts).await
-    }
-    async fn put_multipart_opts(&self, path: &Path, opts: PutMultipartOptions)
-            -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.output.put_multipart_opts(&self.local(path)?, opts).await
-    }
-    async fn get_opts(&self, path: &Path, opts: GetOptions) -> object_store::Result<GetResult> {
-        if self.selected.contains(path) { return self.source.get_opts(path, opts).await; }
-        let mut result = self.output.get_opts(&self.local(path)?, opts).await?;
-        result.meta.location = path.clone();
-        Ok(result)
-    }
-    fn delete_stream(&self, _: BoxStream<'static, object_store::Result<Path>>)
-            -> BoxStream<'static, object_store::Result<Path>> {
-        // Even an SDK error cannot delete accepted data. The private owner
-        // retains its own generated directory until the local writers join.
-        stream::once(async { Err(denied("Rewrite SDK cannot delete source or publish cleanup")) }).boxed()
-    }
-    fn list(&self, _: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        stream::once(async { Err(denied("Rewrite has no physical directory discovery")) }).boxed()
-    }
-    async fn list_with_delimiter(&self, _: Option<&Path>) -> object_store::Result<ListResult> {
-        Err(denied("Rewrite has no physical directory discovery"))
-    }
-    async fn copy_opts(&self, _: &Path, _: &Path, _: CopyOptions) -> object_store::Result<()> {
-        Err(denied("Rewrite cannot copy source objects"))
-    }
-    async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> object_store::Result<()> {
-        Err(denied("Rewrite cannot rename source objects"))
-    }
 }
 
 fn require_options(options: &CompactionOptions, row_budget: u64, memory_budget: usize) -> Result<()> {
@@ -531,10 +456,8 @@ impl SnapshotReadSession {
             .collect::<HashSet<_>>();
         let source = Arc::new(ExactReadOnlyStore::with_inventory(sources, self.metadata_budget)?);
         let output = GeneratedStageStore::new_rewrite(spill, output_bytes, output_files - 1).map_err(invalid)?;
-        let owner = Arc::new(RewriteStore {
-            source: source.clone(), selected, original, base: self.objects.root(None)?.clone(),
-            output: output.clone(),
-        });
+        let owner = Arc::new(GeneratedStageOverlay::new(source.clone(), selected, original,
+            self.objects.root(None)?.clone(), output.clone()));
         let dataset = self.rewrite_dataset(owner).await?;
         source.allow_data_reads();
         let result = task.execute(&dataset).await?;

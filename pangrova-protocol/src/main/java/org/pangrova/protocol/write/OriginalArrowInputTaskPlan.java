@@ -32,7 +32,7 @@ public final class OriginalArrowInputTaskPlan {
             ArtifactStorageAuthority authority) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (!output.hasLance() || output.getLance().hasOriginalInputTask()) {
-            throw new IllegalArgumentException("Original Arrow input requires its unbound Dataset CREATE");
+            throw new IllegalArgumentException("Original Arrow input requires its unbound Dataset allocation");
         }
         var bound = bindAllocation(output.getLance(), allocation, request.getAttempt(), authority);
         var planned = request.toBuilder().setExecutionOptions(request.getExecutionOptions().toBuilder()
@@ -111,8 +111,15 @@ public final class OriginalArrowInputTaskPlan {
     }
 
     private static void validateAllocation(LanceWriteBinding lance, OriginalArrowInputAllocation allocation) {
-        if (lance.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                || lance.getExpectedReadVersion() != 0 || lance.getWriteId().isBlank()
+        boolean create = lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                && lance.getExpectedReadVersion() == 0 && !lance.hasBaseSnapshot();
+        boolean append = lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                && lance.getExpectedReadVersion() > 0 && lance.hasBaseSnapshot()
+                && lance.getBaseSnapshot().getVersion() == lance.getExpectedReadVersion()
+                && lance.getBaseSnapshot().getDatasetUri().equals(lance.getDatasetUri())
+                && lance.getBaseSnapshot().getCatalog().equals(lance.getCatalog())
+                && lance.getBaseSnapshot().getPhysicalSchemaSha256().equals(lance.getSchemaFenceSha256());
+        if ((!create && !append) || lance.getWriteId().isBlank()
                 || lance.getGeneration().isBlank() || !allocation.getWriteId().equals(lance.getWriteId())
                 || !allocation.getGeneration().equals(lance.getGeneration())
                 || !allocation.getDatasetSchemaFenceSha256().equals(lance.getSchemaFenceSha256())
@@ -132,7 +139,7 @@ public final class OriginalArrowInputTaskPlan {
                 || allocation.getLogicalSchemaIpc().isEmpty() || allocation.getLogicalSchemaIpc().size() > 16 * MIB
                 || !allocation.getLogicalSchemaSha256().equals(
                         ProtocolChecksums.sha256(allocation.getLogicalSchemaIpc()))) {
-            throw new IllegalArgumentException("Original Arrow allocation differs from the admitted CREATE shape");
+            throw new IllegalArgumentException("Original Arrow allocation differs from the admitted write shape");
         }
     }
 

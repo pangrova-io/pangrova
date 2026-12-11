@@ -17,7 +17,8 @@ final class JdbcLanceOriginalInputs {
             SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) throws SQLException {
         var elected = LanceOriginalInputCohort.reopen(intent.tenantId(), intent.queryId(),
                 intent.catalogName() + "." + intent.tableName(), intent.writeOutputBinding(),
-                intent.fragments(), reservation, grant);
+                intent.fragments(), reservation, grant,
+                JdbcLanceBlobParents.original(c, reservation, intent.writeOutputBinding()));
         for (var winner : elected.issuances()) {
             JdbcOriginalWorkerIssuance.requireNativeInputEvent(c, winner);
         }

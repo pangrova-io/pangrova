@@ -28,7 +28,8 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
     const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
     const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
-    std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped) {
+    std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
+    uint64_t deadlineEpochMs) {
   resource::FileContentDigest hash;
   hash.append(request.SerializeAsString());
   if (original.executionId.empty() || !invocationNonce(original.invocationId) ||
@@ -40,11 +41,21 @@ std::string LanceBlobStageOwner::prepare(const LanceBlobStageInvocation& origina
   for (const auto& winner : request.winners()) {
     resource::validateStorageLocation(original.datasetUri, winner.issued_task().storage_authority().root_uri());
   }
+  if (request.has_append_base()) {
+    const auto& parent = request.append_base();
+    if (!parent.has_snapshot() || !parent.has_receipts() || deadlineEpochMs == 0 ||
+        parent.snapshot().dataset_uri() != original.datasetUri ||
+        parent.snapshot().tenant_id() != original.tenant ||
+        parent.snapshot().exact_revision_scope_sha256() != original.storageScopeSha256 ||
+        parent.snapshot().catalog().SerializeAsString() != original.catalogIdentity) {
+      throw std::invalid_argument("Managed Blob APPEND differs from its original accepted parent");
+    }
+  }
   // This local lease is retained after the synchronous SDK prepare returns;
   // member transfer must still use the durable V269 member reservation.
   return slot_.prepare(original, [&] {
     return LanceBlobStageTransfer::fromElectedArrowInput(request, catalog, tenant, workerStorage, localGrant,
-        std::move(pool), std::move(readBudget), std::move(stopped));
+        std::move(pool), std::move(readBudget), std::move(stopped), deadlineEpochMs);
   });
 }
 

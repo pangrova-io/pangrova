@@ -2001,7 +2001,11 @@ executor::WriteConfigInfo parseWriteOptions(
     const auto inputBytes = input.SerializeAsString();
     const auto& schema = input.logical_schema_ipc();
     const auto root = lance.dataset_uri() + "/" + lance.transaction_staging_prefix() + "/original-arrow";
-    if (!create || lance.has_base_snapshot() || issued.task_attempt().SerializeAsString() != serialized_attempt ||
+    const bool originalCreate = create && !lance.has_base_snapshot();
+    const bool originalAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
+        lance.has_base_snapshot() && lance.expected_read_version() > 0;
+    if ((!originalCreate && !originalAppend) ||
+        issued.task_attempt().SerializeAsString() != serialized_attempt ||
         !issued.has_storage_authority() || !authority.require_s3_version() ||
         authority.exact_revision_scope_sha256().size() != 32 || authority.root_uri() != root ||
         authority.catalog().SerializeAsString() != catalog.SerializeAsString() ||

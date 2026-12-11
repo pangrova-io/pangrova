@@ -45,8 +45,16 @@ std::unique_ptr<LanceBlobInputWriter> LanceBlobInputWriter::fromAllocation(
     const protocol::v2::LanceWriteBinding& original,
     LanceBlobInputWriterConfig grants) {
   using namespace protocol::v2;
-  if (!pool || original.operation() != LANCE_WRITE_OPERATION_CREATE ||
-      original.expected_read_version() != 0 || original.write_id().empty() ||
+  const bool create = original.operation() == LANCE_WRITE_OPERATION_CREATE &&
+      original.expected_read_version() == 0 && !original.has_base_snapshot();
+  const bool append = original.operation() == LANCE_WRITE_OPERATION_APPEND &&
+      original.expected_read_version() > 0 && original.has_base_snapshot() &&
+      original.base_snapshot().version() == original.expected_read_version() &&
+      original.base_snapshot().dataset_uri() == original.dataset_uri() &&
+      original.base_snapshot().catalog().SerializeAsString() == original.catalog().SerializeAsString() &&
+      original.base_snapshot().physical_schema_sha256().SerializeAsString() ==
+          original.schema_fence_sha256().SerializeAsString();
+  if (!pool || (!create && !append) || original.write_id().empty() ||
       input.write_id() != original.write_id() || original.generation().empty() ||
       input.generation() != original.generation() ||
       input.dataset_schema_fence_sha256().SerializeAsString() != original.schema_fence_sha256().SerializeAsString() ||
@@ -62,7 +70,7 @@ std::unique_ptr<LanceBlobInputWriter> LanceBlobInputWriter::fromAllocation(
       input.maximum_total_bytes() == 0 || input.maximum_total_bytes() > grants.maximumTotalBytes ||
       input.maximum_object_bytes() > input.maximum_total_bytes() ||
       input.maximum_objects() == 0 || input.maximum_objects() > grants.maximumObjects) {
-    throw std::invalid_argument("Original Blob input differs from the original CREATE or local task grant");
+    throw std::invalid_argument("Original Blob input differs from its original write or local task grant");
   }
   auto schemaPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
   auto allocation = LanceBlobInputSchema::fromAllocation(input.logical_schema_ipc(),

@@ -192,6 +192,57 @@ class LanceBlobStageEvidenceTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void appendParentReopensOriginalCompleteMediaReceiptAndStableFieldWitness() {
+        var initial = reservation();
+        var inventory = original();
+        var evidence = verify(inventory);
+        var retained = evidence.verifyReceipts(receipts(evidence).iterator());
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("scope", "instance", 1);
+        var manifest = retained.manifest();
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment,
+                initial.base().key().tenant(), initial.base().tableId(), initial.base().generation(),
+                initial.base().datasetUri(), 1, MANIFEST, HexFormat.of().parseHex(manifest.sha256()),
+                initial.base().schemaSha256(), manifest.revision().sizeBytes(), "V2", ID,
+                deployment.revision(), initial.exactRevisionScopeSha256());
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName(deployment.catalog()).setCatalogIncarnationId(deployment.incarnation())
+                .setCatalogRevision(deployment.revision()).setConnectorProvider("lance")
+                .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
+                        new byte[] {1})).build();
+        var snapshot = org.pangrova.protocol.source.SourceSnapshotCodec.encode(accepted, catalog);
+        var binding = org.pangrova.protocol.v2.WriteOutputBinding.newBuilder()
+                .setLance(org.pangrova.protocol.v2.LanceWriteBinding.newBuilder()
+                        .setCatalog(catalog).setOperation(
+                                org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                        .setExpectedReadVersion(1).setBaseSnapshot(snapshot))
+                .build();
+        var old = initial.base();
+        var state = new SourceTableState(old.key(), old.tableId(), old.datasetUri(), old.generation(),
+                2, 1, inventory.getRows(), old.schemaSha256(), old.payload());
+        String next = "5b".repeat(32);
+        var append = new SourcePublicationReservation(state, "append", next,
+                "_pangrova/prepared/" + next + ".manifest", Optional.of(accepted),
+                initial.exactRevisionScopeSha256());
+        var scope = new CatalogObjectMembership.Scope(initial.exactRevisionScopeSha256(), old.datasetUri());
+        var closure = new AcceptedSourceClosure(
+                org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(accepted),
+                manifest, retained.membership().objectCount(scope), retained.membership().digest(scope));
+        var observation = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setSelectionSha256(bytes("ba".repeat(32))).setInventorySha256(inventory.getInventorySha256())
+                .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
+                .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256()).setRows(inventory.getRows())
+                .addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(0).setRowsSha256(bytes("d1".repeat(32)))).build();
+        var parent = LanceBlobAppendParent.original(append, closure, retained.dataAndMedia(),
+                binding.toByteArray(), inventory.toByteArray(), observation.toByteArray());
+        assertThat(parent.wire().getSnapshot()).isEqualTo(snapshot);
+        assertThat(parent.wire().getFieldRowsSha256()).isEqualTo(observation.getFieldRows(0).getRowsSha256());
+        assertThat(parent.members()).containsExactlyElementsOf(retained.dataAndMedia());
+        assertThat(parent.rows()).isEqualTo(4);
+        assertThat(parent.memberBytes()).isEqualTo(21);
+    }
+
     private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {
         var receipts = new ArrayList<ExactReceipt>();
         for (var member : evidence.inventory().getMembersList()) {

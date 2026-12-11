@@ -62,6 +62,7 @@ import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.SourceMutationOutput;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -2378,7 +2379,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     var revision = row.revision().orElseThrow();
                     var receipt = verified.get(index);
                     if (!receipt.revision().equals(revision)
-                            || !receipt.sha256().equals(row.slot().output().sha256())
+                            || !Sha256Digests.equalSha256(receipt.sha256(), row.slot().output().sha256())
                             || !receipt.uri().equals(reservation.base().datasetUri() + "/"
                                     + row.slot().output().relativePath())) {
                         throw new IllegalArgumentException("Recovery observation differs from retained version");
@@ -2497,7 +2498,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalArgumentException("Blob stage dispatch differs from the durable original input");
             }
             if (!original.datasetUri().equals(reservation.base().datasetUri())) {
-                throw new IllegalArgumentException("Blob CREATE differs from the original source allocation");
+                throw new IllegalArgumentException("Blob write differs from the original source allocation");
             }
             if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
                 throw new IllegalStateException("Blob stage issuance requires PREPARING");
@@ -2524,7 +2525,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalStateException("Retained Blob stage differs from the original elected input");
             }
             var evidence = JdbcLanceBlobStages.observe(connection, reservation, invocation, originalResponse);
-            if (evidence.rows() != original.rows()) {
+            original.appendParent().ifPresent(evidence::requireAppendParent);
+            if (evidence.rows() != Math.addExact(reservation.base().rows(), original.rows())) {
                 throw new IllegalArgumentException("Blob stage rows differ from the original elected input");
             }
             return evidence;
@@ -2622,7 +2624,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             }
             var prepared = JdbcLanceBlobPublication.prepare(connection, deployment, reservation, stage);
             requireCandidateReference(reservation, prepared);
-            if (prepared.rows() != input.rows()) {
+            if (prepared.rows() != Math.addExact(reservation.base().rows(), input.rows())) {
                 throw new IllegalStateException("Blob publication differs from its original elected row count");
             }
             return prepared;

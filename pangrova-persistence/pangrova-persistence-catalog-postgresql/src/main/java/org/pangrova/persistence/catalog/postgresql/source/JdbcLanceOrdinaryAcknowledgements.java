@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
+import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -17,15 +18,15 @@ import java.util.Objects;
 
 /** Stores only an already-started original ordinary provider version, including after its execution lease. */
 public final class JdbcLanceOrdinaryAcknowledgements {
-    private final DataSource source;
+    private final JdbcConnectionSource connections;
 
     public JdbcLanceOrdinaryAcknowledgements(DataSource source) {
-        this.source = Objects.requireNonNull(source);
+        this.connections = Objects.requireNonNull(source)::getConnection;
     }
 
     /** The existing verified Worker transport is the caller; never reserve, START, VERIFY or publish here. */
     public ExactObjectRevision retain(LanceOrdinaryAcknowledgement evidence) {
-        try (var c = source.getConnection()) {
+        try (var c = connections.open()) {
             c.setAutoCommit(false);
             try {
                 var result = retain(c, evidence);

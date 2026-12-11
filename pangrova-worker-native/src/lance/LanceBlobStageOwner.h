@@ -21,7 +21,8 @@ class LanceBlobStageOwner final {
       const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
       const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
       const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
-      std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped);
+      std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
+      uint64_t deadlineEpochMs = 0);
   std::optional<std::string> observe(const LanceBlobStageInvocation& original) const;
   void withStage(const LanceBlobStageInvocation& original,
       const std::function<void(LanceBlobStageTransfer&)>& operation);

@@ -1,14 +1,22 @@
 //! Internal native data plane API for an already issued, locally bounded
 //! managed Blob stage. No bucket access, publication or global handle table.
-use std::{ffi::c_char, path::Path, ptr, slice};
+use std::{ffi::c_char, path::Path, ptr, slice, sync::Arc};
 
 use arrow_array::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow_schema::ffi::FFI_ArrowSchema;
 use uuid::Uuid;
+use prost::Message;
 
 use crate::{
     managed_blob_lease::{LanceCBlobStage, TRANSFER_WINDOW},
-    managed_blob_write::{prepare_managed_blob_create, managed_blob_input_schema},
+    canonical::pangrova::protocol::v2::LanceBlobAppendBase,
+    managed_blob_write::{prepare_managed_blob_append, prepare_managed_blob_create,
+        managed_blob_input_schema, PreparedManagedBlob},
+    modern_blob_ffi::reopen_blob_append_parent,
+    modern_retained_source::joined_source,
+    modern_storage_ffi::LanceCStorage,
+    joined_owner::JoinedReadTask,
+    managed_reference::remaining_commit_time,
     modern_read_ffi::{ffi, runtime},
     write_identity::{hex_digest, parse_required_string},
 };
@@ -94,22 +102,73 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_create(
             options.stage_bytes, options.metadata_bytes, &hex_digest(&options.intent_sha256),
             Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos),
         )).map_err(|e| e.to_string())?;
-        // Only the existing singleton producer qualifies; the new
-        // representation does not make other field cohorts admissible.
-        prepared.qualified_blob_field_id()?;
-        let stage = LanceCBlobStage::new(runtime, prepared)?;
-        let result = LanceCBlobStageInfo {
-            inventory_sha256: stage.inventory, physical_schema_sha256: stage.prepared.physical_schema_sha256,
-            semantic_schema_sha256: stage.prepared.semantic_schema_sha256,
-            blob_field_count: u32::try_from(stage.prepared.blob_field_ids().len())
-                .map_err(|e| e.to_string())?,
-            member_count: u32::try_from(stage.members.len()).map_err(|e| e.to_string())?,
-            total_bytes: stage.total_bytes, version: stage.prepared.manifest.version,
-            row_count: stage.prepared.manifest.next_row_id,
-        };
-        unsafe { info.write(result); }
-        Ok(Box::into_raw(Box::new(stage)))
+        stage_result(runtime, prepared, info)
     })
+}
+
+/// Same supplied original stage owner, now rooted in the exact retained
+/// parent of an APPEND. It neither discovers latest nor commits any provider.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append(
+    stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
+    storage: *const LanceCStorage, base: *const u8, base_len: usize, deadline: u64,
+    info: *mut LanceCBlobStageInfo,
+) -> *mut LanceCBlobStage {
+    ffi(ptr::null_mut(), || {
+        if stream.is_null() { return Err("Missing managed Blob Arrow stream".into()); }
+        let moved = unsafe { FFI_ArrowArrayStream::from_raw(stream) };
+        let options = unsafe { options.as_ref() }.ok_or("Missing managed Blob stage options")?;
+        let storage = unsafe { storage.as_ref() }.ok_or("Missing original Blob parent storage")?.context();
+        if info.is_null() || base.is_null() || base_len == 0 || base_len > 16 * 1024 * 1024 {
+            return Err("Missing bounded exact original Blob APPEND parent".into());
+        }
+        remaining_commit_time(deadline)?;
+        let base = LanceBlobAppendBase::decode(unsafe { slice::from_raw_parts(base, base_len) })
+            .map_err(|error| error.to_string())?;
+        let accepted = base.snapshot.as_ref().ok_or("Missing original accepted Blob parent")?;
+        let catalog = accepted.catalog.as_ref().ok_or("Missing original Blob catalog")?;
+        storage.require_binding(catalog, &accepted.tenant_id)?;
+        storage.require_source_revision_scope(&accepted.dataset_uri, &accepted.exact_revision_scope_sha256)?;
+        let directory = parse_required_string(options.spill_directory, "spill_directory", 4096)?;
+        let input = ArrowArrayStreamReader::try_new(moved).map_err(|e| e.to_string())?;
+        let runtime = runtime()?;
+        let task = Arc::new(JoinedReadTask::default());
+        let prepared = runtime.block_on(async {
+            let result = async {
+                // The same original candidate observation limit also covers
+                // the accepted parent, never an expanded grant per object.
+                let source = joined_source(storage, accepted, deadline, 768 * 1024 * 1024, task.clone())?;
+                let parent = reopen_blob_append_parent(storage, &source, &base, catalog,
+                    &accepted.tenant_id, &accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
+                    options.metadata_bytes).await?;
+                prepare_managed_blob_append(Path::new(&directory), Box::new(input),
+                    usize::try_from(options.input_bytes).map_err(|e| e.to_string())?,
+                    options.stage_bytes, options.metadata_bytes, &hex_digest(&options.intent_sha256),
+                    Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos),
+                    &parent).await.map_err(|error| error.to_string())
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            remaining_commit_time(deadline)?;
+            result
+        })?;
+        stage_result(runtime, prepared, info)
+    })
+}
+
+fn stage_result(runtime: Arc<tokio::runtime::Runtime>, prepared: PreparedManagedBlob,
+        info: *mut LanceCBlobStageInfo) -> Result<*mut LanceCBlobStage, String> {
+    prepared.qualified_blob_field_id()?;
+    let stage = LanceCBlobStage::new(runtime, prepared)?;
+    let result = LanceCBlobStageInfo {
+        inventory_sha256: stage.inventory, physical_schema_sha256: stage.prepared.physical_schema_sha256,
+        semantic_schema_sha256: stage.prepared.semantic_schema_sha256,
+        blob_field_count: u32::try_from(stage.prepared.blob_field_ids().len()).map_err(|e| e.to_string())?,
+        member_count: u32::try_from(stage.members.len()).map_err(|e| e.to_string())?,
+        total_bytes: stage.total_bytes, version: stage.prepared.manifest.version,
+        row_count: stage.prepared.manifest.next_row_id,
+    };
+    unsafe { info.write(result); }
+    Ok(Box::into_raw(Box::new(stage)))
 }
 
 #[no_mangle]

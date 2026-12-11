@@ -15,6 +15,7 @@ import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmi
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.syntax.AntlrSqlParser;
+import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.query.api.enums.QueryState;
@@ -65,6 +66,8 @@ public final class ManagedBlobQualificationMain {
     public record Receipt(String executionId, String fingerprint, String readOwner, long readBytes, String readSha256,
             List<ManagedBlobRetainedQualification.RangeRead> ranges) {}
 
+    public record Generations(Receipt initial, Receipt appended, Receipt inherited) {}
+
     private ManagedBlobQualificationMain() {}
 
     public static void main(String[] args) throws Exception {
@@ -92,10 +95,23 @@ public final class ManagedBlobQualificationMain {
         // Trusted fixture setup only. The private definition uses the actual connector/Native port,
         // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
         createDefinition(bootstrap, caller);
+        var initial = submitWrite(bootstrap, caller, input.tenant(), 1);
+        var appended = submitWrite(bootstrap, caller, input.tenant(), 2);
+        // Reopen the prior immutable version *after* the second publication, and both current rows.
+        var historical = receipt(bootstrap, caller, initial, 1, 0);
+        var next = receipt(bootstrap, caller, appended, 2, 1);
+        var inherited = receipt(bootstrap, caller, appended, 2, 0);
+        Path staging = directory.resolve("receipt.staging");
+        JsonMapperFactory.shared().writeValue(staging.toFile(), new Generations(historical, next, inherited));
+        Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static WriteCommitEntry submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
+            String tenant, int version) throws Exception {
         String queryId = UUID.randomUUID().toString();
-        String sql = insertSql();
+        String sql = insertSql(version - 1);
         var statement = new AntlrSqlParser().parse(sql);
-        var admission = new OriginalInputInsertAdmission(queryId, input.tenant(),
+        var admission = new OriginalInputInsertAdmission(queryId, tenant,
                 new QualifiedTableName(CATALOG, SCHEMA, TABLE), LIMITS);
         var queries = bootstrap.getQueryManager();
         var dispatcher = bootstrap.originalInputQualificationDispatcher();
@@ -112,21 +128,24 @@ public final class ManagedBlobQualificationMain {
         var journal = new JdbcWriteCommitJournal(bootstrap.metadataDataSource());
         var entry = journal.getEntry(queryId).orElseThrow();
         if (entry.state() != WriteCommitState.COMMITTED || entry.publication() == null
-                || entry.publication().publishedVersion() != 1) {
+                || entry.publication().publishedVersion() != version) {
             throw new IllegalStateException("Original Blob write has no actual committed publication");
         }
-        Path staging = directory.resolve("receipt.staging");
-        var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint());
-        JsonMapperFactory.shared().writeValue(staging.toFile(), new Receipt(queryId, entry.commitFingerprint(),
-                read.owner(), read.payload().bytes(), read.payload().sha256(), read.payload().ranges()));
-        Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
+        return entry;
+    }
+
+    private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, WriteCommitEntry entry,
+            int version, int row) throws Exception {
+        var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint(), version, row);
+        return new Receipt(entry.queryId(), entry.commitFingerprint(), read.owner(), read.payload().bytes(),
+                read.payload().sha256(), read.payload().ranges());
     }
 
     private record RetainedRead(String owner, ManagedBlobRetainedQualification.Read payload) {}
 
     private static RetainedRead readRetainedBlob(CoordinatorBootstrap bootstrap, QuerySession caller,
-            String fingerprint) throws Exception {
-        int fieldId = acceptedFieldId(bootstrap, fingerprint);
+            String fingerprint, int version, int row) throws Exception {
+        int fieldId = acceptedFieldId(bootstrap, fingerprint, version);
         String id = UUID.randomUUID().toString();
         var result = new AtomicReference<RetainedRead>();
         String select = "SELECT payload FROM " + CATALOG + "." + SCHEMA + "." + TABLE;
@@ -135,7 +154,7 @@ public final class ManagedBlobQualificationMain {
                     if (!state.hasJournalOwnership() || !state.tryTransition(QueryState.PLANNING)) {
                         throw new IllegalStateException("Retained Blob read requires its ordinary query owner");
                     }
-                    result.set(readWithHold(bootstrap, session, select, fingerprint, fieldId));
+                    result.set(readWithHold(bootstrap, session, select, fingerprint, fieldId, version, row));
                     state.markNoResult();
                     state.toFinisher().run();
                     return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
@@ -148,15 +167,16 @@ public final class ManagedBlobQualificationMain {
     }
 
     private static RetainedRead readWithHold(CoordinatorBootstrap bootstrap, QuerySession session, String select,
-            String fingerprint, int fieldId) {
+            String fingerprint, int fieldId, int version, int row) {
         var name = new QualifiedTableName(CATALOG, SCHEMA, TABLE);
         var table = new SchemaTableName(SCHEMA, TABLE);
         var catalog = bootstrap.getMetadataBootstrap().catalogRegistry().getCatalog(CATALOG);
         var connector = SessionContextConverter.toConnectorSession(session, CATALOG, SCHEMA);
         var metadata = catalog.getMetadata(connector);
-        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table));
+        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table)
+                .withTimeTravelSnapshot(Integer.toString(version)));
         var snapshot = metadata.retainedPublication(connector, selected).orElseThrow();
-        if (snapshot.version() != 1 || !snapshot.membershipId().equals(fingerprint)) {
+        if (snapshot.version() != version || !snapshot.membershipId().equals(fingerprint)) {
             throw new IllegalStateException("Retained fixture read differs from its original accepted publication");
         }
         var bound = session.withSourceSnapshots(Map.of(
@@ -174,23 +194,24 @@ public final class ManagedBlobQualificationMain {
                 .or(selected.handle()::tableIdentity).orElseThrow();
         var owner = new SnapshotPinOwner("managed-blob-qualification-" + session.queryId(), 0, "read");
         var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
-        String version = Long.toString(snapshot.version());
-        pins.pinRetainedSnapshot(CATALOG, SCHEMA, TABLE, version, owner, identity);
+        String snapshotVersion = Long.toString(snapshot.version());
+        pins.pinRetainedSnapshot(CATALOG, SCHEMA, TABLE, snapshotVersion, owner, identity);
         ManagedBlobRetainedQualification.Read media;
         try {
             media = ManagedBlobRetainedQualification.read(
                     bootstrap.originalInputQualificationStorage(catalog.getDescriptor()), connector,
-                    new SourceTableKey(session.tenantId(), table), owner, snapshot, fieldId);
+                    new SourceTableKey(session.tenantId(), table), owner, snapshot, fieldId, row, version);
         } catch (java.io.IOException failure) {
             throw new java.io.UncheckedIOException(failure);
         }
         // Retain uncertain failures for lifecycle reconciliation. Release only after joined Worker
         // reads and the owning sink have both completed, never merely because a request ended.
-        pins.unpinRetainedSnapshot(CATALOG, SCHEMA, TABLE, version, owner, identity);
+        pins.unpinRetainedSnapshot(CATALOG, SCHEMA, TABLE, snapshotVersion, owner, identity);
         return new RetainedRead(owner.indexId(), media);
     }
 
-    private static int acceptedFieldId(CoordinatorBootstrap bootstrap, String fingerprint) throws Exception {
+    private static int acceptedFieldId(CoordinatorBootstrap bootstrap, String fingerprint, int version)
+            throws Exception {
         try (var connection = bootstrap.metadataDataSource().getConnection();
                 var query = connection.prepareStatement("""
                         SELECT b.inventory_bytes FROM managed_lance_blob_stages b
@@ -202,7 +223,7 @@ public final class ManagedBlobQualificationMain {
                 if (!row.next()) throw new IllegalStateException("Accepted Blob inventory is absent");
                 var inventory = LanceBlobStageInventory.parseFrom(row.getBytes(1));
                 if (inventory.getBlobFieldIdsCount() != 1 || inventory.getBlobFieldIds(0) < 0
-                        || inventory.getVersion() != 1 || inventory.getRows() != 1
+                        || inventory.getVersion() != version || inventory.getRows() != version
                         || row.next()) {
                     throw new IllegalStateException("Retained Blob fixture lacks the exact accepted SDK field");
                 }
@@ -249,17 +270,21 @@ public final class ManagedBlobQualificationMain {
     }
 
     /** Real binary SQL literal above the released SDK's 64 KiB inline cutoff, under parser limits. */
-    static String insertSql() {
-        byte[] media = mediaBytes();
+    static String insertSql(int row) {
+        byte[] media = mediaBytes(row);
         return "INSERT INTO " + CATALOG + "." + SCHEMA + "." + TABLE
-                + " SELECT CAST(1 AS BIGINT), ROW(data => X'" + HexFormat.of().formatHex(media)
+                + " SELECT CAST(" + (row + 1) + " AS BIGINT), ROW(data => X'" + HexFormat.of().formatHex(media)
                 + "', uri => CAST(NULL AS VARCHAR))";
     }
 
     /** Ordinary synthetic media with nonuniform bytes, so every requested offset is observable. */
     public static byte[] mediaBytes() {
+        return mediaBytes(0);
+    }
+
+    public static byte[] mediaBytes(int row) {
         byte[] media = new byte[MEDIA_BYTES];
-        new java.util.Random(5963L).nextBytes(media);
+        new java.util.Random(5963L + row).nextBytes(media);
         return media;
     }
 

@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.LanceBlobStageRetirement;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence.Expected;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
 import java.security.MessageDigest;
 import java.sql.Connection;
@@ -59,8 +60,9 @@ final class JdbcLanceBlobStages {
             }
             return issued;
         }
-        if (reservation.base().version() != 0 || reservation.baseSnapshot().isPresent()) {
-            throw new IllegalArgumentException("Managed Blob stage requires CREATE");
+        if (reservation.base().version() > 0) {
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            JdbcLanceBlobParents.original(c, reservation, intent.writeOutputBinding());
         }
         JdbcSourceExactClosures.enroll(c, deployment, reservation);
         var invocation = JdbcSourcePreparationInvocations.issue(c, reservation, owner, 0, "", endpoint, requestDigest);
@@ -232,8 +234,12 @@ final class JdbcLanceBlobStages {
         byte[] proof = retirement(c, reservation).orElseThrow(() ->
                 new IllegalStateException("Blob candidate observation requires original durable retirement"));
         var candidate = inventory(c, reservation).orElseThrow().candidate(verified(c, reservation));
+        var parent = reservation.base().version() == 0
+                ? Optional.<org.pangrova.protocol.catalog.LanceBlobAppendParent>empty()
+                : JdbcLanceBlobParents.original(c, reservation,
+                        JdbcWriteCommitJournal.lockIntent(c, reservation.executionId()).writeOutputBinding());
         return new CandidateSelection(candidate,
-                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof));
+                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent));
     }
 
     private static ObservedCandidate reopenCandidate(Stage stage, CandidateSelection retained) {

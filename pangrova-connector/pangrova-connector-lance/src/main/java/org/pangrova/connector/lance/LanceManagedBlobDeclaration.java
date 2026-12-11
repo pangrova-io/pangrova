@@ -78,11 +78,11 @@ final class LanceManagedBlobDeclaration {
         }
     }
 
-    /** Canonical original input accompanies the exact v0 connector allocation, not a caller-selected field. */
+    /** Canonical original input accompanies its exact connector allocation, not a caller-selected field. */
     static void requireInput(LanceTableHandle table, NativeWriteAllocation output,
             NativeOriginalArrowInputAllocation input) {
         var allocation = input.output();
-        if (table.version() != 0 || !allocation.datasetUri().equals(output.datasetUri())
+        if (table.version() != output.readVersion() || !allocation.datasetUri().equals(output.datasetUri())
                 || allocation.operation() != output.operation() || allocation.readVersion() != output.readVersion()
                 || !allocation.writeId().equals(output.writeId())
                 || !allocation.generation().equals(output.generation())

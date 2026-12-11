@@ -1,5 +1,6 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/LanceBlobStageTransfer.h"
+#include "lance/LanceStorageContext.h"
 #include "lance/LanceBlobStageAdmission.h"
 #include "lance/LanceBlobStageFields.h"
 #include "lance/LanceBlobInputReader.h"
@@ -185,14 +186,23 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
   return result;
 }
 
-LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options) {
+LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
+    const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs) {
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
   std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());
   timestampNanos_ = options.timestamp_nanos;
   if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
     throw std::runtime_error("Managed Blob stage requires the matching Lance C ABI");
   }
-  stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
+  if (parentProof.empty()) {
+    stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
+  } else {
+    if (!parentStorage || deadlineEpochMs == 0) {
+      throw std::invalid_argument("Managed Blob APPEND requires its original retained parent lease");
+    }
+    stage_.reset(lance_ffi_blob_stage_append(&input, &options, parentStorage,
+        reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(), deadlineEpochMs, &info_));
+  }
   if (!stage_) throw sdkFailure("Preparing original managed Blob stage");
   // The qualified original source publisher remains singleton.
   if (info_.blob_field_count != 1) {
@@ -338,7 +348,8 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     const protocol::v2::CatalogExecutionBinding& catalog, const std::string& tenant,
     const google::protobuf::RepeatedPtrField<protocol::v2::ObjectStoreExecutionBinding>& workerStorage,
     const LanceCBlobStageOptions& localGrant, std::shared_ptr<arrow::MemoryPool> pool,
-    std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped) {
+    std::shared_ptr<resource::TaskObjectReadBudget> readBudget, std::function<bool()> stopped,
+    uint64_t deadlineEpochMs) {
   if (!pool || !readBudget || !stopped || !localGrant.spill_directory || !*localGrant.spill_directory) {
     throw std::invalid_argument("Managed Blob stage requires its local execution grant");
   }
@@ -400,8 +411,23 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   } guard{stream};
   // Every immutable cache lease remains live until the official SDK has
   // consumed the complete bounded input and sealed this original stage.
-  auto stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
-  if (stage->inventory().row_count != request.rows()) {
+  std::unique_ptr<LanceBlobStageTransfer> stage;
+  uint64_t totalRows = request.rows();
+  if (request.has_append_base()) {
+    const auto& parent = request.append_base();
+    if (parent.rows() == 0 || parent.rows() >= blob_input::kMaxRows ||
+        request.rows() > blob_input::kMaxRows - parent.rows() || !parent.has_snapshot() ||
+        deadlineEpochMs == 0) {
+      throw std::invalid_argument("Managed Blob APPEND exceeds its original total row grant");
+    }
+    totalRows += parent.rows();
+    LanceStorageContext retainedStorage(storage);
+    stage = std::make_unique<LanceBlobStageTransfer>(stream, options,
+        retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs);
+  } else {
+    stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
+  }
+  if (stage->inventory().row_count != totalRows) {
     throw std::runtime_error("Managed Blob SDK stage differs from the original elected row closure");
   }
   return stage;

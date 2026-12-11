@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -227,7 +228,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
     @Override
     public ExactReceipt confirm(Slot slot, ExactObjectRevision revision, String digest) {
         requireRevision(slot, revision);
-        if (!slot.output().sha256().equals(digest)) {
+        if (!Sha256Digests.equalSha256(slot.output().sha256(), digest)) {
             throw new IllegalArgumentException("Independent final metadata readback differs from its closed bytes");
         }
         return transactions.run(c -> {

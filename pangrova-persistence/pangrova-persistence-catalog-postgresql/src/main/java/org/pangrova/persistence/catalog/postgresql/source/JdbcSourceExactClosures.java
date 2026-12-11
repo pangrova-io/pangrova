@@ -336,22 +336,37 @@ final class JdbcSourceExactClosures {
      * The transaction is retained on its original V269 member; exact read membership contains DATA/MEDIA. */
     static void adoptBlobClosure(Connection connection, SourcePublicationReservation reservation,
             PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] retirementDigest,
-            byte[] observationDigest, org.pangrova.protocol.catalog.LanceBlobStageEvidence.StageReceipts receipts)
-            throws SQLException {
+            byte[] observationDigest, org.pangrova.protocol.catalog.LanceBlobStageEvidence.StageReceipts receipts,
+            Optional<org.pangrova.protocol.catalog.LanceBlobAppendParent> parent) throws SQLException {
         requireTransaction(connection);
         String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
-        if (!inheritance.isEmpty() || !enrolled(connection, reservation) || reservation.base().version() != 0) {
-            throw new IllegalStateException("Managed Blob closure requires its original enrolled CREATE");
+        if (!enrolled(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
+                || !inheritance.equals(parent.map(value -> value.snapshot().membershipId()).orElse(""))
+                || (parent.isEmpty() != (reservation.base().version() == 0))) {
+            throw new IllegalStateException("Managed Blob closure requires its original enrolled parent");
         }
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, retirementDigest);
         var members = receipts.dataAndMedia();
         var scope = scope(reservation);
-        long count = receipts.membership().objectCount(scope);
-        String digest = receipts.membership().digest(scope);
+        long added = receipts.membership().objectCount(scope);
+        String addedDigest = receipts.membership().digest(scope);
         var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
                 .toList();
-        verifyClosure(reservation, required.iterator(), members.iterator(), count, digest);
+        verifyClosure(reservation, required.iterator(), members.iterator(), added, addedDigest);
+        var inherited = parent.map(org.pangrova.protocol.catalog.LanceBlobAppendParent::members).orElse(List.of());
+        var completeMembers = new ArrayList<ExactReceipt>(inherited.size() + members.size());
+        completeMembers.addAll(inherited);
+        completeMembers.addAll(members);
+        completeMembers.sort(Comparator.comparing(ExactReceipt::uri));
+        if (completeMembers.size() > org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_MEMBERS) {
+            throw new IllegalStateException("Blob APPEND exceeds its original complete member bound");
+        }
+        var complete = CatalogObjectMembership.verifyExact(scope, completeMembers.stream()
+                .map(member -> new Required(member.uri(), member.revision().sizeBytes())).iterator(),
+                completeMembers.iterator());
+        long count = complete.objectCount(scope);
+        String digest = complete.digest(scope);
         if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
             requireReplayedManifest(connection, reservation, receipts.manifest());
             try (var query = connection.prepareStatement("SELECT data_count,data_sha256,candidate_observation_sha256 "
@@ -370,7 +385,21 @@ final class JdbcSourceExactClosures {
         }
         insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
                 receipts.manifest());
-        for (var member : members) registerMember(connection, reservation, inheritance, member);
+        // Each old physical object is retained under its already accepted
+        // exact receipt owner, including every managed MEDIA dependency.
+        for (var member : inherited) {
+            String path = relativePath(scope.tableRoot(), member);
+            String owner = inheritedOwner(connection, reservation, inheritance, path, member);
+            if (owner == null) throw new IllegalStateException("Blob APPEND lost an inherited receipt");
+            insertMember(connection, reservation.fingerprint(), path, owner);
+        }
+        for (var member : members) {
+            if (!inheritance.isEmpty() && inheritedOwner(connection, reservation, inheritance,
+                    relativePath(scope.tableRoot(), member), member) != null) {
+                throw new IllegalStateException("Blob APPEND cannot replace an accepted member");
+            }
+            registerMember(connection, reservation, "", member);
+        }
         insertSeal(connection, reservation, invocation, retirementDigest, count, digest, observationDigest);
     }
 
