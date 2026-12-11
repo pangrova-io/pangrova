@@ -108,6 +108,141 @@ class GeneratedValuePublicationIntegrationTest {
     }
 
     @Test
+    void lostCommittedReplyReturnsTheExactGenerationAndReleasesItsOriginalOwner() throws Exception {
+        var dataSource = SharedPostgresContainer.migratedDataSource("generated_committed_reply");
+        var job = job();
+        var buildStore = prepareNormalPublication(dataSource, job);
+        var anchor = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
+        var originals = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(dataSource);
+        assertThat(originals.current(anchor.executionId())).contains(anchor);
+        var publicationStore = ModelAuthorityFixtures.artifacts().generatedPublications(
+                loseCommitReply(dataSource, java.sql.Connection::commit));
+        var receipts = new java.util.ArrayList<org.pangrova.generation.api.publication.GenerationManifest>();
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        try (var publisher = new DurableGenerationPublisher(buildStore, (claim, owner, epoch, now) -> {
+            calls.incrementAndGet();
+            var receipt = publicationStore.publishClaimed(claim, owner, epoch, now);
+            receipts.add(receipt);
+            return receipt;
+        }, executions.ownership("publisher-a"), ignored -> { },
+                new DurableGenerationPublisher.PollSettings(Duration.ofSeconds(30), Duration.ofSeconds(15),
+                        Duration.ofSeconds(1), 8, java.time.Clock.fixed(START.plusSeconds(2), java.time.ZoneOffset.UTC)),
+                Executors.newSingleThreadScheduledExecutor())) {
+            publisher.publishAvailable();
+            publisher.publishAvailable();
+        }
+        assertThat(calls).hasValue(1);
+        assertThat(originals.current(anchor.executionId())).isEmpty();
+        assertThat(buildStore.listReadyForPublication(8, START.plusSeconds(60))).isEmpty();
+        assertThat(receipts).singleElement().isEqualTo(buildStore.findPublishedGeneration(
+                TENANT, job.artifactId(), job.stagingGeneration(), job.sourceSnapshot()).orElseThrow());
+        assertThat(publicationCount(dataSource, job)).isOne();
+    }
+
+    @Test
+    void failureWithoutACommittedReceiptPreservesTheOriginalPublicationError() throws Exception {
+        var dataSource = SharedPostgresContainer.migratedDataSource("generated_uncommitted_reply");
+        var job = job();
+        var buildStore = prepareNormalPublication(dataSource, job);
+        var anchor = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
+        Instant now = START.plusSeconds(2);
+        var claim = buildStore.claimReadyForPublication(
+                TENANT, job.jobId(), anchor, anchor.fencingToken(), Duration.ofMinutes(1), now).orElseThrow();
+        var publicationStore = ModelAuthorityFixtures.artifacts().generatedPublications(
+                loseCommitReply(dataSource, connection -> { }));
+        assertThatThrownBy(() -> publicationStore.publishClaimed(claim, anchor.ownerId(), anchor.fencingToken(), now))
+                .hasMessageContaining("Atomic generated-value publication failed")
+                .hasRootCauseMessage("Lost original generated publication commit reply");
+        assertThat(buildStore.findJob(TENANT, job.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+        assertThat(buildStore.findPublishedGeneration(
+                TENANT, job.artifactId(), job.stagingGeneration(), job.sourceSnapshot())).isEmpty();
+        assertThat(publicationCount(dataSource, job)).isZero();
+    }
+
+    @Test
+    void matchingManifestUnderASuccessorFenceDoesNotConfirmTheFailedOriginal() throws Exception {
+        var dataSource = SharedPostgresContainer.migratedDataSource("generated_successor_reply");
+        var job = job();
+        var buildStore = prepareNormalPublication(dataSource, job);
+        var original = executions.takeOwnership(TENANT, job.jobId(), "publisher-a", 9);
+        var now = START.plusSeconds(2);
+        var claim = buildStore.claimReadyForPublication(
+                TENANT, job.jobId(), original, original.fencingToken(), Duration.ofMinutes(1), now).orElseThrow();
+        var stores = ModelAuthorityFixtures.artifacts();
+        var successorReceipts = new java.util.ArrayList<org.pangrova.generation.api.publication.GenerationManifest>();
+        var uncertain = stores.generatedPublications(loseCommitReply(dataSource, connection -> {
+            connection.rollback();
+            var successor = executions.takeOwnership(TENANT, job.jobId(), "publisher-b", 10);
+            var recovered = buildStore.claimReadyForPublication(
+                    TENANT, job.jobId(), successor, successor.fencingToken(), Duration.ofMinutes(1), now).orElseThrow();
+            assertThat(recovered.publicationFencingToken()).isGreaterThan(claim.publicationFencingToken());
+            successorReceipts.add(stores.generatedPublications(dataSource)
+                    .publishClaimed(recovered, successor.ownerId(), successor.fencingToken(), now));
+        }));
+        assertThatThrownBy(() -> uncertain.publishClaimed(claim, original.ownerId(), original.fencingToken(), now))
+                .hasMessageContaining("Atomic generated-value publication failed")
+                .hasRootCauseMessage("Lost original generated publication commit reply");
+        assertThat(successorReceipts).singleElement().isEqualTo(buildStore.findPublishedGeneration(
+                TENANT, job.artifactId(), job.stagingGeneration(), job.sourceSnapshot()).orElseThrow());
+        assertThat(publicationCount(dataSource, job)).isOne();
+    }
+
+    private PostgresGenerationJobStore prepareNormalPublication(DataSource dataSource, GenerationJob job) {
+        var buildStore = ModelAuthorityFixtures.artifacts().builds(dataSource);
+        var publicationStore = ModelAuthorityFixtures.artifacts().generatedPublications(dataSource);
+        executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
+        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(dataSource, TENANT, "alice", rawScope());
+        registerTarget(publicationStore, job, START);
+        prepareBuild(buildStore, job, firstSplit(job.sourceSnapshot()));
+        return buildStore;
+    }
+
+    private static long publicationCount(DataSource dataSource, GenerationJob job) throws java.sql.SQLException {
+        try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
+                SELECT COUNT(*) FROM generated_value_generation_manifests WHERE tenant_id=? AND artifact_id=? AND generation=?
+                """)) {
+            statement.setString(1, job.tenantId());
+            statement.setString(2, job.artifactId());
+            statement.setString(3, job.stagingGeneration());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                return rows.getLong(1);
+            }
+        }
+    }
+
+    private interface CommitInterruption {
+        void beforeReply(java.sql.Connection connection) throws java.sql.SQLException;
+    }
+
+    private static DataSource loseCommitReply(DataSource original, CommitInterruption interruption) {
+        var lost = new java.util.concurrent.atomic.AtomicBoolean();
+        return (DataSource) java.lang.reflect.Proxy.newProxyInstance(
+                DataSource.class.getClassLoader(), new Class<?>[]{DataSource.class}, (proxy, method, args) -> {
+                    var opened = invoke(original, method, args);
+                    if (!(opened instanceof java.sql.Connection connection)) return opened;
+                    return java.lang.reflect.Proxy.newProxyInstance(java.sql.Connection.class.getClassLoader(),
+                            new Class<?>[]{java.sql.Connection.class}, (ignored, operation, parameters) -> {
+                                if (operation.getName().equals("commit") && lost.compareAndSet(false, true)) {
+                                    interruption.beforeReply(connection);
+                                    throw new java.sql.SQLTransientConnectionException(
+                                            "Lost original generated publication commit reply", "08006");
+                                }
+                                return invoke(connection, operation, parameters);
+                            });
+                });
+    }
+
+    private static Object invoke(Object original, java.lang.reflect.Method method, Object[] arguments) throws Throwable {
+        try {
+            return method.invoke(original, arguments);
+        } catch (java.lang.reflect.InvocationTargetException wrapped) {
+            throw wrapped.getCause();
+        }
+    }
+
+    @Test
     void sameSnapshotReadsItsExactDeclarationBeforeConsideringActiveAndPublicationEpoch() throws Exception {
         var dataSource = SharedPostgresContainer.migratedDataSource("generated_value_late_publication");
         var buildStore = ModelAuthorityFixtures.artifacts().builds(dataSource);
@@ -662,6 +797,4 @@ class GeneratedValuePublicationIntegrationTest {
                         "object-" + suffix, 1, GenerationOutputScope.SOURCE_OBJECT,
                         256, 10, CHECKSUM, ""));
     }
-
-
 }

@@ -197,6 +197,7 @@ public final class JdbcGeneratedValuePublicationStore
             throw new IllegalArgumentException("publication owner epoch and fence must be positive");
         }
         BuiltInGenerationOutputFormats.require(claimedJob.formatId(), claimedJob.artifactType());
+        GenerationManifest commitCandidate = null;
         try (Connection connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
@@ -208,6 +209,7 @@ public final class JdbcGeneratedValuePublicationStore
                 // Recheck after every potentially blocking publication write, before commit.
                 // Expiry here rolls back the generation, descriptor pointer and job together.
                 executionFence.requirePublication(connection, claimedJob.tenantId(), claimedJob.jobId());
+                commitCandidate = manifest;
                 connection.commit();
                 return manifest;
             } catch (SQLException | RuntimeException failure) {
@@ -215,7 +217,61 @@ public final class JdbcGeneratedValuePublicationStore
                 throw failure;
             }
         } catch (SQLException failure) {
+            // Earlier errors have no completed original mutation to confirm. A lost commit
+            // reply must never cause publication to be run again on a replacement connection.
+            if (commitCandidate != null) {
+                try {
+                    if (confirmCommittedPublication(claimedJob, owner, ownerEpoch, commitCandidate)) {
+                        return commitCandidate;
+                    }
+                } catch (SQLException | RuntimeException observation) {
+                    if (observation != failure) failure.addSuppressed(observation);
+                }
+            }
             throw new MetastoreException("Atomic generated-value publication failed", failure);
+        }
+    }
+
+    private boolean confirmCommittedPublication(GenerationJob claim, String owner, long ownerEpoch,
+            GenerationManifest original) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("""
+                     SELECT 1
+                     FROM artifact_build_jobs j
+                     JOIN generated_value_generation_manifests m
+                         ON (m.tenant_id,m.artifact_id,m.generation)=(j.tenant_id,j.artifact_id,j.staging_generation)
+                         AND (m.source_id,m.source_snapshot)=(j.source_id,j.source_snapshot)
+                     WHERE (j.tenant_id,j.job_id,j.artifact_id,j.artifact_type,j.staging_generation,
+                            j.source_id,j.source_snapshot)=(?,?,?,?,?,?,?)
+                         AND j.state='PUBLISHED'
+                         AND (j.publication_owner,j.publication_owner_epoch,j.publication_fencing_token)=(?,?,?)
+                         AND j.publication_expected_updated_at=?
+                         AND (j.manifest_sha256,j.published_object_count,j.published_row_count,j.published_total_bytes,
+                              j.published_at)=(?,?,?,?,?)
+                         AND (m.manifest_sha256,m.object_count,m.row_count,m.total_bytes,m.published_at)=
+                             (j.manifest_sha256,j.published_object_count,j.published_row_count,j.published_total_bytes,
+                              j.published_at)
+                     """)) {
+            int parameter = 1;
+            statement.setString(parameter++, original.tenantId());
+            statement.setString(parameter++, original.jobId());
+            statement.setString(parameter++, original.artifactId());
+            statement.setString(parameter++, original.artifactType());
+            statement.setString(parameter++, original.generation());
+            statement.setString(parameter++, original.sourceId());
+            statement.setString(parameter++, original.sourceSnapshot());
+            statement.setString(parameter++, owner);
+            statement.setLong(parameter++, ownerEpoch);
+            statement.setLong(parameter++, claim.publicationFencingToken());
+            setInstant(statement, parameter++, claim.publicationExpectedUpdatedAt());
+            statement.setString(parameter++, original.manifestSha256());
+            statement.setLong(parameter++, original.objectCount());
+            statement.setLong(parameter++, original.rowCount());
+            statement.setLong(parameter++, original.totalBytes());
+            setInstant(statement, parameter, original.publishedAt());
+            try (ResultSet observed = statement.executeQuery()) {
+                return observed.next();
+            }
         }
     }
 
