@@ -468,16 +468,14 @@ void NativeEngineLifecycle::initAsyncDataCache(
 
   if (config.ssd_cache_bytes > 0 && !config.ssd_cache_path.empty()) {
     std::filesystem::create_directories(config.ssd_cache_path);
-    // A zero checkpoint interval disables checkpointing entirely, so the SSD
-    // index was lost on every restart and previously cached blocks could not be
-    // reused. Checkpoint as the cache grows instead.
-    constexpr uint64_t kSsdCheckpointIntervalBytes = 64ULL * 1024 * 1024;
+    // Consume the canonical Worker settings. The original Native defaults
+    // still apply when absent; an explicit zero interval disables checkpointing.
     facebook::velox::cache::SsdCache::Config ssdConfig(
         config.ssd_cache_path,
         config.ssd_cache_bytes,
-        /*numShards=*/4,
+        config.ssd_shards,
         /*executor=*/executor_.get(),
-        kSsdCheckpointIntervalBytes);
+        config.checkpoint_interval_bytes);
     ssd_cache_ =
         std::make_unique<facebook::velox::cache::SsdCache>(ssdConfig);
   }

@@ -61,6 +61,76 @@ TEST_F(RuntimeInitializerTest, EmptyConfigReturnsDefaults) {
   EXPECT_EQ(config.max_memory_bytes, 8L * 1024 * 1024 * 1024);
   EXPECT_EQ(config.io_thread_count, 4);
   EXPECT_FALSE(config.cache_enabled);
+  EXPECT_EQ(config.ssd_cache_bytes, 100L * 1024 * 1024 * 1024);
+  EXPECT_EQ(config.ssd_shards, 4);
+  EXPECT_EQ(config.checkpoint_interval_bytes, 64L * 1024 * 1024);
+}
+
+TEST_F(RuntimeInitializerTest, OmittedSsdConfigPreservesNativeDefaults) {
+  pangrova::protocol::v2::RuntimeInitConfig proto;
+  proto.set_io_thread_count(7);
+  const auto bytes = proto.SerializeAsString();
+  auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+  EXPECT_FALSE(config.cache_enabled);
+  EXPECT_EQ(config.ssd_cache_bytes, 100L * 1024 * 1024 * 1024);
+  EXPECT_EQ(config.ssd_shards, 4);
+  EXPECT_EQ(config.checkpoint_interval_bytes, 64L * 1024 * 1024);
+}
+
+TEST_F(RuntimeInitializerTest, DeclaredSsdCapacityShardsAndCheckpointArePreserved) {
+  pangrova::protocol::v2::RuntimeInitConfig proto;
+  proto.set_cache_enabled(true);
+  proto.set_ssd_cache_bytes(32L * 1024 * 1024);
+  proto.set_ssd_cache_path("/tmp/pangrova-data-cache");
+  proto.set_ssd_shards(16);
+  proto.set_checkpoint_interval_bytes(2L * 1024 * 1024 * 1024);
+  proto.set_artifact_cache_path("/tmp/pangrova-artifact-cache");
+  proto.set_artifact_cache_bytes(64L * 1024 * 1024);
+  proto.set_artifact_index_memory_bytes(16L * 1024 * 1024);
+  const auto bytes = proto.SerializeAsString();
+  auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+  EXPECT_TRUE(config.cache_enabled);
+  EXPECT_EQ(config.ssd_cache_bytes, 32L * 1024 * 1024);
+  EXPECT_EQ(config.ssd_cache_path, "/tmp/pangrova-data-cache");
+  EXPECT_EQ(config.ssd_shards, 16);
+  EXPECT_EQ(config.checkpoint_interval_bytes, 2L * 1024 * 1024 * 1024);
+}
+
+TEST_F(RuntimeInitializerTest, DeclaredRamOnlyCacheDoesNotCreateDataSsdCache) {
+  NativeRuntimeConfig owner;
+  enableTestArtifactCache(owner);
+  pangrova::protocol::v2::RuntimeInitConfig proto;
+  proto.set_cache_enabled(true);
+  proto.set_ram_cache_bytes(64L * 1024 * 1024);
+  proto.set_ssd_cache_bytes(0);
+  proto.set_ssd_cache_path("/dev/null");
+  proto.set_ssd_shards(4);
+  proto.set_checkpoint_interval_bytes(0);
+  proto.set_artifact_cache_path(owner.artifact_cache_path);
+  proto.set_artifact_cache_bytes(owner.artifact_cache_bytes);
+  proto.set_artifact_index_memory_bytes(owner.artifact_index_memory_bytes);
+  const auto bytes = proto.SerializeAsString();
+  auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+  EXPECT_TRUE(config.cache_enabled);
+  EXPECT_EQ(config.ssd_cache_bytes, 0);
+  EXPECT_EQ(config.ssd_shards, 4);
+  EXPECT_EQ(config.checkpoint_interval_bytes, 0);
+  initializeVeloxRuntime(config);
+  ASSERT_NE(globalAsyncDataCache(), nullptr);
+  EXPECT_EQ(globalAsyncDataCache()->ssdCache(), nullptr);
+}
+
+TEST_F(RuntimeInitializerTest, DeclaredSsdCacheCanDisableCheckpointing) {
+  pangrova::protocol::v2::RuntimeInitConfig proto;
+  proto.set_ssd_cache_bytes(32L * 1024 * 1024);
+  proto.set_ssd_cache_path("/tmp/pangrova-data-cache");
+  proto.set_ssd_shards(8);
+  proto.set_checkpoint_interval_bytes(0);
+  const auto bytes = proto.SerializeAsString();
+  auto config = parseNativeConfig(std::vector<uint8_t>(bytes.begin(), bytes.end()));
+  EXPECT_EQ(config.ssd_cache_bytes, 32L * 1024 * 1024);
+  EXPECT_EQ(config.ssd_shards, 8);
+  EXPECT_EQ(config.checkpoint_interval_bytes, 0);
 }
 
 TEST_F(RuntimeInitializerTest, GarbageConfigIsRejected) {
