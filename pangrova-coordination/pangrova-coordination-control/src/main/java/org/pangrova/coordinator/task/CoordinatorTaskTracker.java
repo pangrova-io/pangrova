@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.task;
 
 import org.pangrova.coordinator.enums.ScheduledTaskState;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
@@ -450,8 +451,13 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         }
     }
 
+    /** Retains the listener's original host context until the actual query operations drain. */
     public void addQueryDrainProgressListener(java.util.function.Consumer<String> listener) {
-        queryDrainProgressListeners.add(java.util.Objects.requireNonNull(listener));
+        var callback = java.util.Objects.requireNonNull(listener);
+        var host = ConnectorServiceLease.captureHostContext();
+        // Connector-owned SDK permits may exit inside a private loader. A
+        // Coordinator listener remains owned by its original registrant.
+        queryDrainProgressListeners.add(queryId -> host.run(() -> callback.accept(queryId)));
     }
 
     /** Returns whether this exact report still owns a required publication or observer retry. */
