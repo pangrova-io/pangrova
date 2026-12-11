@@ -109,6 +109,15 @@ public final class WorkerTaskBootstrap {
                         retainedOrchestrationExecutor(config, ownership));
         TaskManager tm = new TaskManager(deps, config.workerId(), 0.0, refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
+        if (refs.realtimeHistoryQualification().isPresent()) {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No registered Native retained event read owner");
+            }
+            var historyOwner = reporter.realtimeHistoryReadOwner().orElseThrow(() ->
+                    new IllegalStateException("No enrolled original Dataset read owner"));
+            ordinaryFileOwner.installHistoryReadQualification(
+                    new org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification(tm, historyOwner));
+        }
         ownership.publish(tm);
         refs.setTaskManager(tm);
         configureTaskManager(config, refs, tm, ownership);

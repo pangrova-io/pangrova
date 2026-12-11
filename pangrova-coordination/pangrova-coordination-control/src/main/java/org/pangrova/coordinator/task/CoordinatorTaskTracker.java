@@ -244,6 +244,15 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
                 ? taskIdentityStore.liveReadTarget(taskId, queryId) : null;
     }
 
+    /** Original read-only history proof may observe an entered attempt before its network ACK. */
+    public IssuedTask enteredHistoryReadTarget(String queryId, String taskId) {
+        var issued = taskIdentityStore.liveReadTarget(taskId, queryId);
+        if (issued == null) return null;
+        var original = issued.request().taskRequest();
+        return original.getSplitsCount() == 1 && original.getSplits(0).hasFileDetail()
+                && original.getSplits(0).getFileDetail().hasLanceRealtimeHistory() ? issued : null;
+    }
+
     /** Returns the most recently started task identity, when available. */
     public String getLatestStartedTaskId(String queryId) {
         Set<String> taskIds = getTaskIds(queryId);
@@ -549,6 +558,12 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
                 new java.util.TreeMap<String, org.pangrova.query.api.journal.ManagedSourceReadSet.Membership>();
         String tenant = request.getSecurity().getTenantId();
         for (var split : request.getSplitsList()) {
+            if (split.hasFileDetail() && split.getFileDetail().hasLanceRealtimeHistory()) {
+                addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                        split.getFileDetail().getLanceRealtimeHistory().getStage().getAcceptedBase(),
+                        split.getCatalog()), tenant);
+                continue;
+            }
             if (!split.getFileDetail().hasScanPartition()
                     || !split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) continue;
             addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(

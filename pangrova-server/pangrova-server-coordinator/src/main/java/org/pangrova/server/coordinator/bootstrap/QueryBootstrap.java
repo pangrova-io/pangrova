@@ -1027,6 +1027,16 @@ final class QueryBootstrap {
         return moduleBootstrap == null ? null : moduleBootstrap.getLineageResource();
     }
 
+    org.pangrova.protocol.http.TaskFileCustodyReply proveOriginalHistoryRead(
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity peer,
+            org.pangrova.protocol.http.TaskFileCustodyRequest proof,
+            org.pangrova.protocol.v2.TaskRequest retained) {
+        if (trainingDatasetReads == null) {
+            throw new IllegalStateException("Original retained history query owner is not installed");
+        }
+        return trainingDatasetReads.proveOriginalHistoryRead(peer, proof, retained);
+    }
+
     record DatasetQualificationServices(
             org.pangrova.coordinator.feature.TrainingDatasetStatementService statements,
             org.pangrova.coordinator.feature.TrainingDatasetReadService reads) { }

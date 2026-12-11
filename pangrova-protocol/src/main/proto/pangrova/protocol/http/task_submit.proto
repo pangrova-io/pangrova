@@ -153,6 +153,7 @@ message TaskFileCustodyRequest {
     // Actual official empty transaction, mutually exclusive with DATA and TRANSACTION.
     EMPTY_TRANSACTION = 3;
     EVENT_FRAGMENT = 4;
+    HISTORY_READ = 5;
   }
   Role role = 8;
   // Event-only original source interval and content identity; never the Arrow payload.
@@ -170,7 +171,19 @@ message TaskFileCustodyRequest {
     pangrova.protocol.v2.ExactObjectRevisionRef acknowledge = 6;
     FileReadback confirm = 7;
     FileStartRequest reserve_event = 12;
+    RealtimeHistoryReadProofRequest prove_history_read = 13;
   }
+}
+
+// Independent read-only attestation of the original retained Dataset task and immutable stage.
+message RealtimeHistoryReadProofRequest {
+  bytes selection_sha256 = 1;
+  bytes source_manifest_sha256 = 2;
+}
+
+message RealtimeHistoryReadProof {
+  bytes selection_sha256 = 1;
+  bytes source_manifest_sha256 = 2;
 }
 
 message FileStartRequest {}
@@ -189,6 +202,7 @@ message TaskFileCustodyReply {
     pangrova.protocol.v2.ExactObjectRevisionRef acknowledged = 4;
     pangrova.protocol.v2.ExactObjectRevisionRef verified = 5;
     EventFileReservation event_reservation = 6;
+    RealtimeHistoryReadProof history_read = 7;
   }
 }
 

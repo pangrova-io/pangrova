@@ -59,6 +59,33 @@ final class DatasetReadPageTasks {
                 grant, lease, originalTypes, now);
     }
 
+    /** A retained history stage preserves the original result schema and protected plan, not a row locator. */
+    static SubmitTaskRequest realtimeHistory(QuerySession session, byte[] plan, DataSplit split,
+            String sourceManifestSha256, long objectBytes, StageResourceGrant grant, ReadRequest lease,
+            List<ResultColumnLogicalType> originalTypes, Instant now) {
+        if (!fitsPage(grant, objectBytes) || grant.getObjectStoreWriteBytes() != 0
+                || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(sourceManifestSha256)
+                || !split.hasFileDetail() || !split.getFileDetail().hasLanceRealtimeHistory()
+                || lease.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !lease.readId().equals(session.queryId()) || !lease.key().id().tenantId().equals(session.tenantId())
+                || !lease.principal().equals(session.userIdentity().principal())) {
+            throw new IllegalArgumentException("History stage differs from the original admitted read");
+        }
+        var request = TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
+                new StageExecutionContext.Live(session), new TaskRequestFactory.FrozenStagePlan(plan),
+                new TaskStage(0, TaskPurpose.OUTPUT), 0, grant, List.of(), null, List.of(split),
+                new StageTaskDeadline(lease.expiresAt().toEpochMilli(), now), TaskAttemptDescriptor.of(1, 0),
+                List.of(), null, originalTypes));
+        var canonical = request.taskRequest();
+        return request.withBoundTask(canonical.toBuilder()
+                .setSourceManifestSha256(com.google.protobuf.ByteString.copyFrom(
+                        java.util.HexFormat.of().parseHex(sourceManifestSha256)))
+                .setAttempt(canonical.getAttempt().toBuilder()
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(lease.ownerId())
+                                .setOwnerIncarnation(lease.ownerIncarnation()).setFencingToken(lease.ownerFence())))
+                .build());
+    }
+
     private static SubmitTaskRequest physicalPageTask(QuerySession session, byte[] page, DataSplit split,
             long objectBytes, StageResourceGrant grant, ReadRequest lease,
             List<ResultColumnLogicalType> originalTypes, Instant now) {

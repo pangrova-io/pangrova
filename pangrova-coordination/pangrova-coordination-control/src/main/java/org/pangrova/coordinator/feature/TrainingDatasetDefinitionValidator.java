@@ -7,6 +7,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetDefinitionJson;
+import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.common.enums.PangrovaErrorCode;
@@ -66,6 +68,44 @@ final class TrainingDatasetDefinitionValidator {
 
     record OutputSchema(String base64, String sha256) {}
 
+    record RealtimeHistoryDefinition(Definition definition, DatasetRealtimeHistorySelector selector) {}
+
+    RealtimeHistoryDefinition enrollRealtimeHistory(String raw, DatasetRealtimeHistorySelector selector) {
+        var parsed = validate(raw);
+        if (parsed.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !parsed.sourceSnapshots().equals(Map.of(selector.sourceId(),
+                        Long.toString(selector.base().version())))) {
+            throw invalid("Retained history requires its one original immutable source");
+        }
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(parsed.canonicalJson());
+            tree.set(DatasetRealtimeHistorySelector.DEFINITION_FIELD, selector.encode());
+            String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+            return new RealtimeHistoryDefinition(new Definition(parsed.sources(), parsed.query(), parsed.schemaJson(),
+                    parsed.lineageJson(), parsed.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical),
+                    parsed.strategy()), selector);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Cannot enroll the original retained history definition");
+        }
+    }
+
+    RealtimeHistoryDefinition restoreRealtimeHistory(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        var selector = DatasetRealtimeHistorySelector.fromDefinition(logical).orElseThrow(
+                () -> invalid("Missing original retained history selector"));
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
+            tree.remove(DatasetRealtimeHistorySelector.DEFINITION_FIELD);
+            var restored = enrollRealtimeHistory(CanonicalJsonMapper.writeValueAsString(tree), selector);
+            if (!Sha256Digests.equalSha256(restored.definition().sha256(), logical.definitionSha256())) {
+                throw invalid("Retained history definition differs from its immutable publication");
+            }
+            return restored;
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid original retained history definition");
+        }
+    }
+
     Definition validate(String raw) {
         return validate(raw, false);
     }
@@ -112,7 +152,7 @@ final class TrainingDatasetDefinitionValidator {
             requireSchema(root.path("schema"));
             requireLineage(root.path("lineage"), selected);
             Instant deadline = retentionDeadline(root.path("retention_until_epoch_ms"));
-            JsonNode canonical = canonicalize(root);
+            JsonNode canonical = DatasetDefinitionJson.canonicalize(root);
             String canonicalJson = CanonicalJsonMapper.writeValueAsString(canonical);
             return new Definition(selected, query,
                     canonical.path("schema").toString(),
@@ -259,22 +299,6 @@ final class TrainingDatasetDefinitionValidator {
         } catch (RuntimeException failure) {
             throw invalid("Unsupported phase-one Training Dataset scalar: " + typeName);
         }
-    }
-
-    private static JsonNode canonicalize(JsonNode node) {
-        if (node.isObject()) {
-            var result = CanonicalJsonMapper.createObjectNode();
-            var names = new java.util.ArrayList<String>();
-            node.fieldNames().forEachRemaining(names::add);
-            names.stream().sorted().forEach(name -> result.set(name, canonicalize(node.get(name))));
-            return result;
-        }
-        if (node.isArray()) {
-            var result = CanonicalJsonMapper.createArrayNode();
-            node.forEach(value -> result.add(canonicalize(value)));
-            return result;
-        }
-        return node;
     }
 
     private static PangrovaException invalid(String message) {

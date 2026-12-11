@@ -8,6 +8,20 @@ import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetDefinitionJson;
+import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.common.cdc.CdcEventIdentity;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.v2.LanceRealtimeHistoryReadSelection;
 import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Definition;
@@ -77,6 +91,110 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
     @Test
     void emptyAcceptedPublicationSealsWithoutInventingAPartitionOrReadLease() throws Exception {
         verifyEmpty(MigratedPostgres.create());
+    }
+
+    @Test
+    void immutableHistoryStagesSealAndReopenUnderTheSameOriginalLifecycle() throws Exception {
+        verifyHistory(MigratedPostgres.create());
+    }
+
+    /** Exact metadata fixture over PostgreSQL; not evidence of an SDK or provider data read. */
+    static void verifyHistory(DataSource db) throws Exception {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("instance")
+                .setCatalogRevision(1).setConnectorProvider("lance")
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])).build();
+        String catalogSha = Sha256Digests.sha256Hex(catalog.toByteArray());
+        var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "partition_manifest"), 91);
+        var existing = JdbcTrainingDatasetLifecycleStoreTest.definition(key);
+        var source = new Source("lake.raw.source", "2", "LANCE", "uuid", ROOT, SCHEMA);
+        var owner = SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("history-fixture-owner"));
+        var definition = new Definition(key, source, existing.columns(), existing.outputSchemaBase64(),
+                existing.outputSchemaSha256(), existing.retentionUntil(), owner.id(),
+                TrainingDatasetReadStrategy.SNAPSHOT, catalogSha);
+        String readIdentity = "lance-v1:" + MEMBERSHIP + ":" + MANIFEST;
+        var hold = new DatasetSourceHold(source, catalogSha, readIdentity, owner.id());
+        var accepted = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "instance", 1),
+                key.id().tenantId(), source.uuid(), 1, ROOT, 2,
+                "_pangrova/prepared/" + MEMBERSHIP + ".manifest", HexFormat.of().parseHex(MANIFEST),
+                HexFormat.of().parseHex(SCHEMA), 1024, "V2", MEMBERSHIP, 1, SCOPE);
+        var identity = new CdcSourceIncarnation("kafka", "original-training-history");
+        var selected = new RealtimeEventHistoryAuthority.Selection(new SourceTableKey(key.id().tenantId(),
+                new SchemaTableName("raw", "source")), accepted, owner, Sha256Digests.sha256Hex("commit-fixture"),
+                "training-events", "checkpoint-fixture", identity);
+        var selector = new DatasetRealtimeHistorySelector(source.id(),
+                SourceSnapshotCodec.publication(accepted).identity(), accepted.exactRevisionScopeSha256(),
+                selected.commitFingerprint(), selected.stream(), selected.checkpoint(), selected.source());
+        var template = JdbcTrainingDatasetLifecycleStoreTest.catalogVersion(key.id(), key.version());
+        var tree = (com.fasterxml.jackson.databind.node.ObjectNode) CanonicalJsonMapper.readTree(
+                template.definitionJson());
+        tree.put("read_strategy", "SNAPSHOT");
+        tree.putObject("source_snapshots").put(source.id(), source.snapshot());
+        tree.set(DatasetRealtimeHistorySelector.DEFINITION_FIELD, selector.encode());
+        String raw = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+        var logical = new TrainingDatasetVersion(key.id(), key.version(), template.ownerPrincipal(),
+                Map.of(source.id(), source.snapshot()), template.featureVersions(), template.labelColumn(),
+                template.normalizedPlan(), template.normalizedPlanSha256(), template.splitKind(), template.splitSeed(),
+                template.splitSpecJson(), template.schemaJson(), template.lineageJson(), raw,
+                Sha256Digests.sha256Hex(raw), NOW);
+        var scope = permissions();
+        var intent = new Intent("owner", scope);
+        var store = store(db);
+        store.createWithSources(logical, definition, List.of(hold), false, NOW);
+        store.reservePublication(key, intent, NOW);
+        store.confirmSourceHold(key, intent, hold, ignored -> {}, NOW);
+        String manifest = TrainingDatasetLifecycleStore.snapshotManifestSha256(definition, logical,
+                intent.principal(), DeferredAuthorizationScopeCodec.sha256(scope), hold.readIdentity());
+        var version = store.markSnapshotPublished(key,
+                new SnapshotPublication(manifest, readIdentity, NOW), intent, NOW);
+        var verifier = new DatasetPhysicalManifest.MemberVerifier(version, SCOPE, selector, hold);
+        var first = verifier.enroll(historyStage(catalog, selected, source, 3));
+        var second = verifier.enroll(historyStage(catalog, selected, source, 4));
+        var header = store.sealMembers(key, intent, SCOPE, visitor -> {
+            visitor.accept(second);
+            visitor.accept(first);
+        }, CLOCK);
+        assertThat(header.memberCount()).isEqualTo(2);
+        var reopened = store(db);
+        assertThat(reopened.find(key, intent, NOW)).contains(header);
+        for (var original : List.of(first, second)) {
+            var page = reopened.pageContaining(key, intent, header.planSha256(), original.memberId(), NOW)
+                    .orElseThrow();
+            var actual = page.page().members().stream().filter(original::equals).findFirst().orElseThrow();
+            assertThat(verifier.verify(actual).locator().identity().domain())
+                    .isEqualTo(DatasetPhysicalLocatorDomain.REALTIME_HISTORY_STAGE);
+        }
+        verifyReadLifetime(db, reopened, definition, intent, manifest);
+    }
+
+    private static org.pangrova.protocol.v2.DataSplit historyStage(CatalogExecutionBinding catalog,
+            RealtimeEventHistoryAuthority.Selection selection, Source source, int partition) {
+        String fragment = Sha256Digests.sha256Hex("fragment-" + partition);
+        String path = "_pangrova/realtime-staging/fixture-" + partition + "/fragment-" + fragment + ".arrow";
+        String shard = CdcEventIdentity.shardId(selection.source(), "training-events", partition)
+                .toString().replace("-", "");
+        var stage = new RealtimeEventHistoryAuthority.Stage(Sha256Digests.sha256Hex("stage-" + partition), fragment,
+                "original-store", shard, 1, 1, "training-events", partition, 0, 2, 2,
+                new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + path, "stage-" + partition, 64), 4096);
+        var base = selection.base();
+        var original = new CatalogObjectMembership.ExactReceipt(ROOT + "/" + base.manifestRelativePath(),
+                new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + base.manifestRelativePath(),
+                        "base-version", 1024), MANIFEST);
+        String memberPath = "_versions/history-" + partition;
+        var physical = new CatalogObjectMembership.ExactReceipt(ROOT + "/" + memberPath,
+                new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + memberPath,
+                        "member-" + partition, 128), Sha256Digests.sha256Hex(memberPath));
+        var scope = new CatalogObjectMembership.Scope(SCOPE, ROOT);
+        String digest = CatalogObjectMembership.retained(scope,
+                List.of(physical.toMembershipReceipt(scope)).iterator()).digest(scope);
+        var wire = LanceRealtimeHistoryReadSelection.newBuilder()
+                .setStage(NativeRealtimeHistoryReadCodec.stage(selection, stage, catalog))
+                .setManifest(NativeRealtimeHistoryReadCodec.manifest(base, original))
+                .addMembers(NativeRealtimeHistoryReadCodec.member(base, physical, true))
+                .setPhysicalCohortSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                        .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(digest))))
+                .addPhysicalProjection("id").build();
+        return NativeRealtimeHistoryReadCodec.split(source.id(), wire, catalog);
     }
 
     static void verifyEmpty(DataSource db) throws Exception {
@@ -229,13 +347,16 @@ class JdbcDatasetPartitionManifestTest extends ContainerTestBase {
             Definition definition, Intent intent, String manifest) {
         var key = definition.key();
         var anchors = new JdbcExecutionAnchorStore(db);
-        String readId = "partition-page";
+        String readId = "partition-page-" + key.version();
         var anchor = anchors.tryAcquire(readId, "coordinator", "instance", Duration.ofMinutes(5)).orElseThrow();
         var request = TrainingDatasetLifecycleStore.ReadRequest.snapshot(key, manifest, intent.principal(), readId,
                 definition.columns(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
                 NOW.plusSeconds(30));
         assertThat(store.prepareRead(request, intent, NOW).state()).isEqualTo(TrainingDatasetReadState.PREPARING);
+        assertThat(store.requireCurrentSnapshotRead(request, NOW).state())
+                .isEqualTo(TrainingDatasetReadState.PREPARING);
         assertThat(store.activateRead(request, NOW)).isTrue();
+        assertThat(store.requireCurrentSnapshotRead(request, NOW).state()).isEqualTo(TrainingDatasetReadState.ACTIVE);
         assertThat(store.findReadByExecution(readId).orElseThrow().state()).isEqualTo(TrainingDatasetReadState.ACTIVE);
         assertThat(store.requestClose(key.id().tenantId(), readId, intent.principal(), NOW).orElseThrow().state())
                 .isEqualTo(TrainingDatasetReadState.CLOSING);

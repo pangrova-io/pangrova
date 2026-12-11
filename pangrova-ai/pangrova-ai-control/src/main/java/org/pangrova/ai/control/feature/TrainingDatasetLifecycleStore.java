@@ -707,6 +707,11 @@ public interface TrainingDatasetLifecycleStore {
     /** Internal recovered-drain lookup of the server-generated globally unique execution ID. */
     Optional<ReadLease> findReadByExecution(String readId);
 
+    /** Rechecks the existing admitted snapshot lease and original execution owner without activating it. */
+    default ReadLease requireCurrentSnapshotRead(ReadRequest request, Instant now) {
+        throw new UnsupportedOperationException("Original current snapshot read proof is unavailable");
+    }
+
     /** Makes a prepared worker response visible only while its read is still open. */
     boolean activateRead(ReadRequest request, Instant now);
 

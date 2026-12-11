@@ -450,6 +450,18 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
                 (path, body) -> postRequest(file.origin() + path, body)));
     }
 
+    /** Original immutable Dataset owner, independently correlated over the enrolled read-only task channel. */
+    public java.util.Optional<org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.OriginalReadOwner>
+            realtimeHistoryReadOwner() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new RealtimeHistoryReadClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
     /** Separate read-only Paimon port on the established registered private task transport. */
     public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
         var file = fileTransport;

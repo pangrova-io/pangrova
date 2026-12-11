@@ -89,6 +89,21 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Explicit trusted release installation; normal Worker startup keeps this read owner absent. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedRealtimeHistoryRead(
+            org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0) {
+                throw new IllegalStateException("Retained event history requires its original registered mTLS owner");
+            }
+            refs.setRealtimeHistoryQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Executes the ordered startup sequence. */
     public void start() {
         lifecycle.beginStart();
@@ -129,6 +144,8 @@ public final class WorkerBootstrap {
         // been installed successfully. A Worker must never advertise a
         // governed relation whose callback registration failed or was disabled.
         loadNativeCapabilities(refs, functionConfig);
+        refs.realtimeHistoryQualification().ifPresent(qualification ->
+                qualification.requireInventory(refs.nativeCapabilityInventory()));
         WorkerResourceBootstrap.startNativeMetrics(refs, observability);
         refs.setWorkerMetrics(WorkerResourceBootstrap.startWorkerMetrics(refs, observability));
         WorkerTaskBootstrap.startTaskManager(config, refs, observability);

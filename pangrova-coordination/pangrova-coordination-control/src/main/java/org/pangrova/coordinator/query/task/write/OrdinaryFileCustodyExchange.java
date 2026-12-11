@@ -53,6 +53,7 @@ public final class OrdinaryFileCustodyExchange {
     private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
     private final RealtimeEventCustodyExchange eventExchange;
     private final RealtimeEventProof eventProof;
+    private final RealtimeHistoryReadProof historyReadProof;
 
     @FunctionalInterface
     public interface Completion {
@@ -94,13 +95,29 @@ public final class OrdinaryFileCustodyExchange {
             Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
             Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
             RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof) {
+        this(tasks, writes, authorities, completion, acknowledgementRetention, eventExchange, eventProof, null);
+    }
+
+    /** The original authenticated transport can independently confirm an already entered history read. */
+    public OrdinaryFileCustodyExchange(Function<String, SubmitTaskRequest> tasks, NativeWriteCommitTracker writes,
+            Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities, Completion completion,
+            Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention,
+            RealtimeEventCustodyExchange eventExchange, RealtimeEventProof eventProof,
+            RealtimeHistoryReadProof historyReadProof) {
         this.eventProof = eventProof;
+        this.historyReadProof = historyReadProof;
         this.tasks = Objects.requireNonNull(tasks);
         this.writes = Objects.requireNonNull(writes);
         this.authorities = Objects.requireNonNull(authorities);
         this.completion = Objects.requireNonNull(completion);
         this.acknowledgementRetention = acknowledgementRetention;
         this.eventExchange = eventExchange;
+    }
+
+    @FunctionalInterface
+    public interface RealtimeHistoryReadProof {
+        TaskFileCustodyReply require(WorkerExecutionIdentity peer, TaskFileCustodyRequest proof,
+                org.pangrova.protocol.v2.TaskRequest retained);
     }
 
     @FunctionalInterface
@@ -141,6 +158,13 @@ public final class OrdinaryFileCustodyExchange {
     /** Resolve the retained original task and transact its one existing slot for this authenticated Worker. */
     public TaskFileCustodyReply apply(WorkerExecutionIdentity authenticatedWorker, TaskFileCustodyRequest request) {
         Objects.requireNonNull(authenticatedWorker);
+        if (request.getRole() == TaskFileCustodyRequest.Role.HISTORY_READ) {
+            var original = tasks.apply(request.getTaskId());
+            if (historyReadProof == null || original == null) {
+                throw new IllegalStateException("Original retained history read is not enrolled");
+            }
+            return historyReadProof.require(authenticatedWorker, request, original.taskRequest());
+        }
         if (request.getRole() == TaskFileCustodyRequest.Role.EVENT_FRAGMENT) {
             return Objects.requireNonNull(eventExchange, "Original event custody is not enrolled")
                     .apply(authenticatedWorker, request);

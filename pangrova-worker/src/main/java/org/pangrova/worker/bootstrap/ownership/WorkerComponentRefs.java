@@ -58,6 +58,8 @@ public final class WorkerComponentRefs {
     private java.util.Optional<OrdinaryPublicationControl.Transport> publicationTransport = java.util.Optional.empty();
     private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof> eventProof =
             java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification>
+            realtimeHistoryQualification = java.util.Optional.empty();
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
@@ -133,6 +135,19 @@ public final class WorkerComponentRefs {
     public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof>
             realtimeEventProof() {
         return eventProof;
+    }
+
+    public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification>
+            realtimeHistoryQualification() {
+        return realtimeHistoryQualification;
+    }
+
+    public void setRealtimeHistoryQualification(
+            org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification qualification) {
+        if (realtimeHistoryQualification.isPresent()) {
+            throw new IllegalStateException("Original retained event read already qualified");
+        }
+        realtimeHistoryQualification = java.util.Optional.of(qualification);
     }
 
     /** Stops both original status reporting and its private publication transport. */

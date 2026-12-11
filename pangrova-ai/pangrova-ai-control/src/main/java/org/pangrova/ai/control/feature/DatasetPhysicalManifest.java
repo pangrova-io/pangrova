@@ -197,6 +197,22 @@ public final class DatasetPhysicalManifest {
             this.publications = java.util.Map.of();
         }
 
+        /** A fixed history stage has its own immutable typed locator, not a table partition or row offset. */
+        public MemberVerifier(TrainingDatasetLifecycleStore.Version version, String storageScopeSha256,
+                DatasetRealtimeHistorySelector selector, DatasetSourceHold hold) {
+            this.version = Objects.requireNonNull(version);
+            if (!version.definition().source().equals(hold.source())
+                    || !version.definition().pinOwner().equals(hold.owner())
+                    || !Sha256Digests.equalSha256(version.definition().sourceCatalogSha256(), hold.catalogSha256())
+                    || !version.snapshot().orElseThrow().sourceReadIdentity().equals(hold.readIdentity())) {
+                throw new IllegalArgumentException("History manifest differs from its original scalar Dataset owner");
+            }
+            this.publication = DatasetPhysicalLocator.forRealtimeHistory(selector, hold, storageScopeSha256);
+            this.vector = null;
+            this.vectorSha256 = null;
+            this.publications = java.util.Map.of();
+        }
+
         /** Verifies each member against its original occurrence-specific retained publication. */
         public MemberVerifier(TrainingDatasetLifecycleStore.Version version, DatasetPhysicalSourceVector vector) {
             this.version = Objects.requireNonNull(version);

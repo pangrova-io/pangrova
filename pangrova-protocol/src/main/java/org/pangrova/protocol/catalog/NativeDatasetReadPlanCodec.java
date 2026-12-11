@@ -16,6 +16,7 @@ import org.pangrova.protocol.v2.DatasetPlanPartitionReadResult;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.TaskKind;
@@ -149,7 +150,16 @@ public final class NativeDatasetReadPlanCodec {
             if (!split.hasFileDetail() || !split.getFileDetail().hasLanceRealtimeHistory()) {
                 throw new IllegalArgumentException("Expected original retained event history read unit");
             }
-            return sources.get(split.getSourceId()).requireColumns();
+            return requireHistorySource(split.getSourceId(), split.getCatalog());
+        }
+
+        /** Physical columns for the original named source before its immutable stage is sealed. */
+        public List<String> requireHistorySource(String sourceId, CatalogExecutionBinding catalog) {
+            var source = sources.get(sourceId);
+            if (source == null || !source.catalog().equals(catalog.getCatalogName())) {
+                throw new IllegalArgumentException("Retained source differs from its original bound physical scan");
+            }
+            return source.requireColumns();
         }
 
         /** Verifies the split against its own original final ReadRel, not another scan's output. */

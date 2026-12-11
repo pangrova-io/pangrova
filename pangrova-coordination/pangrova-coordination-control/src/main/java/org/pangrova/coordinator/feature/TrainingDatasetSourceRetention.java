@@ -16,6 +16,11 @@ import org.pangrova.coordinator.feature.TrainingDatasetDefinitionValidator.Sourc
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
@@ -64,6 +69,71 @@ final class TrainingDatasetSourceRetention {
         Optional<ObservedMetadata> observed = paimon
                 ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
         return new SourceContext(selector, connector, deployment, observed, materializedVector);
+    }
+
+    /** Translate the actual connector-owned selection once, at the Coordinator boundary. */
+    static DatasetRealtimeHistorySelector historySelector(RealtimeEventHistoryAuthority.Selection selection) {
+        var publication = selection.base();
+        return new DatasetRealtimeHistorySelector(historyQualifiedName(selection.key(), publication),
+                SourceSnapshotCodec.publication(publication).identity(), publication.exactRevisionScopeSha256(),
+                selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
+    }
+
+    private static String historyQualifiedName(SourceTableKey key,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot publication) {
+        if (!key.tenant().equals(publication.tenant())) {
+            throw new IllegalArgumentException("Retained event history differs from its original tenant");
+        }
+        return publication.deployment().catalog() + "." + key.table().schema() + "." + key.table().table();
+    }
+
+    /** The history-only base metadata selection never substitutes the connector's ordinary read binding. */
+    record HistoryContext(SourceContext context, ConnectorSnapshotMetadata.RealtimeHistoryBase base,
+            DatasetSourceHold hold) {
+        RealtimeEventHistoryAuthority.Selection restore(DatasetRealtimeHistorySelector selector) {
+            var name = context.selector().name();
+            var key = new SourceTableKey(context.connector().getProperties().get("tenant_id"),
+                    new SchemaTableName(name.schema(), name.table()));
+            var publication = base.publication();
+            var actual = SourceSnapshotCodec.publication(publication);
+            selector.requireHold(hold);
+            if (!selector.sourceId().equals(historyQualifiedName(key, publication))
+                    || !selector.base().equals(actual.identity())
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                            selector.exactScopeSha256(), actual.exactRevisionScopeSha256())
+                    || !hold.source().uuid().equals(actual.tableId())
+                    || !hold.source().location().equals(actual.datasetUri())) {
+                throw new IllegalArgumentException("Retained event history differs from its original accepted source");
+            }
+            return new RealtimeEventHistoryAuthority.Selection(key, publication,
+                    SnapshotPinOwner.fromId(hold.owner()), selector.commitFingerprint(), selector.stream(),
+                    selector.checkpoint(), selector.source());
+        }
+    }
+
+    HistoryContext historyContext(QuerySession session, SourceSelector selector,
+            DatasetRealtimeHistorySelector history, String owner) {
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = deployment(name, connector, null);
+        var metadata = deployment.queryCatalog(connector).metadata();
+        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
+        if (table == null) throw new IllegalStateException("Retained history source disappeared");
+        var base = metadata.retainedRealtimeHistoryBase(connector, table.withTimeTravelSnapshot(selector.snapshot()))
+                .orElseThrow(() -> new IllegalStateException(
+                        "Source does not provide retained event history metadata"));
+        var selected = base.selection();
+        var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                .or(() -> selected.handle().tableIdentity()).orElseThrow();
+        var source = new Source(name.toString(), selector.snapshot(), identity.format(), identity.formatTableUuid(),
+                identity.location(), identity.schemaFingerprint());
+        var hold = new DatasetSourceHold(source, deployment.fingerprint(), selected.sourceIdentity(), owner);
+        var context = new HistoryContext(new SourceContext(selector, connector, deployment, Optional.empty(), false),
+                base, hold);
+        context.restore(history);
+        provider(metadata, connector);
+        deployment.verifyCurrent();
+        return context;
     }
 
     /** Both enrollment and retained export require the original serving S3 metadata owner. */

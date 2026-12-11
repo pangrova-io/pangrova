@@ -369,6 +369,35 @@ final class JdbcTrainingReadLeases implements SnapshotQualifications {
         });
     }
 
+    ReadLease requireCurrentSnapshot(ReadRequest request, Instant now) {
+        if (request.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
+            throw new IllegalArgumentException("Original retained read proof requires a snapshot lease");
+        }
+        return transaction(dataSource, connection -> {
+            var intent = require(connection, request.key(), false).intent().orElseThrow();
+            authorize(connection, request.key(), intent);
+            requireOwner(connection, request);
+            var version = JdbcTrainingDatasetLifecycleStore.requireShared(connection, request.key());
+            requireIntent(version, intent);
+            if (version.state() != TrainingDatasetState.PUBLISHED
+                    || version.pinState() != TrainingDatasetPinState.PINNED
+                    || !request.principal().equals(intent.principal())
+                    || !request.expiresAt().isAfter(now) || !version.definition().retentionUntil().isAfter(now)
+                    || !version.readManifestSha256().filter(request.manifestSha256()::equals).isPresent()
+                    || !matchesReadShape(version, request)) {
+                throw new IllegalStateException("Original snapshot read no longer has its live published owner");
+            }
+            var held = find(connection, request.key().id().tenantId(), request.readId(), false,
+                    TrainingReadLeasePurpose.PUBLIC).orElseThrow();
+            requireExact(held, request);
+            if (held.state() != TrainingDatasetReadState.PREPARING
+                    && held.state() != TrainingDatasetReadState.ACTIVE) {
+                throw new IllegalStateException("Original admitted snapshot read is no longer current");
+            }
+            return held;
+        });
+    }
+
     boolean activate(ReadRequest request, Instant now) {
         return transaction(dataSource, connection -> {
             var intent = require(connection, request.key(), false).intent().orElseThrow();

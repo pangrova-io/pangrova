@@ -760,7 +760,8 @@ public final class CoordinatorBootstrap {
                 }, new org.pangrova.persistence.catalog.postgresql.source.JdbcLanceOrdinaryAcknowledgements(
                         metadataDataSource)::retain, events,
                         config.realtimeEventIoBudget().enabled()
-                                ? nativeDatasetControl::requireRealtimeEventProof : null);
+                                ? nativeDatasetControl::requireRealtimeEventProof : null,
+                        query::proveOriginalHistoryRead);
     }
 
     java.util.Optional<org.pangrova.coordinator.query.task.write.PaimonOriginalReadExchange>

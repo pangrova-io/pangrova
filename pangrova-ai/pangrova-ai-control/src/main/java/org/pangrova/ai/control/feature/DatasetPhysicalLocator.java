@@ -6,6 +6,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -89,6 +90,69 @@ public sealed interface DatasetPhysicalLocator {
             hash.update(canonicalSplit);
             return HexFormat.of().formatHex(hash.digest());
         }
+    }
+
+    /** The original committed stage is one indivisible fixed history member, not a row locator. */
+    record RealtimeHistoryStage(String commitSha256, String stageSha256, String revisionSha256)
+            implements DatasetPhysicalLocator {
+        public RealtimeHistoryStage {
+            if (!Sha256Digests.isSha256Hex(commitSha256) || !Sha256Digests.isSha256Hex(stageSha256)
+                    || !Sha256Digests.isSha256Hex(revisionSha256)) {
+                throw new IllegalArgumentException("Incomplete committed history stage identity");
+            }
+        }
+
+        @Override
+        public Identity identity() {
+            return new Identity(DatasetPhysicalLocatorDomain.REALTIME_HISTORY_STAGE,
+                    commitSha256 + ":" + stageSha256, revisionSha256);
+        }
+
+        @Override
+        public String memberId(String datasetManifest, byte[] canonicalSplit) {
+            var hash = Sha256Digests.sha256();
+            for (String value : new String[] {"dataset-realtime-history-stage-v1", datasetManifest,
+                    commitSha256, stageSha256, revisionSha256}) {
+                Sha256Digests.updateUtf8Frame(hash, value);
+            }
+            hash.update(ByteBuffer.allocate(Integer.BYTES).putInt(canonicalSplit.length).array());
+            hash.update(canonicalSplit);
+            return HexFormat.of().formatHex(hash.digest());
+        }
+    }
+
+    /** Bind the original complete event-stage physical cohort to the existing immutable Dataset owner. */
+    static Publication forRealtimeHistory(DatasetRealtimeHistorySelector selector, DatasetSourceHold hold,
+            String scopeSha256) {
+        selector.requireHold(hold);
+        if (!Sha256Digests.equalSha256(selector.exactScopeSha256(), scopeSha256)) {
+            throw new IllegalArgumentException("History stage differs from its held physical scope");
+        }
+        return split -> {
+            if (!split.hasFileDetail() || !split.getFileDetail().hasLanceRealtimeHistory() || !split.hasCatalog()) {
+                throw new IllegalArgumentException("Expected a complete retained history stage descriptor");
+            }
+            var selection = split.getFileDetail().getLanceRealtimeHistory();
+            NativeRealtimeHistoryReadCodec.requireSelection(selection, split.getCatalog());
+            var original = SourceSnapshotCodec.publication(selection.getStage().getAcceptedBase(), split.getCatalog());
+            var stage = selection.getStage();
+            var hex = HexFormat.of();
+            var commit = hex.formatHex(stage.getCommitFingerprint().toByteArray());
+            if (!selector.base().equals(original.identity())
+                    || !Sha256Digests.equalSha256(scopeSha256, original.exactRevisionScopeSha256())
+                    || !hold.source().uuid().equals(original.tableId())
+                    || !hold.source().location().equals(original.datasetUri())
+                    || !Sha256Digests.equalSha256(commit, selector.commitFingerprint())
+                    || !selector.source().provider().equals(stage.getSourceProvider())
+                    || !selector.source().incarnation().equals(stage.getSourceIncarnation())
+                    || !NativeRealtimeHistoryReadCodec.split(selector.sourceId(), selection, split.getCatalog())
+                            .equals(split)) {
+                throw new IllegalArgumentException("History stage differs from its immutable retained selection");
+            }
+            return new RealtimeHistoryStage(commit, hex.formatHex(stage.getStageSha256().toByteArray()),
+                    NativeRealtimeHistoryReadCodec.selectionSha256(
+                            selection.toBuilder().clearPhysicalProjection().build()));
+        };
     }
 
     /** Bind only canonical source-selection metadata. No receipt hydration or read grant occurs here. */

@@ -13,6 +13,7 @@ import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersio
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
+import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.ai.control.feature.DatasetPhysicalSourceVector;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
@@ -433,6 +434,9 @@ public final class JdbcTrainingDatasetLifecycleStore
             DatasetPhysicalManifest.Pages pages, Instant now) {
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.UPDATE);
+            if (historyOwner(connection, version).isPresent()) {
+                throw new IllegalStateException("Retained event history requires its original streamed manifest");
+            }
             var result = JdbcDatasetPhysicalManifests.seal(connection, version, header, pages, now);
             authorize(connection, key, intent);
             return result;
@@ -453,6 +457,12 @@ public final class JdbcTrainingDatasetLifecycleStore
         var selection = transaction(connection -> {
             var version = requirePhysicalManifestOwner(
                     connection, key, intent, clock.instant(), TrainingReadLock.UPDATE, vector);
+            var history = historyOwner(connection, version);
+            if (history.isPresent() && (vector.isPresent()
+                    || !Sha256Digests.equalSha256(history.orElseThrow().selector().exactScopeSha256(),
+                            storageScopeSha256))) {
+                throw new IllegalStateException("Retained event manifest differs from its original scope");
+            }
             var existing = JdbcDatasetPhysicalManifests.find(connection, key)
                     .map(header -> requirePhysicalHeader(version, header, vector));
             // A retained reader cannot take over an unpublished intake. Check
@@ -462,7 +472,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             if (existing.isEmpty()) {
                 JdbcDatasetPhysicalManifestIntakes.requireAvailable(connection, key);
             }
-            return new PhysicalManifestSelection(version, existing);
+            return new PhysicalManifestSelection(version, existing, history);
         });
         if (selection.header().isPresent()) {
             var header = selection.header().orElseThrow();
@@ -471,8 +481,12 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             return header;
         }
-        var verifier = vector.map(value -> new DatasetPhysicalManifest.MemberVerifier(selection.version(), value))
-                .orElseGet(() -> new DatasetPhysicalManifest.MemberVerifier(selection.version(), storageScopeSha256));
+        var verifier = selection.history().map(history -> new DatasetPhysicalManifest.MemberVerifier(
+                selection.version(), storageScopeSha256, history.selector(), history.hold()))
+                .orElseGet(() -> vector.map(value ->
+                        new DatasetPhysicalManifest.MemberVerifier(selection.version(), value))
+                        .orElseGet(() -> new DatasetPhysicalManifest.MemberVerifier(selection.version(),
+                                storageScopeSha256)));
         try (var spool = DatasetPhysicalMemberSpool.open()) {
             spool.capture(members, verifier);
             // The spool is not an authority. The claim, each independent durable segment and the
@@ -587,7 +601,25 @@ public final class JdbcTrainingDatasetLifecycleStore
         return transaction(connection -> JdbcRetiredDatasetManifestReclamation.reclaim(connection, limit));
     }
 
-    private record PhysicalManifestSelection(Version version, Optional<DatasetPhysicalManifest.Header> header) {}
+    private record HistoryOwner(DatasetRealtimeHistorySelector selector, DatasetSourceHold hold) {}
+
+    private static Optional<HistoryOwner> historyOwner(Connection connection, Version version) throws SQLException {
+        if (!"LANCE".equals(version.definition().source().format())
+                || version.definition().publicSourceVector()) return Optional.empty();
+        var key = version.definition().key();
+        var selector = DatasetRealtimeHistorySelector.fromDefinition(JdbcDatasetDefinitions.requireLogical(
+                connection, key));
+        if (selector.isEmpty()) return Optional.empty();
+        var status = JdbcDatasetSourceHolds.requireSingle(connection, version);
+        if (status.state() != TrainingDatasetPinState.PINNED) {
+            throw new IllegalStateException("Retained event manifest requires its original pinned source");
+        }
+        selector.orElseThrow().requireHold(status.hold());
+        return Optional.of(new HistoryOwner(selector.orElseThrow(), status.hold()));
+    }
+
+    private record PhysicalManifestSelection(Version version, Optional<DatasetPhysicalManifest.Header> header,
+            Optional<HistoryOwner> history) {}
 
     @Override
     public Optional<DatasetPhysicalManifest.Header> find(Key key, Intent intent, Instant now) {
@@ -598,8 +630,10 @@ public final class JdbcTrainingDatasetLifecycleStore
             Optional<DatasetPhysicalSourceVector> vector) {
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.SHARE, vector);
-            return JdbcDatasetPhysicalManifests.find(connection, key)
-                    .map(header -> requirePhysicalHeader(version, header, vector));
+            var header = JdbcDatasetPhysicalManifests.find(connection, key);
+            if (header.isEmpty()) return Optional.empty();
+            return Optional.of(requireHistoryHeader(connection, version,
+                    requirePhysicalHeader(version, header.orElseThrow(), vector)));
         });
     }
 
@@ -613,8 +647,8 @@ public final class JdbcTrainingDatasetLifecycleStore
             String previousMemberId, Instant now, Optional<DatasetPhysicalSourceVector> vector) {
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.SHARE, vector);
-            var header = requirePhysicalHeader(version,
-                    JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow(), vector);
+            var header = requireHistoryHeader(connection, version, requirePhysicalHeader(version,
+                    JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow(), vector));
             if (!Sha256Digests.equalSha256(planSha256, header.planSha256())) {
                 throw new IllegalStateException("Physical Dataset plan differs from the exact sealed owner");
             }
@@ -639,8 +673,8 @@ public final class JdbcTrainingDatasetLifecycleStore
         }
         return transaction(connection -> {
             var version = requirePhysicalManifestOwner(connection, key, intent, now, TrainingReadLock.SHARE, vector);
-            var header = requirePhysicalHeader(version,
-                    JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow(), vector);
+            var header = requireHistoryHeader(connection, version, requirePhysicalHeader(version,
+                    JdbcDatasetPhysicalManifests.find(connection, key).orElseThrow(), vector));
             if (!Sha256Digests.equalSha256(planSha256, header.planSha256())) {
                 throw new IllegalStateException("Physical Dataset plan differs from the exact sealed owner");
             }
@@ -650,6 +684,16 @@ public final class JdbcTrainingDatasetLifecycleStore
                 throw new IllegalStateException("Cannot decode exact physical Dataset member page", failure);
             }
         });
+    }
+
+    private static DatasetPhysicalManifest.Header requireHistoryHeader(Connection connection,
+            Version version, DatasetPhysicalManifest.Header header) throws SQLException {
+        var history = historyOwner(connection, version);
+        if (history.isPresent() && !Sha256Digests.equalSha256(
+                history.orElseThrow().selector().exactScopeSha256(), header.storageScopeSha256())) {
+            throw new IllegalStateException("Retained event manifest differs from its original immutable scope");
+        }
+        return header;
     }
 
     private static DatasetPhysicalManifest.Header requirePhysicalHeader(
@@ -935,6 +979,11 @@ public final class JdbcTrainingDatasetLifecycleStore
     }
 
     @Override
+    public ReadLease requireCurrentSnapshotRead(ReadRequest request, Instant now) {
+        return reads.requireCurrentSnapshot(request, now);
+    }
+
+    @Override
     public boolean activateRead(ReadRequest request, Instant now) {
         return reads.activate(request, now);
     }
@@ -967,6 +1016,11 @@ public final class JdbcTrainingDatasetLifecycleStore
         if (!version.definition().retentionUntil().isAfter(now)) {
             throw new IllegalStateException("Training Dataset retention promise has expired");
         }
+    }
+
+    static Version requireShared(Connection connection, Key key) throws SQLException {
+        return find(connection, key, TrainingReadLock.SHARE).orElseThrow(
+                () -> new IllegalStateException("Training Dataset lifecycle does not exist"));
     }
 
     static Version require(Connection connection, Key key, boolean lock) throws SQLException {

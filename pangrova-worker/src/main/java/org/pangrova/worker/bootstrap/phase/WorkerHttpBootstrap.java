@@ -231,8 +231,26 @@ public final class WorkerHttpBootstrap {
         var realtime = refs.realtimeEventProof().map(proof ->
                 new org.pangrova.worker.dataset.NativeRealtimeEventControl(config.workerId(), refs.taskManager(),
                         catalogs, memory, proof)).orElse(null);
-        // A Worker cannot authorize a release: the actual original coordinator proof must be enrolled for every call.
-        return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null, realtime);
+        org.pangrova.worker.dataset.NativeRealtimeHistoryControl history = null;
+        try {
+            if (refs.realtimeHistoryQualification().isPresent()) {
+                var qualification = refs.realtimeHistoryQualification().orElseThrow();
+                var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
+                try {
+                    history = new org.pangrova.worker.dataset.NativeRealtimeHistoryControl(config.workerId(),
+                            refs.taskManager(), catalogs, memory, stores, qualification::supports);
+                } catch (RuntimeException | Error failure) {
+                    closeAfterFailure(failure, stores);
+                    throw failure;
+                }
+            }
+            // A Worker cannot authorize a release: original Coordinator proof is required for every READ.
+            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null,
+                    realtime, null, null, null, history);
+        } catch (RuntimeException | Error failure) {
+            closeAfterFailure(failure, history, realtime, ordinary);
+            throw failure;
+        }
     }
 
     /** Uses the actual started port and the same advertised host sent by the heartbeat registration. */

@@ -55,6 +55,28 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
     private final Predicate<AcceptedSourceSnapshot> qualified;
     private CatalogControlLease unconfirmed;
 
+    /** Independently trusted release evidence, bound to the exact advertised Worker inventory. */
+    public record Qualification(String acceptanceEvidenceSha256, String nativeInventorySha256) {
+        public Qualification {
+            if (!Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
+                    || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
+                throw new IllegalArgumentException("Expected original retained event release evidence");
+            }
+        }
+
+        public void requireInventory(String advertised) {
+            var inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(advertised);
+            if (!Sha256Digests.matchesSha256(inventory.toByteArray(), nativeInventorySha256)) {
+                throw new IllegalStateException("Retained event release differs from the registered Native inventory");
+            }
+        }
+
+        public boolean supports(AcceptedSourceSnapshot source) {
+            return source.datasetUri().startsWith("s3://")
+                    && Sha256Digests.isSha256Hex(source.exactRevisionScopeSha256());
+        }
+    }
+
     /** Only the actual independently qualified read-only release owner installs this role. */
     public NativeRealtimeHistoryControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
             AllocationListener allocation, ObjectStoreAccessorFactory readStores,
@@ -293,6 +315,6 @@ public final class NativeRealtimeHistoryControl implements AutoCloseable {
         if (unconfirmed != null) {
             throw new IllegalStateException("Original retained event observer has not confirmed its drain");
         }
-        // Existing Worker task owns the shared filesystem accessor inventory.
+        readStores.close();
     }
 }
