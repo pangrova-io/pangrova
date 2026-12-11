@@ -329,7 +329,7 @@ mod tests {
             super::lance_ffi_physical_writer_destroy(std::ptr::null_mut()),
             -1
         );
-        assert_eq!(crate::lance_ffi_abi_version(), 32);
+        assert_eq!(crate::lance_ffi_abi_version(), 33);
     }
 
     #[test]

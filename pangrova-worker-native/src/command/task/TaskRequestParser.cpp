@@ -1142,6 +1142,46 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         throw std::runtime_error("Private scalar scan differs from its original admitted local qualification");
       }
       config.selected_scalar_qualified = true;
+    } else if (detail.has_lance_official_index()) {
+      const auto& official = detail.lance_official_index();
+      const auto& accepted = official.accepted_snapshot();
+      if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ ||
+          request.splits_size() != 1 || request.operator_bindings_size() != 0 ||
+          request.exchange_inputs_size() != 0 || request.execution_options().has_write() ||
+          request.has_worker_local_copy_input() || split.length() != 0 ||
+          !official.has_accepted_snapshot() || !official.has_exact_read_receipts() ||
+          !accepted.has_catalog() || accepted.catalog().SerializeAsString() != split.catalog().SerializeAsString() ||
+          accepted.tenant_id() != request.security().tenant_id() ||
+          accepted.dataset_uri() != split.opaque_location() || accepted.version() == 0 ||
+          std::to_string(accepted.version()) != split.source_snapshot()) {
+        throw std::runtime_error("Private official ranked scan requires its independently qualified original task");
+      }
+      const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
+      const auto& marker = local.qualified_lance_official_index_read();
+      const auto wire = official.SerializeAsString();
+      const auto officialDigest = sha256(wire.data(), wire.size());
+      const auto expected = accepted.table_id() + ":" + std::to_string(accepted.version()) + ":official:" + hex(officialDigest);
+      if (!local.has_s3() || local.has_oss() || !local.has_qualified_lance_official_index_read() ||
+          !marker.GetReflection()->GetUnknownFields(marker).empty() ||
+          !constantTimeEqual(marker.task_sha256(), std::string(originalAdmissionDigest)) ||
+          !constantTimeEqual(marker.selection_sha256(), officialDigest) || split.data_object_id() != expected) {
+        throw std::runtime_error("Private official ranked scan differs from its original admitted local qualification");
+      }
+      if (!official.has_field_id() || !official.has_spec() || !official.has_query() ||
+          official.segment_uuid().size() != 16 || official.index_details_sha256().size() != 32 ||
+          official.physical_rows() == 0 || official.physical_rows() > 4096) {
+        throw std::runtime_error("Private official ranked scan lacks its exact typed SDK selection");
+      }
+      proto::LanceOfficialIndexReadIntent intent;
+      intent.set_source_id(split.source_id());
+      intent.set_field_id(official.field_id());
+      intent.set_field_name(official.field_name());
+      *intent.mutable_spec() = official.spec();
+      *intent.mutable_query() = official.query();
+      *intent.mutable_physical_projection() = official.exact_read_receipts().physical_projection();
+      config.official_read_intent = intent.SerializeAsString();
+      config.selected_official_index_qualified = true;
     } else if (!detail.has_scan_partition() || split.length() != 0
         || detail.scan_partition().manifest_sha256().algorithm() != proto::Checksum::ALGORITHM_SHA256
         || detail.scan_partition().manifest_sha256().digest().size() != 32
@@ -2283,7 +2323,8 @@ executor::TaskExecutorConfig parseFromProto(const proto::TaskRequest& request,
           split.opaque_location() + '\0' + (detail.has_scan_partition()
           ? std::to_string(detail.scan_partition().partition_id())
           : detail.has_lance_scalar_index() ? detail.lance_scalar_index().SerializeAsString()
-                                          : detail.physical_file_scan().SerializeAsString());
+          : detail.has_lance_official_index() ? detail.lance_official_index().SerializeAsString()
+                                             : detail.physical_file_scan().SerializeAsString());
       if (!manifest_partitions.emplace(partition_key).second) {
         throw std::runtime_error("TaskRequest repeats an immutable read unit");
       }

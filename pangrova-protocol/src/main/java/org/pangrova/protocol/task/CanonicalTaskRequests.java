@@ -36,7 +36,7 @@ public final class CanonicalTaskRequests {
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
         return task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
-                && split.getFileDetail().hasLanceScalarIndex());
+                && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()));
     }
 
     /** Validates Native adapter observations in the signed accounting domain. */

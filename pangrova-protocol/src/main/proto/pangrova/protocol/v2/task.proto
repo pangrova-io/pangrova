@@ -256,6 +256,13 @@ message ObjectStoreExecutionBinding {
   // Worker-local evidence of the independently qualified original scalar READ.
   // This binds the existing admission, not a new permission or stored state.
   QualifiedLanceScalarRead qualified_lance_scalar_read = 7;
+  // Worker-local evidence of independent original official ranked read qualification.
+  QualifiedLanceOfficialIndexRead qualified_lance_official_index_read = 8;
+}
+
+message QualifiedLanceOfficialIndexRead {
+  bytes task_sha256 = 1;
+  bytes selection_sha256 = 2;
 }
 
 message QualifiedLanceScalarRead {

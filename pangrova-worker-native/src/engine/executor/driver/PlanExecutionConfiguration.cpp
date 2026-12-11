@@ -163,7 +163,12 @@ velox::VeloxTaskRunnerConfig makeRunnerConfig(const TaskExecutorConfig& config,
                        << " value=" << it->second << " task_id=" << config.task_id;
     }
   }
-  runner_config.max_drivers =
+  // An explicit original whole-snapshot ranked query emits its SDK order
+  // through one cursor/driver. Do not reorder ranks through parallel output.
+  // This consumes less than the original admitted grant; the grant is unchanged.
+  const bool rankedRead = config.splits.size() == 1 &&
+      config.splits.front().selected_official_index_qualified;
+  runner_config.max_drivers = rankedRead ? 1 :
       resolveDriverCount(config.resource_limit.max_threads, requestedDrivers);
   return runner_config;
 }

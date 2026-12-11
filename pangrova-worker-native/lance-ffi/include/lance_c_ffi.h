@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 32u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 33u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -498,6 +498,14 @@ LanceCSelectedPartition* lance_ffi_selected_scalar_open(LanceCSelectedReadTask* 
     LanceCJoinedReadOwner* owners, size_t owner_count);
 int32_t lance_ffi_plan_scalar_index_read(const uint8_t* canonical_request,
     size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
+// Original independently qualified typed official stable ranked selection.
+// The same original joined owner slots and retained byte grants apply.
+LanceCSelectedPartition* lance_ffi_selected_official_index_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+int32_t lance_ffi_plan_official_index_read(const uint8_t* canonical_request,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
+
 // Original full accepted base schema. Each next batch contains exactly
 // the frozen physical projection in its original order. Before and after
 // each schema/next, host checks its original lease active; cached Arrow
@@ -511,7 +519,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI32 candidate.
+// Private ordinary maintenance role of the same official ABI33 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

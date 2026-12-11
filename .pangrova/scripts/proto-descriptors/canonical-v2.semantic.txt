@@ -2096,9 +2096,67 @@ file {
   syntax: "proto3"
 }
 file {
+  name: "pangrova/protocol/v2/lance_official_search.proto"
+  package: "pangrova.protocol.v2"
+  message_type {
+    name: "LanceIvfFlatL2Spec"
+    field { name: "dimensions" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "dimensions" }
+  }
+  message_type {
+    name: "LanceUtf8Bm25Spec"
+    field { name: "tokenizer_profile" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBm25TokenizerProfile" json_name: "tokenizerProfile" }
+  }
+  message_type {
+    name: "LanceOfficialIndexSpec"
+    field { name: "vector" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceIvfFlatL2Spec" oneof_index: 0 json_name: "vector" }
+    field { name: "text" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceUtf8Bm25Spec" oneof_index: 0 json_name: "text" }
+    field { name: "row_domain" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceOfficialIndexRowDomain" json_name: "rowDomain" }
+    oneof_decl { name: "kind" }
+  }
+  message_type {
+    name: "LanceOfficialVectorL2Query"
+    field { name: "values" number: 1 label: LABEL_REPEATED type: TYPE_FLOAT json_name: "values" }
+    field { name: "k" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "k" }
+  }
+  message_type {
+    name: "LanceOfficialBm25MatchQuery"
+    field { name: "text" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "text" }
+    field { name: "limit" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "limit" }
+  }
+  message_type {
+    name: "LanceOfficialIndexQuery"
+    field { name: "vector" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialVectorL2Query" oneof_index: 0 json_name: "vector" }
+    field { name: "text" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialBm25MatchQuery" oneof_index: 0 json_name: "text" }
+    oneof_decl { name: "operation" }
+  }
+  message_type {
+    name: "LanceOfficialIndexReadIntent"
+    field { name: "source_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "sourceId" }
+    field { name: "field_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+    field { name: "field_name" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "spec" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    field { name: "query" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexQuery" json_name: "query" }
+    field { name: "physical_projection" number: 6 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    oneof_decl { name: "_field_id" }
+  }
+  enum_type {
+    name: "LanceOfficialIndexRowDomain"
+    value { name: "LANCE_OFFICIAL_INDEX_ROW_DOMAIN_UNSPECIFIED" number: 0 }
+    value { name: "LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID" number: 1 }
+  }
+  enum_type {
+    name: "LanceBm25TokenizerProfile"
+    value { name: "LANCE_BM25_TOKENIZER_PROFILE_UNSPECIFIED" number: 0 }
+    value { name: "LANCE_BM25_TOKENIZER_PROFILE_SIMPLE_ENGLISH_15" number: 1 }
+  }
+  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
+  syntax: "proto3"
+}
+file {
   name: "pangrova/protocol/v2/connector.proto"
   package: "pangrova.protocol.v2"
   dependency: "pangrova/protocol/v2/common.proto"
+  dependency: "pangrova/protocol/v2/lance_official_search.proto"
   message_type {
     name: "ColumnMapping"
     field { name: "source_field_id" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "sourceFieldId" }
@@ -2295,6 +2353,7 @@ file {
     field { name: "scan_partition" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ScanPartitionDetail" oneof_index: 0 json_name: "scanPartition" }
     field { name: "physical_file_scan" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PhysicalFileScanDetail" oneof_index: 0 json_name: "physicalFileScan" }
     field { name: "lance_scalar_index" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexReadSelection" oneof_index: 0 json_name: "lanceScalarIndex" }
+    field { name: "lance_official_index" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexReadSelection" oneof_index: 0 json_name: "lanceOfficialIndex" }
     field { name: "iceberg" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.IcebergSplitDetail" oneof_index: 1 json_name: "iceberg" }
     field { name: "paimon" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.PaimonSplitDetail" oneof_index: 1 json_name: "paimon" }
     field { name: "system_table" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SystemTableSplitDetail" oneof_index: 1 json_name: "systemTable" }
@@ -2346,6 +2405,19 @@ file {
     field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
     oneof_decl { name: "_field_id" }
     oneof_decl { name: "_equals_i64" }
+  }
+  message_type {
+    name: "LanceOfficialIndexReadSelection"
+    field { name: "accepted_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "field_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+    field { name: "segment_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "segmentUuid" }
+    field { name: "query" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexQuery" json_name: "query" }
+    field { name: "physical_rows" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRows" }
+    field { name: "exact_read_receipts" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "exactReadReceipts" }
+    field { name: "field_name" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "spec" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    field { name: "index_details_sha256" number: 9 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexDetailsSha256" }
+    oneof_decl { name: "_field_id" }
   }
   message_type {
     name: "PhysicalFileScanDetail"
@@ -3226,6 +3298,12 @@ file {
     field { name: "oss" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OssExecutionSettings" json_name: "oss" }
     field { name: "ordinary_oss_write_policy" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy" json_name: "ordinaryOssWritePolicy" }
     field { name: "qualified_lance_scalar_read" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceScalarRead" json_name: "qualifiedLanceScalarRead" }
+    field { name: "qualified_lance_official_index_read" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOfficialIndexRead" json_name: "qualifiedLanceOfficialIndexRead" }
+  }
+  message_type {
+    name: "QualifiedLanceOfficialIndexRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "taskSha256" }
+    field { name: "selection_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "selectionSha256" }
   }
   message_type {
     name: "QualifiedLanceScalarRead"
@@ -3623,53 +3701,6 @@ file {
     name: "LanceScalarIndexKind"
     value { name: "LANCE_SCALAR_INDEX_KIND_UNSPECIFIED" number: 0 }
     value { name: "LANCE_SCALAR_INDEX_KIND_BTREE" number: 1 }
-  }
-  options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
-  syntax: "proto3"
-}
-file {
-  name: "pangrova/protocol/v2/lance_official_search.proto"
-  package: "pangrova.protocol.v2"
-  message_type {
-    name: "LanceIvfFlatL2Spec"
-    field { name: "dimensions" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "dimensions" }
-  }
-  message_type {
-    name: "LanceUtf8Bm25Spec"
-    field { name: "tokenizer_profile" number: 1 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceBm25TokenizerProfile" json_name: "tokenizerProfile" }
-  }
-  message_type {
-    name: "LanceOfficialIndexSpec"
-    field { name: "vector" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceIvfFlatL2Spec" oneof_index: 0 json_name: "vector" }
-    field { name: "text" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceUtf8Bm25Spec" oneof_index: 0 json_name: "text" }
-    field { name: "row_domain" number: 3 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.LanceOfficialIndexRowDomain" json_name: "rowDomain" }
-    oneof_decl { name: "kind" }
-  }
-  message_type {
-    name: "LanceOfficialVectorL2Query"
-    field { name: "values" number: 1 label: LABEL_REPEATED type: TYPE_FLOAT json_name: "values" }
-    field { name: "k" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "k" }
-  }
-  message_type {
-    name: "LanceOfficialBm25MatchQuery"
-    field { name: "text" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "text" }
-    field { name: "limit" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "limit" }
-  }
-  message_type {
-    name: "LanceOfficialIndexQuery"
-    field { name: "vector" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialVectorL2Query" oneof_index: 0 json_name: "vector" }
-    field { name: "text" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialBm25MatchQuery" oneof_index: 0 json_name: "text" }
-    oneof_decl { name: "operation" }
-  }
-  enum_type {
-    name: "LanceOfficialIndexRowDomain"
-    value { name: "LANCE_OFFICIAL_INDEX_ROW_DOMAIN_UNSPECIFIED" number: 0 }
-    value { name: "LANCE_OFFICIAL_INDEX_ROW_DOMAIN_STABLE_ID" number: 1 }
-  }
-  enum_type {
-    name: "LanceBm25TokenizerProfile"
-    value { name: "LANCE_BM25_TOKENIZER_PROFILE_UNSPECIFIED" number: 0 }
-    value { name: "LANCE_BM25_TOKENIZER_PROFILE_SIMPLE_ENGLISH_15" number: 1 }
   }
   options { java_package: "org.pangrova.protocol.v2" java_multiple_files: true }
   syntax: "proto3"
@@ -5674,6 +5705,42 @@ file {
     field { name: "event_store_incarnation" number: 6 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "eventStoreIncarnation" }
     field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
   }
+  message_type {
+    name: "LanceOfficialIndexReadPlanRequest"
+    field { name: "accepted_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "manifest_only" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionReadReceipts" json_name: "manifestOnly" }
+    field { name: "field_id" number: 3 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+    field { name: "physical_projection" number: 4 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "deadline_epoch_ms" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+    field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
+    field { name: "spec" number: 7 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    oneof_decl { name: "_field_id" }
+  }
+  message_type {
+    name: "LanceOfficialIndexReadPlanResult"
+    field { name: "accepted_snapshot" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.AcceptedSourceSnapshotRef" json_name: "acceptedSnapshot" }
+    field { name: "field_id" number: 2 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "fieldId" proto3_optional: true }
+    field { name: "segment_uuid" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "segmentUuid" }
+    field { name: "physical_rows" number: 4 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "physicalRows" }
+    field { name: "physical_projection" number: 5 label: LABEL_REPEATED type: TYPE_STRING json_name: "physicalProjection" }
+    field { name: "objects" number: 6 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LancePartitionObjectRequirement" json_name: "objects" }
+    field { name: "sdk_joined" number: 7 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+    field { name: "field_name" number: 8 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "fieldName" }
+    field { name: "spec" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexSpec" json_name: "spec" }
+    field { name: "index_details_sha256" number: 10 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "indexDetailsSha256" }
+    oneof_decl { name: "_field_id" }
+  }
+  message_type {
+    name: "LanceOfficialIndexReadControlRequest"
+    field { name: "catalog" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.CatalogExecutionBinding" json_name: "catalog" }
+    field { name: "security" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.SecurityContext" json_name: "security" }
+    field { name: "execution_id" number: 3 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "plan" number: 6 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOfficialIndexReadPlanRequest" json_name: "plan" }
+    field { name: "target_worker_id" number: 7 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "targetWorkerId" }
+    field { name: "target_worker" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "targetWorker" }
+  }
   enum_type {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }
@@ -5731,6 +5798,7 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX" number: 52 }
     value { name: "RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER" number: 53 }
     value { name: "RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX" number: 54 }
+    value { name: "RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN" number: 55 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL" number: 56 }
   }
   enum_type {

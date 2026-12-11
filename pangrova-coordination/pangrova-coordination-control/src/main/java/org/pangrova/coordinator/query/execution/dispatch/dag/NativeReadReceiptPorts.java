@@ -21,6 +21,7 @@ import org.pangrova.query.api.session.QuerySession;
 public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private volatile ScalarQualificationResolver scalarQualification;
+    private volatile OfficialQualificationResolver officialQualification;
 
     /** Actual private host proof, not a credential or a new retained snapshot lease. */
     public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
@@ -55,6 +56,37 @@ public final class NativeReadReceiptPorts {
         var result = current.resolve(query, snapshot, equality);
         return result.filter(proof -> proof.owner() == query.queryAuthority().orElseThrow()
                 && !proof.owner().isClosed() && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
+    }
+
+    public record OfficialQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+            SnapshotPinOwner originalPin, NativeDatasetReadReceiptPort.OfficialReadTarget worker) {
+        public OfficialQualification {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(publication);
+            Objects.requireNonNull(originalPin);
+            Objects.requireNonNull(worker);
+        }
+    }
+
+    @FunctionalInterface
+    public interface OfficialQualificationResolver {
+        Optional<OfficialQualification> resolve(QuerySession query, AcceptedSourceSnapshot snapshot,
+                org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent);
+    }
+
+    /** Explicit independent same-version ranked read host; ordinary bootstrap never installs. */
+    public synchronized void bindPrivateOfficialQualification(OfficialQualificationResolver authority) {
+        if (officialQualification != null) throw new IllegalStateException("Official ranked read already qualified");
+        officialQualification = Objects.requireNonNull(authority);
+    }
+
+    Optional<OfficialQualification> officialQualification(QuerySession query, AcceptedSourceSnapshot snapshot,
+            org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
+        var current = officialQualification;
+        if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
+        return current.resolve(query, snapshot, intent).filter(proof ->
+                proof.owner() == query.queryAuthority().orElseThrow() && !proof.owner().isClosed()
+                        && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
     }
 
     public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {

@@ -314,6 +314,7 @@ pub(crate) struct ExactIndexPlan {
     pub(crate) objects: Vec<PartitionObjectRequirement>,
     segment_name: String,
     pub(crate) field_name: String,
+    pub(crate) index_details_sha256: Option<[u8; 32]>,
     segment_address_domain: bool,
     stable: bool,
     fragments: Vec<(u32, u64)>,
@@ -414,6 +415,25 @@ impl SnapshotReadSession {
             return Err(invalid("Exact scalar projection requires admitted fixed-width fields"));
         }
         Ok(())
+    }
+
+    // First exact search projection: the actual searched field and bounded
+    // ordinary fixed-width values. The SDK score is emitted separately.
+    pub(crate) fn require_official_projection(&self, field_name: &str, columns: &[&str]) -> Result<SchemaRef> {
+        if columns.is_empty() || columns.len() > MAX_FIELDS || columns.iter().any(|column|
+            matches!(*column, lance_core::ROW_ADDR | lance_core::ROW_ID | "_distance" | "_score"))
+        {
+            return Err(invalid("Invalid original official search projection"));
+        }
+        let projection = select_schema(&self.manifest, columns)?;
+        let schema = Schema::from(&projection);
+        if schema.fields().iter().any(|field| field.name() != field_name &&
+            !matches!(field.data_type(), DataType::Int64 | DataType::Float32 |
+                DataType::Float64 | DataType::Boolean))
+        {
+            return Err(invalid("Original search projection requires bounded ordinary fields"));
+        }
+        Ok(Arc::new(schema))
     }
 
     /// Original metadata-only planning against the accepted immutable manifest.
@@ -545,6 +565,10 @@ impl SnapshotReadSession {
         self.manifest_object.verify().await?;
         Ok(ExactIndexPlan {
             segment_uuid: segment.uuid, segment_name: segment.name.clone(), field_name: field.name.clone(),
+            index_details_sha256: match cohort {
+                IndexCohort::ScalarI64 => None,
+                IndexCohort::Search(_) => Some(official_index_details_sha256(&segment)?),
+            },
             segment_address_domain: segment.results_are_row_addrs(), stable, fragments, rows, objects, index_paths,
         })
     }
@@ -725,7 +749,16 @@ impl SnapshotReadSession {
         &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
         kind: OfficialSearchKind, query: &OfficialSearchQuery,
     ) -> Result<OfficialSearchResult> {
+        self.query_official_search_projected(manifest_sha256, field_id, expected_segment, kind, query, None).await
+    }
+
+    pub(crate) async fn query_official_search_projected(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
+        kind: OfficialSearchKind, query: &OfficialSearchQuery, columns: Option<&[&str]>,
+    ) -> Result<OfficialSearchResult> {
         let scope = self.open_exact_index(manifest_sha256, field_id, IndexCohort::Search(kind)).await?;
+        let projected_schema = columns.map(|columns| self.require_official_projection(&scope.field_name, columns))
+            .transpose()?;
         if !scope.stable || scope.segment_address_domain || scope.segment_uuid != expected_segment {
             return Err(invalid("Official search query differs from its original stable segment"));
         }
@@ -806,8 +839,11 @@ impl SnapshotReadSession {
         if matches!(query, OfficialSearchQuery::VectorL2 { .. }) && batch.num_rows() != max_hits {
             return Err(invalid("Complete official IVF_FLAT query returned an incomplete top-k"));
         }
+        let mut output = None;
         if batch.num_rows() != 0 {
-            let projection = select_schema(&self.manifest, &[scope.field_name.as_str()])?;
+            let mut read_fields = columns.map(|columns| columns.to_vec()).unwrap_or_default();
+            if !read_fields.contains(&scope.field_name.as_str()) { read_fields.push(&scope.field_name); }
+            let projection = select_schema(&self.manifest, &read_fields)?;
             let original = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
                 ids.values().to_vec(), projection.into())?.with_row_address(true).execute().await?;
             let original_addresses = original.column_by_name(lance_core::ROW_ADDR)
@@ -840,8 +876,26 @@ impl SnapshotReadSession {
                     }
                 }
             }
+            if let Some(schema) = projected_schema.as_ref() {
+                let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+                fields.push(Arc::new(Field::new(score_name, DataType::Float32, false)));
+                let mut arrays = schema.fields().iter().map(|field|
+                    original.column_by_name(field.name()).cloned()
+                        .ok_or_else(|| invalid("Official search lacks its original projected field")))
+                    .collect::<Result<Vec<_>>>()?;
+                arrays.push(batch.column_by_name(score_name).unwrap().clone());
+                let projected = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+                if projected.get_array_memory_size() > self.decoded_budget / 4 {
+                    return Err(invalid("Official search projection exceeds its original decoded budget"));
+                }
+                output = Some(projected);
+            }
+        } else if let Some(schema) = projected_schema {
+            let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+            fields.push(Arc::new(Field::new(score_name, DataType::Float32, false)));
+            output = Some(RecordBatch::new_empty(Arc::new(Schema::new(fields))));
         }
-        Ok(OfficialSearchResult { segment_uuid: scope.segment_uuid, batch })
+        Ok(OfficialSearchResult { segment_uuid: scope.segment_uuid, batch: output.unwrap_or(batch) })
     }
 
     #[cfg(feature = "official-candidate")]

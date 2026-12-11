@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.SourcePreparationReceipt;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
+import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
@@ -952,7 +953,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var sourceId = original.originalSplits().get(0).getSourceId();
             var equality = NativeScalarIndexReadCodec.inspectOriginalPredicate(original.originalPlan(), sourceId);
             if (!equality.equals(Optional.of(original.equality()))
-                    || !completeScalarCohort(original, held, sourceId)) {
+                    || !completeRetainedIndexCohort(original.originalSplits(), original.snapshot(), held, sourceId)) {
                 return Optional.empty(); // Unsupported shape: no provider read has started.
             }
             var target = original.worker();
@@ -968,13 +969,66 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    @Override
+    public DataSplit planOfficialRead(ConnectorSession session, OfficialReadRequest original) {
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var snapshot = original.snapshot();
+            var intent = NativeOfficialIndexReadCodec.inspect(original.originalPlan());
+            var sourceId = intent.getSourceId();
+            var held = sourceCatalog.validateRetainedSnapshot(original.key(),
+                    SourceRetentionIdentity.from(snapshot), original.pin());
+            if (!completeRetainedIndexCohort(original.originalSplits(), snapshot, held, sourceId)) {
+                throw new IllegalArgumentException(
+                        "Official ranked read requires its complete original accepted source");
+            }
+            var target = original.worker();
+            var worker = dependencies.workers().get().stream().filter(candidate ->
+                    candidate.workerId().equals(target.workerId()) && candidate.healthState() == HealthState.ACTIVE
+                            && candidate.workerExecutionIdentity() != null
+                            && candidate.workerExecutionIdentity().toProto().equals(target.identity())
+                            && candidate.capabilityInventory().equals(target.inventory()))
+                    .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            original.limits().requireCurrent();
+            var context = retainedReadOwner(session, original.key(), original.pin(), snapshot);
+            long boundedDeadline = Math.min(context.deadline(), original.limits().deadlineEpochMs());
+            var bounded = new ReadPlanningLimits(boundedDeadline, original.limits().metadataBytes());
+            var authority = readReceiptAuthority.orElseThrow();
+            var plan = NativeOfficialIndexReadCodec.plan(snapshot, catalogBinding(), intent, bounded, authority);
+            var request = org.pangrova.protocol.v2.LanceOfficialIndexReadControlRequest.newBuilder()
+                    .setCatalog(catalogBinding()).setSecurity(context.security()).setExecutionId(query.queryId())
+                    .setExecutionOwner(context.owner()).setControlEpoch(context.epoch()).setPlan(plan)
+                    .setTargetWorkerId(worker.workerId()).setTargetWorker(worker.workerExecutionIdentity().toProto())
+                    .build();
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var response = client.call(workerEndpoint(worker), command(
+                    RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN, request), boundedDeadline);
+            var planned = response.getPayload().unpack(org.pangrova.protocol.v2.LanceOfficialIndexReadPlanResult.class);
+            if (planned.getPhysicalRows() != held.table().rows()) {
+                throw new IllegalStateException(
+                        "Original official index population differs from retained catalog rows");
+            }
+            bounded.requireCurrent();
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var selected = NativeOfficialIndexReadCodec.bind(plan, planned, intent, authority);
+            var split = NativeOfficialIndexReadCodec.split(sourceId, selected, original.originalPlan());
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            bounded.requireCurrent();
+            return split;
+        } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
+            throw new NativeDatasetControlRpcException("Original official ranked read plan is unconfirmed", malformed);
+        }
+    }
+
     /** The first exact scalar cohort replaces only all original whole physical partitions of one retained root. */
-    private boolean completeScalarCohort(ScalarReadRequest original, SourceSnapshot held, String sourceId) {
-        var expected = org.pangrova.protocol.source.SourceSnapshotCodec.encode(original.snapshot(), catalogBinding());
+    private boolean completeRetainedIndexCohort(List<DataSplit> originalSplits, AcceptedSourceSnapshot snapshot,
+            SourceSnapshot held, String sourceId) {
+        var expected = org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding());
         var partitions = new java.util.HashSet<Long>();
         long rows = 0;
-        for (var split : original.originalSplits()) {
-            if (!wholeScalarSplit(split, expected, sourceId) || !ordinaryScalarDetail(split.getFileDetail())) {
+        for (var split : originalSplits) {
+            if (!wholeRetainedIndexSplit(split, expected, sourceId)
+                    || !ordinaryRetainedIndexDetail(split.getFileDetail())) {
                 return false;
             }
             var partition = split.getFileDetail().getScanPartition();
@@ -986,11 +1040,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             rows += partition.getPhysicalRows();
         }
-        return rows == held.table().rows() && rows <= NativeScalarIndexReadCodec.MAX_ROWS;
+        return rows == held.table().rows() && rows <= NativeDatasetReadReceiptPort.MAX_INITIAL_INDEX_ROWS;
     }
 
-    private boolean wholeScalarSplit(DataSplit split, org.pangrova.protocol.v2.AcceptedSourceSnapshotRef expected,
-            String sourceId) {
+    private boolean wholeRetainedIndexSplit(DataSplit split,
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef expected, String sourceId) {
         return sourceId.equals(split.getSourceId()) && split.hasCatalog()
                 && catalogBinding().equals(split.getCatalog()) && split.hasFileDetail()
                 && split.getStartOffset() == 0 && split.getLength() == 0 && split.getPartitionValuesCount() == 0
@@ -998,7 +1052,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 && split.getSourceSnapshot().equals(Long.toString(expected.getVersion()));
     }
 
-    private static boolean ordinaryScalarDetail(org.pangrova.protocol.v2.FileSplitDetail file) {
+    private static boolean ordinaryRetainedIndexDetail(org.pangrova.protocol.v2.FileSplitDetail file) {
         return file.getFileFormat() == FileFormat.FILE_FORMAT_LANCE && file.hasScanPartition()
                 && !file.hasLanceScalarIndex() && !file.hasSchemaEvolution() && !file.hasSchemaDescriptorRef()
                 && file.getIndexEvalHintsCount() == 0 && file.getRequiredSubfieldsCount() == 0;

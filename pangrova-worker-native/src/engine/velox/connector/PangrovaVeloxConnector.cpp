@@ -1006,10 +1006,10 @@ void PangrovaVeloxDataSource::openLanceReader(
     physicalNames.push_back(sourceName);
     physicalTypes.push_back(sourceType);
   }
-  const bool scalarSelection = selectedTask && split.selected_lance && split.selected_lance->isScalar();
-  if (scalarSelection && (physicalNames.empty() || retrieval_candidates_ ||
+  const bool indexedSelection = selectedTask && split.selected_lance && split.selected_lance->isIndexedRead();
+  if (indexedSelection && (physicalNames.empty() || retrieval_candidates_ ||
       output_type_->containsChild(kPhysicalRowPositionColumnName))) {
-    throw std::invalid_argument("Original scalar read cannot synthesize a physical-position projection");
+    throw std::invalid_argument("Original indexed read cannot synthesize a physical-position projection");
   }
   if (!split.physical_lance_file &&
       (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_ ||

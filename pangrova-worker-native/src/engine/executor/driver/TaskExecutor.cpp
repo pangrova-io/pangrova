@@ -39,10 +39,14 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
       throw std::invalid_argument("Invalid original parsed Lance read unit");
     }
     const bool scalar = detail.has_lance_scalar_index();
-    if (!scalar && (!detail.has_scan_partition() || !detail.scan_partition().has_exact_read_receipts())) continue;
+    const bool official = detail.has_lance_official_index();
+    if (!scalar && !official && (!detail.has_scan_partition() ||
+        !detail.scan_partition().has_exact_read_receipts())) continue;
     const auto& partition = detail.scan_partition();
     const auto& lookup = detail.lance_scalar_index();
-    const auto& accepted = scalar ? lookup.accepted_snapshot() : partition.accepted_snapshot();
+    const auto& ranked = detail.lance_official_index();
+    const auto& accepted = scalar ? lookup.accepted_snapshot()
+        : official ? ranked.accepted_snapshot() : partition.accepted_snapshot();
     const bool read = config.task_type == TASK_KIND_READ && config.operator_bindings.empty();
     const bool retainedCompute = config.task_type == TASK_KIND_SHUFFLE_WRITE &&
         config.operator_bindings.empty() && !config.is_result_task && config.shuffle_execution.has_value() &&
@@ -58,11 +62,13 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
     }
     if ((scalar ? (!read || !split.selected_scalar_qualified || !lookup.has_accepted_snapshot()
                           || !lookup.has_exact_read_receipts())
+                : official ? (!read || !split.selected_official_index_qualified || split.official_read_intent.empty()
+                    || !ranked.has_accepted_snapshot() || !ranked.has_exact_read_receipts())
                 : ((!read && !exportPartition && !retainedCompute) || !partition.has_accepted_snapshot()))
         || split.selected_lance || !accepted.has_catalog() ||
         accepted.tenant_id() != config.tenant_id || config.tenant_id.empty() ||
         accepted.dataset_uri() != split.file_path || std::to_string(accepted.version()) != split.source_snapshot ||
-        (!scalar && split.data_object_id != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +
+        (!scalar && !official && split.data_object_id != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +
             std::to_string(partition.partition_id())) || split.start_offset != 0 || split.length != 0 ||
         config.deadline_epoch_ms <= 0 || config.resource_limit.max_object_store_read_bytes <= 0 ||
         config.resource_limit.max_memory_bytes <= 0 || config.owner_id.empty() ||
@@ -92,6 +98,16 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
           lookup, found->second.storage, found->second.authority);
       if (unit->dataObjectId() != split.data_object_id) {
         throw std::invalid_argument("Original scalar selected identity differs");
+      }
+      split.selected_lance = std::move(unit);
+    } else if (official) {
+      if (!found->second.storage->has_qualified_lance_official_index_read()) {
+        throw std::invalid_argument("Original official local admission evidence is absent");
+      }
+      auto unit = lance::SelectedLanceReadUnit::fromOriginalS3Official(
+          ranked, found->second.storage, found->second.authority);
+      if (unit->dataObjectId() != split.data_object_id) {
+        throw std::invalid_argument("Original official selected identity differs");
       }
       split.selected_lance = std::move(unit);
     } else {

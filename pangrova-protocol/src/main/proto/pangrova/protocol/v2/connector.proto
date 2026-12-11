@@ -5,6 +5,7 @@ option java_package = "org.pangrova.protocol.v2";
 option java_multiple_files = true;
 
 import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/lance_official_search.proto";
 
 // Connector-specific details carried by DataSplit.file_detail. The
 // generic task envelope owns identity, snapshot, location, range and partition
@@ -250,6 +251,7 @@ message FileSplitDetail {
     // One bounded whole-snapshot official index query. Not a physical partition
     // or a Pangrova independent index-artifact hint.
     LanceScalarIndexReadSelection lance_scalar_index = 9;
+    LanceOfficialIndexReadSelection lance_official_index = 13;
   }
   oneof connector {
     IcebergSplitDetail iceberg = 10;
@@ -311,6 +313,20 @@ message LanceScalarIndexReadSelection {
   // Format-derived name of field_id in the exact immutable manifest. The
   // original ReadRel must bind its actual typed equality to this same field.
   string field_name = 7;
+}
+
+// Original whole-snapshot official ranked read. The format derives the exact
+// accepted segment, field and dependencies; the original task supplies its typed intent.
+message LanceOfficialIndexReadSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  LanceOfficialIndexQuery query = 4;
+  uint64 physical_rows = 5;
+  LancePartitionReadReceipts exact_read_receipts = 6;
+  string field_name = 7;
+  LanceOfficialIndexSpec spec = 8;
+  bytes index_details_sha256 = 9;
 }
 
 message PhysicalFileScanDetail {

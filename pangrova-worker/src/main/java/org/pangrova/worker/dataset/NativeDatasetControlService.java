@@ -77,6 +77,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final OrdinaryPublicationControl ordinaryPublication;
     private final NativeScalarIndexControl scalarIndex;
     private final NativeOfficialIndexControl officialIndex;
+    private final NativeOfficialIndexReadControl officialRead;
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
 
@@ -125,6 +126,17 @@ public final class NativeDatasetControlService implements AutoCloseable {
             AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
             NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
             NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, scalarIndex, scalarRead,
+                realtimeEvents, officialIndex, null);
+    }
+
+    /** Actual original independent ranked-read role; no default installation. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
+            NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex,
+            NativeOfficialIndexReadControl officialRead) {
+        this.officialRead = officialRead;
         this.officialIndex = officialIndex;
         this.realtimeEvents = realtimeEvents;
         this.scalarRead = scalarRead;
@@ -164,6 +176,12 @@ public final class NativeDatasetControlService implements AutoCloseable {
             if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN) {
                 if (scalarRead == null) throw new IllegalStateException("No qualified scalar retained read planner");
                 return scalarRead.plan(command);
+            }
+            if (command.getCommandType() == RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN) {
+                if (officialRead == null) {
+                    throw new IllegalStateException("No qualified original official read planner");
+                }
+                return officialRead.plan(command);
             }
             if (NativeOfficialIndexControl.isCommand(command.getCommandType())) {
                 if (officialIndex == null) {
@@ -975,6 +993,8 @@ public final class NativeDatasetControlService implements AutoCloseable {
         org.pangrova.common.lifecycle.ResourceCloser.closeAll(null,
                 org.pangrova.common.lifecycle.ResourceCloser.present(realtimeEvents, NativeRealtimeEventControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(scalarRead, NativeScalarIndexReadControl::close),
+                org.pangrova.common.lifecycle.ResourceCloser.present(officialRead,
+                        NativeOfficialIndexReadControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(officialIndex, NativeOfficialIndexControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(scalarIndex, NativeScalarIndexControl::close),
                 org.pangrova.common.lifecycle.ResourceCloser.present(ordinaryPublication,

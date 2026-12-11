@@ -31,6 +31,7 @@ import java.util.Optional;
  */
 public interface NativeDatasetReadReceiptPort {
     long MAX_PARTITION_ROWS = 1_048_576;
+    long MAX_INITIAL_INDEX_ROWS = 4096;
     long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
 
     /** A format-derived exact root-relative requirement; -1 means no recorded size. */
@@ -196,7 +197,15 @@ public interface NativeDatasetReadReceiptPort {
     }
 
     /** The private qualification is fixed to one real current Worker incarnation and inventory. */
-    record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory) {
+    /** Same original authenticated process identity for each independently qualified index role. */
+    sealed interface QualifiedIndexReadTarget permits ScalarReadTarget, OfficialReadTarget {
+        String workerId();
+        WorkerExecutionIdentity identity();
+        CapabilityInventory inventory();
+    }
+
+    record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory)
+            implements QualifiedIndexReadTarget {
         public ScalarReadTarget {
             if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing scalar Worker");
             Objects.requireNonNull(identity);
@@ -233,6 +242,41 @@ public interface NativeDatasetReadReceiptPort {
     /** Optional private optimization only. An absent independent qualified implementation keeps the full scan. */
     default Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original) {
         return Optional.empty();
+    }
+
+    record OfficialReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory)
+            implements QualifiedIndexReadTarget {
+        public OfficialReadTarget {
+            if (workerId == null || workerId.isBlank() || identity == null || inventory == null
+                    || identity.getAdmissionDomainId().isBlank() || identity.getIncarnationId().isBlank()
+                    || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                            .equals(inventory.getProtocol())) {
+                throw new IllegalArgumentException("Original official ranked Worker identity/protocol differs");
+            }
+        }
+    }
+
+    record OfficialReadRequest(SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            List<DataSplit> originalSplits, Plan originalPlan, ReadPlanningLimits limits,
+            OfficialReadTarget worker) {
+        public OfficialReadRequest {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(pin);
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(originalPlan);
+            Objects.requireNonNull(limits);
+            Objects.requireNonNull(worker);
+            originalSplits = List.copyOf(originalSplits);
+            if (originalSplits.isEmpty() || originalSplits.size() > NativeOfficialIndexReadCodec.MAX_SELECTED_OBJECTS) {
+                throw new IllegalArgumentException("Original official ranked read lacks its complete bound source");
+            }
+            NativeOfficialIndexReadCodec.inspect(originalPlan);
+        }
+    }
+
+    /** A semantic ranked query is not an optional ordinary scan optimization. */
+    default DataSplit planOfficialRead(ConnectorSession session, OfficialReadRequest original) {
+        throw new UnsupportedOperationException("Original official ranked read is not qualified");
     }
 
     Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,

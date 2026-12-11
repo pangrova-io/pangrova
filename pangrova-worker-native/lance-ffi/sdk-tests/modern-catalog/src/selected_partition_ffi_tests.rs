@@ -439,6 +439,165 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
     assert_eq!(actual, expected.into_iter().map(|(_, payload)| payload).collect::<Vec<_>>());
 }
 
+#[cfg(not(feature = "native-owner-fixtures"))]
+#[test]
+fn actual_host_official_index_c_abi_returns_original_ranked_values() {
+    // Positive local fixture only: actual official SDK data + index bytes from
+    // its historical stable table. No production S3 provider or catalog proof.
+    use crate::canonical::pangrova::protocol::v2::{
+        LanceIvfFlatL2Spec, LanceUtf8Bm25Spec, LanceOfficialIndexSpec, lance_official_index_spec::Kind,
+        LanceOfficialIndexQuery, LanceOfficialVectorL2Query, LanceOfficialBm25MatchQuery,
+        lance_official_index_query::Operation,
+    };
+    use crate::modern_read::index_query::official_index_details_sha256;
+    let root = PathBuf::from(std::env::var("PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT").unwrap());
+    let inventory: serde_json::Value = serde_json::from_slice(
+        &fs::read(root.join("official-search-evidence.json")).unwrap()).unwrap();
+    for (number, field_name, score_name, kind, operation, oracle) in [
+        (0usize, "embedding", "_distance", Kind::Vector(LanceIvfFlatL2Spec { dimensions: 4 }),
+            Operation::Vector(LanceOfficialVectorL2Query { values: vec![800.25, 0.0, 0.0, 0.0], k: 4 }),
+            "vector_hits"),
+        (1usize, "body", "_score", Kind::Text(LanceUtf8Bm25Spec { tokenizer_profile: 1 }),
+            Operation::Text(LanceOfficialBm25MatchQuery { text: "orchid".into(), limit: 512 }),
+            "full_text_hits"),
+    ] {
+        let spec = LanceOfficialIndexSpec { kind: Some(kind), row_domain: 1 };
+        let fixture = &inventory["read_snapshots"][number];
+        let directory = root.join(fixture["root"].as_str().unwrap());
+        let manifest_path = directory.join(fixture["manifest"]["path"].as_str().unwrap());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let (accepted, receipts, data, field, segment_uuid, details) = runtime.block_on(async {
+            use lance_table::io::{commit::ManifestLocation, manifest::read_manifest_indexes};
+            let store = LanceStore::local();
+            let path = Path::from_absolute_path(&manifest_path).unwrap();
+            let mut manifest = read_manifest(&store, &path, None).await.unwrap();
+            let location = ManifestLocation { version: manifest.version, path,
+                size: Some(fs::metadata(&manifest_path).unwrap().len()), naming_scheme: ManifestNamingScheme::V2,
+                e_tag: None, identity: None, last_modified: None };
+            let indices = read_manifest_indexes(&store, &location, &manifest).await.unwrap();
+            assert!(manifest.uses_stable_row_ids());
+            let field = manifest.schema.fields.iter().find(|field| field.name == field_name).unwrap().id;
+            let index = indices.iter().find(|index| index.fields == vec![field]).unwrap();
+            let segment_uuid = index.uuid.as_bytes().to_vec();
+            let details = official_index_details_sha256(index).unwrap();
+            let mut original = BTreeMap::<String, (Arc<[u8]>, bool)>::new();
+            for fragment in &manifest.fragments {
+                for file in &fragment.files {
+                    let relative = format!("data/{}", file.path);
+                    assert!(original.insert(relative.clone(), (fs::read(directory.join(relative)).unwrap().into(), true)).is_none());
+                }
+            }
+            for other in &indices {
+                for file in other.files.as_ref().unwrap() {
+                    let relative = format!("_indices/{}/{}", other.uuid, file.path);
+                    let bytes = fs::read(directory.join(&relative)).unwrap();
+                    assert_eq!(bytes.len() as u64, file.size_bytes);
+                    assert!(original.insert(relative, (bytes.into(), other.uuid == index.uuid)).is_none());
+                }
+            }
+            let complete = original.iter().map(|(path, (bytes, _))| receipt(path, bytes)).collect::<Vec<_>>();
+            let complete_hash = Checksum { algorithm: Algorithm::Sha256 as i32,
+                digest: membership_digest(ROOT, &SCOPE, &complete).unwrap().to_vec() };
+            let membership = "e".repeat(64);
+            manifest.tag = Some(membership.clone());
+            let schema = Schema::from(&manifest.schema);
+            let physical_schema_sha256 = Checksum { algorithm: Algorithm::Sha256 as i32,
+                digest: legacy_digest(&schema).unwrap().to_vec() };
+            let relative = format!("_pangrova/prepared/{membership}.manifest");
+            let path = Path::parse(format!("warehouse/table.lance/{relative}")).unwrap();
+            let sdk = LanceStore::memory();
+            write_manifest_file_to_path(&sdk, &mut manifest, Some(indices), &path, None).await.unwrap();
+            let manifest_bytes: Arc<[u8]> = sdk.read_one_all(&path).await.unwrap().to_vec().into();
+            let manifest_receipt = receipt(&relative, &manifest_bytes);
+            let mut data = vec![manifest_bytes];
+            let objects = original.into_iter().filter_map(|(relative, (bytes, selected))| {
+                if !selected { return None; }
+                let exact = receipt(&relative, &bytes);
+                data.push(bytes);
+                Some(exact)
+            }).collect::<Vec<_>>();
+            let membership_sha = Checksum { algorithm: Algorithm::Sha256 as i32,
+                digest: membership_digest(ROOT, &SCOPE, &objects).unwrap().to_vec() };
+            let accepted = AcceptedSourceSnapshotRef {
+                catalog: Some(CatalogExecutionBinding { catalog_name: "lake".into(), connector_provider: "lance".into(),
+                    catalog_incarnation_id: "ordinary-fixture".into(), catalog_revision: 1,
+                    configuration_fingerprint: Some(checksum(b"local-fixture")) }),
+                table_id: "fixture-table".into(), table_generation: 1, tenant_id: "fixture".into(), dataset_uri: ROOT.into(),
+                version: manifest.version, manifest_relative_path: relative, manifest_sha256: manifest_receipt.content_sha256.clone(),
+                physical_schema_sha256: Some(physical_schema_sha256), size_bytes: data[0].len() as u64,
+                naming_scheme: "V2".into(), membership_id: membership, accepted_origin_catalog_revision: 1,
+                exact_revision_scope_sha256: SCOPE.to_vec(),
+            };
+            let receipts = LancePartitionReadReceipts { manifest: Some(manifest_receipt),
+                selected_membership_sha256: Some(membership_sha.clone()), complete_data_objects: complete.len() as u64,
+                complete_membership_sha256: Some(complete_hash), objects,
+                physical_projection: vec!["id".into(), field_name.into()] };
+            (accepted, receipts, data, field, segment_uuid, details)
+        });
+        let closed = Arc::new(AtomicUsize::new(0));
+        let mut metadata_owner = callbacks(&data[..1], &closed);
+        let manifest_only = LancePartitionReadReceipts { manifest: receipts.manifest.clone(),
+            selected_membership_sha256: Some(Checksum { algorithm: Algorithm::Sha256 as i32,
+                digest: membership_digest(ROOT, &SCOPE, &[]).unwrap().to_vec() }),
+            complete_data_objects: receipts.complete_data_objects,
+            complete_membership_sha256: receipts.complete_membership_sha256.clone(),
+            objects: Vec::new(), physical_projection: Vec::new() };
+        let plan = LanceOfficialIndexReadPlanRequest { accepted_snapshot: Some(accepted.clone()), manifest_only: Some(manifest_only),
+            field_id: Some(field), physical_projection: receipts.physical_projection.clone(), deadline_epoch_ms: now + 60_000,
+            metadata_budget_bytes: METADATA_BUDGET, spec: Some(spec.clone()) }.encode_to_vec();
+        let mut result = LanceCBuffer::empty();
+        assert_eq!(unsafe { lance_ffi_plan_official_index_read(plan.as_ptr(), plan.len(), metadata_owner.as_mut_ptr(), &mut result) }, 0);
+        assert!(metadata_owner[0].owner.is_null());
+        assert_eq!(closed.load(Ordering::Relaxed), 1);
+        let planned = LanceOfficialIndexReadPlanResult::decode(unsafe { std::slice::from_raw_parts(result.data, result.len) }).unwrap();
+        unsafe { crate::modern_storage_ffi::lance_ffi_buffer_free(result) };
+        assert!(planned.sdk_joined);
+        assert_eq!(planned.segment_uuid, segment_uuid);
+        assert_eq!(planned.physical_rows, 512);
+        assert_eq!(planned.index_details_sha256, details.to_vec());
+        assert_eq!(planned.objects.iter().map(|object| object.relative_path.as_str()).collect::<Vec<_>>(),
+            receipts.objects.iter().map(|object| object.relative_path.as_str()).collect::<Vec<_>>());
+        let task = lance_ffi_selected_read_task_open(now + 60_000, 4096, METADATA_BUDGET, MAX_DECODED_BYTES as u64);
+        assert!(!task.is_null());
+        let request = LanceOfficialIndexReadSelection { accepted_snapshot: Some(accepted), field_id: Some(field), segment_uuid,
+            query: Some(LanceOfficialIndexQuery { operation: Some(operation) }), physical_rows: planned.physical_rows,
+            exact_read_receipts: Some(receipts), field_name: planned.field_name, spec: Some(spec),
+            index_details_sha256: details.to_vec() }.encode_to_vec();
+        let mut owners = callbacks(&data, &closed);
+        let cursor = unsafe { lance_ffi_selected_official_index_open(task, request.as_ptr(), request.len(), owners.as_mut_ptr(), owners.len()) };
+        assert!(!cursor.is_null());
+        assert!(owners.iter().all(|slot| slot.owner.is_null()));
+        let mut schema = FFI_ArrowSchema::empty();
+        assert_eq!(unsafe { lance_ffi_selected_partition_schema(cursor, &mut schema) }, 0);
+        let schema = Schema::try_from(&schema).unwrap();
+        assert_eq!(schema.fields().iter().map(|field| field.name().as_str()).collect::<Vec<_>>(),
+            vec!["id", field_name, score_name]);
+        let mut retained = Vec::new();
+        while let Some(batch) = output(cursor) { retained.push(batch); }
+        unsafe { lance_ffi_selected_partition_close(cursor) };
+        assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0);
+        assert_eq!(closed.load(Ordering::Relaxed), data.len() + 1);
+        let mut actual = retained.iter().map(|batch| {
+            assert_eq!(batch.num_columns(), 3);
+            (batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap().value(0),
+                batch.column(2).as_any().downcast_ref::<arrow_array::Float32Array>().unwrap().value(0))
+        }).collect::<Vec<_>>();
+        let mut expected = inventory[oracle].as_array().unwrap().iter().map(|row|
+            (row["id"].as_i64().unwrap(), row["score"].as_f64().unwrap() as f32)).collect::<Vec<_>>();
+        assert_eq!(actual.len(), expected.len());
+        if number == 1 {
+            assert!(actual.windows(2).all(|pair| pair[0].1 >= pair[1].1));
+            actual.sort_by_key(|entry| entry.0);
+            expected.sort_by_key(|entry| entry.0);
+        }
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual.0, expected.0);
+            assert!((actual.1-expected.1).abs() <= 1.0e-5*expected.1.abs().max(1.0));
+        }
+    }
+}
+
 pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close() {
     let (partition, data, original_schema) = actual_fixture();
     if let Some(directory) = std::env::var_os("PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT") {
@@ -452,7 +611,7 @@ pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_a
     }
 
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
-    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 32);
+    assert_eq!(crate::modern_read_ffi::lance_ffi_abi_version(), 33);
     let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
         MAX_DECODED_BYTES as u64);
     assert!(!task.is_null());

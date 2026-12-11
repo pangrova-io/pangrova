@@ -13,6 +13,9 @@ use tokio::runtime::Runtime;
 use crate::{
     canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LancePartitionObjectRequirement,
         LancePartitionReadReceipts, LanceScalarIndexReadPlanRequest, LanceScalarIndexReadPlanResult,
+        LanceOfficialIndexReadPlanRequest, LanceOfficialIndexReadPlanResult,
+        LanceOfficialIndexReadSelection,
+        lance_official_index_query::Operation,
         LanceScalarIndexReadSelection, ScanPartitionDetail},
     exact_object::ExactObject,
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner},
@@ -20,7 +23,8 @@ use crate::{
     managed_reference::{exact_digest32 as digest32, exact_managed_root, original_managed_object as original_object,
         require_original_manifest, OriginalManagedObject as OriginalObject, remaining_commit_time,
         lance_object_membership_digest as membership_digest},
-    modern_read::{index_query::IndexedRowAddresses, JoinedPartitionReader, ReadMembership, SnapshotReadInput,
+    modern_read::scalar_index_control::official::decode_spec,
+    modern_read::{index_query::{IndexedRowAddresses, OfficialSearchQuery}, JoinedPartitionReader, ReadMembership, SnapshotReadInput,
         SnapshotReadSession, MAX_DECODED_BYTES, MAX_FIELDS, MAX_PARTITION_REQUIREMENTS},
     modern_read_ffi::{ffi, runtime},
     physical_file::METADATA_BUDGET,
@@ -37,8 +41,8 @@ const MAX_COLUMN_BYTES: usize = 8192;
 // and SourceExactClosureAck; do not substitute the independent stable-ID cap.
 const MAX_SELECTED_PARTITION_ROWS: u64 = 1_048_576;
 const MAX_COMPLETE_OBJECTS: u64 = 4096 * 512;
-const MAX_SCALAR_ROWS: u64 = 4096;
-const MAX_SCALAR_PAGE_ROWS: usize = 256;
+const MAX_INDEX_ROWS: u64 = 4096;
+const MAX_INDEX_PAGE_ROWS: usize = 256;
 
 pub(crate) struct LanceCSelectedReadTask {
     task: Arc<JoinedReadTask>,
@@ -59,6 +63,7 @@ pub(crate) struct LanceCSelectedPartition {
 enum SelectedReader {
     Partition(JoinedPartitionReader),
     Scalar(ScalarCursor),
+    Official(OfficialCursor),
 }
 
 impl SelectedReader {
@@ -67,6 +72,8 @@ impl SelectedReader {
             Self::Partition(reader) => reader.export_schema().map_err(|error| error.to_string()),
             Self::Scalar(cursor) => FFI_ArrowSchema::try_from(cursor.schema.as_ref())
                 .map_err(|error| error.to_string()),
+            Self::Official(cursor) => FFI_ArrowSchema::try_from(cursor.batch.schema().as_ref())
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -74,6 +81,7 @@ impl SelectedReader {
         match self {
             Self::Partition(reader) => reader.next(max_rows).await.map_err(|error| error.to_string()),
             Self::Scalar(cursor) => cursor.next(max_rows).await,
+            Self::Official(cursor) => cursor.next(max_rows),
         }
     }
 }
@@ -88,7 +96,7 @@ struct ScalarCursor {
 
 impl ScalarCursor {
     async fn next(&mut self, max_rows: u64) -> Result<Option<ExportedBatch>> {
-        let Some(limit) = self.progress.begin(max_rows, MAX_SCALAR_PAGE_ROWS)? else { return Ok(None); };
+        let Some(limit) = self.progress.begin(max_rows, MAX_INDEX_PAGE_ROWS)? else { return Ok(None); };
         let Some(offset) = self.offset else { self.progress.exhausted(); return Ok(None); };
         let columns = self.projection.iter().map(String::as_str).collect::<Vec<_>>();
         let page = self.selected.read_page(self.selected.manifest_sha256, offset, limit, &columns)
@@ -108,6 +116,24 @@ impl ScalarCursor {
         let exported = self.progress.emit(batch)?;
         self.offset = page.next_offset;
         Ok(Some(exported))
+    }
+}
+
+struct OfficialCursor {
+    batch: RecordBatch,
+    offset: usize,
+    progress: ReadProgress,
+}
+
+impl OfficialCursor {
+    fn next(&mut self, max_rows: u64) -> Result<Option<ExportedBatch>> {
+        let Some(limit) = self.progress.begin(max_rows, MAX_INDEX_PAGE_ROWS)? else { return Ok(None); };
+        let count = (self.batch.num_rows() - self.offset).min(limit);
+        if count == 0 { self.progress.exhausted(); return Ok(None); }
+        let page = self.batch.slice(self.offset, count);
+        let result = self.progress.emit(page)?;
+        self.offset += count;
+        Ok(Some(result))
     }
 }
 
@@ -299,7 +325,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_open(
     })
 }
 
-struct ScalarSelection {
+struct IndexedSelection {
     accepted: AcceptedSourceSnapshotRef,
     root: Path,
     manifest: OriginalObject,
@@ -309,12 +335,12 @@ struct ScalarSelection {
     projection: Vec<String>,
 }
 
-fn decode_scalar_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourceSnapshotRef,
+fn decode_index_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourceSnapshotRef,
     receipts: &LancePartitionReadReceipts, field: Option<i32>, projection: &[String],
-    manifest_only: bool) -> Result<ScalarSelection> {
+    manifest_only: bool) -> Result<IndexedSelection> {
     let root = exact_managed_root(accepted)?;
     let scope = accepted.exact_revision_scope_sha256.as_slice();
-    let field = field.filter(|field| *field >= 0).ok_or("Scalar query requires its original field ID")?;
+    let field = field.filter(|field| *field >= 0).ok_or("Indexed query requires its original field ID")?;
     require_projection(projection)?;
     if scope.len() != 32 || accepted.size_bytes > task.metadata_bytes
         || receipts.objects.len() >= MAX_PARTITION_REQUIREMENTS
@@ -323,9 +349,9 @@ fn decode_scalar_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourc
         || (manifest_only && (!receipts.objects.is_empty() || !receipts.physical_projection.is_empty()))
         || (!manifest_only && (receipts.objects.is_empty() || receipts.physical_projection.as_slice() != projection))
     {
-        return Err("Scalar query requires its original bounded exact membership".into());
+        return Err("Indexed query requires its original bounded exact membership".into());
     }
-    let manifest_receipt = receipts.manifest.as_ref().ok_or("Scalar query lacks its original manifest receipt")?;
+    let manifest_receipt = receipts.manifest.as_ref().ok_or("Indexed query lacks its original manifest receipt")?;
     let manifest = original_object(&root, scope, manifest_receipt)?;
     require_original_manifest(accepted, manifest_receipt, &manifest)?;
     let mut objects = Vec::with_capacity(receipts.objects.len());
@@ -333,12 +359,12 @@ fn decode_scalar_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourc
     let mut path_bytes = 0usize;
     for receipt in &receipts.objects {
         path_bytes = path_bytes.checked_add(receipt.relative_path.len()).filter(|size| *size <= MAX_PATH_BYTES)
-            .ok_or("Scalar receipt paths exceed their admitted bound")?;
+            .ok_or("Indexed receipt paths exceed their admitted bound")?;
         if previous.is_some_and(|value| value >= receipt.relative_path.as_str()) {
-            return Err("Scalar receipt keys must be original unique ordered members".into());
+            return Err("Indexed receipt keys must be original unique ordered members".into());
         }
         let object = original_object(&root, scope, receipt)?;
-        if object.path == manifest.path { return Err("Scalar data repeats the original manifest".into()); }
+        if object.path == manifest.path { return Err("Indexed data repeats the original manifest".into()); }
         previous = Some(&receipt.relative_path);
         objects.push(object);
     }
@@ -347,23 +373,23 @@ fn decode_scalar_members(task: &LanceCSelectedReadTask, accepted: &AcceptedSourc
     if membership_digest(&accepted.dataset_uri, scope, &receipts.objects)? != selected_digest
         || (receipts.complete_data_objects == objects.len() as u64 && complete_digest != selected_digest)
     {
-        return Err("Scalar receipt subset differs from the original complete membership".into());
+        return Err("Indexed receipt subset differs from the original complete membership".into());
     }
-    Ok(ScalarSelection { accepted: accepted.clone(), root, manifest, objects,
+    Ok(IndexedSelection { accepted: accepted.clone(), root, manifest, objects,
         schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?, field,
         projection: projection.to_vec() })
 }
 
-fn require_scalar_owners(owners: &[LanceCJoinedReadOwner], expected: usize) -> Result<()> {
-    if owners.len() != expected { return Err("Scalar callback cohort differs from its original receipts".into()); }
+fn require_index_owners(owners: &[LanceCJoinedReadOwner], expected: usize) -> Result<()> {
+    if owners.len() != expected { return Err("Indexed callback cohort differs from its original receipts".into()); }
     let mut unique = HashSet::new();
     if owners.iter().any(|slot| slot.owner.is_null() || !unique.insert(slot.owner)
         || slot.stat.is_none() || slot.read.is_none() || slot.cancel.is_none() || slot.close.is_none())
-    { return Err("Scalar callback cohort requires distinct complete original owners".into()); }
+    { return Err("Indexed callback cohort requires distinct complete original owners".into()); }
     Ok(())
 }
 
-async fn open_scalar_manifest(task: &LanceCSelectedReadTask, selection: &ScalarSelection,
+async fn open_index_manifest(task: &LanceCSelectedReadTask, selection: &IndexedSelection,
     manifest_slot: &mut LanceCJoinedReadOwner, objects: HashMap<(Option<u32>, Path), ExactObject>)
     -> Result<Arc<SnapshotReadSession>> {
     let original = OriginalObject { path: selection.manifest.path.clone(),
@@ -375,7 +401,7 @@ async fn open_scalar_manifest(task: &LanceCSelectedReadTask, selection: &ScalarS
             schema_sha256: selection.schema_sha256 },
         version: selection.accepted.version, manifest_sha256: selection.manifest.sha256,
         manifest, dataset_root: selection.root.clone(), bases: HashMap::new(), objects,
-    }, &task.task, task.row_bound.min(MAX_SCALAR_ROWS), task.metadata_bytes, task.decoded_bytes)
+    }, &task.task, task.row_bound.min(MAX_INDEX_ROWS), task.metadata_bytes, task.decoded_bytes)
         .await.map_err(|error| error.to_string())
 }
 
@@ -395,19 +421,19 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
         let request = LanceScalarIndexReadSelection::decode(bytes)
             .map_err(|_| "Malformed canonical scalar selection")?;
         if request.encode_to_vec().as_slice() != bytes || request.physical_rows == 0
-            || request.physical_rows > task.row_bound.min(MAX_SCALAR_ROWS) || request.segment_uuid.len() != 16
+            || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS) || request.segment_uuid.len() != 16
         { return Err("Invalid original scalar selection identity or row bound".into()); }
         let value = request.equals_i64.ok_or("Scalar query lacks its typed equality value")?;
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
         let receipts = request.exact_read_receipts.as_ref().ok_or("Missing original scalar receipts")?;
-        let selection = decode_scalar_members(task, accepted, receipts, request.field_id,
+        let selection = decode_index_members(task, accepted, receipts, request.field_id,
             &receipts.physical_projection, false)?;
         let owners = unsafe { std::slice::from_raw_parts_mut(owners, owner_count) };
-        require_scalar_owners(owners, selection.objects.len() + 1)?;
+        require_index_owners(owners, selection.objects.len() + 1)?;
         let reader = task.runtime.block_on(async {
             // Derive the exact official dependencies before entering any
             // data or index callback, just as the ordinary partition reader.
-            let session = open_scalar_manifest(task, &selection, &mut owners[0], HashMap::new()).await?;
+            let session = open_index_manifest(task, &selection, &mut owners[0], HashMap::new()).await?;
             let columns = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
             session.require_scalar_projection(&columns).map_err(|error| error.to_string())?;
             let plan = session.plan_indexed_i64(selection.manifest.sha256, selection.field)
@@ -440,6 +466,75 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_scalar_open(
     })
 }
 
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_selected_official_index_open(
+    task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+) -> *mut LanceCSelectedPartition {
+    ffi(ptr::null_mut(), || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original official SDK task")?;
+        remaining_commit_time(task.deadline)?;
+        task.task.require_active().map_err(|error| error.to_string())?;
+        if bytes.is_null() || len == 0 || len > MAX_PARTITION_WIRE_BYTES || owners.is_null()
+            || owner_count == 0 || owner_count > MAX_PARTITION_REQUIREMENTS
+        { return Err("Missing bounded original official selection".into()); }
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let request = LanceOfficialIndexReadSelection::decode(bytes)
+            .map_err(|_| "Malformed canonical official selection")?;
+        if request.encode_to_vec().as_slice() != bytes || request.physical_rows == 0
+            || request.physical_rows > task.row_bound.min(MAX_INDEX_ROWS)
+            || request.segment_uuid.len() != 16 || request.index_details_sha256.len() != 32
+        { return Err("Invalid original official selection identity or row bound".into()); }
+        let kind = decode_spec(request.spec.as_ref())?;
+        let query = match request.query.and_then(|query| query.operation) {
+            Some(Operation::Vector(vector)) => OfficialSearchQuery::VectorL2 {
+                values: vector.values, k: vector.k as usize },
+            Some(Operation::Text(text)) => OfficialSearchQuery::Bm25Match {
+                text: text.text, limit: text.limit as usize },
+            _ => return Err("Missing original typed official search operation".into()),
+        };
+        let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original accepted official snapshot")?;
+        let receipts = request.exact_read_receipts.as_ref().ok_or("Missing original official receipts")?;
+        let selection = decode_index_members(task, accepted, receipts, request.field_id,
+            &receipts.physical_projection, false)?;
+        let owners = unsafe { std::slice::from_raw_parts_mut(owners, owner_count) };
+        require_index_owners(owners, selection.objects.len() + 1)?;
+        let batch = task.runtime.block_on(async {
+            let session = open_index_manifest(task, &selection, &mut owners[0], HashMap::new()).await?;
+            let columns = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
+            let plan = session.plan_official_search(selection.manifest.sha256, selection.field, kind)
+                .await.map_err(|error| error.to_string())?;
+            session.require_official_projection(&plan.field_name, &columns).map_err(|error| error.to_string())?;
+            if plan.rows != request.physical_rows || plan.field_name != request.field_name
+                || plan.segment_uuid.as_bytes().as_slice() != request.segment_uuid.as_slice()
+                || plan.index_details_sha256.as_ref().map(|hash| hash.as_slice())
+                    != Some(request.index_details_sha256.as_slice())
+                || plan.objects.len() != selection.objects.len()
+                || plan.objects.iter().zip(&selection.objects).any(|(need, original)| need.base.is_some()
+                    || need.path != original.path || need.expected_bytes.is_some_and(|size| size != original.bytes))
+            { return Err("Official selection differs from the original selected SDK requirements".into()); }
+            let mut exact = HashMap::with_capacity(selection.objects.len());
+            for (original, slot) in selection.objects.iter().zip(&mut owners[1..]) {
+                let original = OriginalObject { path: original.path.clone(), version: original.version.clone(),
+                    bytes: original.bytes, sha256: original.sha256 };
+                let opened = open_owned(task, original, slot).await?;
+                exact.insert((None, opened.location().clone()), opened);
+            }
+            let session = session.hydrate_index_exact(&task.task, &plan, exact)
+                .map_err(|error| error.to_string())?;
+            let result = session.query_official_search_projected(selection.manifest.sha256, selection.field,
+                plan.segment_uuid, kind, &query, Some(&columns)).await.map_err(|error| error.to_string())?;
+            Ok::<_, String>(result.batch)
+        })?;
+        remaining_commit_time(task.deadline)?;
+        task.task.require_active().map_err(|error| error.to_string())?;
+        Ok(Box::into_raw(Box::new(LanceCSelectedPartition {
+            reader: SelectedReader::Official(OfficialCursor { batch, offset: 0, progress: ReadProgress::default() }),
+            task: task.task.clone(), runtime: task.runtime.clone(), deadline: task.deadline,
+        })))
+    })
+}
+
 /// One manifest-only metadata command owns and joins its callback before
 /// handing the original catalog the required member keys, never provider receipts.
 #[no_mangle]
@@ -457,16 +552,16 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
         { return Err("Invalid original scalar metadata plan bound".into()); }
         remaining_commit_time(request.deadline_epoch_ms)?;
         let task = LanceCSelectedReadTask { task: Arc::new(JoinedReadTask::default()), runtime: runtime()?,
-            deadline: request.deadline_epoch_ms, row_bound: MAX_SCALAR_ROWS,
+            deadline: request.deadline_epoch_ms, row_bound: MAX_INDEX_ROWS,
             metadata_bytes: request.metadata_budget_bytes, decoded_bytes: MAX_DECODED_BYTES };
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original scalar accepted snapshot")?;
         let receipts = request.manifest_only.as_ref().ok_or("Missing original manifest-only scalar receipts")?;
-        let selection = decode_scalar_members(&task, accepted, receipts, request.field_id,
+        let selection = decode_index_members(&task, accepted, receipts, request.field_id,
             &request.physical_projection, true)?;
         let owner = unsafe { &mut *owner };
-        require_scalar_owners(std::slice::from_ref(owner), 1)?;
+        require_index_owners(std::slice::from_ref(owner), 1)?;
         let planned = task.runtime.block_on(async {
-            let session = open_scalar_manifest(&task, &selection, owner, HashMap::new()).await?;
+            let session = open_index_manifest(&task, &selection, owner, HashMap::new()).await?;
             let projection = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
             session.require_scalar_projection(&projection).map_err(|error| error.to_string())?;
             let plan = session.plan_indexed_i64(selection.manifest.sha256, selection.field)
@@ -494,6 +589,65 @@ pub(crate) unsafe extern "C" fn lance_ffi_plan_scalar_index_read(
         planned.sdk_joined = true;
         let encoded = planned.encode_to_vec();
         if encoded.len() > MAX_PARTITION_WIRE_BYTES { return Err("Scalar metadata result exceeds its bound".into()); }
+        unsafe { ptr::write(out, into_c_buffer(encoded)) };
+        Ok(0)
+    })
+}
+
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_plan_official_index_read(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        if bytes.is_null() || len == 0 || len > MAX_PARTITION_WIRE_BYTES || owner.is_null() || out.is_null() {
+            return Err("Missing bounded original official metadata request".into());
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(bytes, len) };
+        let request = LanceOfficialIndexReadPlanRequest::decode(bytes).map_err(|_| "Malformed official metadata plan")?;
+        if request.encode_to_vec().as_slice() != bytes || request.metadata_budget_bytes == 0
+            || request.metadata_budget_bytes > METADATA_BUDGET
+        { return Err("Invalid original official metadata plan bound".into()); }
+        let kind = decode_spec(request.spec.as_ref())?;
+        remaining_commit_time(request.deadline_epoch_ms)?;
+        let task = LanceCSelectedReadTask { task: Arc::new(JoinedReadTask::default()), runtime: runtime()?,
+            deadline: request.deadline_epoch_ms, row_bound: MAX_INDEX_ROWS,
+            metadata_bytes: request.metadata_budget_bytes, decoded_bytes: MAX_DECODED_BYTES };
+        let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original official accepted snapshot")?;
+        let receipts = request.manifest_only.as_ref().ok_or("Missing original manifest-only official receipts")?;
+        let selection = decode_index_members(&task, accepted, receipts, request.field_id,
+            &request.physical_projection, true)?;
+        let owner = unsafe { &mut *owner };
+        require_index_owners(std::slice::from_ref(owner), 1)?;
+        let planned = task.runtime.block_on(async {
+            let session = open_index_manifest(&task, &selection, owner, HashMap::new()).await?;
+            let projection = selection.projection.iter().map(String::as_str).collect::<Vec<_>>();
+            let plan = session.plan_official_search(selection.manifest.sha256, selection.field, kind)
+                .await.map_err(|error| error.to_string())?;
+            session.require_official_projection(&plan.field_name, &projection).map_err(|error| error.to_string())?;
+            let mut objects = Vec::with_capacity(plan.objects.len());
+            for need in plan.objects {
+                let path = need.path.as_ref().strip_prefix(selection.root.as_ref())
+                    .and_then(|suffix| suffix.strip_prefix('/')).filter(|path| !path.is_empty())
+                    .ok_or("Official required object leaves its original root")?;
+                if need.base.is_some() || path == selection.accepted.manifest_relative_path {
+                    return Err("Official plan object differs from its root-local selection".into());
+                }
+                objects.push(LancePartitionObjectRequirement { relative_path: path.to_owned(),
+                    expected_size_bytes: need.expected_bytes });
+            }
+            Ok::<_, String>(LanceOfficialIndexReadPlanResult { accepted_snapshot: Some(selection.accepted),
+                field_id: Some(selection.field), segment_uuid: plan.segment_uuid.as_bytes().to_vec(),
+                physical_rows: plan.rows, physical_projection: selection.projection, objects, sdk_joined: false,
+                field_name: plan.field_name, spec: request.spec.clone(),
+                index_details_sha256: plan.index_details_sha256.ok_or("Official index details missing")?.to_vec() })
+        });
+        let joined = task.runtime.block_on(task.task.close()).map_err(|error| error.to_string());
+        joined?;
+        let mut planned = planned?;
+        remaining_commit_time(task.deadline)?;
+        planned.sdk_joined = true;
+        let encoded = planned.encode_to_vec();
+        if encoded.len() > MAX_PARTITION_WIRE_BYTES { return Err("Official metadata result exceeds its bound".into()); }
         unsafe { ptr::write(out, into_c_buffer(encoded)) };
         Ok(0)
     })

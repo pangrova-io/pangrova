@@ -627,13 +627,20 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
         // Exact Native receipts are planned once per stage scheduling, against the
         // final bound plan, and never inside the bounded split-enumeration budget.
         var buildFilter = state.filterForBuild(stage.stageId());
-        var scalar = scalarRootEligible(outputStage, writeConfig == null, queryContext, plan,
-                probeFilter == null && buildFilter == null, compiled.retrievalTopKHints().isEmpty())
+        boolean wholeRoot = scalarRootEligible(outputStage, writeConfig == null, queryContext, plan,
+                probeFilter == null && buildFilter == null, compiled.retrievalTopKHints().isEmpty());
+        var official = nativeReadPlanner.planOfficial(state.session(), boundPlan, splits, state.workerSelector(),
+                wholeRoot);
+        var scalar = wholeRoot && official.isEmpty()
                 ? nativeReadPlanner.tryScalar(state.session(), boundPlan, splits, state.workerSelector())
                 : Optional.<NativePartitionReadPlanner.ScalarPlan>empty();
-        List<QuerySplit> plannedSplits = scalar.map(NativePartitionReadPlanner.ScalarPlan::splits)
-                .orElseGet(() -> writeConfig == null ? nativeReadPlanner.plan(state.session(), boundPlan, splits)
-                        : splits);
+        List<QuerySplit> plannedSplits = official.map(NativePartitionReadPlanner.OfficialPlan::splits)
+                .orElseGet(() -> scalar.map(NativePartitionReadPlanner.ScalarPlan::splits)
+                        .orElseGet(() -> writeConfig == null
+                                ? nativeReadPlanner.plan(state.session(), boundPlan, splits) : splits));
+        Optional<? extends org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.QualifiedIndexReadTarget>
+                indexReadWorker = official.isPresent() ? official.map(NativePartitionReadPlanner.OfficialPlan::target)
+                        : scalar.map(NativePartitionReadPlanner.ScalarPlan::target);
         if (plannedSplits != splits) {
             // Receipt planning rewrites the wire split, so the canonical admission runs again
             // against exactly what the task will carry.
@@ -654,7 +661,7 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 !compiled.retrievalTopKHints().isEmpty(),
                 planEpoch, null,
                 buildFilter == null ? List.of() : buildFilter.buildOrdinals(), synchronousStage,
-                scalar.map(NativePartitionReadPlanner.ScalarPlan::target));
+                indexReadWorker);
         return new PreparedStage(plan, dispatch, null);
     }
 

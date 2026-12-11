@@ -5,9 +5,7 @@ import io.substrait.proto.Plan;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
-import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -18,7 +16,6 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.FunctionKind;
-import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.LanceScalarIndexReadPlanRequest;
 import org.pangrova.protocol.v2.LanceScalarIndexReadPlanResult;
 import org.pangrova.protocol.v2.LanceScalarIndexReadSelection;
@@ -26,13 +23,12 @@ import org.pangrova.protocol.v2.LanceScalarIndexReadSelection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 
 /** Private original scalar-index read wire; does not enable any query or deployment capability. */
 @Internal
 public final class NativeScalarIndexReadCodec {
-    public static final long MAX_ROWS = 4096;
+    public static final long MAX_ROWS = NativeDatasetReadReceiptPort.MAX_INITIAL_INDEX_ROWS;
     // The original SDK cap includes the separately transferred manifest owner.
     public static final int MAX_SELECTED_OBJECTS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS - 1;
     private static final int MAX_UPPER_RELATIONS = 32;
@@ -55,7 +51,8 @@ public final class NativeScalarIndexReadCodec {
         var request = LanceScalarIndexReadPlanRequest.newBuilder()
                 .setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog)).setFieldId(fieldId)
                 .addAllPhysicalProjection(projection).setDeadlineEpochMs(limits.deadlineEpochMs())
-                .setMetadataBudgetBytes(limits.metadataBytes()).setManifestOnly(receipts(snapshot, original, List.of()))
+                .setMetadataBudgetBytes(limits.metadataBytes())
+                .setManifestOnly(NativeDatasetReadReceiptCodec.encodeSelected(snapshot, original, List.of()))
                 .build();
         requirePlan(request, catalog);
         limits.requireCurrent();
@@ -134,7 +131,7 @@ public final class NativeScalarIndexReadCodec {
         var source = requirePlan(original, catalog);
         var required = requireResult(original, plan);
         var selected = authority.selectAcceptedExactMembers(source, required);
-        var wire = receipts(source, selected, required);
+        var wire = NativeDatasetReadReceiptCodec.encodeSelected(source, selected, required);
         var before = original.getManifestOnly();
         if (!before.getManifest().equals(wire.getManifest())
                 || before.getCompleteDataObjects() != wire.getCompleteDataObjects()
@@ -298,29 +295,6 @@ public final class NativeScalarIndexReadCodec {
             throw invalid("Scalar read requires its original root-local retained S3 cohort");
         }
         return source;
-    }
-
-    private static LancePartitionReadReceipts receipts(AcceptedSourceSnapshot source,
-            SelectedMembers selected, List<Required> required) {
-        Objects.requireNonNull(selected);
-        var closure = selected.closure();
-        var scope = new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(), source.datasetUri());
-        var actual = CatalogObjectMembership.verifyExact(scope, required.iterator(), selected.receipts().iterator());
-        if (!closure.publication().equals(SourceRetentionIdentity.from(source))
-                || !Sha256Digests.equalSha256(actual.digest(scope), selected.selectedMembershipSha256())) {
-            throw invalid("Scalar receipt selection differs from the original accepted authority");
-        }
-        var wire = LancePartitionReadReceipts.newBuilder()
-                .setManifest(NativeDatasetReadReceiptCodec.encodeObject(source.datasetUri(), closure.manifest()))
-                .setSelectedMembershipSha256(
-                        NativeDatasetReadReceiptCodec.checksum(selected.selectedMembershipSha256()))
-                .setCompleteDataObjects(closure.dataObjects())
-                .setCompleteMembershipSha256(NativeDatasetReadReceiptCodec.checksum(closure.dataMembershipSha256()));
-        selected.receipts().forEach(receipt -> wire.addObjects(
-                NativeDatasetReadReceiptCodec.encodeObject(source.datasetUri(), receipt)));
-        var result = wire.build();
-        NativeDatasetReadReceiptCodec.decodeSelection(result, source, Optional.of(required));
-        return result;
     }
 
     private static boolean validField(String name) {

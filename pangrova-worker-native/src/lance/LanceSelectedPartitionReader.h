@@ -152,6 +152,51 @@ class LanceSelectedPartitionReader final {
     projection_.assign(receipts.physical_projection().begin(), receipts.physical_projection().end());
   }
 
+  // Official ranked selection is a distinct typed whole-snapshot cursor,
+  // subordinate to the same already admitted original task owner. It has
+  // no generic FileDetail, public route or independent storage authority.
+  LanceSelectedPartitionReader(std::shared_ptr<const LanceSelectedReadTask> task,
+      const protocol::v2::LanceOfficialIndexReadSelection& selection,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      LanceSelectedReadOwners::Factory originalFactory,
+      std::shared_ptr<const void> cursorWindow = {})
+      : cursor_window_(std::move(cursorWindow)), task_(std::move(task)) {
+    if (!task_ || !selection.has_accepted_snapshot() || !selection.has_exact_read_receipts()) {
+      throw std::invalid_argument("Selected official index requires its original admitted SDK task");
+    }
+    task_->requireActive();
+    const auto size = selection.ByteSizeLong();
+    if (!size || size > 2 * 1024 * 1024) {
+      throw std::invalid_argument("Selected official index exceeds its original wire bound");
+    }
+    std::string canonical(size, '\0');
+    {
+      google::protobuf::io::ArrayOutputStream output(canonical.data(), static_cast<int>(size));
+      google::protobuf::io::CodedOutputStream coded(&output);
+      coded.SetSerializationDeterministic(true);
+      if (!selection.SerializeToCodedStream(&coded) || coded.HadError()) {
+        throw std::runtime_error("Cannot encode original selected official index query");
+      }
+    }
+    const auto& receipts = selection.exact_read_receipts();
+    if (!receipts.has_manifest() || receipts.objects_size() == 0 || receipts.objects_size() >= 256 ||
+        receipts.physical_projection_size() == 0) {
+      throw std::invalid_argument("Selected official index lacks its bounded original receipt cohort");
+    }
+    std::vector<const protocol::v2::LanceReadObjectReceipt*> members{&receipts.manifest()};
+    members.reserve(static_cast<size_t>(receipts.objects_size()) + 1);
+    for (const auto& receipt : receipts.objects()) members.push_back(&receipt);
+    LanceOriginalReadOwners owners(selection.accepted_snapshot(), members, storage, originalTenant,
+        task_->lease_, task_->epoch_, task_->until_, std::move(originalFactory));
+    auto slots = owners.slots();
+    handle_.reset(lance_ffi_selected_official_index_open(task_->handle_.get(),
+        reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
+    if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected official index query");
+    task_->requireActive();
+    projection_.assign(receipts.physical_projection().begin(), receipts.physical_projection().end());
+    projection_.push_back(selection.spec().has_vector() ? "_distance" : "_score");
+  }
+
   LanceSelectedPartitionReader(const LanceSelectedPartitionReader&) = delete;
   LanceSelectedPartitionReader& operator=(const LanceSelectedPartitionReader&) = delete;
 

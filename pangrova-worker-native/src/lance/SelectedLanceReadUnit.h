@@ -19,13 +19,16 @@ namespace pangrova::lance {
 struct SelectedLanceReadUnit final {
   using Partition = protocol::v2::ScanPartitionDetail;
   using Scalar = protocol::v2::LanceScalarIndexReadSelection;
-  using Selection = std::variant<Partition, Scalar>;
+  using Official = protocol::v2::LanceOfficialIndexReadSelection;
+  using Selection = std::variant<Partition, Scalar, Official>;
 
   const Selection selection;
   const std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage;
   const LanceSelectedReadOwners::Factory retainedFactory;
 
   bool isScalar() const noexcept { return std::holds_alternative<Scalar>(selection); }
+  bool isOfficial() const noexcept { return std::holds_alternative<Official>(selection); }
+  bool isIndexedRead() const noexcept { return isScalar() || isOfficial(); }
   bool hasOriginalReceipts() const {
     return std::visit([](const auto& value) {
       return value.has_accepted_snapshot() && value.has_exact_read_receipts();
@@ -50,9 +53,8 @@ struct SelectedLanceReadUnit final {
     if (const auto* partition = std::get_if<Partition>(&selection)) {
       return prefix + std::to_string(partition->partition_id());
     }
-    const auto& scalar = std::get<Scalar>(selection);
     resource::FileContentDigest digest;
-    digest.append(scalar.SerializeAsString());
+    std::visit([&](const auto& selected) { digest.append(selected.SerializeAsString()); }, selection);
     const auto bytes = digest.finish().sha256;
     constexpr char digits[] = "0123456789abcdef";
     std::string hex;
@@ -61,7 +63,7 @@ struct SelectedLanceReadUnit final {
       hex.push_back(digits[value >> 4]);
       hex.push_back(digits[value & 0x0f]);
     }
-    return prefix + "scalar:" + hex;
+    return prefix + (isOfficial() ? "official:" : "scalar:") + hex;
   }
 
   bool matches(const protocol::v2::FileSplitDetail& original) const {
@@ -69,8 +71,12 @@ struct SelectedLanceReadUnit final {
       return original.has_scan_partition() &&
           original.scan_partition().SerializeAsString() == partition->SerializeAsString();
     }
-    return original.has_lance_scalar_index() &&
-        original.lance_scalar_index().SerializeAsString() == std::get<Scalar>(selection).SerializeAsString();
+    if (const auto* scalar = std::get_if<Scalar>(&selection)) {
+      return original.has_lance_scalar_index() &&
+          original.lance_scalar_index().SerializeAsString() == scalar->SerializeAsString();
+    }
+    return original.has_lance_official_index() &&
+        original.lance_official_index().SerializeAsString() == std::get<Official>(selection).SerializeAsString();
   }
 
   // From the already resolved immutable Worker-local original storage
@@ -87,6 +93,13 @@ struct SelectedLanceReadUnit final {
       Scalar scalar, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {
     return fromRetainedS3(std::move(scalar), std::move(storage), std::move(authority));
+  }
+
+  // Separate independently qualified private original ranked read owner.
+  static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalS3Official(
+      Official official, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
+      std::shared_ptr<const LanceStorageContext> authority) {
+    return fromRetainedS3(std::move(official), std::move(storage), std::move(authority));
   }
 
  private:

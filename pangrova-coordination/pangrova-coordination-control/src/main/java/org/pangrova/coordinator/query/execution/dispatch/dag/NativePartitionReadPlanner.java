@@ -16,6 +16,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -50,14 +51,62 @@ final class NativePartitionReadPlanner {
 
     record ScalarPlan(List<QuerySplit> splits, NativeDatasetReadReceiptPort.ScalarReadTarget target) {}
 
-    private record ScalarSource(List<String> name, DataSplit first,
+    private record RetainedIndexSource(List<String> name, DataSplit first,
             org.pangrova.protocol.v2.AcceptedSourceSnapshotRef snapshot) {}
+
+    record OfficialPlan(List<QuerySplit> splits, NativeDatasetReadReceiptPort.OfficialReadTarget target) {}
+
+    /** The original ranked intent is semantic. Only its absent declaration may continue as ordinary code. */
+    Optional<OfficialPlan> planOfficial(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits,
+            WorkerSelector workers, boolean wholeRoot) {
+        final io.substrait.proto.Plan original;
+        try {
+            original = SubstraitPlanCodec.parse(boundPlan.planBytes());
+        } catch (InvalidProtocolBufferException malformed) {
+            return Optional.empty(); // The existing original plan path validates it independently.
+        }
+        if (!NativeOfficialIndexReadCodec.declares(original)) return Optional.empty();
+        var intent = NativeOfficialIndexReadCodec.inspect(original);
+        if (!wholeRoot || session == null || catalogs == null || ports == null || workers == null
+                || session.snapshotReadFence().isPresent() || !boundPlan.operatorBindings().isEmpty()
+                || splits.isEmpty() || splits.size() > NativeOfficialIndexReadCodec.MAX_SELECTED_OBJECTS
+                || splits.stream().anyMatch(split -> !requiresPartitionReceiptPlanning(split.data()))) {
+            throw new IllegalStateException("Official ranked read requires its one complete original retained stage");
+        }
+        var source = singleRetainedIndexSource(splits).orElseThrow(() ->
+                new IllegalStateException("Original official ranked cohort is not one retained S3 source"));
+        if (!source.first().getSourceId().equals(intent.getSourceId())) {
+            throw new IllegalStateException("Original official ranked plan differs from its retained source");
+        }
+        var accepted = SourceSnapshotCodec.decode(source.snapshot(), source.first().getCatalog());
+        var proof = ports.officialQualification(session, accepted, intent).orElseThrow(() ->
+                new IllegalStateException("No independently qualified original official ranked Worker"));
+        workers.selectMatching(session.tenantId(), worker -> matches(proof.worker(), worker));
+        var authority = ports.forCatalog(catalogs.apply(source.name().get(0))).orElseThrow(() ->
+                new IllegalStateException("Original official ranked read authority unavailable"));
+        var connectorSession = SessionContextConverter.toConnectorSession(
+                session, source.name().get(0), source.name().get(1));
+        var request = new NativeDatasetReadReceiptPort.OfficialReadRequest(
+                new SourceTableKey(session.tenantId(), new SchemaTableName(source.name().get(1), source.name().get(2))),
+                proof.originalPin(), accepted, splits.stream().map(QuerySplit::data).toList(), original,
+                NativeDatasetReadReceiptPort.ReadPlanningLimits.standard(), proof.worker());
+        var selected = authority.planOfficialRead(connectorSession, request);
+        if (!selected.hasCatalog() || !source.first().getCatalog().equals(selected.getCatalog())
+                || !selected.hasFileDetail() || !selected.getFileDetail().hasLanceOfficialIndex()
+                || !selected.getFileDetail().getLanceOfficialIndex().getAcceptedSnapshot().equals(source.snapshot())
+                || !NativeOfficialIndexReadCodec.split(source.first().getSourceId(),
+                        selected.getFileDetail().getLanceOfficialIndex(), original).equals(selected)) {
+            throw new IllegalStateException("Original official ranked selection changed its retained source/semantics");
+        }
+        DataSplitProtoCodec.requireStableSplitId(selected);
+        return Optional.of(new OfficialPlan(List.of(new QuerySplit(selected, List.of())), proof.worker()));
+    }
 
     /** Called only for the actual ordinary whole root stage, before any task issuance. */
     Optional<ScalarPlan> tryScalar(QuerySession session, BoundExecutionPlan boundPlan, List<QuerySplit> splits,
             WorkerSelector workers) {
         if (!scalarEligible(session, boundPlan, splits, workers)) return Optional.empty();
-        var candidate = singleScalarSource(splits);
+        var candidate = singleRetainedIndexSource(splits);
         if (candidate.isEmpty()) return Optional.empty();
         var source = candidate.orElseThrow();
         final io.substrait.proto.Plan original;
@@ -101,7 +150,7 @@ final class NativePartitionReadPlanner {
                 && splits.stream().allMatch(split -> requiresPartitionReceiptPlanning(split.data()));
     }
 
-    private static Optional<ScalarSource> singleScalarSource(List<QuerySplit> splits) {
+    private static Optional<RetainedIndexSource> singleRetainedIndexSource(List<QuerySplit> splits) {
         var first = splits.get(0).data();
         String sourceId = first.getSourceId();
         String[] name = sourceId.split("\\.", 3);
@@ -112,10 +161,10 @@ final class NativePartitionReadPlanner {
                         || !snapshot.equals(split.data().getFileDetail().getScanPartition().getAcceptedSnapshot()))) {
             return Optional.empty();
         }
-        return Optional.of(new ScalarSource(List.of(name), first, snapshot));
+        return Optional.of(new RetainedIndexSource(List.of(name), first, snapshot));
     }
 
-    private static ScalarPlan scalarPlan(ScalarSource source, io.substrait.proto.Plan original,
+    private static ScalarPlan scalarPlan(RetainedIndexSource source, io.substrait.proto.Plan original,
             NativeReadReceiptPorts.ScalarQualification proof, DataSplit split) {
         var first = source.first();
         var selection = split.getFileDetail().getLanceScalarIndex();
@@ -132,7 +181,7 @@ final class NativePartitionReadPlanner {
     }
 
     /** Exact independently qualified process; called again at task placement after planning. */
-    static boolean matches(NativeDatasetReadReceiptPort.ScalarReadTarget expected, WorkerInfo candidate) {
+    static boolean matches(NativeDatasetReadReceiptPort.QualifiedIndexReadTarget expected, WorkerInfo candidate) {
         return candidate.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
                 && expected.workerId().equals(candidate.workerId()) && candidate.workerExecutionIdentity() != null
                 && expected.identity().equals(candidate.workerExecutionIdentity().toProto())

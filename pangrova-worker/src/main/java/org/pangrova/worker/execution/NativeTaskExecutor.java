@@ -54,6 +54,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private final NativeOperationLifetime globalOperations = new NativeOperationLifetime();
 
     private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
+    private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
     @org.pangrova.common.api.annotation.Internal
@@ -61,6 +62,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             org.pangrova.worker.catalog.NativeScalarReadTaskQualification qualification) {
         if (scalarReadQualification != null) throw new IllegalStateException("Original scalar read already qualified");
         scalarReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Independent original ranked-read role; never inferred from the scalar or training role. */
+    public synchronized void installOfficialReadQualification(
+            org.pangrova.worker.catalog.NativeOfficialReadTaskQualification qualification) {
+        if (officialReadQualification != null) {
+            throw new IllegalStateException("Official ranked read already qualified");
+        }
+        officialReadQualification = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Serializes only in-memory admission with close; never held during JNI. */
@@ -154,7 +164,11 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         }
         var owner = prepareCreation(request);
         try {
-            var local = org.pangrova.worker.catalog.NativeScalarReadTaskQualification.containsScalar(request)
+            var local = org.pangrova.worker.catalog.NativeOfficialReadTaskQualification.containsOfficial(request)
+                    ? java.util.Optional.ofNullable(officialReadQualification).orElseThrow(() ->
+                            new IllegalStateException("No qualified original official ranked READ task owner"))
+                            .prepare(request, catalogRuntime)
+                    : org.pangrova.worker.catalog.NativeScalarReadTaskQualification.containsScalar(request)
                     ? java.util.Optional.ofNullable(scalarReadQualification).orElseThrow(() ->
                             new IllegalStateException("No qualified original scalar READ task owner"))
                             .prepare(request, catalogRuntime)

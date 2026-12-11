@@ -1,6 +1,7 @@
 // Copyright (c) Pangrova contributors. Licensed under the Apache License, Version 2.0.
 #include "lance/NativeOfficialIndexControl.h"
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <stdexcept>
@@ -14,6 +15,9 @@
 #include "engine/resource/WorkerStorageAuthority.h"
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "lance/LanceStorageContext.h"
+#include "lance/LanceOriginalReadOwners.h"
+#include "engine/resource/StorageReadLease.h"
+#include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "lance_c_ffi.h"
 #include "pangrova/protocol/v2/lance_official_index.pb.h"
 #include "velox/common/memory/MemoryPool.h"
@@ -272,6 +276,71 @@ proto::RuntimeCommandResponse observe(const proto::RuntimeCommand& command) {
   return success(result);
 }
 
+// One retained manifest from the actual original query owner. The private
+// read route has no access to the local publication stage or provider PUT.
+proto::RuntimeCommandResponse readPlan(const proto::RuntimeCommand& command) {
+  const auto request = unpack<proto::LanceOfficialIndexReadControlRequest>(command);
+  if (!request.has_plan() || !request.has_catalog() || !request.has_security() ||
+      request.execution_id().empty() || !request.has_execution_owner() || request.control_epoch() == 0 ||
+      request.target_worker_id().empty() || !request.has_target_worker()) {
+    throw std::invalid_argument("Official ranked read planning requires its original retained query");
+  }
+  const auto& plan = request.plan();
+  const auto& accepted = plan.accepted_snapshot();
+  const auto& receipts = plan.manifest_only();
+  if (!plan.has_accepted_snapshot() || !plan.has_manifest_only() || !plan.has_field_id() || !plan.has_spec() ||
+      plan.field_id() < 0 || plan.deadline_epoch_ms() == 0 ||
+      plan.metadata_budget_bytes() == 0 || plan.metadata_budget_bytes() > kMetadataBytes ||
+      accepted.size_bytes() == 0 || accepted.size_bytes() > plan.metadata_budget_bytes() ||
+      !accepted.has_catalog() || accepted.catalog().SerializeAsString() != request.catalog().SerializeAsString() ||
+      accepted.tenant_id() != request.security().tenant_id() || accepted.tenant_id().empty() ||
+      accepted.exact_revision_scope_sha256().size() != 32 || !receipts.has_manifest() ||
+      receipts.objects_size() != 0 || receipts.physical_projection_size() != 0 ||
+      command.worker_local_storage_bindings_size() != 1) {
+    throw std::invalid_argument("Official ranked read planning differs from the original bounded manifest scope");
+  }
+  const auto bytes = resource::workerLocalStorage(command.worker_local_storage_bindings(), request.catalog(),
+      request.security().tenant_id(), accepted.dataset_uri());
+  proto::ObjectStoreExecutionBinding local;
+  if (!local.ParseFromString(bytes) || !local.has_s3() || local.has_oss()) {
+    throw std::invalid_argument("Official ranked read planning requires its original qualified S3 provider");
+  }
+  const LanceStorageContext storage(bytes);
+  auto budget = std::make_shared<resource::TaskObjectReadBudget>(plan.metadata_budget_bytes());
+  auto lease = std::make_shared<resource::StorageReadLease>(budget,
+      resource::StorageReadLease::Deadline::max(), 1, resource::kExactReadRangeBytes);
+  const std::array<const proto::LanceReadObjectReceipt*, 1> manifest{&receipts.manifest()};
+  const auto planBytes = plan.SerializeAsString();
+  Returned returned;
+  try {
+    LanceOriginalReadOwners owners(accepted, manifest, local, request.security().tenant_id(),
+        lease, plan.deadline_epoch_ms(), resource::StorageReadLease::Deadline::max(),
+        [&](const proto::LanceReadObjectReceipt& original) {
+          return resource::openScopedS3RetainedReader(storage.get(), accepted, original,
+              local, request.security().tenant_id());
+        });
+    auto slots = owners.slots();
+    if (lance_ffi_plan_official_index_read(reinterpret_cast<const uint8_t*>(planBytes.data()), planBytes.size(),
+        slots.data(), &returned.value) != 0) {
+      failure("Original official metadata planning did not join");
+    }
+  } catch (...) {
+    lease->revokeAndDrain();
+    budget->stopAndDrain();
+    throw;
+  }
+  lease->revokeAndDrain();
+  budget->stopAndDrain();
+  auto result = decode<proto::LanceOfficialIndexReadPlanResult>(returned.bytes());
+  if (!result.sdk_joined() || !result.has_accepted_snapshot() || !result.has_spec() ||
+      result.spec().SerializeAsString() != plan.spec().SerializeAsString() ||
+      result.index_details_sha256().size() != 32 ||
+      result.accepted_snapshot().SerializeAsString() != accepted.SerializeAsString()) {
+    throw std::runtime_error("Scalar metadata result lacks its original joined manifest");
+  }
+  return success(result);
+}
+
 proto::RuntimeCommandResponse retire(const proto::RuntimeCommand& command) {
   const auto request = unpack<proto::LanceOfficialIndexRetireRequest>(command);
   if (!request.has_observation() || !request.observation().has_original() || !request.has_observed() ||
@@ -312,6 +381,7 @@ proto::RuntimeCommandResponse NativeOfficialIndexControl::execute(
       case proto::RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX: return observe(command);
       case proto::RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER: return member(command, governor);
       case proto::RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX: return retire(command);
+      case proto::RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN: return readPlan(command);
       case proto::RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL: {
         // Only process-local JNI shutdown calls this; the existing HTTP
         // dataset service must never admit this command.

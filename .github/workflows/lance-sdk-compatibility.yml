@@ -243,6 +243,11 @@ jobs:
               --features qualification modern_read::tests::official_search_stages_reopen_original_vector_and_text_candidates \
               -- --exact --test-threads=1 2>&1 | tee "$work/official-search-stage.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-search-stage.log"
+          PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT="$work/official-search" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_selected_read_ffi::tests::actual_host_official_index_c_abi_returns_original_ranked_values \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-search-selected-abi.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-search-selected-abi.log"
           PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
             cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
               --features qualification modern_selected_read_ffi::tests::actual_host_scalar_index_c_abi_projects_original_stable_rows \
@@ -358,6 +363,7 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-stage.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-search-stage.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-search-selected-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log

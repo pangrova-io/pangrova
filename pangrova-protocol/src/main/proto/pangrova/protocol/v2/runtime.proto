@@ -134,6 +134,7 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX = 52;
   RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER = 53;
   RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX = 54;
+  RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN = 55;
   // Process-local drain only; never an externally admitted control command.
   RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL = 56;
 }
@@ -1099,3 +1100,40 @@ message ObserveRealtimeEventInitializationResult {
   string event_store_incarnation = 6;
   bool sdk_joined = 7;
 }
+
+// Manifest-only read plan, subordinate to the original retained query owner.
+// The SDK reports requirements, never authorization or new object revisions.
+message LanceOfficialIndexReadPlanRequest {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  LancePartitionReadReceipts manifest_only = 2;
+  optional int32 field_id = 3;
+  repeated string physical_projection = 4;
+  uint64 deadline_epoch_ms = 5;
+  uint64 metadata_budget_bytes = 6;
+  LanceOfficialIndexSpec spec = 7;
+}
+
+message LanceOfficialIndexReadPlanResult {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  uint64 physical_rows = 4;
+  repeated string physical_projection = 5;
+  repeated LancePartitionObjectRequirement objects = 6;
+  bool sdk_joined = 7;
+  string field_name = 8;
+  LanceOfficialIndexSpec spec = 9;
+  bytes index_details_sha256 = 10;
+}
+
+message LanceOfficialIndexReadControlRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  LanceOfficialIndexReadPlanRequest plan = 6;
+  string target_worker_id = 7;
+  WorkerExecutionIdentity target_worker = 8;
+}
+

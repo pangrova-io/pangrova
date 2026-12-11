@@ -51,3 +51,14 @@ message LanceOfficialIndexQuery {
     LanceOfficialBm25MatchQuery text = 2;
   }
 }
+
+// Semantics of one independently qualified original retained ReadRel.
+// This enhancement cannot be ignored or replaced by an ordinary scan.
+message LanceOfficialIndexReadIntent {
+  string source_id = 1;
+  optional int32 field_id = 2;
+  string field_name = 3;
+  LanceOfficialIndexSpec spec = 4;
+  LanceOfficialIndexQuery query = 5;
+  repeated string physical_projection = 6;
+}

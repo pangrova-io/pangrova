@@ -205,6 +205,31 @@ std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
   if (!read.has_base_schema() || !read.base_schema().has_struct_()) {
     throw std::runtime_error("ReadRel requires an explicit base_schema struct");
   }
+  // This exact semantic enhancement is not an advisory index hint. It may
+  // only consume its one originally qualified whole-snapshot read owner.
+  const auto& enhancement = read.advanced_extension().enhancement();
+  constexpr auto kOfficialReadIntent = "type.googleapis.com/pangrova.protocol.v2.LanceOfficialIndexReadIntent";
+  const auto& typeUrl = enhancement.type_url();
+  const bool recognizedOfficial = typeUrl.ends_with("/pangrova.protocol.v2.LanceOfficialIndexReadIntent");
+  const bool official = typeUrl == kOfficialReadIntent;
+  if (recognizedOfficial && !official) {
+    throw std::invalid_argument("Original official ranked ReadRel enhancement is not canonical");
+  }
+  const auto named = selectedNamedSource(read);
+  size_t matchingOfficial = 0;
+  for (const auto& split : splits) {
+    if (!split.selected_official_index_qualified) continue;
+    if (!official || !named || split.table_name != *named || !split.selected_lance ||
+        split.official_read_intent != enhancement.value()) {
+      throw std::invalid_argument("Official ranked ReadRel differs from its original exact selected owner");
+    }
+    ++matchingOfficial;
+  }
+  if (official && (matchingOfficial != 1 || splits.size() != 1 || read.has_filter() ||
+      read.has_best_effort_filter() || read.has_projection() || read.common().has_emit() ||
+      read.advanced_extension().optimization_size() != 0 || read.named_table().has_advanced_extension())) {
+    throw std::invalid_argument("Original official ranked ReadRel has no exact independently qualified scan");
+  }
   const auto logicalType = convertNamedStruct(read.base_schema());
   const auto physicalType = physicalRowType(logicalType);
   core::TypedExprPtr filter;

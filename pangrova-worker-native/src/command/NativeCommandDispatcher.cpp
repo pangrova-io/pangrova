@@ -1110,6 +1110,7 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX:
     case proto::RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER:
     case proto::RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN:
     case proto::RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL:
       if (executor_handle != 0) {
         resp = errorResponse("Official index control is not a generic task executor command");
