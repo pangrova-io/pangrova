@@ -133,6 +133,58 @@ class RealtimeEventArrowBatchTest {
     }
 
     @Test
+    void actualUuidImageRemainsSemanticUuidAndOrdinaryStringRemainsText() throws IOException {
+        String before = "00112233-4455-6677-8899-aabbccddeeff";
+        String after = "ff112233-4455-6677-8899-aabbccddeeff";
+        TypeSignature uuid = new TypeSignature("UUID");
+        TypeSignature text = org.pangrova.types.primitive.VarcharType.UNBOUNDED.getTypeSignature();
+        var declaration = new DeclaredType(new TypeSignature("ROW", List.of(
+                TypeParameter.ofNamedType("id", uuid), TypeParameter.ofNamedType("label", text))), true,
+                List.of(new DeclaredType(uuid, true, List.of()), new DeclaredType(text, false, List.of())));
+        var event = new CdcEnvelope(CdcOperation.UPDATE, "orders",
+                CdcRow.of(Map.of("id", before, "label", before)),
+                CdcRow.of(Map.of("id", after, "label", after)), Optional.empty(), 0, Map.of());
+        byte[] raw = "uuid-update".getBytes(StandardCharsets.UTF_8);
+        var source = new SourceRecord("orders", 0, 12, null, raw, 0);
+        var schema = new CdcSourceImageSchema(Sha256Digests.sha256Hex(raw), SCHEMA_SHA,
+                List.of(new CdcSourceImageSchema.Images(declaration, declaration)));
+        var position = CdcPositionedRecord.observed(SOURCE, source, List.of(event), Optional.of(schema));
+        try (var allocator = new RootAllocator(BYTES)) {
+            byte[] encoded = RealtimeEventArrowBatch.encode(position.shardId(), List.of(position), allocator,
+                    CdcBufferBudget.standard());
+            assertThat(RealtimeEventArrowBatch.encode(position.shardId(), List.of(position), allocator,
+                    CdcBufferBudget.standard())).containsExactly(encoded);
+            try (var outer = new ArrowStreamReader(new ByteArrayInputStream(encoded), allocator)) {
+                assertThat(outer.loadNextBatch()).isTrue();
+                var fields = outer.getVectorSchemaRoot();
+                verifyUuid(((VarBinaryVector) fields.getVector("before_image")).get(0), before, allocator);
+                verifyUuid(((VarBinaryVector) fields.getVector("after_image")).get(0), after, allocator);
+                assertThat(fields.getVector("source_record_sha256").getObject(0).toString())
+                        .isEqualTo(schema.encodedRecordSha256());
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+        }
+    }
+
+    private static void verifyUuid(byte[] bytes, String expected, RootAllocator allocator) throws IOException {
+        try (var image = new ArrowStreamReader(new ByteArrayInputStream(bytes), allocator)) {
+            assertThat(image.loadNextBatch()).isTrue();
+            var root = image.getVectorSchemaRoot();
+            var id = root.getVector("id");
+            assertThat(id.getField().getMetadata()).containsEntry("ARROW:extension:name", "arrow.uuid");
+            java.util.UUID uuid = java.util.UUID.fromString(expected);
+            Object actual = id.getObject(0);
+            if (actual instanceof byte[] binary) {
+                assertThat(binary).containsExactly(org.apache.arrow.vector.util.UuidUtility.getBytesFromUUID(uuid));
+            } else {
+                assertThat(actual).isEqualTo(uuid);
+            }
+            assertThat(root.getVector("label").getObject(0).toString()).isEqualTo(expected);
+            assertThat(image.loadNextBatch()).isFalse();
+        }
+    }
+
+    @Test
     void fragmentIsBoundedAndRetainsTheOriginalPartitionOwnership() {
         var first = position(0, 10, List.of(event(CdcOperation.INSERT, null, "100.01")));
         var second = position(1, 10, first.envelopes());

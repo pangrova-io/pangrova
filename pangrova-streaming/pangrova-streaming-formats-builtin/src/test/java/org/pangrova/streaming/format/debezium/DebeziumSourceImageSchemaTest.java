@@ -103,6 +103,30 @@ class DebeziumSourceImageSchemaTest {
     }
 
     @Test
+    void officialUuidDeclarationIsDistinctFromAnOrdinaryTextColumn() {
+        String before = "00112233-4455-6677-8899-aabbccddeeff";
+        String after = "ff112233-4455-6677-8899-aabbccddeeff";
+        Schema row = SchemaBuilder.struct().optional()
+                .field("id", SchemaBuilder.string().name("io.debezium.data.Uuid").optional().build())
+                .field("label", Schema.STRING_SCHEMA).build();
+        var record = record(encode(row, new Struct(row).put("id", before).put("label", before),
+                new Struct(row).put("id", after).put("label", after)));
+        var converter = new DebeziumJsonConverter();
+        var decoded = converter.decode(record).envelopes().get(0);
+        // The original ordinary CDC transport stays STRING; only the independently observed image
+        // declaration describes a semantic UUID.
+        assertThat(decoded.before().get("id")).isEqualTo(before);
+        assertThat(decoded.after().get("id")).isEqualTo(after);
+        assertThat(decoded.after().get("label")).isEqualTo(after);
+        var observed = converter.observeImageSchema(record).orElseThrow().requireRecord(record, 1);
+        assertThat(observed.envelopes().get(0).before()).isEqualTo(observed.envelopes().get(0).after());
+        var fields = observed.envelopes().get(0).after().children();
+        assertThat(fields.get(0)).isEqualTo(new DeclaredType(new TypeSignature("UUID"), true, List.of()));
+        assertThat(fields.get(1).signature().base()).isEqualTo("VARCHAR");
+        assertThat(observed.encodedRecordSha256()).isEqualTo(Sha256Digests.sha256Hex(record.value()));
+    }
+
+    @Test
     void ordinarySchemaLessAndVariablePrecisionRecordsRemainOrdinaryWithoutImageQualification() {
         var converter = new DebeziumJsonConverter();
         var ordinary = record("""

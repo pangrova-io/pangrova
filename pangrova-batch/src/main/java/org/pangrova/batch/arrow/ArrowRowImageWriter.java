@@ -4,6 +4,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.ListVector;
 import org.apache.arrow.vector.complex.MapVector;
+import org.apache.arrow.vector.extension.UuidType;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.DateUnit;
 import org.apache.arrow.vector.types.FloatingPointPrecision;
@@ -24,6 +25,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Writes one exact declared row image as standard Arrow stream IPC. An absent
@@ -133,6 +135,13 @@ public final class ArrowRowImageWriter {
         if (!List.of("VARCHAR", "DECIMAL", "TIME", "TIMESTAMP", "TIMESTAMP_TZ").contains(base)) {
             requireParameters(type, 0);
         }
+        if ("UUID".equals(base)) {
+            // Standard Arrow UUID retains a 16-byte value with its semantic declaration,
+            // even before the extension registry is initialized.
+            return new Field(name, new FieldType(type.nullable(), UuidType.STORAGE_TYPE, null,
+                    Map.of("ARROW:extension:name", UuidType.EXTENSION_NAME,
+                            "ARROW:extension:metadata", UuidType.INSTANCE.serialize())), List.of());
+        }
         ArrowType arrow = switch (base) {
             case "TINYINT" -> new ArrowType.Int(Byte.SIZE, true);
             case "SMALLINT" -> new ArrowType.Int(Short.SIZE, true);
@@ -230,6 +239,10 @@ public final class ArrowRowImageWriter {
             return ((List<?>) value).stream().map(item -> normalize(field.getChildren().get(0), item)).toList();
         }
         if (type instanceof ArrowType.Int integer) return normalizeInteger(integer, value);
+        if (type instanceof UuidType
+                || UuidType.EXTENSION_NAME.equals(field.getMetadata().get("ARROW:extension:name"))) {
+            return normalizeUuid(value);
+        }
         return value;
     }
 
@@ -242,6 +255,16 @@ public final class ArrowRowImageWriter {
         var pair = field.getChildren().get(0).getChildren();
         return members.entrySet().stream().map(entry -> Arrays.asList(normalize(pair.get(0), entry.getKey()),
                 normalize(pair.get(1), entry.getValue()))).toList();
+    }
+
+    private static UUID normalizeUuid(Object value) {
+        if (value instanceof UUID uuid) return uuid;
+        // The declared Debezium UUID's literal wire type is STRING. Do not
+        // infer UUID from any ordinary string column or silently change its value.
+        if (!(value instanceof String text)) throw unsupported("UUID image needs its canonical source value");
+        UUID uuid = UUID.fromString(text);
+        if (!uuid.toString().equals(text)) throw unsupported("UUID image needs its canonical source value");
+        return uuid;
     }
 
     private static Object normalizeInteger(ArrowType.Int integer, Object value) {
