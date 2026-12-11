@@ -32,6 +32,11 @@ public final class DatasetPhysicalServingPolicy {
                 throw new IllegalArgumentException("Qualified physical release requires explicit source cohorts");
             }
         }
+
+        @Override
+        public Set<Set<ConnectorFormat>> sourceCohorts() {
+            return Set.copyOf(sourceCohorts);
+        }
     }
 
     private final Optional<Qualification> release;

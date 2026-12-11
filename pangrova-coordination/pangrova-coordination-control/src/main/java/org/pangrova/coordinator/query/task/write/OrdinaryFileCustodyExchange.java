@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.v2.RuntimeCommand;
+import org.pangrova.protocol.v2.TaskRequest;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.protocol.http.OrdinaryPublicationCandidateSubmission;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
@@ -47,7 +48,7 @@ public final class OrdinaryFileCustodyExchange {
     private static final HexFormat HEX = HexFormat.of();
 
     private final Function<String, SubmitTaskRequest> tasks;
-    private final NativeWriteCommitTracker writes;
+    private final Function<TaskRequest, LanceOrdinaryFileAuthority.Original> originalFileForTask;
     private final Function<SourceCatalogDeployment, LanceOrdinaryFileAuthority> authorities;
     private final Completion completion;
     private final Function<LanceOrdinaryAcknowledgement, ExactObjectRevision> acknowledgementRetention;
@@ -107,7 +108,7 @@ public final class OrdinaryFileCustodyExchange {
         this.eventProof = eventProof;
         this.historyReadProof = historyReadProof;
         this.tasks = Objects.requireNonNull(tasks);
-        this.writes = Objects.requireNonNull(writes);
+        this.originalFileForTask = Objects.requireNonNull(writes)::originalOrdinaryFile;
         this.authorities = Objects.requireNonNull(authorities);
         this.completion = Objects.requireNonNull(completion);
         this.acknowledgementRetention = acknowledgementRetention;
@@ -183,7 +184,7 @@ public final class OrdinaryFileCustodyExchange {
         }
         var retained = tasks.apply(request.getTaskId());
         if (retained == null) throw new IllegalStateException("No retained original task");
-        var original = writes.originalOrdinaryFile(retained.taskRequest());
+        var original = originalFileForTask.apply(retained.taskRequest());
         var issued = Issued.require(original);
         if (!issued.workerDomain().equals(authenticatedWorker.admissionDomainId())
                 || !issued.workerIncarnation().equals(authenticatedWorker.incarnationId())

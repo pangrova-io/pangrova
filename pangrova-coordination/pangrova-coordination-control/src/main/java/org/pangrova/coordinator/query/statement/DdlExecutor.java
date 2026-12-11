@@ -36,6 +36,7 @@ import org.pangrova.planner.metadata.DdlTypeMapper;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,7 +55,13 @@ public final class DdlExecutor {
     private final TableControlDdlOperations tableControlOperations;
     private volatile org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler;
     private final Runnable schemaInvalidator;
-    private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator generatedValues;
+    private final SynchronousDefinitionCheck synchronousDefinitions;
+
+    @FunctionalInterface
+    private interface SynchronousDefinitionCheck {
+        void check(QualifiedTableName table, GeneratedColumnSet definitions, UserIdentity user,
+                ConnectorSession session, ConnectorMetadata metadata);
+    }
 
     /** Creates the executor with optional index invalidation hooks. */
     public DdlExecutor(CatalogRegistry catalogRegistry,
@@ -68,7 +75,7 @@ public final class DdlExecutor {
             org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler,
             Runnable schemaInvalidator,
             org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator generatedValues) {
-        this.generatedValues = generatedValues;
+        this.synchronousDefinitions = generatedValues == null ? null : generatedValues::requireSynchronousDefinition;
         this.catalogRegistry = catalogRegistry;
         this.tableControlOperations = new TableControlDdlOperations(catalogRegistry);
         this.schemaEvolutionHandler = schemaEvolutionHandler;
@@ -152,7 +159,7 @@ public final class DdlExecutor {
         }
         var descriptor = catalogHandle.getDescriptor();
         var name = new SchemaTableName(ref.schema(), ref.table());
-        var declaration = generatedValues == null ? TableDeclarationCompiler.compile(name, stmt)
+        var declaration = synchronousDefinitions == null ? TableDeclarationCompiler.compile(name, stmt)
                 : TableDeclarationCompiler.compile(name, stmt, definitions -> {
                     var user = context.userIdentity();
                     if (user == null || context.tenantId() == null || context.tenantId().isBlank()) {
@@ -161,8 +168,8 @@ public final class DdlExecutor {
                     var attributes = new java.util.HashMap<>(user.attributes());
                     attributes.remove("tenantId");
                     attributes.put("tenant_id", context.tenantId());
-                    generatedValues.requireSynchronousDefinition(ref, definitions,
-                            new org.pangrova.security.api.identity.UserIdentity(user.principal(), user.groups(),
+                    synchronousDefinitions.check(ref, definitions,
+                            new UserIdentity(user.principal(), user.groups(),
                                     attributes, user.authenticatedAt()), session, metadata);
                 });
         var original = originalSdkWrites.filter(
