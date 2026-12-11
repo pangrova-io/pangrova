@@ -3,7 +3,6 @@ package org.pangrova.materialization.strategy;
 import java.util.List;
 import java.util.Optional;
 import org.pangrova.connector.api.materialization.PartitionChange;
-import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.PartitionAlignment;
 
 /** Builds one bounded canonical inline partition membership, preserving null-safe base copy semantics. */
@@ -17,9 +16,9 @@ final class PartitionReplacementSql {
 
     record Rendered(String sql, String changedPredicate) {}
 
-    static Optional<Rendered> render(Generation base, String definition,
+    static Optional<Rendered> render(String base, String definition,
             List<PartitionChange> changes, PartitionAlignment alignment) {
-        String copy = "SELECT * FROM " + RefreshSql.qualified(base.physicalTable());
+        String copy = "SELECT * FROM " + base;
         int max = RefreshSql.MAX_INLINE_MEMBERSHIP_SQL_CHARS;
         if (copy.length() > max) return Optional.empty();
         if (changes.isEmpty()) return Optional.of(new Rendered(copy, ""));

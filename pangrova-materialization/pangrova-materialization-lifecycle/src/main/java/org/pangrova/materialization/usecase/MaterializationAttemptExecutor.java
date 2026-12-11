@@ -134,7 +134,7 @@ final class MaterializationAttemptExecutor {
                 acquireOrdinary(attempt, resolution, held, baseReader, now);
             }
             var plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
-                    planned.partitionAlignment());
+                    planned.partitionAlignment(), retained.flatMap(value -> value.scope().base()));
             if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
                 attempt = markBuilding(attempt);
             }
@@ -242,7 +242,7 @@ final class MaterializationAttemptExecutor {
      */
     private RefreshPlan resolvePlan(DefinitionRevision definition, RefreshResolution resolution,
             SourceVector sourceVector, PhysicalTableRef candidate, List<PinnedSource> held,
-            PartitionAlignment alignment) {
+            PartitionAlignment alignment, Optional<MaterializationRetainedReadHolds.Base> retainedBase) {
         if (!resolution.kind().isIncremental()) {
             return resolution.strategy().plan(
                     new RefreshContext(definition, Optional.empty(), sourceVector, candidate));
@@ -278,7 +278,7 @@ final class MaterializationAttemptExecutor {
                     "incremental refresh resolved no source change set");
         }
         RefreshContext context = new RefreshContext(definition, Optional.of(base), sourceVector,
-                candidate, changeSets, Optional.of(proof), alignment);
+                candidate, changeSets, Optional.of(proof), alignment, retainedBase);
         StrategyCompatibility compatibility = resolution.strategy().validate(context);
         if (!compatibility.compatible()) {
             throw MaterializationException.incrementalUnsupported(compatibility.reason());

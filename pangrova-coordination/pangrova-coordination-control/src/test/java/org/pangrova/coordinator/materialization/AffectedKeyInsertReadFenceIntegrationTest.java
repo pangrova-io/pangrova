@@ -468,7 +468,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null,
                 List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
         tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
-        var access = fixture.authority(base);
+        var access = runtime.appendRetained() || runtime.partitionRetained()
+                ? fixture.sourceAuthority() : fixture.authority(base);
         var parser = new CoordinatorMaterializationPlanner(fixture.compiler(fixture.actor()), fixture.actor(),
                 fixture.registry(), new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(fixture.db()),
                 new TenantId(TENANT), access);
@@ -855,7 +856,12 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             Map<String, DeferredAuthorizationScope.PolicySnapshot> policies) {}
 
     record Fixture(DataSource db, BaseMetastoreCatalog sdk, CatalogRegistry registry,
-            CatalogMetadata metadata, QuerySession actor) {
+            CatalogMetadata metadata, QuerySession actor,
+            Optional<org.pangrova.materialization.usecase.ReaderPinLeases> reading) {
+        Fixture(DataSource db, BaseMetastoreCatalog sdk, CatalogRegistry registry, CatalogMetadata metadata, QuerySession actor) {
+            this(db, sdk, registry, metadata, actor, Optional.empty());
+        }
+
         ConnectorSession connectorSession(String schema) {
             return SessionContextConverter.toConnectorSession(actor, LAKE, schema);
         }
@@ -911,7 +917,17 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         SqlCompiler compiler(QuerySession session) {
             var connectorSession = SessionContextConverter.toConnectorSession(session);
             var root = new MetadataSchemaBuilder(metadata, registry).buildRootSchema(connectorSession);
-            return new SqlCompiler(new PangrovaPlanner(root, List.of(LAKE, "raw")),
+            var planner = new PangrovaPlanner(root, List.of(LAKE, "raw"));
+            if (reading.isPresent()) {
+                var catalog = new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(db);
+                var publications = new PlanningMaterializations(catalog, session.tenantId(), session.publicationRevision());
+                var resolver = new org.pangrova.coordinator.dynamictable.DurableDynamicTableResolver(publications,
+                        LAKE, "raw", new MaterializationReadPin(reading, connectorSession));
+                planner = new PangrovaPlanner(root, List.of(LAKE, "raw"), new org.pangrova.planner.analysis.PlannerContext(
+                        null, null, new org.pangrova.planner.mv.DynamicTableRewriter(resolver,
+                                session.internalMaterializationExecution()), null));
+            }
+            return new SqlCompiler(planner,
                     new SubstraitConverter(), new SubstraitPlanSerializer()).forSession(connectorSession);
         }
 
@@ -927,14 +943,23 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             return new Compiled(observed.plan(), compiler, observed.policies());
         }
 
+        DynamicRbacAccessControl sourceAuthority() {
+            return authority(Optional.empty());
+        }
+
         DynamicRbacAccessControl authority(PhysicalTableRef base) {
+            return authority(Optional.of(base));
+        }
+
+        private DynamicRbacAccessControl authority(Optional<PhysicalTableRef> base) {
             var roles = new JdbcRoleStore(db);
             var grants = new JdbcGrantStore(db);
             String role = "fence-role-" + UUID.randomUUID().toString().substring(0, 8);
             roles.createRole(Role.of(role));
             roles.grantRoleToUser(UserRoleAssignment.of(USER, role));
             grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", LAKE, "raw", "events", null));
-            grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", LAKE, base.schema(), base.table(), null));
+            base.ifPresent(table -> grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", LAKE,
+                    table.schema(), table.table(), null)));
             return new DynamicRbacAccessControl(grants, roles, new RowLevelSecurityFilter(new JdbcRowPolicyStore(db)),
                     new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
         }

@@ -155,7 +155,7 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
         changeSets.put(source, changeSet);
         String fingerprint = RefreshSql.sha256("partition-replace:v1|"
                 + context.definition().fingerprint() + '|'
-                + base.physicalTable().qualifiedName() + '|'
+                + RefreshSql.baseProof(context) + '|'
                 + base.sourceVector().canonicalHash() + '|'
                 + context.sourceVector().canonicalHash() + '|'
                 + changeSet.planFingerprint() + '|'
@@ -192,7 +192,7 @@ public final class PartitionReplaceRefreshStrategy implements RefreshStrategy {
 
     private static Optional<PartitionReplacementSql.Rendered> render(RefreshContext context) {
         SourceRef source = context.sourceVector().snapshots().keySet().iterator().next();
-        return PartitionReplacementSql.render(context.baseGeneration().orElseThrow(),
+        return PartitionReplacementSql.render(RefreshSql.baseRead(context),
                 context.definition().sql(), context.changeSets().get(source).changedPartitions(),
                 context.partitionAlignment());
     }

@@ -52,6 +52,7 @@ final class SuspendedPublicationFixture {
 
     static QualifiedName objectName(MaterializationRuntimeQualification mode) {
         String prefix = mode.suspendedRead() || mode.pausedReplacement()
+                || mode.appendRetained() || mode.partitionRetained()
                 || mode == MaterializationRuntimeQualification.SOURCE_FRESHNESS ? "lake.raw." : "raw.";
         return QualifiedName.parse(prefix + "admission_" + UUID.randomUUID().toString().replace("-", ""));
     }

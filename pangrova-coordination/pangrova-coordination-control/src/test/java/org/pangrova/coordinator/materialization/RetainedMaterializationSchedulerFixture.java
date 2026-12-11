@@ -123,6 +123,20 @@ final class RetainedMaterializationSchedulerFixture {
                 authorityResolver(fixture), admission);
         assertThat(result.splits().stream().flatMap(split -> split.filePaths().stream()).toList())
                 .containsAll(paths.included()).doesNotContainAnyElementsOf(paths.excluded());
+        if (retainedRead.flatMap(value -> value.scope().base()).isPresent()) {
+            var generation = base.orElseThrow().generation();
+            var physical = generation.physicalTable();
+            var logical = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(generation.object().name().parts());
+            var permissions = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                    .decode(result.write().authorizationReceipt().authorizationScope()).permissions();
+            assertThat(permissions.stream().filter(p -> p.privilege() == org.pangrova.security.api.enums.Privilege.SELECT)
+                    .map(p -> p.table()).toList()).contains(logical).doesNotContain(
+                    new org.pangrova.connector.api.metadata.table.QualifiedTableName(physical.catalog(), physical.schema(), physical.table()));
+            var reader = org.pangrova.materialization.api.domain.ReaderId.query(
+                    new org.pangrova.execution.api.identity.QueryId(session.queryId()));
+            assertThat(new JdbcMaterializationRepository(fixture.db()).findReaderPins(generation.id()))
+                    .anyMatch(pin -> pin.reader().equals(reader));
+        }
         int expectedSources = plan.kind() == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_APPEND_ONLY
                 || (base.isPresent()
                 && (plan.kind() == org.pangrova.materialization.api.enums.RefreshKind.INCREMENTAL_PARTITION_REPLACE

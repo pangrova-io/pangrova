@@ -309,7 +309,18 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             throw MaterializationException.fenceRejected(
                     "Qualified retained protected INSERT differs from its original owner");
         }
-        if (qualified.interval().isPresent()) requireIntervalReplan(session);
+        if (qualified.interval().isPresent()) {
+            var generation = base.orElseThrow().generation();
+            var table = generation.physicalTable();
+            var physical = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                    table.catalog(), table.schema(), table.table());
+            var logical = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
+                    generation.object().name().parts());
+            if (!protectedInsert.physicalToLogicalDynamicTables().equals(Map.of(physical, logical))) {
+                throw MaterializationException.fenceRejected("Retained base differs from its authorized logical read");
+            }
+            requireIntervalReplan(session);
+        }
         var scope = RetainedScanEvidence.captureInsertInput(java.util.List.copyOf(qualified.reads().values()),
                 protectedInsert, compiler);
         var input = new MaterializationAdmissionEvidence.ProtectedInput(catalogs, session,
@@ -382,7 +393,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var alignment = CoordinatorMaterializationPlanner.partitionAlignment(original);
         var context = new RefreshContext(request.definition(), Optional.of(previous.generation()),
                 request.attempt().sourceVector(), request.attempt().candidateTable(),
-                plan.changeSets(), Optional.of(proof), alignment);
+                plan.changeSets(), Optional.of(proof), alignment, roleHolds.orElseThrow().scope().base());
         var strategy = runtime.extensions().strategy(plan.kind().strategyId());
         var replanned = strategy.plan(context);
         strategy.verify(replanned, proof);

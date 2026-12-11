@@ -142,7 +142,8 @@ final class PartitionRetainedReadFixture {
                     .strategy(RefreshKind.INCREMENTAL_PARTITION_REPLACE.strategyId());
             var plan = strategy.plan(new RefreshContext(context.definition(), Optional.of(published),
                     next.attempt().sourceVector(), context.destination(), Map.of(SOURCE, change), Optional.of(proof),
-                    alignment));
+                    alignment, Optional.of(new org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base(
+                            published.id(), published.producingAttempt()))));
             strategy.verify(plan, proof);
             var baseRead = new MaterializationAdmissionEvidence.BaseRead(published,
                     pins.get(RetainedReadRole.BASE_PHYSICAL), pins.get(RetainedReadRole.BEFORE));
@@ -161,7 +162,7 @@ final class PartitionRetainedReadFixture {
             var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
                             provider, pins.get(RetainedReadRole.TARGET), context.admissions()), baseRead,
-                    fixture.authority(published.physicalTable()), included, excluded, drain::issue);
+                    fixture.sourceAuthority(), included, excluded, drain::issue);
             var interval = allocated.admission().connectorInterval().orElseThrow();
             assertThat(allocated.admission().affectedMembershipSha256()).isEmpty();
             assertThat(interval.changeSetSha256()).isEqualTo(change.planFingerprint());

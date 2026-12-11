@@ -49,6 +49,24 @@ public final class RefreshSql {
         return quote(table.catalog()) + '.' + quote(table.schema()) + '.' + quote(table.table());
     }
 
+    /** A retained base is resolved through its logical name; execution independently checks the physical generation. */
+    public static String baseRead(org.pangrova.materialization.api.refresh.RefreshContext context) {
+        var generation = context.baseGeneration().orElseThrow();
+        if (context.retainedBase().isEmpty()) return qualified(generation.physicalTable());
+        var logical = generation.object().name().parts();
+        if (logical.size() != 3) {
+            throw MaterializationException.invalidDefinition("A retained logical base must be fully qualified");
+        }
+        return logical.stream().map(RefreshSql::quote).collect(java.util.stream.Collectors.joining("."));
+    }
+
+    /** Ordinary fingerprints remain unchanged; retained SQL also binds its original logical generation and producer. */
+    static String baseProof(org.pangrova.materialization.api.refresh.RefreshContext context) {
+        var physical = context.baseGeneration().orElseThrow().physicalTable().qualifiedName();
+        return context.retainedBase().map(base -> physical + '|' + baseRead(context) + '|'
+                + base.generation().value() + '|' + base.producingAttempt().value()).orElse(physical);
+    }
+
     /** Returns the lowercase hexadecimal SHA-256 digest of the UTF-8 value. */
     public static String sha256(String value) {
         return Sha256Digests.sha256Hex(value);

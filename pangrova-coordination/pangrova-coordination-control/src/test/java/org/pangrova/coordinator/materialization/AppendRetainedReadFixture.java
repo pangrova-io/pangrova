@@ -126,7 +126,8 @@ final class AppendRetainedReadFixture {
                     .strategy(RefreshKind.INCREMENTAL_APPEND_ONLY.strategyId());
             var plan = strategy.plan(new RefreshContext(context.definition(), Optional.of(published),
                     next.attempt().sourceVector(), context.destination(), Map.of(SOURCE, change), Optional.of(proof),
-                    CoordinatorMaterializationPlanner.partitionAlignment(original)));
+                    CoordinatorMaterializationPlanner.partitionAlignment(original), Optional.of(new org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base(
+                            published.id(), published.producingAttempt()))));
             strategy.verify(plan, proof);
             var baseRead = new MaterializationAdmissionEvidence.BaseRead(published, pins.get(RetainedReadRole.BASE_PHYSICAL),
                     pins.get(RetainedReadRole.BEFORE));
@@ -151,7 +152,7 @@ final class AppendRetainedReadFixture {
             var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
                             provider, pins.get(RetainedReadRole.TARGET), context.admissions()), baseRead,
-                    fixture.authority(physical), included, excluded, result -> {
+                    fixture.sourceAuthority(), included, excluded, result -> {
                         verifyScope(result, fixture, input, key, physical, context.destination(), plan.canonicalSql(),
                                 beforeSelected.sourceIdentity(), targetSelected.sourceIdentity());
                         drain.issue(result);
@@ -211,7 +212,7 @@ final class AppendRetainedReadFixture {
                         key, new SnapshotRange(input.middle(), input.target())));
         var alternative = fixture.compile("INSERT INTO "
                         + RefreshSql.qualified(destination) + " " + planSql,
-                wrongRead, fixture.authority(physical));
+                wrongRead, fixture.sourceAuthority());
         assertThatThrownBy(() -> RetainedScanEvidence.requireInsertInput(
                 result.scope().readScope(), alternative.plan(), alternative.compiler()))
                 .hasMessageContaining("exact source binding");
