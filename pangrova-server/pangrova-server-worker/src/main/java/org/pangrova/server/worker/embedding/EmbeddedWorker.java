@@ -89,13 +89,26 @@ public final class EmbeddedWorker implements AutoCloseable {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
             org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, java.util.Optional.empty());
+    }
+
+    /** Existing embedding path for independently verified Paimon OSS logical reads. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance) {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
             org.pangrova.server.worker.bootstrap.PangrovaWorkerMain.installConfiguredRoles(
                     configuration, bootstrap, originalPaimon, originalIceberg,
-                    realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex);
+                    realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance);
             bootstrap.start();
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);

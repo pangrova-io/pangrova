@@ -121,6 +121,12 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         bootstrap.installVerifiedOriginalOssBlobRead(verified, registeredWorker);
     }
 
+    /** Installs only a separately verified Paimon OSS role in the original Coordinator. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedPaimonOssLogicalRead(TrustedReleaseEvidence.VerifiedRole verified) {
+        bootstrap.installVerifiedPaimonOssLogicalRead(verified);
+    }
+
     /** Explicit independent original index role installation after the exact Workers have registered. */
     @org.pangrova.common.api.annotation.Internal
     public void installVerifiedOfficialIndexRoles(
