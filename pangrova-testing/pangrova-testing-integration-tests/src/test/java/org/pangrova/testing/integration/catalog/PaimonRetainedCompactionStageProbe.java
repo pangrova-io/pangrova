@@ -43,7 +43,12 @@ import org.pangrova.connector.paimon.PaimonWorkerCompactionResources;
 import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
 import javax.sql.DataSource;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
 import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -53,6 +58,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -387,8 +393,9 @@ final class PaimonRetainedCompactionStageProbe {
         var root = admitted.publication().root();
         var config = new HashMap<>(admitted.declaration().properties());
         config.put("temp-dir", drafts.toString());
-        var openings = new java.util.concurrent.atomic.AtomicInteger();
-        var connector = coordinator(db, admitted, config, () -> {
+        var openings = new AtomicInteger();
+        var lostReply = new NoRewriteCommitReplyLoss();
+        var connector = coordinator(lostReply.dataSource(db), admitted, config, () -> {
             openings.incrementAndGet();
             return stores.get();
         });
@@ -418,9 +425,52 @@ final class PaimonRetainedCompactionStageProbe {
             int beforeReplay = openings.get();
             planner.completeNoRewrite(plan, page, () -> {});
             assertThat(openings).hasValue(beforeReplay);
+            assertThat(lostReply.replies).hasValue(1);
+            assertThat(lostReply.updates).hasValue(1);
             return new NoRewrite(original, page);
         } finally {
             connector.shutdown();
+        }
+    }
+
+    /** Injects a lost client acknowledgement after PostgreSQL actually commits the original no-rewrite UPDATE. */
+    private static final class NoRewriteCommitReplyLoss {
+        private final AtomicInteger replies = new AtomicInteger();
+        private final AtomicInteger updates = new AtomicInteger();
+
+        DataSource dataSource(DataSource original) {
+            return (DataSource) Proxy.newProxyInstance(DataSource.class.getClassLoader(),
+                    new Class<?>[]{DataSource.class}, (ignored, method, arguments) -> {
+                        Object result = invoke(original, method, arguments);
+                        return result instanceof Connection connection ? track(connection) : result;
+                    });
+        }
+
+        private Connection track(Connection connection) {
+            var noRewrite = new AtomicBoolean();
+            return (Connection) Proxy.newProxyInstance(Connection.class.getClassLoader(),
+                    new Class<?>[]{Connection.class}, (ignored, operation, arguments) -> {
+                        Object result = invoke(connection, operation, arguments);
+                        if (operation.getName().equals("prepareStatement") && arguments[0] instanceof String sql
+                                && sql.stripLeading().startsWith("UPDATE table_control_maintenance_run r")
+                                && sql.contains("'paimon_no_rewrite'")) {
+                            updates.incrementAndGet();
+                            noRewrite.set(true);
+                        } else if (operation.getName().equals("commit") && noRewrite.get()
+                                && replies.compareAndSet(0, 1)) {
+                            throw new SQLException("Lost acknowledgement of the actual original no-rewrite COMMIT",
+                                    "08006");
+                        }
+                        return result;
+                    });
+        }
+
+        private static Object invoke(Object target, Method operation, Object[] arguments) throws Throwable {
+            try {
+                return operation.invoke(target, arguments);
+            } catch (InvocationTargetException failure) {
+                throw failure.getCause();
+            }
         }
     }
 

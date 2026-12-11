@@ -26,6 +26,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Original Paimon maintenance admission on the same locked catalog head and lease authorities. */
 @Internal
@@ -328,10 +329,13 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
     public void completeNoRewrite(Recorded recorded, CompactionPlanPage empty) {
         JdbcPaimonNoRewrite.requireEmpty(recorded, empty);
         if (noRewriteCompleted(recorded, empty)) return;
-        currentTransaction(recorded, c -> {
+        var updated = new AtomicBoolean();
+        JdbcPaimonCommitAcknowledgement.confirm(() -> currentTransaction(recorded, c -> {
             JdbcPaimonNoRewrite.complete(c, recorded, empty);
-            return null;
-        });
+            updated.set(true);
+            return Boolean.TRUE;
+        }), () -> updated.get() && noRewriteCompleted(recorded, empty)
+                ? Optional.of(Boolean.TRUE) : Optional.empty());
     }
 
     @Override
