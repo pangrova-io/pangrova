@@ -26,6 +26,18 @@ public interface NativeDatasetControlPlane {
         return false;
     }
 
+    /** Initializes an original accepted empty event store through its existing source publication owner. */
+    default SourceSnapshot initializeRealtimeEventTable(ConnectorSession session,
+            SourceRealtimeEventInitializationIntent intent, byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Realtime event initialization is not qualified");
+    }
+
+    /** Independently reopens an already admitted event table and observes its actual official SDK identity. */
+    default void verifyRealtimeEventTable(ConnectorSession session, AcceptedSourceSnapshot accepted,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Realtime event initialization verification is not qualified");
+    }
+
     /**
      * Returns the exact explicitly chosen format-owned physical schema. Ordinary
      * callers retain the established standard fingerprint path.

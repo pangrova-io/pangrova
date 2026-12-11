@@ -18,11 +18,13 @@ use crate::{
         LanceBlobSelection, LanceReadObjectReceipt, SecurityContext,
         lance_blob_candidate_observe_result::FieldRows,
         LanceBlobAppendBase, LanceBlobCandidateObserveRequest, LanceBlobCandidateObserveResult,
+        OriginalArrowRetainedMediaInput,
     },
     joined_owner::{complete_command, JoinedReadTask},
     modern_retained_source::{digest32, joined_source, joined_source_at, manifest_input, RetainedSource},
     managed_blob_write::{digest_object_window, observe_managed_blob_candidate_with_parent,
-        ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation},
+        ManagedBlobCandidateExpectation, ManagedBlobParent, ManagedBlobParentExpectation,
+        ResolvedManagedBlobSource, RetainedBlobAppendInput},
     managed_reference::{lance_object_membership_digest, remaining_commit_time, validate},
     modern_read::{PartitionObjectRequirement, PreparedBlob, ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES},
     modern_read_ffi::ffi,
@@ -110,6 +112,10 @@ async fn plan(
         },
         &source.task, MAX_PARTITION_ROWS, selection.metadata_budget_bytes, selection.decoded_byte_budget as usize,
     ).await.map_err(|error| error.to_string())?;
+    let field_name = session.blob_field_name(selection.field_id).map_err(|error| error.to_string())?.to_owned();
+    if !selection.field_name.is_empty() && selection.field_name != field_name {
+        return Err("Selected Blob field name differs from its original accepted schema".into());
+    }
     let required = session.blob_descriptor_requirements(manifest_sha, selection.partition_id, selection.field_id)
         .map_err(|error| error.to_string())?;
     if required.len() != selection.descriptor_objects.len() || required.iter().any(|needed| needed.base.is_some()) {
@@ -157,6 +163,7 @@ async fn plan(
     Ok((LanceBlobPlanResult {
         selection_sha256: Some(checksum(&selection.encode_to_vec())),
         is_null: descriptor.is_none(), blob_descriptor: descriptor, sdk_joined: true,
+        field_name,
     }, prepared))
 }
 
@@ -224,6 +231,65 @@ async fn run_read(storage: &StorageContext, request: LanceBlobReadRequest) -> Re
     result
 }
 
+
+/// Re-select the original held source cell through the official manifest
+/// and the same complete accepted parent receipts. This returns only the
+/// bounded exact object range for the existing private APPEND writer.
+pub(crate) async fn resolve_retained_append_input(
+    source: &RetainedSource<'_>, base: &LanceBlobAppendBase,
+    media: &OriginalArrowRetainedMediaInput,
+) -> Result<RetainedBlobAppendInput, String> {
+    let selection = media.selection.as_ref().ok_or("Missing original retained media selection")?;
+    let parent = base.snapshot.as_ref().ok_or("Missing original retained media parent")?;
+    let receipts = base.receipts.as_ref().ok_or("Missing original retained media parent receipts")?;
+    let payload = media.payload.as_ref().ok_or("Missing original retained media receipt")?;
+    if selection.accepted_snapshot.as_ref() != Some(parent)
+        || selection.field_id != base.blob_field_id.ok_or("Missing original retained media field")?
+        || selection.field_name != media.destination_column || media.destination_column.is_empty()
+        || selection.complete_data_objects != receipts.complete_data_objects
+        || selection.complete_membership_sha256 != receipts.complete_membership_sha256
+        || selection.manifest != receipts.manifest
+        || !selection.descriptor_objects.iter().all(|object| receipts.objects.contains(object))
+        || !receipts.objects.contains(payload)
+        || media.execution_id.is_empty()
+        || media.source_hold_id != format!("original-blob-write:{}:generation:0:attempt:retained-media", media.execution_id)
+        || media.range_length == 0 || media.range_length > 64 * 1024 * 1024 - 64 * 1024
+        || selection.object_read_budget_bytes == 0 || selection.object_read_budget_bytes > MAX_BACKEND_BYTES
+        || media.range_length.checked_mul(2).is_none_or(|bytes| bytes > selection.object_read_budget_bytes)
+    {
+        return Err("Retained media differs from its original complete accepted scope".into());
+    }
+    if digest32(selection.semantic_schema_sha256.as_ref())? != base.semantic_schema_sha256.as_slice()
+        || lance_object_membership_digest(&parent.dataset_uri, &parent.exact_revision_scope_sha256,
+            &selection.descriptor_objects)? != digest32(selection.selected_membership_sha256.as_ref())?
+    {
+        return Err("Retained media differs from its original exact descriptor selection".into());
+    }
+    let (observed, prepared) = plan(source, selection).await?;
+    if Some(&observed) != media.original_plan.as_ref() || observed.is_null || !observed.sdk_joined
+        || observed.field_name != media.destination_column || prepared.is_none() {
+        return Err("Retained media differs from independently reselected SDK cell".into());
+    }
+    let descriptor = observed.blob_descriptor.as_ref().ok_or("Missing original retained media descriptor")?;
+    if descriptor.placement != LanceBlobPlacement::Managed as i32 || descriptor.base_id.is_some()
+        || descriptor.relative_path != payload.relative_path || !descriptor.relative_path.starts_with("_blobs/")
+        || media.range_offset.checked_add(media.range_length).is_none_or(|end| end > descriptor.length)
+    {
+        return Err("Retained media exceeds its actual selected managed payload".into());
+    }
+    let object = source.open(payload).await?;
+    if descriptor.expected_object_bytes.is_some_and(|bytes| bytes != object.size()) {
+        return Err("Retained media differs from its original carrier extent".into());
+    }
+    let offset = descriptor.object_offset.checked_add(media.range_offset).ok_or("Retained media offset overflow")?;
+    if offset.checked_add(media.range_length).is_none_or(|end| end > object.size()) {
+        return Err("Retained media exceeds its exact carrier".into());
+    }
+    let budget = crate::exact_object::MetadataReadBudget::new(media.range_length * 2);
+    Ok(RetainedBlobAppendInput { source: ResolvedManagedBlobSource {
+        row: 0, object, offset, length: media.range_length, sha256: digest32(media.range_sha256.as_ref())?,
+    }, budget })
+}
 
 /// Reopen the original accepted V289 parent on the already admitted joined
 /// source owner. The original full selected digest and every actual retained
@@ -409,6 +475,19 @@ async fn run_candidate(
         let observation = observe_managed_blob_candidate_with_parent(&source.root,
             manifest.ok_or("Missing observed manifest")?, transaction.ok_or("Missing observed transaction")?,
             objects, &original, parent.as_ref()).await.map_err(|error| error.to_string())?;
+        if let Some(media) = selection.retained_media.as_ref() {
+            let base = selection.append_base.as_ref().ok_or("Missing retained media candidate parent")?;
+            let source_cell = media.selection.as_ref().ok_or("Missing original retained media candidate cell")?;
+            if media.execution_id != stage.execution_id || source_cell.accepted_snapshot != base.snapshot
+                || source_cell.field_id != base.blob_field_id.ok_or("Missing original retained media field")?
+                || media.range_length == 0 || media.range_length > 64 * MIB - 64 * 1024 {
+                return Err("Retained media candidate differs from its original selected row".into());
+            }
+            // Independent observer does not fetch the old media again merely to
+            // recreate evidence: the original range witness is in the sealed input.
+            observation.require_retained_append(source_cell.field_id, base.rows, media.range_length,
+                digest32(media.range_sha256.as_ref())?).map_err(|error| error.to_string())?;
+        }
         let schema = arrow_schema::Schema::from(&observation.manifest.schema);
         Ok(LanceBlobCandidateObserveResult {
             selection_sha256: Sha256::digest(selection.encode_to_vec()).to_vec(),

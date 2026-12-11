@@ -75,6 +75,7 @@ final class QueryPipelineExecutor {
     private final List<QueryExecutionPhase> pipelinePhases;
     private final QuerySchedulingEngine schedulingEngine;
     private final CatalogRegistry catalogRegistry;
+    private final org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts;
     private final ViewExpander viewExpander;
     private volatile org.pangrova.planner.advisor.QueryPatternRecorder patternRecorder;
 
@@ -84,6 +85,15 @@ final class QueryPipelineExecutor {
                           QueryLineageCapture lineageCapture,
                           QuerySchedulingEngine schedulingEngine,
                           CatalogRegistry catalogRegistry) {
+        this(securityPolicyApplier, statementDispatcher, queryTracer, lineageCapture, schedulingEngine,
+                catalogRegistry, null);
+    }
+
+    QueryPipelineExecutor(SecurityPolicyApplier securityPolicyApplier, StatementDispatcher statementDispatcher,
+            QueryTracer queryTracer, QueryLineageCapture lineageCapture, QuerySchedulingEngine schedulingEngine,
+            CatalogRegistry catalogRegistry,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts) {
+        this.nativeReadReceipts = nativeReadReceipts;
         this.securityPolicyApplier = securityPolicyApplier;
         this.statementDispatcher = statementDispatcher;
         this.queryTracer = queryTracer;
@@ -380,8 +390,83 @@ final class QueryPipelineExecutor {
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
         var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
-        return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
-                java.util.Optional.empty(), java.util.Optional.of(admission));
+        if (admission.mediaCell().isEmpty()) {
+            return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
+                    java.util.Optional.empty(), java.util.Optional.of(admission));
+        }
+        // The reference is never a caller-supplied read authority. Compile the
+        // actual untransformed SELECT under the same current write query before
+        // adding its ordinary deferred RAW_READ obligation to the write receipt.
+        if (admission.resolvedMedia().isPresent()) {
+            throw new IllegalArgumentException("Original retained media must resolve in the current host");
+        }
+        var observation = prepared.context().dmlWriteContext().orElseThrow().policyObservation().orElseThrow();
+        if (!observation.reads().isEmpty() || observation.declaration().hasGeneratedColumns()) {
+            throw new IllegalArgumentException("Original retained media requires a singleton literal-row INSERT");
+        }
+        var original = resolveRetainedMedia(session, admission);
+        var reads = new WritePolicyObservation(java.util.List.of(original.permission()),
+                observation.writePrivileges(), observation.declaration());
+        return schedulingEngine.startQuery(sm, session, prepared.plan(),
+                withWriteObservation(prepared.context(), reads), stmt, java.util.Optional.empty(),
+                java.util.Optional.of(admission.withResolvedMedia(original.input())));
+    }
+
+    private record RetainedMedia(
+            org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input,
+            org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission) {}
+
+    private RetainedMedia resolveRetainedMedia(QuerySession session, OriginalInputInsertAdmission admission) {
+        var source = admission.target();
+        var cell = admission.mediaCell().orElseThrow();
+        if (!admission.executionId().equals(session.queryId()) || !admission.tenantId().equals(session.tenantId())
+                || nativeReadReceipts == null || catalogRegistry == null) {
+            throw new IllegalArgumentException("Original media requires its actual current admitted query");
+        }
+        var catalog = catalogRegistry.getCatalog(source.catalog());
+        var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(source.schema(), source.table());
+        var connector = org.pangrova.coordinator.query.session.SessionContextConverter
+                .toConnectorSession(session, source.catalog(), source.schema());
+        var metadata = catalog.getMetadata(connector);
+        var selected = metadata.bindRead(connector, metadata.getTableHandle(connector, table));
+        var snapshot = metadata.retainedPublication(connector, selected).orElseThrow(() ->
+                new IllegalArgumentException("Original media requires the current accepted parent"));
+        var relation = compileSelectedAuthorizedRelation(
+                "SELECT " + quoted(cell.column()) + " FROM " + quoted(source.catalog()) + "."
+                        + quoted(source.schema()) + "." + quoted(source.table()),
+                session.withSourceSnapshots(java.util.Map.of(PlanningSnapshotSelectors.tableKey(
+                        source.catalog(), source.schema(), source.table()), snapshot.version())),
+                java.util.Map.of(source, selected), java.util.Map.of());
+        var permissions = relation.requireReadPermissions();
+        if (permissions.size() != 1 || !permissions.get(0).table().equals(source)
+                || !permissions.get(0).columns().contains(cell.column())
+                || permissions.get(0).observedPolicy().rowFilter().isPresent()
+                || permissions.get(0).observedPolicy().columnMasks().values().stream()
+                        .anyMatch(java.util.Optional::isPresent)) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Original retained media requires the actual untransformed SELECT");
+        }
+        var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
+                .or(selected.handle()::tableIdentity).orElseThrow();
+        var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(session.queryId());
+        var port = nativeReadReceipts.forCatalog(catalog.getDescriptor()).orElseThrow();
+        var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
+        pins.pinRetainedSnapshot(source.catalog(), source.schema(), source.table(),
+                Long.toString(snapshot.version()), pin, identity);
+        // An uncertain producer/read outcome retains this existing source hold.
+        // Only the original successful publication transaction may release it.
+        var input = port.originalRetainedMedia(connector,
+                new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table), pin, snapshot, cell);
+        var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
+                source, java.util.Set.of(cell.column()), org.pangrova.security.api.enums.Privilege.SELECT,
+                org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ,
+                org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty());
+        return new RetainedMedia(input, permission);
+    }
+
+    private static String quoted(String component) {
+        String quote = String.valueOf('"');
+        return quote + component.replace(quote, quote + quote) + quote;
     }
 
     record ProtectedDml(PlannedQuery plan, DispatchQueryContext context) {}

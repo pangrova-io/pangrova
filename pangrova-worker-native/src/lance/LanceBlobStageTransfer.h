@@ -70,7 +70,8 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 class LanceBlobStageTransfer final {
  public:
   LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
-      const LanceCStorage* parentStorage = nullptr, std::string_view parentProof = {}, uint64_t deadlineEpochMs = 0);
+      const LanceCStorage* parentStorage = nullptr, std::string_view parentProof = {}, uint64_t deadlineEpochMs = 0,
+      std::string_view retainedMediaProof = {});
   // Read the exact ordered V269 cohort reopened by the publisher. Each
   // producer retains its independent immutable storage scope. The Worker
   // host supplies its own catalog, tenant, resource grant and private spill

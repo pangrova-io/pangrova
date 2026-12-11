@@ -42,6 +42,14 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         return this;
     }
 
+    /** Original retained media input is held by its actual write execution until joined publication. */
+    public static SnapshotPinOwner forOriginalRetainedMedia(String executionId) {
+        if (executionId == null || executionId.isBlank()) {
+            throw new IllegalArgumentException("Original retained media requires its write execution");
+        }
+        return new SnapshotPinOwner("original-blob-write:" + executionId, 0, "retained-media");
+    }
+
     /** Returns the canonical durable identity used by the pin ledger and connector tags. */
     public String id() {
         return indexId + ":generation:" + generation + ":attempt:" + attemptId;

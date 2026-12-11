@@ -188,6 +188,25 @@ impl GeneratedStageStore {
         }
     }
 
+    /// Snapshot the private closed SDK outputs between part encoding and assembly.
+    /// This does not authorize object publication or retire any object.
+    pub(crate) fn closed_blob_part(&self, expected_bytes: u64) -> Result<Path> {
+        if self.kind != OutputKind::ManagedBlob || expected_bytes == 0 {
+            return Err(error("Blob part requires its original private stage"));
+        }
+        let ledger = self.ledger.lock().map_err(|_| error("Generated write ledger unavailable"))?;
+        if ledger.sealed || ledger.entries.values().any(|entry| !entry.completed || entry.bytes == 0) {
+            return Err(error("Blob part still has unjoined output owners"));
+        }
+        let mut parts = ledger.entries.iter().filter(|(path, _)|
+            self.relative(path).is_ok_and(|relative| relative.starts_with("data/")));
+        let (path, entry) = parts.next().ok_or_else(|| error("Official Blob part is absent"))?;
+        if entry.bytes != expected_bytes || parts.next().is_some() {
+            return Err(error("Official Blob part differs from its closed SDK byte extent"));
+        }
+        Ok(path.clone())
+    }
+
     /// Freeze exactly successful SDK-written objects, not directory contents.
     pub(crate) fn seal(&self) -> Result<BTreeMap<Path, u64>> {
         let mut ledger = self.ledger.lock().map_err(|_| error("Generated write ledger unavailable"))?;

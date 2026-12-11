@@ -10,7 +10,7 @@ use arrow_array::{Array, LargeBinaryArray, RecordBatch, RecordBatchIterator, Rec
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
 use futures::TryStreamExt;
 use lance::{blob::{BlobDescriptor, BlobDescriptorArrayBuilder, BlobFile, BlobWriteSources},
-    dataset::{builder::DatasetBuilder, InsertBuilder, WriteMode, WriteParams},
+    dataset::{builder::DatasetBuilder, DataFileTarget, InsertBuilder, WriteMode, WriteParams},
     session::{Session, UnregisteredExternalBlobPolicy}, Dataset};
 use lance_core::{datatypes::BlobV2Layout, Error, Result};
 use lance_file::{reader::FileReaderOptions, version::{ConcreteFileVersion, LanceFileVersion},
@@ -18,7 +18,7 @@ use lance_file::{reader::FileReaderOptions, version::{ConcreteFileVersion, Lance
 use lance_io::object_store::ObjectStoreRegistry;
 use lance_table::{
     feature_flags::MANAGED_BLOBS_META_KEY,
-    format::{pb, DataStorageFormat, Manifest, ManifestBuildConfig, RowIdMeta},
+    format::{pb, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig, RowIdMeta},
     io::{commit::{write_manifest_file_to_path, ManifestLocation, ManifestNamingScheme, RenameCommitHandler},
         manifest::read_manifest},
     rowids::read_row_ids,
@@ -533,7 +533,7 @@ async fn prepare_managed_blob_create_fields(
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
 ) -> Result<PreparedManagedBlob> {
     prepare_managed_blob_fields(parent, input, input_budget, stage_budget, metadata_budget,
-        intent_id, transaction_id, timestamp_nanos, None).await
+        intent_id, transaction_id, timestamp_nanos, None, None).await
 }
 
 pub(crate) async fn prepare_managed_blob_append(
@@ -545,13 +545,38 @@ pub(crate) async fn prepare_managed_blob_append(
         return Err(invalid("Managed Blob APPEND requires the original singleton field"));
     }
     prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
-        intent_id, transaction_id, timestamp_nanos, Some(parent)).await
+        intent_id, transaction_id, timestamp_nanos, Some(parent), None).await
+}
+
+/// The resolved cell and its cumulative bounded read grant are already
+/// owned by the retained source. Neither URI nor credentials are resolved here.
+pub(crate) struct RetainedBlobAppendInput {
+    pub(crate) source: ResolvedManagedBlobSource,
+    pub(crate) budget: MetadataReadBudget,
+}
+
+/// Official prepared Blob v2 part/assembly path for one original selected
+/// retained cell. The original candidate owner still publishes the APPEND.
+pub(crate) async fn prepare_managed_blob_append_resolved(
+    spill: &FsPath, input: Box<dyn RecordBatchReader + Send>,
+    input_budget: usize, stage_budget: u64, metadata_budget: u64,
+    intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128,
+    parent: &ManagedBlobParent, media: RetainedBlobAppendInput,
+) -> Result<PreparedManagedBlob> {
+    if managed_schema_fields(&input.schema())?.len() != 1 || media.source.row != 0
+        || media.source.length == 0 || media.source.length > 64 * 1024 * 1024 - 64 * 1024
+    {
+        return Err(invalid("Retained Blob APPEND requires one exact bounded source cell"));
+    }
+    prepare_managed_blob_fields(spill, input, input_budget, stage_budget, metadata_budget,
+        intent_id, transaction_id, timestamp_nanos, Some(parent), Some(media)).await
 }
 
 async fn prepare_managed_blob_fields(
     parent: &FsPath, input: Box<dyn RecordBatchReader + Send>,
     input_budget: usize, stage_budget: u64, metadata_budget: u64,
     intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, base: Option<&ManagedBlobParent>,
+    media: Option<RetainedBlobAppendInput>,
 ) -> Result<PreparedManagedBlob> {
     if transaction_id.is_nil() || timestamp_nanos == 0 || intent_id.len() != 64
         || !intent_id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
@@ -597,14 +622,57 @@ async fn prepare_managed_blob_fields(
         }),
         ..Default::default()
     };
-    let checked = CheckedInput { input, schema: schema.clone(), blobs: fields.clone(),
-        facts: facts.clone(), input_budget };
-    let stream = RecordBatchIterator::new(checked, schema);
-    let sdk = if let (Some(prior), Some(owner)) = (base, overlay.clone()) {
+    let (sdk_read_version, operation, scratch) = if let Some(media) = media {
+        // A single elected logical row carries a payload-free Blob cell.
+        // All physical part/media bytes stay in the original bounded stage.
+        let prior = base.ok_or_else(|| invalid("Resolved Blob requires its accepted APPEND parent"))?;
+        let owner = overlay.clone().ok_or_else(|| invalid("Resolved Blob requires its original stage overlay"))?;
         let dataset = prior.dataset(owner, session).await?;
-        InsertBuilder::new(dataset).with_params(&params).execute_uncommitted_stream(stream).await?
+        let mut input = input;
+        let batch = input.next().transpose()?.ok_or_else(|| invalid("Retained Blob input has no row"))?;
+        if batch.num_rows() != 1 || batch.schema() != schema || input.next().transpose()?.is_some()
+            || batch.get_array_memory_size() > input_budget {
+            return Err(invalid("Retained Blob input differs from its original single-row allocation"));
+        }
+        let input_bytes = batch.get_array_memory_size();
+        let source_bytes = media.source.length;
+        if media.budget.remaining() != source_bytes.checked_mul(2)
+            .ok_or_else(|| invalid("Retained Blob read grant exceeds representable range"))? {
+            return Err(invalid("Retained Blob read grant differs from original hash and copy"));
+        }
+        let (prepared, sources, row_facts) = prepare_resolved_blob_batch(batch, vec![media.source],
+            &media.budget, 0).await?;
+        let target = DataFileTarget::new(None, Arc::new(prior.manifest.schema.clone()), ConcreteFileVersion::V2_2)?;
+        let part = dataset.write_data_file_part_with_blob_sources(&target, None,
+            futures::stream::iter([Ok((prepared, sources))]), FileWriterOptions {
+                data_cache_bytes: Some(4 * 1024 * 1024),
+                max_page_bytes: Some(1024 * 1024),
+                keep_original_array: Some(false),
+            }).await?;
+        if part.num_rows() != 1 || media.budget.remaining() != 0 {
+            return Err(invalid("Official Blob part differs from its exact retained row and read grant"));
+        }
+        let scratch = stage.closed_blob_part(part.size_bytes())?;
+        let file = dataset.concat_data_file_parts(&target, &[part]).await?;
+        let mut fragment = Fragment::new(0).with_physical_rows(1);
+        fragment.files.push(file);
+        let mut closed = facts.lock().map_err(|_| invalid("Managed Blob input facts unavailable"))?;
+        closed.media.insert(fields[0], row_facts);
+        closed.rows = 1;
+        closed.bytes = input_bytes;
+        closed.complete = true;
+        (prior.manifest.version, Operation::Append { fragments: vec![fragment] }, Some(scratch))
     } else {
-        InsertBuilder::new(STAGE_URI).with_params(&params).execute_uncommitted_stream(stream).await?
+        let checked = CheckedInput { input, schema: schema.clone(), blobs: fields.clone(),
+            facts: facts.clone(), input_budget };
+        let stream = RecordBatchIterator::new(checked, schema);
+        let sdk = if let (Some(prior), Some(owner)) = (base, overlay.clone()) {
+            let dataset = prior.dataset(owner, session).await?;
+            InsertBuilder::new(dataset).with_params(&params).execute_uncommitted_stream(stream).await?
+        } else {
+            InsertBuilder::new(STAGE_URI).with_params(&params).execute_uncommitted_stream(stream).await?
+        };
+        (sdk.read_version, sdk.operation, None)
     };
     let (rows, expected) = {
         let mut facts = facts.lock().map_err(|_| invalid("Managed Blob input facts unavailable"))?;
@@ -618,10 +686,9 @@ async fn prepare_managed_blob_fields(
     let preceding_rows = base.map(|prior| prior.manifest.next_row_id).unwrap_or(0);
     let total_rows = preceding_rows.checked_add(rows as u64).filter(|rows| *rows <= MAX_ROWS as u64)
         .ok_or_else(|| invalid("Managed Blob candidate exceeds original total row grant"))?;
-    if sdk.read_version != read_version {
+    if sdk_read_version != read_version {
         return Err(invalid("Managed Blob SDK returned a different original source version"));
     }
-    let operation = sdk.operation;
     let (fragments, schema) = match (&operation, base) {
         (Operation::Overwrite { fragments, schema, .. }, None) => (fragments, schema),
         (Operation::Append { fragments }, Some(prior)) => (fragments, &prior.manifest.schema),
@@ -706,12 +773,24 @@ async fn prepare_managed_blob_fields(
     let mut receipts = base.map(|prior| prior.receipts.clone()).unwrap_or_default();
     let mut objects = BTreeMap::new();
     let mut members = Vec::new();
-    let closed = stage.seal()?;
+    let mut closed = stage.seal()?;
+    if let Some(part) = scratch {
+        // The SDK part remains inside the original byte-charged local stage
+        // until original retirement. It is not a manifest-referenced DATA object.
+        if closed.remove(&part).is_none() {
+            return Err(invalid("Resolved Blob original SDK part is absent after assembly"));
+        }
+    }
     for (path, size) in &closed {
         let stat = observe(stage.as_ref(), path, None).await?;
         if stat.size != *size { return Err(invalid("Managed Blob closed member differs from SDK write ledger")); }
         let exact = ExactObject::new(stage.clone(), stat, (metadata_budget as usize).max(4 * 1024 * 1024))?;
         let relative = stage.relative(path)?;
+        if let Some(file) = relative.strip_prefix("data/") {
+            if !staged_files.contains(file) {
+                return Err(invalid("Managed Blob stage contains an unselected SDK DATA object"));
+            }
+        }
         let digest = digest_object(&exact).await?;
         members.push(ManagedBlobMember { relative_path: relative.clone(), bytes: *size, sha256: digest });
         let selected = if let Some(owner) = overlay.as_ref() {
@@ -784,6 +863,17 @@ pub(crate) struct ObservedManagedBlobCandidate {
 }
 
 impl ObservedManagedBlobCandidate {
+    /// Independently prove the actual appended stable row matches its original selected range.
+    pub(crate) fn require_retained_append(&self, field_id: i32, row: u64,
+            size: u64, digest: [u8; 32]) -> Result<()> {
+        if self.manifest.next_row_id != row.checked_add(1).ok_or_else(|| invalid("Blob row overflow"))?
+            || self.media.get(&field_id).and_then(|rows| rows.get(row as usize))
+                != Some(&Some(MediaFact { size, digest })) {
+            return Err(invalid("Observed appended media differs from its original retained range"));
+        }
+        Ok(())
+    }
+
     /// Return seals in the official manifest schema order, not numeric ID
     /// order and never a field-index surrogate.
     pub(crate) fn field_rows(&self) -> Result<Vec<(i32, [u8; 32])>> {
@@ -1116,6 +1206,44 @@ pub(crate) mod tests {
             assert!(next.members.iter().all(|member| old.members.iter()
                 .all(|prior| prior.relative_path != member.relative_path)));
             assert_eq!(parent.manifest.version, 1);
+
+            // Actual private generated-stage part and concat over the same
+            // retained parent. The selected managed source is its own
+            // immutable original carrier; the Arrow cell carries no payload.
+            let member = old.members.iter().find(|member| member.relative_path.starts_with("_blobs/"))
+                .unwrap();
+            let source = old.objects[&member.relative_path].clone();
+            let length = 2 * 1024 * 1024 - 29;
+            let digest = Sha256::digest(vec![7u8; length as usize]).into();
+            let media_budget = MetadataReadBudget::new(length * 2);
+            let schema = ordinary_media(false).schema();
+            let DataType::Struct(fields) = schema.field(1).data_type() else { unreachable!() };
+            let logical = StructArray::new(fields.clone(), vec![
+                Arc::new(LargeBinaryArray::from_iter([None::<&[u8]>])),
+                Arc::new(StringArray::from(vec![None::<&str>])),
+            ], Some(NullBuffer::from(vec![true])));
+            let input = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Int64Array::from(vec![4])), Arc::new(logical),
+            ]).unwrap();
+            let resolved_intent = "3c".repeat(32);
+            let resolved = prepare_managed_blob_append_resolved(&std::env::temp_dir(),
+                Box::new(RecordBatchIterator::new(vec![Ok(input)], schema)),
+                1024 * 1024, 16 * 1024 * 1024, 4 * 1024 * 1024,
+                &resolved_intent, Uuid::new_v4(), 3000, &parent, RetainedBlobAppendInput {
+                    source: ResolvedManagedBlobSource { row: 0, object: source, offset: 17, length, sha256: digest },
+                    budget: media_budget.clone(),
+                }).await.unwrap();
+            assert_eq!(resolved.manifest.version, 2);
+            assert_eq!(resolved.manifest.next_row_id, 5);
+            assert_eq!(media_budget.remaining(), 0);
+            assert!(resolved.manifest.fragments.iter().take(old.manifest.fragments.len())
+                .eq(old.manifest.fragments.iter()));
+            assert_eq!(resolved.members.iter().filter(|member| member.relative_path.starts_with("data/")).count(), 1);
+            assert_eq!(resolved.members.iter().filter(|member| member.relative_path.starts_with("_blobs/")).count(), 1);
+            assert!(resolved.members.iter().all(|member| old.members.iter()
+                .all(|prior| prior.relative_path != member.relative_path)));
+            assert!(resolved.stage.seal().unwrap().len() > resolved.members.len());
+            resolved.retire_stage().unwrap();
             // Source owner is still independent and re-openable after the
             // new candidate is generated. No provider commit is attempted.
             for member in &old.members {

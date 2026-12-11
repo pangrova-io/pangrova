@@ -64,9 +64,9 @@ public final class ManagedBlobQualificationMain {
     }
 
     public record Receipt(String executionId, String fingerprint, String readOwner, long readBytes, String readSha256,
-            List<ManagedBlobRetainedQualification.RangeRead> ranges) {}
+            List<ManagedBlobRetainedQualification.RangeRead> ranges, long partitionId) {}
 
-    public record Generations(Receipt initial, Receipt appended, Receipt inherited) {}
+    public record Generations(Receipt initial, Receipt appended, Receipt inherited, Receipt referenced) {}
 
     private ManagedBlobQualificationMain() {}
 
@@ -95,24 +95,36 @@ public final class ManagedBlobQualificationMain {
         // Trusted fixture setup only. The private definition uses the actual connector/Native port,
         // the ordinary table-registration path and durable tenant metadata, not SQL bypass flags.
         createDefinition(bootstrap, caller);
-        var initial = submitWrite(bootstrap, caller, input.tenant(), 1);
-        var appended = submitWrite(bootstrap, caller, input.tenant(), 2);
-        // Reopen the prior immutable version *after* the second publication, and both current rows.
+        var initial = submitWrite(bootstrap, caller, input.tenant(), 1, Optional.empty());
+        var appended = submitWrite(bootstrap, caller, input.tenant(), 2, Optional.empty());
+        // Source row is actually selected by the official SDK, not guessed
+        // from fragment names or reconstructed from a test-side raw URI.
+        var mediaSource = receipt(bootstrap, caller, appended, 2, 1);
+        var selected = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell(
+                "payload", mediaSource.partitionId(), 0, 1, acceptedFieldId(bootstrap, appended.commitFingerprint(), 2),
+                0, MEDIA_BYTES);
+        var referenced = submitWrite(bootstrap, caller, input.tenant(), 3, Optional.of(selected));
+        // Reopen both earlier immutable versions *after* the retained-input publication.
         var historical = receipt(bootstrap, caller, initial, 1, 0);
         var next = receipt(bootstrap, caller, appended, 2, 1);
         var inherited = receipt(bootstrap, caller, appended, 2, 0);
+        var copied = receipt(bootstrap, caller, referenced, 3, 2);
         Path staging = directory.resolve("receipt.staging");
-        JsonMapperFactory.shared().writeValue(staging.toFile(), new Generations(historical, next, inherited));
+        JsonMapperFactory.shared().writeValue(staging.toFile(), new Generations(historical, next, inherited, copied));
         Files.move(staging, directory.resolve("receipt.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     }
 
     private static WriteCommitEntry submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
-            String tenant, int version) throws Exception {
+            String tenant, int version,
+            Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell> media)
+            throws Exception {
         String queryId = UUID.randomUUID().toString();
-        String sql = insertSql(version - 1);
+        String sql = media.isPresent() ? referenceSql(version) : insertSql(version - 1);
         var statement = new AntlrSqlParser().parse(sql);
-        var admission = new OriginalInputInsertAdmission(queryId, tenant,
-                new QualifiedTableName(CATALOG, SCHEMA, TABLE), LIMITS);
+        var target = new QualifiedTableName(CATALOG, SCHEMA, TABLE);
+        var admission = media.map(cell -> new OriginalInputInsertAdmission(queryId, tenant, target,
+                new NativeOriginalInputLimits(1, MIB, 4 * MIB, 4), cell))
+                .orElseGet(() -> new OriginalInputInsertAdmission(queryId, tenant, target, LIMITS));
         var queries = bootstrap.getQueryManager();
         var dispatcher = bootstrap.originalInputQualificationDispatcher();
         var submitted = queries.submitAdmittedWrite(queryId, sql, caller.withQueryId(queryId),
@@ -138,7 +150,7 @@ public final class ManagedBlobQualificationMain {
             int version, int row) throws Exception {
         var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint(), version, row);
         return new Receipt(entry.queryId(), entry.commitFingerprint(), read.owner(), read.payload().bytes(),
-                read.payload().sha256(), read.payload().ranges());
+                read.payload().sha256(), read.payload().ranges(), read.payload().partitionId());
     }
 
     private record RetainedRead(String owner, ManagedBlobRetainedQualification.Read payload) {}
@@ -246,7 +258,8 @@ public final class ManagedBlobQualificationMain {
                     var row = new RowType(List.of(new RowField("data", VarbinaryType.INSTANCE),
                             new RowField("uri", VarcharType.UNBOUNDED)));
                     var definition = new ConnectorTableMetadata(new SchemaTableName(SCHEMA, TABLE),
-                            List.of("id", "payload"), List.of(new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
+                            List.of("id", "payload"), List.of(
+                                    new ConnectorTableMetadata.Column("id", PangrovaType.BIGINT),
                                     new ConnectorTableMetadata.Column("payload", PangrovaType.STRUCT,
                                             OptionalInt.empty(), row)),
                             Map.of("lance.blob.managed", "true", "lance.blob.column.payload", "true"));
@@ -267,6 +280,11 @@ public final class ManagedBlobQualificationMain {
         if (result.state() != QueryState.FINISHED || result.resultDisposition() != ResultDisposition.NONE) {
             throw new IllegalStateException("Private fixture definition did not complete");
         }
+    }
+
+    private static String referenceSql(int id) {
+        return "INSERT INTO " + CATALOG + "." + SCHEMA + "." + TABLE + " SELECT CAST(" + id
+                + " AS BIGINT), ROW(data => CAST(NULL AS VARBINARY), uri => CAST(NULL AS VARCHAR))";
     }
 
     /** Real binary SQL literal above the released SDK's 64 KiB inline cutoff, under parser limits. */

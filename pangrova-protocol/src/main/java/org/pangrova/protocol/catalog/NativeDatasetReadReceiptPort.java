@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 import io.substrait.proto.Plan;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -140,6 +141,25 @@ public interface NativeDatasetReadReceiptPort {
                 throw new IllegalStateException("Retained partition planning deadline expired");
             }
         }
+    }
+
+    /** Internal logical source cell selector. No path, provider revision or credentials supplied by the caller. */
+    record RetainedMediaCell(String column, long partitionId, int physicalOffset, long stableRowId,
+            int fieldId, long rangeOffset, long rangeLength) {
+        public RetainedMediaCell {
+            if (column == null || column.isBlank() || partitionId < 0 || partitionId >= PARTITION_ID_LIMIT
+                    || physicalOffset < 0 || physicalOffset >= MAX_PARTITION_ROWS || fieldId < 0
+                    || rangeOffset < 0 || rangeLength <= 0
+                    || rangeLength > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES) {
+                throw new IllegalArgumentException("Original retained-media cell exceeds its typed selection");
+            }
+        }
+    }
+
+    /** Only an already-authorized raw read owner and its original live pin can supply this private input. */
+    default OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
+            SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, RetainedMediaCell cell) {
+        throw new UnsupportedOperationException("Connector has no qualified retained media input");
     }
 
     /** The existing authenticated metadata control plans exact SDK requirements, then the same

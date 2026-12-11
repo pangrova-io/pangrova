@@ -28,6 +28,9 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
+import org.pangrova.common.cdc.CdcTargetKind;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.planner.metadata.DdlTypeMapper;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
@@ -138,6 +141,10 @@ public final class DdlExecutor {
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
         var catalogHandle = catalogRegistry.getCatalog(ref.catalog());
         ConnectorMetadata metadata = catalogHandle.getMetadata(session);
+        if (CdcTargetKind.fromProperties(stmt.properties()) == CdcTargetKind.EVENT_TABLE
+                && !(metadata instanceof RealtimeCdcTableInitialization)) {
+            throw new UnsupportedOperationException("Connector does not support an explicit realtime event CREATE");
+        }
         catalogRegistry.tableControl().registrations().requireCreatableName(ref.catalog(), ref.schema(), ref.table());
         if (stmt.ifNotExists() && ConnectorTableLookup.tableExists(metadata, session, ref)) {
             LOG.info("event=table_exists_skip table={}", ref);
@@ -172,6 +179,34 @@ public final class DdlExecutor {
         invalidateSchemaCache();
         LOG.info("event=table_created table={}", ref);
         return List.of();
+    }
+
+    /** Reopens the actual declared connector definition, never a newly constructed physical table handle. */
+    public long realtimeEventBaseVersion(CreateTableStatement statement, QuerySession context) {
+        var ref = SessionTableNames.resolveTableRef(statement.tableName().parts(), context);
+        var session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
+        var metadata = ConnectorTableLookup.getMetadata(catalogRegistry, ref.catalog(), session);
+        var table = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        if (!(metadata instanceof RealtimeCdcTableInitialization realtime)) {
+            throw new UnsupportedOperationException("Connector does not support realtime event initialization");
+        }
+        return realtime.realtimeEventBaseVersion(session, table);
+    }
+
+    /** The existing exact source owner still checks the current original table SELECT and ALTER scope. */
+    public void initializeRealtimeEventTable(CreateTableStatement statement, QuerySession context) {
+        var ref = SessionTableNames.resolveTableRef(statement.tableName().parts(), context);
+        var session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
+        var metadata = ConnectorTableLookup.getMetadata(catalogRegistry, ref.catalog(), session);
+        var table = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        if (!(metadata instanceof RealtimeCdcTableInitialization realtime)) {
+            throw new UnsupportedOperationException("Connector does not support realtime event initialization");
+        }
+        var scope = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
+                ref, java.util.Set.copyOf(RealtimeCdcEventSchema.names()), ref);
+        realtime.initializeRealtimeEventTable(session, table,
+                org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec.encode(scope));
+        invalidateSchemaCache();
     }
 
     private void registerCreatedTable(CatalogDescriptor descriptor, ConnectorMetadata metadata,

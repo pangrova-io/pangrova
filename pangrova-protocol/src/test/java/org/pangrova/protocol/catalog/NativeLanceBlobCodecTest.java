@@ -166,6 +166,90 @@ class NativeLanceBlobCodecTest {
                 .hasMessageContaining("bounded Native descriptor closure");
     }
 
+    @Test
+    void retainedMediaPreservesOriginalConnectorAllocationAndExactManagedRange() throws Exception {
+        String route = Sha256Digests.sha256Hex("route");
+        String root = "s3://bucket/db/table";
+        String intent = Sha256Digests.sha256Hex("intent");
+        var scope = new CatalogObjectMembership.Scope(route, root);
+        String manifestPath = "_pangrova/prepared/" + intent + ".manifest";
+        var manifest = receipt(scope, manifestPath, "manifest-v1", "manifest");
+        var carrier = receipt(scope, "data/descriptor.lance", "carrier-v1", "header");
+        var payload = receipt(scope, "_blobs/media.blob", "payload-v1", "xxpictureyy");
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 2),
+                "tenant", "table", 1, root, 3, manifestPath, HexFormat.of().parseHex(manifest.sha256()),
+                sha("physical").getDigest().toByteArray(), manifest.revision().sizeBytes(), "V2", intent, 1, route);
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(2).setConfigurationFingerprint(sha("catalog"))
+                .build();
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), manifest, 2,
+                CatalogObjectMembership.verifyExact(scope,
+                        List.of(new CatalogObjectMembership.Required(payload.uri(), 11),
+                                new CatalogObjectMembership.Required(carrier.uri(), 6)).iterator(),
+                        List.of(payload, carrier).iterator()).digest(scope));
+        var exact = authority(scope, closure, Map.of(carrier.uri(), carrier, payload.uri(), payload));
+        var snapshotRef = SourceSnapshotCodec.encode(snapshot, catalog);
+        var bare = ScanPartitionDetail.newBuilder().setAcceptedSnapshot(snapshotRef).setPartitionId(4)
+                .setPhysicalRows(3).setPhysicalSchemaSha256(snapshotRef.getPhysicalSchemaSha256())
+                .setManifestSha256(snapshotRef.getManifestSha256()).build();
+        var historical = NativeDatasetReadReceiptCodec.bind(bare, new NativeDatasetReadReceiptPort.Hydrated(snapshot,
+                new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(snapshot), 4, 3, List.of()),
+                exact.selectAcceptedExactMembers(snapshot, List.of())));
+        var req = DatasetPlanPartitionReadRequest.newBuilder().setManifestPartition(historical).setCatalog(catalog)
+                .setBlobFieldId(0).setDeadlineEpochMs(1000).setMetadataBudgetBytes(NativeLanceBlobCodec.MAX_METADATA_BYTES)
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader")).build();
+        var observations = DatasetPlanPartitionReadResult.newBuilder().setSdkJoined(true)
+                .setManifestPartition(historical)
+                .setBlobField(BlobFieldReadRequirements.newBuilder().setFieldId(0)
+                        .setSemanticSchemaV3Sha256(sha("semantic")))
+                .addObjects(LancePartitionObjectRequirement.newBuilder().setRelativePath("data/descriptor.lance")
+                        .setExpectedSizeBytes(6)).build();
+        var admission = NativeDatasetReadPlanCodec.decodeBlobField(req, RuntimeCommandResponse.newBuilder()
+                .setSuccess(true).setPayload(com.google.protobuf.Any.pack(observations)).build());
+        var selection = NativeLanceBlobCodec.bind(snapshot, catalog, admission, 2, 55, exact)
+                .toBuilder().setFieldName("payload").build();
+        var plan = LanceBlobPlanResult.newBuilder().setSdkJoined(true).setFieldName("payload")
+                .setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))
+                .setBlobDescriptor(LanceBlobDescriptor.newBuilder()
+                        .setPlacement(LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED)
+                        .setRelativePath("_blobs/media.blob").setObjectOffset(0).setLength(11)).build();
+        var originalPayload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
+        var media = org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
+                .setSelection(selection).setOriginalPlan(plan).setPayload(originalPayload)
+                .setDestinationColumn("payload").setExecutionId("query").setRangeOffset(2).setRangeLength(7)
+                .setRangeSha256(sha("picture")).setSourceHoldId(
+                        org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia("query").id())
+                .build();
+        var output = new org.pangrova.connector.api.metadata.NativeWriteAllocation(root,
+                org.pangrova.connector.api.enums.NativeWriteOperation.APPEND, snapshot.version(), new byte[32],
+                "write", "_pangrova/write-staging/write", "generation", List.of("payload"));
+        var field = new org.apache.arrow.vector.types.pojo.Field("payload",
+                new org.apache.arrow.vector.types.pojo.FieldType(true,
+                        new org.apache.arrow.vector.types.pojo.ArrowType.Struct(), null,
+                        Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
+                        org.apache.arrow.vector.types.pojo.Field.nullable("data",
+                                new org.apache.arrow.vector.types.pojo.ArrowType.LargeBinary()),
+                        org.apache.arrow.vector.types.pojo.Field.nullable("uri",
+                                new org.apache.arrow.vector.types.pojo.ArrowType.Utf8())));
+        var allocated = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.freeze(output,
+                new org.apache.arrow.vector.types.pojo.Schema(List.of(field)), 1, 8192, 16384, 8);
+        var write = org.pangrova.protocol.v2.WriteOutputBinding.newBuilder().setLance(
+                org.pangrova.protocol.v2.LanceWriteBinding.newBuilder().setCatalog(catalog)
+                        .setOperation(org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                        .setBaseSnapshot(snapshotRef).setOriginalInputAllocation(
+                                org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.encode(allocated)))
+                .build();
+        var bound = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(write, media);
+        assertThat(org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.matchesConnectorAllocation(
+                allocated, bound.getLance())).isTrue();
+        var reopened = LanceOriginalInputCohort.retainedMedia(bound.toByteArray()).orElseThrow();
+        assertThat(SourceRetentionIdentity.from(reopened.source())).isEqualTo(SourceRetentionIdentity.from(snapshot));
+        assertThat(reopened.owner().id()).isEqualTo(media.getSourceHoldId());
+        assertThat(reopened.column()).isEqualTo("payload");
+        assertThat(reopened.wire().getRangeSha256()).isEqualTo(sha("picture"));
+        assertThat(reopened.wire().getPayload()).isEqualTo(originalPayload);
+    }
+
     private static CatalogObjectMembership.ExactReceipt receipt(CatalogObjectMembership.Scope scope,
             String path, String version, String value) {
         byte[] bytes = value.getBytes(StandardCharsets.UTF_8);

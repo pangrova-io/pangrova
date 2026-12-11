@@ -37,6 +37,10 @@ public final class LanceBlobStageControlCodec {
                         .getDigest()))) {
             throw new IllegalArgumentException("Blob stage control differs from its originally issued input");
         }
+        if (prepare && request.getInput().getAllocation().hasRetainedMedia()
+                && !request.getInput().hasAppendBase()) {
+            throw new IllegalArgumentException("Original retained Blob requires its exact APPEND parent");
+        }
         if (prepare && request.getInput().hasAppendBase()) {
             var parent = LanceBlobAppendParent.decode(request.getInput().getAppendBase(), request.getCatalog(),
                     request.getDatasetUri(), HexFormat.of().formatHex(request.getExactRevisionScopeSha256()
@@ -45,6 +49,10 @@ public final class LanceBlobStageControlCodec {
                     || request.getInput().getRows() <= 0
                     || request.getInput().getRows() > LanceBlobAppendParent.MAX_ROWS - parent.rows()) {
                 throw new IllegalArgumentException("Blob APPEND stage differs from its original accepted parent");
+            }
+            if (request.getInput().getAllocation().hasRetainedMedia()) {
+                NativeLanceBlobCodec.requireOriginalStageInput(request.getInput(), request.getCatalog(),
+                        request.getExecutionId(), parent);
             }
         }
     }

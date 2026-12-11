@@ -252,6 +252,15 @@ jobs:
             grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
           done
           for test in \
+            managed_blob_write::tests::original_blob_append_preserves_exact_parent_members_and_row_facts \
+            managed_blob_write::tests::official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history \
+            managed_blob_write::tests::official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches; do
+            log="$work/${test##*::}.log"
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+          for test in \
             modern_preparation::tests::prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar \
             modern_preparation::tests::ordinary_create_row_delete_reopens_survivors_and_unchanged_parent \
             modern_preparation::tests::ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite \
@@ -352,6 +361,9 @@ jobs:
             ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-artifact.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_write.log
             ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_lease_ffi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/original_blob_append_preserves_exact_parent_members_and_row_facts.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches.log
             ${{ runner.temp }}/lance-ordinary-dataset/prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary_create_row_delete_reopens_survivors_and_unchanged_parent.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite.log

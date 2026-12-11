@@ -125,6 +125,12 @@ LanceCBlobStage* lance_ffi_blob_stage_create(struct ArrowArrayStream* stream,
 LanceCBlobStage* lance_ffi_blob_stage_append(struct ArrowArrayStream* stream,
     const LanceCBlobStageOptions* options, const LanceCStorage* storage,
     const uint8_t* base, size_t base_len, uint64_t deadline, LanceCBlobStageInfo* info);
+/* Original retained-media APPEND: same exact parent and a bounded held
+ * cell selection already frozen in the original task allocation. */
+LanceCBlobStage* lance_ffi_blob_stage_append_retained(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, const uint8_t* media, size_t media_len,
+    uint64_t deadline, LanceCBlobStageInfo* info);
 /* Read one stable SDK field ID from sealed schema order. No borrowed
  * array or caller-supplied field name crosses the ABI. */
 int32_t lance_ffi_blob_stage_field_id(const LanceCBlobStage* stage, uint32_t ordinal, int32_t* field_id);
@@ -140,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 28u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 29u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -478,7 +484,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI28 candidate.
+// Private ordinary maintenance role of the same official ABI29 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

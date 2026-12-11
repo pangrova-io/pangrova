@@ -1010,6 +1010,13 @@ impl SnapshotReadSession {
     /// Resolve the exact selected Blob descriptor's physical prerequisites
     /// without opening them, so the authority can hydrate only its original
     /// accepted carrier/lineage/deletion receipts.
+    /// The actual SDK manifest supplies the logical name for its stable Blob field.
+    pub(crate) fn blob_field_name(&self, field_id: i32) -> Result<&str> {
+        self.manifest.schema.fields.iter().find(|field| field.id == field_id && field.is_blob_v2())
+            .map(|field| field.name.as_str())
+            .ok_or_else(|| invalid("Blob logical field is absent from its exact manifest"))
+    }
+
     pub(crate) fn blob_descriptor_requirements(
         &self, manifest_sha256: [u8; 32], partition_id: u64, field_id: i32,
     ) -> Result<Vec<PartitionObjectRequirement>> {

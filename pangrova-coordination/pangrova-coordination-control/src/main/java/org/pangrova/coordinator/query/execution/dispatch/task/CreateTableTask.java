@@ -1,6 +1,20 @@
 package org.pangrova.coordinator.query.execution.dispatch.task;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
+
+import org.pangrova.common.cdc.CdcTargetKind;
+import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
+import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
+import org.pangrova.parser.api.ast.ExpressionItem;
+import org.pangrova.parser.api.ast.Literal;
+import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.SelectItem;
+import org.pangrova.parser.api.ast.SetQuery;
+import org.pangrova.parser.api.ast.expression.CastExpression;
+import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
 
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.query.api.enums.StatementCategory;
@@ -18,6 +32,7 @@ public final class CreateTableTask implements MetadataTask<CreateTableStatement>
 
     private final DdlExecutor executor;
     private final java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> original;
+    private final NativeDmlCompileFunction nativeWrites;
 
     public CreateTableTask(DdlExecutor executor) {
         this(executor, java.util.Optional.empty());
@@ -25,14 +40,54 @@ public final class CreateTableTask implements MetadataTask<CreateTableStatement>
 
     public CreateTableTask(DdlExecutor executor,
             java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> original) {
+        this(executor, original, null);
+    }
+
+    /** Borrows the same actual Native DML dispatch used by ordinary CREATE TABLE AS SELECT. */
+    public CreateTableTask(DdlExecutor executor,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> original,
+            NativeDmlCompileFunction nativeWrites) {
         this.executor = executor;
         this.original = java.util.Objects.requireNonNull(original);
+        this.nativeWrites = nativeWrites;
     }
 
     @Override
     public StatementResult execute(CreateTableStatement statement, StatementExecutionContext context) {
+        return DAGCompletionEvaluator.awaitResult(start(statement, context), context.queryId(), () -> { });
+    }
+
+    @Override
+    public CompletionStage<StatementResult> start(CreateTableStatement statement, StatementExecutionContext context) {
+        boolean events = CdcTargetKind.fromProperties(statement.properties()) == CdcTargetKind.EVENT_TABLE;
+        if (events && nativeWrites == null) {
+            throw new UnsupportedOperationException("Realtime event CREATE requires its original Native task host");
+        }
         List<TypedRow> rows = executor.executeCreateTable(statement, context, original);
         String mutatedTable = StatementTableTargets.resolve(statement, context.session()).toString();
-        return StatementResult.fromRows(rows, mutatedTable, StatementCategory.DDL);
+        var complete = StatementResult.fromRows(rows, mutatedTable, StatementCategory.DDL);
+        if (!events) return CompletableFuture.completedFuture(complete);
+        long version = executor.realtimeEventBaseVersion(statement, context.session());
+        if (version == 0) {
+            return nativeWrites.apply(context.stateMachine(), context.session(), emptyEventInsert(statement))
+                    .thenApply(result -> {
+                        if (result == null) {
+                            throw new IllegalStateException("Realtime event CREATE has no original Native result");
+                        }
+                        executor.initializeRealtimeEventTable(statement, context.session());
+                        return complete;
+                    });
+        }
+        executor.initializeRealtimeEventTable(statement, context.session());
+        return CompletableFuture.completedFuture(complete);
+    }
+
+    /** The original empty typed INSERT remains a real Native write plan, never a fabricated empty receipt. */
+    static InsertSelectStatement emptyEventInsert(CreateTableStatement statement) {
+        List<SelectItem> columns = statement.columns().stream().map(column -> (SelectItem) new ExpressionItem(
+                new CastExpression(Literal.ofNull(), column.type()), Optional.of(column.name()))).toList();
+        var empty = new Query(false, columns, List.of(), Optional.of(Literal.ofBoolean(false)),
+                List.of(), Optional.empty(), List.of(), Optional.empty());
+        return new InsertSelectStatement(statement.tableName(), Optional.empty(), false, new SetQuery(List.of(empty)));
     }
 }

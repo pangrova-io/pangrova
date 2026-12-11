@@ -40,7 +40,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     private static final String TABLE = ManagedBlobQualificationMain.TABLE;
 
     @Test
-    void actualOriginalArrowProducerAndOfficialSdkPublishAndReopenAppendedMediaVersions() throws Exception {
+    void actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions() throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)
                     .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
                     .withCommand("server", "/data");
@@ -64,7 +64,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                             + "'warehouse'='s3://" + BUCKET + "/warehouse',"
                             + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
                             + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
-                            + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
+                            + "'native.storage.s3.access-key'='minioadmin',"
+                            + "'native.storage.s3.secret-key'='minioadmin')",
                             ResultProtocol.GRPC_TLS);
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                     var request = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
@@ -74,7 +75,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                     var receiptPath = directory.resolve("receipt.json");
                     await("actual Native producer, joined SDK observation and catalog acceptance")
-                            .atMost(Duration.ofMinutes(6)).until(() -> Files.isRegularFile(receiptPath));
+                            .atMost(Duration.ofMinutes(9)).until(() -> Files.isRegularFile(receiptPath));
                     var generations = JsonMapperFactory.shared().readValue(
                             receiptPath.toFile(), ManagedBlobQualificationMain.Generations.class);
                     var registrations = processes.reports().registrations().stream()
@@ -112,10 +113,18 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         verifyRead(db, initial, 0);
         verifyRead(db, inherited, 0);
         verifyRead(db, appended, 1);
+        var referenced = generations.referenced();
+        assertThat(referenced.executionId()).isNotEqualTo(appended.executionId());
+        assertThat(referenced.fingerprint()).isNotEqualTo(appended.fingerprint());
+        verifyRead(db, referenced, 1);
         long originalData = verifyPublication(db, initial, s3, workers, 1, 0, null);
         long currentData = verifyPublication(db, appended, s3, workers, 2, originalData, initial.fingerprint());
         assertThat(currentData).isGreaterThan(originalData);
-        verifyInheritedMembers(db, generations, originalData);
+        long copiedData = verifyPublication(db, referenced, s3, workers, 3, currentData, appended.fingerprint());
+        assertThat(copiedData).isGreaterThan(currentData);
+        verifyInheritedMembers(db, initial.fingerprint(), appended.fingerprint(), originalData);
+        verifyInheritedMembers(db, appended.fingerprint(), referenced.fingerprint(), currentData);
+        verifyOriginalMediaHold(db, appended.fingerprint(), referenced.executionId());
     }
 
     private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
@@ -142,8 +151,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
             query.setString(3, TABLE);
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
-                assertThat(row.getLong("visible_version")).isEqualTo(2);
-                assertThat(row.getLong("current_rows")).isEqualTo(2);
+                assertThat(row.getLong("visible_version")).isEqualTo(3);
+                assertThat(row.getLong("current_rows")).isEqualTo(3);
                 assertThat(row.getLong("published_version")).isEqualTo(version);
                 assertThat(row.getLong("row_count")).isEqualTo(version);
                 assertThat(row.getString("inherited_membership")).isEqualTo(inherited);
@@ -174,8 +183,8 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyInheritedMembers(DataSource db, ManagedBlobQualificationMain.Generations generations,
-            long expected) throws Exception {
+    private static void verifyInheritedMembers(DataSource db, String initial, String next, long expected)
+            throws Exception {
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT count(*) FROM managed_source_exact_closure_members old_member
                 JOIN managed_source_exact_closure_members new_member
@@ -183,14 +192,39 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                   AND new_member.receipt_fingerprint=old_member.receipt_fingerprint
                 WHERE old_member.fingerprint=? AND new_member.fingerprint=?
                 """)) {
-            query.setString(1, generations.initial().fingerprint());
-            query.setString(2, generations.appended().fingerprint());
+            query.setString(1, initial);
+            query.setString(2, next);
             try (var row = query.executeQuery()) {
                 assertThat(row.next()).isTrue();
                 assertThat(row.getLong(1)).isEqualTo(expected);
                 assertThat(row.next()).isFalse();
             }
         }
+    }
+
+    private static void verifyOriginalMediaHold(DataSource db, String parent, String execution) throws Exception {
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT released_at FROM managed_source_retained_snapshot_pins
+                WHERE fingerprint=? AND owner_namespace=? AND owner_generation=? AND owner_attempt=?
+                """)) {
+            query.setString(1, parent);
+            query.setString(2, owner.indexId());
+            query.setInt(3, owner.generation());
+            query.setString(4, owner.attemptId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getTimestamp(1)).isNotNull();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        var entry = new JdbcWriteCommitJournal(db).getEntry(execution).orElseThrow();
+        var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .decode(entry.authorizationReceipt().authorizationScope());
+        assertThat(scope.permissions()).anyMatch(permission ->
+                permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
+                && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
+                && permission.columns().equals(Set.of("payload")));
     }
 
     private static void verifyRead(DataSource db, ManagedBlobQualificationMain.Receipt receipt, int row)
@@ -270,7 +304,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         digest.update("pangrova.lance.managed-blob.rows.v1\0".getBytes(StandardCharsets.UTF_8));
         digest.update(ByteBuffer.allocate(Long.BYTES).putLong(rows).array());
         for (int row = 0; row < rows; row++) {
-            byte[] media = ManagedBlobQualificationMain.mediaBytes(row);
+            byte[] media = ManagedBlobQualificationMain.mediaBytes(Math.min(row, 1));
             digest.update((byte) 1);
             digest.update(ByteBuffer.allocate(Long.BYTES).putLong(media.length).array());
             digest.update(Sha256Digests.sha256().digest(media));

@@ -9,10 +9,10 @@ use prost::Message;
 
 use crate::{
     managed_blob_lease::{LanceCBlobStage, TRANSFER_WINDOW},
-    canonical::pangrova::protocol::v2::LanceBlobAppendBase,
-    managed_blob_write::{prepare_managed_blob_append, prepare_managed_blob_create,
+    canonical::pangrova::protocol::v2::{LanceBlobAppendBase, OriginalArrowRetainedMediaInput},
+    managed_blob_write::{prepare_managed_blob_append, prepare_managed_blob_append_resolved, prepare_managed_blob_create,
         managed_blob_input_schema, PreparedManagedBlob},
-    modern_blob_ffi::reopen_blob_append_parent,
+    modern_blob_ffi::{reopen_blob_append_parent, resolve_retained_append_input},
     modern_retained_source::joined_source,
     modern_storage_ffi::LanceCStorage,
     joined_owner::JoinedReadTask,
@@ -114,6 +114,26 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append(
     storage: *const LanceCStorage, base: *const u8, base_len: usize, deadline: u64,
     info: *mut LanceCBlobStageInfo,
 ) -> *mut LanceCBlobStage {
+    unsafe { blob_stage_append(stream, options, storage, base, base_len, ptr::null(), 0, false, deadline, info) }
+}
+
+/// Additive original retained-media owner. The prior APPEND ABI continues
+/// to receive only its original accepted parent; this route additionally
+/// receives the typed selection frozen in the original V156 allocation.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_blob_stage_append_retained(
+    stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
+    storage: *const LanceCStorage, base: *const u8, base_len: usize,
+    media: *const u8, media_len: usize, deadline: u64, info: *mut LanceCBlobStageInfo,
+) -> *mut LanceCBlobStage {
+    unsafe { blob_stage_append(stream, options, storage, base, base_len, media, media_len, true, deadline, info) }
+}
+
+unsafe fn blob_stage_append(
+    stream: *mut FFI_ArrowArrayStream, options: *const LanceCBlobStageOptions,
+    storage: *const LanceCStorage, base: *const u8, base_len: usize,
+    media: *const u8, media_len: usize, require_media: bool, deadline: u64, info: *mut LanceCBlobStageInfo,
+) -> *mut LanceCBlobStage {
     ffi(ptr::null_mut(), || {
         if stream.is_null() { return Err("Missing managed Blob Arrow stream".into()); }
         let moved = unsafe { FFI_ArrowArrayStream::from_raw(stream) };
@@ -125,6 +145,16 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append(
         remaining_commit_time(deadline)?;
         let base = LanceBlobAppendBase::decode(unsafe { slice::from_raw_parts(base, base_len) })
             .map_err(|error| error.to_string())?;
+        let media = if media.is_null() && media_len == 0 { None } else {
+            if media.is_null() || media_len == 0 || media_len > 16 * 1024 * 1024 {
+                return Err("Missing bounded original retained media selection".into());
+            }
+            let bytes = unsafe { slice::from_raw_parts(media, media_len) };
+            let decoded = OriginalArrowRetainedMediaInput::decode(bytes).map_err(|error| error.to_string())?;
+            if decoded.encode_to_vec() != bytes { return Err("Original retained media is not canonical".into()); }
+            Some(decoded)
+        };
+        if require_media != media.is_some() { return Err("Missing original retained media input".into()); }
         let accepted = base.snapshot.as_ref().ok_or("Missing original accepted Blob parent")?;
         let catalog = accepted.catalog.as_ref().ok_or("Missing original Blob catalog")?;
         storage.require_binding(catalog, &accepted.tenant_id)?;
@@ -141,11 +171,20 @@ pub unsafe extern "C" fn lance_ffi_blob_stage_append(
                 let parent = reopen_blob_append_parent(storage, &source, &base, catalog,
                     &accepted.tenant_id, &accepted.dataset_uri, &accepted.exact_revision_scope_sha256,
                     options.metadata_bytes).await?;
-                prepare_managed_blob_append(Path::new(&directory), Box::new(input),
-                    usize::try_from(options.input_bytes).map_err(|e| e.to_string())?,
-                    options.stage_bytes, options.metadata_bytes, &hex_digest(&options.intent_sha256),
-                    Uuid::from_bytes(options.transaction_uuid), u128::from(options.timestamp_nanos),
-                    &parent).await.map_err(|error| error.to_string())
+                let input_bytes = usize::try_from(options.input_bytes).map_err(|e| e.to_string())?;
+                let intent = hex_digest(&options.intent_sha256);
+                let transaction = Uuid::from_bytes(options.transaction_uuid);
+                let timestamp = u128::from(options.timestamp_nanos);
+                if let Some(selected) = media.as_ref() {
+                    let selected = resolve_retained_append_input(&source, &base, selected).await?;
+                    prepare_managed_blob_append_resolved(Path::new(&directory), Box::new(input),
+                        input_bytes, options.stage_bytes, options.metadata_bytes, &intent, transaction,
+                        timestamp, &parent, selected).await.map_err(|error| error.to_string())
+                } else {
+                    prepare_managed_blob_append(Path::new(&directory), Box::new(input), input_bytes,
+                        options.stage_bytes, options.metadata_bytes, &intent, transaction,
+                        timestamp, &parent).await.map_err(|error| error.to_string())
+                }
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
             remaining_commit_time(deadline)?;

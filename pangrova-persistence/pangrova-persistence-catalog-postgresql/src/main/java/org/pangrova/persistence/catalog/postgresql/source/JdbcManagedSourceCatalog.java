@@ -2816,6 +2816,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     .orElseThrow();
                 requireSameSnapshot(accepted, publication, next);
                 JdbcWriteCommitJournal.commitPublication(connection, intent, finalization(accepted));
+                JdbcLanceOriginalInputs.retainedMedia(
+                        connection, intent, reservation, RetainedSourceSnapshotOperation.RELEASE);
                 requireExecutionOwner(connection, expected);
                 return accepted;
             }
@@ -2828,6 +2830,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             updateHead(connection, next);
             SourceSnapshot accepted = new SourceSnapshot(next, publication.candidate());
             JdbcWriteCommitJournal.commitPublication(connection, intent, finalization(accepted));
+            JdbcLanceOriginalInputs.retainedMedia(
+                    connection, intent, reservation, RetainedSourceSnapshotOperation.RELEASE);
             // All possibly waiting catalog, candidate, object and journal writes have completed.
             // The exact anchor remains locked; this final independent wall-clock sample is followed by COMMIT only.
             requireExecutionOwner(connection, expected);

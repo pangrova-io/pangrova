@@ -56,6 +56,30 @@ public final class LanceOriginalInputCohort {
         }
     }
 
+    /** Original durable retained media scope. Not a read or release authority. */
+    public record RetainedMedia(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner, String column, String executionId,
+            org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput wire) {}
+
+    /** Reopen the selected hold solely from the original canonical write binding. */
+    public static Optional<RetainedMedia> retainedMedia(byte[] writeBinding) {
+        try {
+            var binding = WriteOutputBinding.parseFrom(writeBinding);
+            if (!binding.hasLance() || !binding.getLance().hasOriginalInputAllocation()
+                    || !binding.getLance().getOriginalInputAllocation().hasRetainedMedia()) {
+                return Optional.empty();
+            }
+            var original = binding.getLance();
+            var media = original.getOriginalInputAllocation().getRetainedMedia();
+            var source = NativeLanceBlobCodec.requireOriginalInput(media, original);
+            return Optional.of(new RetainedMedia(source,
+                    org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(media.getExecutionId()),
+                    media.getDestinationColumn(), media.getExecutionId(), media));
+        } catch (InvalidProtocolBufferException invalid) {
+            throw new IllegalArgumentException("Malformed original retained-media binding", invalid);
+        }
+    }
+
     /** One original canonical attempt and exact physical inventory for the durable join. */
     public static final class NativeWinnerIssuance {
         private final TaskAttemptId attempt;
@@ -163,6 +187,14 @@ public final class LanceOriginalInputCohort {
                 .setAllocation(allocation).addAllWinners(winners).setRows(rows).setInputObjectBytes(bytes);
         parent.ifPresent(value -> builder.setAppendBase(value.wire()));
         var request = builder.build();
+        if (allocation.hasRetainedMedia()) {
+            var media = allocation.getRetainedMedia();
+            NativeLanceBlobCodec.requireOriginalInputParent(media, original, parent.orElseThrow());
+            if (rows != 1 || winners.size() != 1 || !media.getExecutionId().equals(queryId)
+                    || media.getRangeLength() > grant.stageBytes() - bytes) {
+                throw new IllegalArgumentException("Retained media differs from its original singleton winner grant");
+            }
+        }
         if (rows == 0 || rows > LanceBlobAppendParent.MAX_ROWS - parent.map(LanceBlobAppendParent::rows).orElse(0L)
                 || request.getSerializedSize() > MAX_WIRE) {
             throw new IllegalStateException("Original Arrow input stage request is empty or exceeds its bound");

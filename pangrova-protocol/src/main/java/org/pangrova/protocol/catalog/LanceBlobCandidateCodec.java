@@ -63,6 +63,19 @@ public final class LanceBlobCandidateCodec {
                 throw new IllegalArgumentException("Blob APPEND cannot replace an original accepted object");
             }
         }
+        if (selection.hasRetainedMedia()) {
+            var media = selection.getRetainedMedia();
+            var old = parent.orElseThrow();
+            if (!media.getExecutionId().equals(stage.getExecutionId())
+                    || !media.getSelection().getAcceptedSnapshot().equals(old.wire().getSnapshot())
+                    || media.getSelection().getFieldId() != old.wire().getBlobFieldId()
+                    || media.getRangeLength() <= 0
+                    || media.getRangeLength() > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
+                    || selection.getInventory().getRows() != old.rows() + 1) {
+                throw new IllegalArgumentException("Blob candidate differs from its original retained-media row");
+            }
+            NativeDatasetReadReceiptCodec.digest(media.getRangeSha256());
+        }
         requireMembers(request);
     }
 
@@ -173,11 +186,19 @@ public final class LanceBlobCandidateCodec {
     /** Freeze precisely the original durable candidate and, for APPEND, its accepted parent evidence. */
     public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
             LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent) {
+        return selection(candidate, grant, retirement, parent, Optional.empty());
+    }
+
+    /** Retain the exact input witness for the independently observed appended media row. */
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media) {
         var builder = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
                 .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
                 .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
                 .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest());
         parent.ifPresent(value -> builder.setAppendBase(value.wire()));
+        media.ifPresent(builder::setRetainedMedia);
         return new OriginalSelection(builder.build());
     }
 

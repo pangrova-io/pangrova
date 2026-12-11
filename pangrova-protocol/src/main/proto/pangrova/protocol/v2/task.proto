@@ -393,6 +393,23 @@ message OriginalArrowInputAllocation {
   uint64 maximum_object_bytes = 8;
   uint64 maximum_total_bytes = 9;
   uint32 maximum_objects = 10;
+  // Optional original server-selected media; its canonical bytes enter the
+  // V156 allocation SHA. This is not a raw URI or read authorization.
+  OriginalArrowRetainedMediaInput retained_media = 11;
+}
+
+// First private retained-media cohort: one selected original cell and one
+// elected destination row in the singleton logical Blob field.
+message OriginalArrowRetainedMediaInput {
+  LanceBlobSelection selection = 1;
+  LanceBlobPlanResult original_plan = 2;
+  LanceReadObjectReceipt payload = 3;
+  uint64 range_offset = 4;
+  uint64 range_length = 5;
+  Checksum range_sha256 = 6;
+  string destination_column = 7;
+  string source_hold_id = 8;
+  string execution_id = 9;
 }
 
 // One attempt's fixed, originally reserved immutable object slots. The

@@ -467,3 +467,53 @@ message AcceptedSourceSnapshotRef {
   // Original non-secret exact filesystem namespace. Historical publications omit this scope.
   bytes exact_revision_scope_sha256 = 14;
 }
+
+
+// Private bounded single-cell media selection. The original physical snapshot
+// identity and the independently admitted semantic schema fingerprint differ.
+message LanceBlobSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  Checksum semantic_schema_sha256 = 2;
+  uint64 partition_id = 3;
+  uint32 physical_offset = 4;
+  uint64 stable_row_id = 5;
+  int32 field_id = 6;
+  LanceReadObjectReceipt manifest = 7;
+  repeated LanceReadObjectReceipt descriptor_objects = 8;
+  uint64 metadata_budget_bytes = 9;
+  uint64 decoded_byte_budget = 10;
+  Checksum selected_membership_sha256 = 11;
+  uint64 complete_data_objects = 12;
+  Checksum complete_membership_sha256 = 13;
+  uint64 object_read_budget_bytes = 14;
+  // Explicit authorized logical field; ordinary selected reads may omit it.
+  string field_name = 15;
+}
+
+enum LanceBlobPlacement {
+  LANCE_BLOB_PLACEMENT_UNSPECIFIED = 0;
+  LANCE_BLOB_PLACEMENT_INLINE = 1;
+  LANCE_BLOB_PLACEMENT_PACKED = 2;
+  LANCE_BLOB_PLACEMENT_DEDICATED = 3;
+  LANCE_BLOB_PLACEMENT_MANAGED = 4;
+  LANCE_BLOB_PLACEMENT_MANAGED_WITH_BASE = 5;
+}
+
+// Root-relative descriptor, not storage access authority or a public URI.
+message LanceBlobDescriptor {
+  LanceBlobPlacement placement = 1;
+  optional uint32 base_id = 2;
+  string relative_path = 3;
+  uint64 object_offset = 4;
+  uint64 length = 5;
+  optional uint64 expected_object_bytes = 6;
+}
+message LanceBlobPlanResult {
+  Checksum selection_sha256 = 1;
+  bool is_null = 2;
+  LanceBlobDescriptor blob_descriptor = 3;
+  bool sdk_joined = 4;
+  // Actual name for the selected stable field, used by the retained-media
+  // input owner to bind its ordinary logical SELECT permission.
+  string field_name = 5;
+}

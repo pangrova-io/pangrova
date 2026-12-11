@@ -187,7 +187,8 @@ protocol::v2::LanceOriginalArrowInputFragment retainedBlobInputFragment(
 }
 
 LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const LanceCBlobStageOptions& options,
-    const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs) {
+    const LanceCStorage* parentStorage, std::string_view parentProof, uint64_t deadlineEpochMs,
+    std::string_view retainedMediaProof) {
   std::copy_n(options.intent_sha256, intent_.size(), intent_.begin());
   std::copy_n(options.transaction_uuid, transaction_.size(), transaction_.begin());
   timestampNanos_ = options.timestamp_nanos;
@@ -195,13 +196,21 @@ LanceBlobStageTransfer::LanceBlobStageTransfer(ArrowArrayStream& input, const La
     throw std::runtime_error("Managed Blob stage requires the matching Lance C ABI");
   }
   if (parentProof.empty()) {
+    if (!retainedMediaProof.empty()) throw std::invalid_argument("Retained media requires its original parent");
     stage_.reset(lance_ffi_blob_stage_create(&input, &options, &info_));
   } else {
     if (!parentStorage || deadlineEpochMs == 0) {
       throw std::invalid_argument("Managed Blob APPEND requires its original retained parent lease");
     }
-    stage_.reset(lance_ffi_blob_stage_append(&input, &options, parentStorage,
-        reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(), deadlineEpochMs, &info_));
+    if (retainedMediaProof.empty()) {
+      stage_.reset(lance_ffi_blob_stage_append(&input, &options, parentStorage,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(), deadlineEpochMs, &info_));
+    } else {
+      stage_.reset(lance_ffi_blob_stage_append_retained(&input, &options, parentStorage,
+          reinterpret_cast<const uint8_t*>(parentProof.data()), parentProof.size(),
+          reinterpret_cast<const uint8_t*>(retainedMediaProof.data()), retainedMediaProof.size(),
+          deadlineEpochMs, &info_));
+    }
   }
   if (!stage_) throw sdkFailure("Preparing original managed Blob stage");
   // The qualified original source publisher remains singleton.
@@ -286,6 +295,21 @@ LanceBlobInputSchema LanceBlobStageTransfer::requireElectedInput(
   std::unordered_set<std::string> tasks, scopes, identifiers, locations;
   const auto catalogBytes = catalog.SerializeAsString();
   const auto& queryId = request.winners(0).task_attempt().query_or_job_id();
+  if (allocation.has_retained_media()) {
+    const auto& media = allocation.retained_media();
+    if (!request.has_append_base() || request.rows() != 1 || request.winners_size() != 1 ||
+        allocation.maximum_rows() != 1 || media.execution_id() != queryId ||
+        media.source_hold_id() != "original-blob-write:" + queryId + ":generation:0:attempt:retained-media" ||
+        media.selection().accepted_snapshot().SerializeAsString() !=
+            request.append_base().snapshot().SerializeAsString() ||
+        media.destination_column() != media.selection().field_name() ||
+        media.range_length() == 0 || media.range_length() > kMaxObject ||
+        media.range_sha256().algorithm() != Checksum::ALGORITHM_SHA256 || media.range_sha256().digest().size() != 32 ||
+        media.range_length() > request.stage_bytes() ||
+        request.input_object_bytes() > request.stage_bytes() - media.range_length()) {
+      throw std::invalid_argument("Retained media differs from the original exact elected single-row input");
+    }
+  }
   uint64_t rows = 0, bytes = 0;
   for (const auto& winner : request.winners()) {
     const auto& issued = winner.issued_task();
@@ -423,7 +447,9 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
     totalRows += parent.rows();
     LanceStorageContext retainedStorage(storage);
     stage = std::make_unique<LanceBlobStageTransfer>(stream, options,
-        retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs);
+        retainedStorage.get(), parent.SerializeAsString(), deadlineEpochMs,
+        request.allocation().has_retained_media() ? request.allocation().retained_media().SerializeAsString()
+                                                  : std::string{});
   } else {
     stage = std::make_unique<LanceBlobStageTransfer>(stream, options);
   }

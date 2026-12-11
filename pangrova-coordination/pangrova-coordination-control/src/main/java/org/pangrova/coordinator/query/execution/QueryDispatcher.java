@@ -129,8 +129,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         this.pipelineExecutor = new QueryPipelineExecutor(
                 securityApplier, preBuiltDispatcher,
                 queryTracer, lineageCapture,
-                schedulingEngine,
-                deps.catalogRegistry());
+                schedulingEngine, deps.catalogRegistry(), deps.nativeReadReceiptPorts());
 
         this.ownershipTracker = new QueryOwnershipTracker(
                 deps.taskTracker(), deps.workerManager(),

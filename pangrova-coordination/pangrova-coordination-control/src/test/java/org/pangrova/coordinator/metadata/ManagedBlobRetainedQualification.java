@@ -26,7 +26,7 @@ public final class ManagedBlobRetainedQualification {
 
     public record RangeRead(long offset, long bytes, String sha256) {}
 
-    public record Read(long bytes, String sha256, List<RangeRead> ranges) {
+    public record Read(long bytes, String sha256, List<RangeRead> ranges, long partitionId) {
         public Read {
             ranges = List.copyOf(ranges);
         }
@@ -48,7 +48,8 @@ public final class ManagedBlobRetainedQualification {
         }
         var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard();
         long originalGrant = budget.encodedMetadata().remainingBytes();
-        var page = worker.scanPartitions(session, snapshot, OptionalLong.empty(), 2, budget);
+        var page = worker.scanPartitions(
+                session, snapshot, OptionalLong.empty(), Math.max(2, expectedFragments), budget);
         // This helper runs against the genuine packaged Native SDK and
         // retained provider, never against a fabricated byte receipt.
         long consumed = originalGrant - budget.encodedMetadata().remainingBytes();
@@ -104,7 +105,7 @@ public final class ManagedBlobRetainedQualification {
             copied = stream.transferTo(sink);
             if (copied != cell.size()) throw new IllegalStateException("Retained Blob extent differs");
         }
-        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle, seek));
+        return new Read(copied, HexFormat.of().formatHex(digest.digest()), List.of(tail, middle, seek), partition.id());
     }
 
     private static RangeRead digestRange(WorkerNativeDatasetControl.BlobCell cell, ConnectorSession session,

@@ -111,9 +111,8 @@ final class NativeOutputAllocationValidation {
         if (original.isEmpty() && (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask())) {
             throw new UnsupportedOperationException("Original Arrow input requires its private retained producer host");
         }
-        if (original.isPresent() && (!binding.hasOriginalInputAllocation()
-                || !binding.getOriginalInputAllocation()
-                        .equals(OriginalArrowInputAllocationCodec.encode(original.orElseThrow())))) {
+        if (original.isPresent() && !OriginalArrowInputAllocationCodec.matchesConnectorAllocation(
+                original.orElseThrow(), binding)) {
             throw mismatch();
         }
     }

@@ -54,6 +54,13 @@ public final class OriginalArrowInputTaskPlan {
                 .setLogicalAllocationSha256(ProtocolChecksums.sha256(allocation.toByteArray()))
                 .setStorageAuthority(authority);
         validateAllocation(bound.build(), allocation);
+        if (allocation.hasRetainedMedia()) {
+            var input = allocation.getRetainedMedia();
+            org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(input, bound.build());
+            if (!input.getExecutionId().equals(attempt.getQueryOrJobId())) {
+                throw new IllegalArgumentException("Retained Blob differs from its original task execution");
+            }
+        }
         var root = requireRoot(bound.build(), authority);
         for (int ordinal = 0; ordinal < allocation.getMaximumObjects(); ordinal++) {
             task.addObjectUris(root + "/segment-" + ordinal + ".arrow");

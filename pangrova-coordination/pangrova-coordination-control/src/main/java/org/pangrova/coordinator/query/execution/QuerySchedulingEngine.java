@@ -352,9 +352,14 @@ final class QuerySchedulingEngine {
             });
             admission.stagePermit().ifPresent(permit -> requireStageAllocation(permit, allocated));
             var issued = ConnectorWriteBindingFactory.create(admission.catalogHandle(), allocated);
+            if (admission.originalInput().flatMap(OriginalInputInsertAdmission::resolvedMedia).isPresent()) {
+                issued = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(issued,
+                        admission.originalInput().orElseThrow().resolvedMedia().orElseThrow());
+            }
             byte[] binding = issued.toByteArray();
+            var originalBinding = issued;
             var scope = admission.materialization().map(prepared ->
-                    prepared.persist(allocated, issued, admission.authority()));
+                    prepared.persist(allocated, originalBinding, admission.authority()));
             reservation.publish(() -> writeCommitTracker.registerWriteContext(
                     admission.queryId(), admission.catalogName(),
                     allocated, admission.session(), binding, admission.authority(), admission.intent(), null,

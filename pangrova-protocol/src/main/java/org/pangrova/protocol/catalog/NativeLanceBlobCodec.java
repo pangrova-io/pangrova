@@ -1,6 +1,7 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -15,6 +16,8 @@ import org.pangrova.protocol.v2.LanceBlobReadResult;
 import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.protocol.v2.LancePartitionReadReceipts;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.BlobFieldAdmission;
 
@@ -27,6 +30,8 @@ public final class NativeLanceBlobCodec {
     public static final long MAX_DECODED_BYTES = 64L * 1024 * 1024;
     public static final long MAX_OBJECT_READ_BYTES = 128L * 1024 * 1024;
     public static final int MAX_RANGE_BYTES = 4 * 1024 * 1024;
+    /** Original private retained media envelope; not a public whole-object limit. */
+    public static final long MAX_RETAINED_INPUT_BYTES = 64L * 1024 * 1024 - 64 * 1024;
     // Mirror of the Native joined-read admission bound in lance-ffi/src/modern_blob_ffi.rs. Raising one
     // side without the other admits a cell here that the Worker can only reject after its round trip.
     public static final int MAX_DESCRIPTOR_OBJECTS = 3;
@@ -74,6 +79,87 @@ public final class NativeLanceBlobCodec {
         var result = selection.build();
         requireSelection(result, catalog);
         return result;
+    }
+
+    /** Freeze the exact accepted same-parent cell and its independently witnessed selected range. */
+    public static AcceptedSourceSnapshot requireOriginalInput(OriginalArrowRetainedMediaInput input,
+            LanceWriteBinding write) {
+        if (!write.hasBaseSnapshot()
+                || write.getOperation() != org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND) {
+            throw new IllegalArgumentException("Retained Blob requires an original APPEND allocation");
+        }
+        return requireOriginalInput(input, write.getOriginalInputAllocation(), write.getCatalog(),
+                write.getBaseSnapshot());
+    }
+
+    private static AcceptedSourceSnapshot requireOriginalInput(OriginalArrowRetainedMediaInput input,
+            org.pangrova.protocol.v2.OriginalArrowInputAllocation allocation, CatalogExecutionBinding catalog,
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef parent) {
+        if (!input.getUnknownFields().asMap().isEmpty() || !input.hasSelection() || !input.hasOriginalPlan()
+                || !input.hasPayload() || !input.hasRangeSha256() || input.getExecutionId().isBlank()
+                || !SnapshotPinOwner.forOriginalRetainedMedia(input.getExecutionId()).id()
+                        .equals(input.getSourceHoldId()) || input.getDestinationColumn().isBlank()
+                || allocation.getMaximumRows() != 1 || !allocation.getWriteColumnNamesList()
+                        .contains(input.getDestinationColumn())
+                || !parent.equals(input.getSelection().getAcceptedSnapshot())) {
+            throw new IllegalArgumentException("Retained Blob requires an original singleton APPEND allocation");
+        }
+        var snapshot = requireSelection(input.getSelection(), catalog);
+        requirePlan(input.getSelection(), input.getOriginalPlan());
+        var descriptor = input.getOriginalPlan().getBlobDescriptor();
+        if (input.getOriginalPlan().getIsNull()
+                || !input.getDestinationColumn().equals(input.getOriginalPlan().getFieldName())
+                || !input.getDestinationColumn().equals(input.getSelection().getFieldName())
+                || descriptor.getPlacement() != LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                || !descriptor.getRelativePath().startsWith("_blobs/")
+                || input.getRangeOffset() < 0 || input.getRangeLength() <= 0
+                || input.getRangeLength() > MAX_RETAINED_INPUT_BYTES
+                || input.getRangeOffset() > descriptor.getLength()
+                || input.getRangeLength() > descriptor.getLength() - input.getRangeOffset()) {
+            throw new IllegalArgumentException("Retained Blob input is outside its original managed range");
+        }
+        requirePayload(snapshot, descriptor, input.getPayload());
+        NativeDatasetReadReceiptCodec.digest(input.getRangeSha256());
+        return snapshot;
+    }
+
+    /** Reconcile the selected source against the already sealed original V289 parent; no new storage lookup. */
+    public static void requireOriginalInputParent(OriginalArrowRetainedMediaInput input,
+            LanceWriteBinding write, LanceBlobAppendParent parent) {
+        var accepted = requireOriginalInput(input, write);
+        requireOriginalParentMembership(input, write.getCatalog(), accepted, parent);
+    }
+
+    /** Reopen the same selected evidence from a canonical, already-issued stage request. */
+    static void requireOriginalStageInput(org.pangrova.protocol.v2.LanceBlobStageInputRequest original,
+            CatalogExecutionBinding catalog, String executionId, LanceBlobAppendParent parent) {
+        var allocation = original.getAllocation();
+        var input = allocation.getRetainedMedia();
+        var accepted = requireOriginalInput(input, allocation, catalog, parent.wire().getSnapshot());
+        if (!executionId.equals(input.getExecutionId()) || original.getRows() != 1
+                || original.getWinnersCount() != 1
+                || original.getInputObjectBytes() < 0 || original.getStageBytes() <= original.getInputObjectBytes()
+                || input.getRangeLength() > original.getStageBytes() - original.getInputObjectBytes()) {
+            throw new IllegalArgumentException("Retained Blob differs from its original stage bounds");
+        }
+        requireOriginalParentMembership(input, catalog, accepted, parent);
+    }
+
+    private static void requireOriginalParentMembership(OriginalArrowRetainedMediaInput input,
+            CatalogExecutionBinding catalog, AcceptedSourceSnapshot accepted, LanceBlobAppendParent parent) {
+        var known = parent.wire().getReceipts();
+        var selected = input.getSelection();
+        if (!parent.wire().getSnapshot().equals(SourceSnapshotCodec.encode(accepted, catalog))
+                || selected.getFieldId() != parent.wire().getBlobFieldId()
+                || !java.security.MessageDigest.isEqual(selected.getSemanticSchemaSha256().getDigest().toByteArray(),
+                        parent.wire().getSemanticSchemaSha256().toByteArray())
+                || !selected.getManifest().equals(known.getManifest())
+                || selected.getCompleteDataObjects() != known.getCompleteDataObjects()
+                || !selected.getCompleteMembershipSha256().equals(known.getCompleteMembershipSha256())
+                || !known.getObjectsList().containsAll(selected.getDescriptorObjectsList())
+                || !known.getObjectsList().contains(input.getPayload())) {
+            throw new IllegalArgumentException("Original media selection differs from its retained V289 parent");
+        }
     }
 
     /** The semantic schema is a separate admitted expectation; it never substitutes for physical identity. */
@@ -150,7 +236,8 @@ public final class NativeLanceBlobCodec {
     public static void requirePlan(LanceBlobSelection selection, LanceBlobPlanResult plan) {
         if (!plan.getUnknownFields().asMap().isEmpty() || !plan.getSdkJoined()
                 || !ProtocolChecksums.sha256(selection.toByteArray()).equals(plan.getSelectionSha256())
-                || plan.getIsNull() == plan.hasBlobDescriptor()) {
+                || plan.getIsNull() == plan.hasBlobDescriptor()
+                || (!selection.getFieldName().isEmpty() && !selection.getFieldName().equals(plan.getFieldName()))) {
             throw new IllegalArgumentException("Blob plan differs from its original joined selection");
         }
         if (!plan.getIsNull()) requireDescriptor(plan.getBlobDescriptor());

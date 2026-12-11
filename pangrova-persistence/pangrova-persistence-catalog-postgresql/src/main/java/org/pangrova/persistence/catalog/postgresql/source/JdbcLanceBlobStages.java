@@ -234,12 +234,16 @@ final class JdbcLanceBlobStages {
         byte[] proof = retirement(c, reservation).orElseThrow(() ->
                 new IllegalStateException("Blob candidate observation requires original durable retirement"));
         var candidate = inventory(c, reservation).orElseThrow().candidate(verified(c, reservation));
-        var parent = reservation.base().version() == 0
-                ? Optional.<org.pangrova.protocol.catalog.LanceBlobAppendParent>empty()
-                : JdbcLanceBlobParents.original(c, reservation,
-                        JdbcWriteCommitJournal.lockIntent(c, reservation.executionId()).writeOutputBinding());
+        if (reservation.base().version() == 0) {
+            return new CandidateSelection(candidate,
+                    LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, Optional.empty()));
+        }
+        var binding = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId()).writeOutputBinding();
+        var parent = JdbcLanceBlobParents.original(c, reservation, binding);
+        var media = org.pangrova.protocol.catalog.LanceOriginalInputCohort.retainedMedia(binding)
+                .map(org.pangrova.protocol.catalog.LanceOriginalInputCohort.RetainedMedia::wire);
         return new CandidateSelection(candidate,
-                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent));
+                LanceBlobCandidateCodec.selection(candidate, stage.issued().expected(), proof, parent, media));
     }
 
     private static ObservedCandidate reopenCandidate(Stage stage, CandidateSelection retained) {

@@ -45,7 +45,7 @@ import java.util.function.Supplier;
 
 /** Tenant-scoped SQL metadata and catalog CAS after one journaled Native publication. */
 public final class LanceMetadata implements ConnectorMetadata,
-        RealtimeCdcWriteMetadata {
+        RealtimeCdcWriteMetadata, org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanceMetadata.class);
     private final String catalog;
     private final String warehouse;
@@ -521,6 +521,48 @@ public final class LanceMetadata implements ConnectorMetadata,
         // Merely having ordinary Native metadata control never qualifies realtime writes.
         return controlPlane.filter(RealtimeCdcPublicationControl.class::isInstance)
                 .map(RealtimeCdcPublicationControl.class::cast);
+    }
+
+    @Override
+    public long realtimeEventBaseVersion(ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        if (!LanceRealtimeTableDeclaration.declared(pinned.properties())
+                || !LanceRealtimeCdcOutputHandle.exactColumns(pinned)) {
+            throw new IllegalArgumentException("Expected the original explicitly declared realtime event table");
+        }
+        return pinned.version();
+    }
+
+    @Override
+    public void initializeRealtimeEventTable(ConnectorSession session, ConnectorTableHandle table,
+            byte[] originalAuthorizationScope) {
+        var pinned = requireTable(session, table);
+        long version = realtimeEventBaseVersion(session, pinned);
+        if (version <= 0 || !nativeControl().supportsRealtimeEventTableCreate()) {
+            throw new UnsupportedOperationException("Realtime event initialization requires its original empty CREATE");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadSnapshot(pinned);
+            if (version >= 2) {
+                nativeControl().verifyRealtimeEventTable(session, accepted.reference(), originalAuthorizationScope);
+                return;
+            }
+            var original = accepted.table();
+            var successor = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
+                    original.tableId(), original.datasetUri(), original.columns(), original.properties(),
+                    original.schemaFence(), 2, Math.addExact(original.revision(), 1), 0);
+            var intent = new org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent(
+                    owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
+                    LanceCatalogStore.state(successor));
+            var initialized = nativeControl().initializeRealtimeEventTable(session, intent, originalAuthorizationScope);
+            if (initialized == null || initialized.reference().version() != 2
+                    || !initialized.reference().tableId().equals(original.tableId())
+                    || !initialized.reference().datasetUri().equals(original.datasetUri())) {
+                throw new IllegalStateException("Original realtime initialization returned no accepted successor");
+            }
+            nativeControl().verifyRealtimeEventTable(session, initialized.reference(), originalAuthorizationScope);
+        }
     }
 
     @Override

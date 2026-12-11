@@ -69,6 +69,45 @@ public final class OriginalArrowInputAllocationCodec {
         }
     }
 
+    /** Compare the connector-owned fields exactly; the optional host-owned reference is
+     * separately bound to the actual parent, logical field and original V156 allocation. */
+    public static boolean matchesConnectorAllocation(NativeOriginalArrowInputAllocation original,
+            org.pangrova.protocol.v2.LanceWriteBinding binding) {
+        if (!binding.hasOriginalInputAllocation()) return false;
+        var retained = binding.getOriginalInputAllocation();
+        if (retained.hasRetainedMedia()) {
+            org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(
+                    retained.getRetainedMedia(), binding);
+            requireRetainedMediaField(retained, retained.getRetainedMedia().getDestinationColumn());
+        }
+        return encode(original).equals(retained.toBuilder().clearRetainedMedia().build());
+    }
+
+    /** Attach the actual private selected media to its original logical allocation before V156 issuance. */
+    public static org.pangrova.protocol.v2.WriteOutputBinding attachRetainedMedia(
+            org.pangrova.protocol.v2.WriteOutputBinding original,
+            org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput media) {
+        var lance = original.getLance();
+        if (!original.hasLance() || !lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask()
+                || lance.getOriginalInputAllocation().hasRetainedMedia()) {
+            throw new IllegalArgumentException("Retained media requires the original unbound Arrow allocation");
+        }
+        requireRetainedMediaField(lance.getOriginalInputAllocation(), media.getDestinationColumn());
+        var bound = lance.toBuilder().setOriginalInputAllocation(lance.getOriginalInputAllocation().toBuilder()
+                .setRetainedMedia(media)).build();
+        org.pangrova.protocol.catalog.NativeLanceBlobCodec.requireOriginalInput(media, bound);
+        return original.toBuilder().setLance(bound).build();
+    }
+
+    private static void requireRetainedMediaField(OriginalArrowInputAllocation input, String selectedColumn) {
+        var schema = openSchema(input.getLogicalSchemaIpc().toByteArray());
+        var mediaFields = schema.getFields().stream().filter(field ->
+                "lance.blob.v2".equals(field.getMetadata().get("ARROW:extension:name"))).toList();
+        if (mediaFields.size() != 1 || !mediaFields.get(0).getName().equals(selectedColumn)) {
+            throw new IllegalArgumentException("Retained media differs from the frozen singleton logical field");
+        }
+    }
+
     /** The Native recipient independently opens this full metadata-only stream and exact digest. */
     public static OriginalArrowInputAllocation encode(NativeOriginalArrowInputAllocation allocation) {
         var output = allocation.output();

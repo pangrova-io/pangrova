@@ -105,6 +105,7 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.BiConsumer;
 import java.util.function.Function;
@@ -504,6 +505,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     BlobCell openRetainedBlobCell(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
             AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition, int rowOffset, long stableRowId,
             int fieldId) {
+        return openRetainedBlobCell(session, key, pin, snapshot, partition, rowOffset, stableRowId, fieldId, "");
+    }
+
+    private BlobCell openRetainedBlobCell(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+            AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition, int rowOffset, long stableRowId,
+            int fieldId, String originalColumn) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var context = retainedReadOwner(session, key, pin, snapshot);
@@ -526,6 +533,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var field = NativeDatasetReadPlanCodec.decodeBlobField(planField, fieldResponse);
             requireOwner(context.fencer(), context.anchor(), query.queryId());
             var selection = NativeLanceBlobCodec.bind(snapshot, catalogBinding(), field, rowOffset, stableRowId, exact);
+            if (!originalColumn.isEmpty()) selection = selection.toBuilder().setFieldName(originalColumn).build();
             var request = LanceBlobPlanRequest.newBuilder().setCatalog(catalogBinding())
                     .setSecurity(context.security()).setExecutionId(query.queryId())
                         .setExecutionOwner(context.owner())
@@ -544,6 +552,36 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Native Blob plan response is unconfirmed", malformed);
         }
+    }
+
+    /** The already-authorized original write owns this retained source cell, not a new read service. */
+    @Override
+    public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
+            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, RetainedMediaCell requested) {
+        var execution = session.getQueryAuthority().orElseThrow().queryId();
+        if (!SnapshotPinOwner.forOriginalRetainedMedia(execution).equals(pin)) {
+            throw new IllegalArgumentException("Original retained-media selection requires its actual write hold");
+        }
+        retainedReadOwner(session, key, pin, snapshot);
+        var after = requested.partitionId() == 0 ? OptionalLong.empty()
+                : OptionalLong.of(requested.partitionId() - 1);
+        var page = scanPartitions(session, snapshot, after, 1, SplitPlanningBudget.standard());
+        if (page.partitions().size() != 1 || page.partitions().get(0).id() != requested.partitionId()) {
+            throw new IllegalArgumentException("Original retained-media fragment is absent");
+        }
+        var partition = page.partitions().get(0);
+        var descriptor = ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
+                .setPhysicalRows(partition.physicalRows())
+                .setManifestSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(page.manifestSha256())))
+                .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(page.schemaFingerprint())))
+                .setAcceptedSnapshot(
+                        org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))
+                .build();
+        var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, requested.physicalOffset(),
+                requested.stableRowId(), requested.fieldId(), requested.column());
+        return cell.originalInput(session, requested);
     }
 
     /** A cell contains its original joined plan only; each read gets current authorization and ownership. */
@@ -573,6 +611,51 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         long size() {
             if (isNull()) throw new IllegalStateException("Null Blob has no size");
             return plan.getBlobDescriptor().getLength();
+        }
+
+        private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalInput(
+                ConnectorSession session, RetainedMediaCell requested) {
+            var query = session.getQueryAuthority().orElseThrow();
+            try (var ignored = query.enterOperation()) {
+                var context = retainedReadOwner(session, key, pin, snapshot);
+                if (isNull() || !executionId.equals(query.queryId()) || !context.security().equals(originalPrincipal)
+                        || !requested.column().equals(plan.getFieldName())
+                        || plan.getBlobDescriptor().getPlacement()
+                        != org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                        || requested.rangeOffset() > size()
+                        || requested.rangeLength() > size() - requested.rangeOffset()) {
+                    throw new IllegalArgumentException("Retained media differs from its authorized logical cell");
+                }
+                var payload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan,
+                        readReceiptAuthority.orElseThrow());
+                var placement = plan.getBlobDescriptor();
+                Checksum digest;
+                if (requested.rangeOffset() == 0 && placement.getObjectOffset() == 0
+                        && requested.rangeLength() == size()
+                        && payload.getRevision().getSizeBytes() == size()) {
+                    // A complete immutable carrier already has the original independently witnessed SHA.
+                    digest = payload.getContentSha256();
+                } else {
+                    var sha = org.pangrova.common.crypto.Sha256Digests.sha256();
+                    try (var sink = new java.security.DigestOutputStream(
+                            java.io.OutputStream.nullOutputStream(), sha)) {
+                        if (transfer(session, requested.rangeOffset(), requested.rangeLength(),
+                                NativeLanceBlobCodec.MAX_RANGE_BYTES, sink) != requested.rangeLength()) {
+                            throw new IllegalStateException("Original retained-media range has an incomplete witness");
+                        }
+                    }
+                    digest = Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(ByteString.copyFrom(sha.digest())).build();
+                }
+                requireOwner(context.fencer(), context.anchor(), query.queryId());
+                return org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
+                        .setSelection(selection).setOriginalPlan(plan).setPayload(payload)
+                        .setRangeOffset(requested.rangeOffset()).setRangeLength(requested.rangeLength())
+                        .setRangeSha256(digest).setDestinationColumn(requested.column())
+                        .setSourceHoldId(pin.id()).setExecutionId(executionId).build();
+            } catch (java.io.IOException failure) {
+                throw new java.io.UncheckedIOException(failure);
+            }
         }
 
         /** Stream an admitted exact range while retaining the original query operation through sink delivery. */
@@ -1028,6 +1111,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     /** Drive the private producer's actual durable V269 -> V281 -> V286 chain. */
     private NativeWritePreparation prepareRetainedBlobCandidate(ConnectorSession session,
             ConnectorOutputTableHandle output, WriteCommitEntry intent, SourcePublicationReservation reservation) {
+        long retainedBytes = 0;
         try {
             var original = WriteOutputBinding.parseFrom(intent.writeOutputBinding()).getLance();
             if (!catalogBinding().equals(original.getCatalog())
@@ -1035,6 +1119,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     || !reservation.executionId().equals(intent.queryId())
                     || !reservation.fingerprint().equals(intent.commitFingerprint())) {
                 throw new SecurityException("Private Blob candidate differs from original write intent");
+            }
+            if (original.getOriginalInputAllocation().hasRetainedMedia()) {
+                var retained = original.getOriginalInputAllocation().getRetainedMedia();
+                NativeLanceBlobCodec.requireOriginalInput(retained, original);
+                retainedBytes = retained.getRangeLength();
             }
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Malformed durable private Blob write intent", malformed);
@@ -1044,6 +1133,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         long now = Math.addExact(Math.multiplyExact(timestamp.getEpochSecond(), NANOS_PER_SECOND), timestamp.getNano());
         long stageBytes = Math.min(LanceBlobCandidateCodec.MAX_STAGE_BYTES,
                 Math.max(input.maximumTotalBytes() * 2, LanceBlobCandidateCodec.MAX_METADATA_BYTES));
+        stageBytes = Math.addExact(stageBytes, retainedBytes);
+        if (stageBytes > LanceBlobCandidateCodec.MAX_STAGE_BYTES) {
+            throw new IllegalArgumentException("Original retained media exceeds its actual stage spill grant");
+        }
         var grant = new LanceBlobStageEvidence.Expected(java.util.UUID.randomUUID(), now,
                 stageBytes, LanceBlobCandidateCodec.MAX_METADATA_BYTES);
         var dispatch = blobStageDispatch(session, reservation);
@@ -1553,8 +1646,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             if (originalInput.isPresent() != binding.getLance().hasOriginalInputAllocation()
                     || binding.getLance().hasOriginalInputTask()
                     || (originalInput.isPresent()
-                            && !OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow())
-                                    .equals(binding.getLance().getOriginalInputAllocation()))) {
+                            && !OriginalArrowInputAllocationCodec.matchesConnectorAllocation(
+                                    originalInput.orElseThrow(), binding.getLance()))) {
                 throw new IllegalArgumentException("Original Native input differs from its durable write intent");
             }
             var acceptedBase = output.acceptedWriteBaseSnapshot();
