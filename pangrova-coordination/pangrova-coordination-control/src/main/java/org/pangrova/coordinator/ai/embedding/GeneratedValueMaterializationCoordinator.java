@@ -14,6 +14,8 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.protocol.v2.ExecutionMode;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
+import org.pangrova.query.api.write.WriteAuthorityRequest;
+import org.pangrova.security.api.authorization.SynchronousGeneratedWrite;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.index.CommitListener;
@@ -31,13 +33,14 @@ import javax.sql.DataSource;
 
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 /**
  * Control-plane bridge from table writes to durable generated-value builds.
  *
- * <p>SYNC definitions are rejected until the Native write relation carries
- * the generated expression in the same atomic catalog commit. ASYNC writes
+ * <p>SYNC definitions and writes require explicit same-release Native qualification
+ * and the original atomic generated write contract. ASYNC writes
  * are admitted only after exact model/materializer/format capability checks;
  * the connector's exact commit snapshot is then compiled into the shared
  * durable artifact state machine. No source row enters this component.</p>
@@ -48,6 +51,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     private final DurableGeneratedValueBuildService buildService;
     private final WriteCommitJournal writeJournal;
     private final GeneratedWriteAuthorityResolver writeAuthorityResolver;
+    private final SynchronousGeneratedWritePolicy synchronousPolicy;
     private volatile Set<String> registeredCatalogs = Set.of();
 
     /** Binds the original journal, catalog and model authority database to generated maintenance. */
@@ -57,6 +61,17 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
             DataSource dataSource, WriteCommitJournal writeJournal, CurrentModelAuthority modelAuthority,
             DeferredTenantAuthority tenantAuthority, AuthorizationPublicationLock publicationLock,
                     TableControlWriteAuthority tableAuthority) {
+        this(catalogRegistry, buildService, dataSource, writeJournal, modelAuthority, tenantAuthority,
+                publicationLock, tableAuthority, SynchronousGeneratedWritePolicy.unavailable());
+    }
+
+    /** An explicitly qualified release may supply its independent same-version evidence. */
+    public GeneratedValueMaterializationCoordinator(
+            CatalogRegistry catalogRegistry, DurableGeneratedValueBuildService buildService,
+            DataSource dataSource, WriteCommitJournal writeJournal, CurrentModelAuthority modelAuthority,
+            DeferredTenantAuthority tenantAuthority, AuthorizationPublicationLock publicationLock,
+            TableControlWriteAuthority tableAuthority, SynchronousGeneratedWritePolicy synchronousPolicy) {
+        this.synchronousPolicy = Objects.requireNonNull(synchronousPolicy, "synchronousPolicy");
         this.catalogRegistry = Objects.requireNonNull(
                 catalogRegistry, "catalogRegistry must not be null");
         this.buildService = Objects.requireNonNull(
@@ -103,15 +118,7 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
     public void requireWriteAdmission(
             QualifiedTableName table, GeneratedColumnSet definitions,
             UserIdentity user, String operation) {
-        Objects.requireNonNull(table, "table must not be null");
-        GeneratedColumnMetadataCodec.validate(definitions);
-        if (!registeredCatalogs.contains(table.catalog())) {
-            throw new PangrovaException(
-                    PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
-                    operation + " targets generated columns in catalog '"
-                            + table.catalog() + "', but no durable connector commit "
-                            + "listener is registered for that catalog");
-        }
+        requireRegistered(table, definitions, operation);
         if (definitions.getDefinitionsList().stream().anyMatch(definition ->
                 definition.getExecutionMode() == ExecutionMode.EXECUTION_MODE_SYNC)) {
             throw new PangrovaException(
@@ -127,6 +134,94 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
                     operation + " has an unknown generated-column execution mode");
         }
         buildService.requireExecutable(definitions, user);
+    }
+
+    /** CREATE is compiled normally, with the same original owner qualifying the whole SYNC-only definition. */
+    public void requireSynchronousDefinition(QualifiedTableName table, GeneratedColumnSet definitions,
+            UserIdentity user, ConnectorSession session, ConnectorMetadata metadata) {
+        requireSynchronousQualification(table, definitions, user, session, metadata, Optional.empty(), "CREATE");
+    }
+
+    /** Before the protected write compiler, observe eligibility only; this never allocates or authorizes output. */
+    public void requireWritePreflight(QualifiedTableName table, GeneratedColumnSet definitions,
+            UserIdentity user, ConnectorSession session, String operation, boolean ordinaryInsert) {
+        if (!containsSynchronous(definitions)) {
+            requireWriteAdmission(table, definitions, user, operation);
+            return;
+        }
+        if (!ordinaryInsert) throw unqualified(operation);
+        var metadata = catalogRegistry.getCatalog(table.catalog()).getMetadata(session);
+        var handle = metadata.getTableHandle(session, new SchemaTableName(table.schema(), table.table()));
+        if (handle == null) throw unqualified(operation);
+        requireSynchronousQualification(table, definitions, user, session, metadata, Optional.of(handle), operation);
+    }
+
+    /** After protected compilation, the original write owner also binds the exact plan into its existing receipt. */
+    Optional<SynchronousGeneratedWrite.Qualification> requireCompiledWriteAdmission(WriteAuthorityRequest request,
+            GeneratedColumnSet definitions, UserIdentity user, ConnectorMetadata metadata,
+            ConnectorTableHandle handle) {
+        if (!containsSynchronous(definitions)) {
+            if (request.synchronousWritePlan().isPresent()) throw unqualified(request.writeMode());
+            requireWriteAdmission(request.table(), definitions, user, request.writeMode());
+            return Optional.empty();
+        }
+        var plan = request.synchronousWritePlan().orElseThrow(() -> unqualified(request.writeMode()));
+        if (request.internalMaterializationExecution() || !"INSERT".equals(request.writeMode())
+                || !plan.executionId().equals(request.session().getProperties().get("queryId"))
+                || plan.targets().size() != definitions.getDefinitionsCount()) {
+            throw unqualified(request.writeMode());
+        }
+        for (var definition : definitions.getDefinitionsList()) {
+            long matches = plan.targets().stream().filter(target ->
+                    target.column().equals(definition.getTargetColumn())
+                            && target.logicalModelName().equals(definition.getLogicalModelName())
+                            && target.vectorDimension() == org.pangrova.protocol.type.VectorLogicalType
+                                    .requireDimension(definition.getOutputType())).count();
+            if (matches != 1) throw unqualified(request.writeMode());
+        }
+        return Optional.of(requireSynchronousQualification(request.table(), definitions, user, request.session(),
+                metadata, Optional.of(handle), request.writeMode()));
+    }
+
+    private SynchronousGeneratedWrite.Qualification requireSynchronousQualification(QualifiedTableName table,
+            GeneratedColumnSet definitions, UserIdentity user, ConnectorSession session, ConnectorMetadata metadata,
+            Optional<ConnectorTableHandle> existing, String operation) {
+        requireRegistered(table, definitions, operation);
+        if (definitions.getDefinitionsCount() == 0 || definitions.getDefinitionsList().stream().anyMatch(
+                definition -> definition.getExecutionMode() != ExecutionMode.EXECUTION_MODE_SYNC)
+                || user == null || user.principal() == null || user.principal().isBlank()
+                || !user.principal().equals(session.getUser())
+                || !java.util.Objects.equals(user.attributes().get("tenant_id"),
+                        session.getProperties().get("tenant_id"))
+                || session.getProperties().get("tenant_id") == null
+                || session.getProperties().get("tenant_id").isBlank()) {
+            throw unqualified(operation);
+        }
+        var qualified = metadata.synchronousGeneratedWriteFormat(session, existing)
+                .flatMap(synchronousPolicy::qualification).orElseThrow(() -> unqualified(operation));
+        buildService.requireSynchronousExecutable(definitions, user, qualified.nativeInventorySha256());
+        return qualified;
+    }
+
+    private void requireRegistered(QualifiedTableName table, GeneratedColumnSet definitions, String operation) {
+        Objects.requireNonNull(table, "table must not be null");
+        GeneratedColumnMetadataCodec.validate(definitions);
+        if (!registeredCatalogs.contains(table.catalog())) {
+            throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                    operation + " targets generated columns in catalog '" + table.catalog()
+                            + "', but no durable connector commit listener is registered for that catalog");
+        }
+    }
+
+    private static boolean containsSynchronous(GeneratedColumnSet definitions) {
+        return definitions.getDefinitionsList().stream().anyMatch(
+                definition -> definition.getExecutionMode() == ExecutionMode.EXECUTION_MODE_SYNC);
+    }
+
+    private static PangrovaException unqualified(String operation) {
+        return new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
+                operation + " requires a qualified synchronous Native write relation in the same atomic catalog "
+                        + "commit; use ASYNC");
     }
 
     /** Compiles one exact connector commit into idempotent Native work pages. */

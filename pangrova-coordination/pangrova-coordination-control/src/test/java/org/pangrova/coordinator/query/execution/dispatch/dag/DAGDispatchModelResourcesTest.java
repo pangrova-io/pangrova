@@ -53,6 +53,11 @@ import org.pangrova.planner.api.enums.AiInvocationOperation;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.v2.CapabilityDescriptor;
+import org.pangrova.protocol.v2.CapabilityKind;
+import org.pangrova.protocol.v2.ExecutionPlacement;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.DAGStagePlanBinder;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.StageSplitFetcher;
 import org.pangrova.coordinator.query.execution.dispatch.dag.retrieval.RetrievalGenerationResolver;
@@ -198,6 +203,7 @@ class DAGDispatchModelResourcesTest {
                     new TaskRequestFactory.FrozenStagePlan(bound.planBytes()), grant, List.of(),
                     bound.operatorBindings(), List.of(), write, 30, TaskAttemptDescriptor.of(1, 0))).taskRequest();
             observed.requireTask(request);
+            assertThat(observed.supportsWorker(synchronousWorker(advertised))).isTrue();
             assertThat(request.getOperatorBindingsList()).singleElement().satisfies(operator -> {
                 assertThat(operator.getModel().getModel()).isEqualTo(advertised.getModel());
                 assertThat(operator.getModel().getOutputType()).isEqualTo(VectorLogicalType.create(3));
@@ -206,6 +212,26 @@ class DAGDispatchModelResourcesTest {
                 assertThat(operator.getExecutionPolicy().getDeadlineEpochMs()).isEqualTo(request.getDeadlineEpochMs());
             });
         }
+    }
+
+    private static WorkerInfo synchronousWorker(ModelAvailability advertised) {
+        var capability = BuiltInCapabilityCatalog.aiEmbeddingPlanRef().toBuilder().setImplementationBuildId(
+                org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.NATIVE_BUILD_ID).build();
+        var inventory = TestWorkerInfoBuilder.canonicalInventory().toBuilder();
+        inventory.addCapabilities(CapabilityDescriptor.newBuilder().setRef(capability)
+                .setKind(CapabilityKind.CAPABILITY_KIND_MODEL_INVOCATION)
+                .setPlacement(ExecutionPlacement.EXECUTION_PLACEMENT_WORKER_LOCAL_GOVERNED_CALLBACK)
+                .addExecutionModes(ExecutionMode.EXECUTION_MODE_BATCH).setRequiredPrivilege("AI_MODEL_USAGE"));
+        var model = advertised.toBuilder().clearCapabilityContracts();
+        advertised.getCapabilityContractsList().stream().filter(contract ->
+                org.pangrova.protocol.capability.CapabilityIdentities.matches(capability, contract.getCapability()))
+                .map(contract -> contract.toBuilder().setCapability(capability).build())
+                .forEach(model::addCapabilityContracts);
+        inventory.addModels(model);
+        return new WorkerInfo("sync-fixture", "127.0.0.1", 8080, 8081, 8082,
+                org.pangrova.scheduler.api.enums.HealthState.ACTIVE, org.pangrova.common.enums.MemoryPressure.NONE,
+                0, 0, Long.MAX_VALUE, Instant.now(), 1, "default", 2, "rack", List.of(), null,
+                inventory.build(), TestWorkerInfoBuilder.executionIdentity("sync-fixture"));
     }
 
     private static WriteAuthorizationReceipt originalReceipt(
@@ -217,7 +243,10 @@ class DAGDispatchModelResourcesTest {
                     deployment.getSignatureSha256().toByteArray()));
         var definition = new DeferredAuthorizationScope.DefinitionSnapshot(original.declaration(), List.of(model),
                 Optional.of(new SynchronousGeneratedWrite(
-                    original.forExecution(session.queryId()), Optional.empty())));
+                    original.forExecution(session.queryId()), new SynchronousGeneratedWrite.Qualification(
+                            "a".repeat(64), "b".repeat(64),
+                            Sha256Digests.sha256Hex(synchronousWorker(advertised).capabilityInventory().toByteArray()),
+                            org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG), Optional.empty())));
         var targetWrite = new DeferredAuthorizationScope.TablePermission(original.declaration().table(), Set.of(),
                 Privilege.INSERT, AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty());
         var sourceRead = new DeferredAuthorizationScope.TablePermission(original.declaration().table(),
@@ -298,6 +327,7 @@ class DAGDispatchModelResourcesTest {
                     new TaskRequestFactory.FrozenStagePlan(bound.planBytes()), grant, List.of(),
                     bound.operatorBindings(), List.of(), write, 30, TaskAttemptDescriptor.of(1, 0))).taskRequest();
             observed.requireTask(request);
+            assertThat(observed.supportsWorker(synchronousWorker(advertised))).isTrue();
 
             // The real SDK emits the actual physical manifest. The terminal wire shape is a local test fixture.
             var vector = List.of(0.25f, -0.5f, 0.75f);
@@ -487,6 +517,7 @@ class DAGDispatchModelResourcesTest {
                                 .setMaxProviderAttemptsPerTask(invocations)
                                 .setMaxRequestBytes(1_048_576)
                                 .setMaxResponseBytes(2_097_152)
+                .setMaxInputBytes(1_048_576)
                 .setMaxInputTokens(inputTokens)
                 .setMaxOutputTokens(outputTokens)
                 .setMaxMediaBytes(mediaBytes)

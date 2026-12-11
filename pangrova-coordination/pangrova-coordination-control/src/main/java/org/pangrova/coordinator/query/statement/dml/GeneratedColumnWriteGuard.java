@@ -27,6 +27,15 @@ public final class GeneratedColumnWriteGuard {
             org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
                     materializationCoordinator,
             UserIdentity user) {
+        requireNativeMaterializationPlan(table, session, tableName, operation, materializationCoordinator, user,
+                false);
+    }
+
+    /** The parser, not a caller property, identifies the qualified ordinary INSERT route. */
+    public static void requireNativeMaterializationPlan(ConnectorTableMetadata table, ConnectorSession session,
+            QualifiedTableName tableName, String operation,
+            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator materializationCoordinator,
+            UserIdentity user, boolean ordinaryInsert) {
         var definitions = GeneratedColumnMetadataCodec.decode(table.properties());
         if (definitions.getDefinitionsCount() == 0) {
             return;
@@ -47,9 +56,9 @@ public final class GeneratedColumnWriteGuard {
         var attributes = new HashMap<>(user.attributes());
         attributes.remove("tenantId");
         attributes.put("tenant_id", tenantId);
-        materializationCoordinator.requireWriteAdmission(
+        materializationCoordinator.requireWritePreflight(
                 tableName, definitions,
                 new UserIdentity(user.principal(), user.groups(), attributes,
-                        user.authenticatedAt()), operation);
+                        user.authenticatedAt()), session, operation, ordinaryInsert);
     }
 }

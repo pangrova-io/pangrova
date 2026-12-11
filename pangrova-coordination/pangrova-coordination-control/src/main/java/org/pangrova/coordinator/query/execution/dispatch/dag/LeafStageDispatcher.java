@@ -234,9 +234,12 @@ final class LeafStageDispatcher {
         var bindings = input.boundPlan().operatorBindings();
         for (int partition = 0; partition < prepared.taskCount(); partition++) {
             long work = prepared.partitionWork().get(partition);
-            var worker = prepared.placement().selectCohortWorker(input.session().tenantId(),
-                    work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
-                    bindings, work, windowWork, assigned);
+            var worker = input.synchronousInsert().isPresent()
+                    ? prepared.placement().selectMatching(input.session().tenantId(),
+                            input.synchronousInsert().orElseThrow()::supportsWorker)
+                    : prepared.placement().selectCohortWorker(input.session().tenantId(),
+                            work > 0 ? prepared.partitionFilePaths().get(partition) : List.of(),
+                            bindings, work, windowWork, assigned);
             selected.add(worker);
             assigned.merge(worker.workerExecutionIdentity(), 1, Integer::sum);
             if (work > 0) {
@@ -271,6 +274,9 @@ final class LeafStageDispatcher {
                 .anyMatch(binding -> binding.getArtifactsCount() > 0);
         var artifactGroups = hasArtifactBindings ? groupSourceObjects(splits) : List.<SourceObjectSplits>of();
         int taskCount = taskCount(input, shuffleConfig, leafStage, hasArtifactBindings, artifactGroups.size());
+        if (input.synchronousInsert().isPresent() && taskCount != 1) {
+            throw new IllegalStateException("Synchronous generated INSERT requires one qualified original writer");
+        }
         var assigned = hasArtifactBindings
                 ? partitionArtifactSplits(artifactGroups, taskCount)
                 : StageSplitPartitions.partitionSplits(splits, taskCount,
@@ -425,6 +431,12 @@ final class LeafStageDispatcher {
         var sources = prepared.exchangeInputs().bind(partition, localShuffle ? selectedWorker : null);
         List<DataSplit> taskSplits = prepared.partitionedSplits().get(partition);
         if (input.writeConfig() != null) {
+            input.synchronousInsert().ifPresent(proof -> {
+                if (!proof.supportsWorker(selectedWorker)) {
+                    throw new IllegalArgumentException(
+                            "Synchronous INSERT Worker differs from its qualified inventory");
+                }
+            });
             var request = stampMaterialization(input.execution(), TaskRequestFactory.buildDmlWriteRequest(
                     new TaskRequestFactory.DmlWriteTask(
                             input.session(), prepared.stagePlan(),

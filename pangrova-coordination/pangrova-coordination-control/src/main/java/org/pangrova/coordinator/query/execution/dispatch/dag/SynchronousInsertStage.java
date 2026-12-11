@@ -20,9 +20,11 @@ final class SynchronousInsertStage {
     private final GeneratedSynchronousInsertProof proof;
     private final String queryId;
     private final List<OperatorBinding> bindings;
+    private final String inventorySha256;
 
     private SynchronousInsertStage(GeneratedSynchronousInsertProof proof, String queryId,
-            List<OperatorBinding> bindings) {
+            List<OperatorBinding> bindings, String inventorySha256) {
+        this.inventorySha256 = inventorySha256;
         this.proof = proof;
         this.queryId = queryId;
         this.bindings = List.copyOf(bindings);
@@ -62,7 +64,13 @@ final class SynchronousInsertStage {
                 throw invalid("Synchronous generated INSERT requires its original model invocation key");
             }
         }
-        return new SynchronousInsertStage(proof, queryId, bound.operatorBindings());
+        return new SynchronousInsertStage(proof, queryId, bound.operatorBindings(),
+                observation.definition().synchronousWrite().orElseThrow().qualification().nativeInventorySha256());
+    }
+
+    boolean supportsWorker(org.pangrova.coordinator.worker.WorkerInfo worker) {
+        return org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy.supportsInventory(
+                worker.capabilityInventory(), inventorySha256, bindings);
     }
 
     /** Observes the actual write task before the normal issuance path; never establishes successful execution. */

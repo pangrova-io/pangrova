@@ -182,6 +182,23 @@ public final class DurableGeneratedValueBuildService {
         }
     }
 
+    /** All synchronous target models must be executable together on the accepted Native release inventory. */
+    void requireSynchronousExecutable(GeneratedColumnSet definitions, UserIdentity user, String inventorySha256) {
+        GeneratedColumnMetadataCodec.validate(definitions);
+        List<OperatorBinding> bindings = new ArrayList<>();
+        for (var definition : definitions.getDefinitionsList()) {
+            validateDefinitionCapability(definition);
+            var hint = new org.pangrova.planner.api.invocation.AiInvocationPlanHint(
+                    "sync-generated-" + bindings.size(), "AI_EMBED", definition.getLogicalModelName(),
+                    org.pangrova.planner.api.enums.AiInvocationOperation.EMBEDDING, false);
+            var model = AiInvocationOperatorBinder.bindTemplate(hint, workerSelector, user);
+            requireModelDimension(definition, model);
+            bindings.add(model);
+        }
+        workerSelector.selectMatching(tenantId(user), candidate -> SynchronousGeneratedWritePolicy.supportsInventory(
+                candidate.capabilityInventory(), inventorySha256, bindings));
+    }
+
     /** Cancels all unfinished generations of one generated target. */
     public int cancel(
             QualifiedTableName table, String targetColumn, UserIdentity user, Instant now) {

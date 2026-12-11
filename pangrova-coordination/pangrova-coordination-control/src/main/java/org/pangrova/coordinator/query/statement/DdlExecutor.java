@@ -50,11 +50,21 @@ public final class DdlExecutor {
     private final TableControlDdlOperations tableControlOperations;
     private volatile org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler;
     private final Runnable schemaInvalidator;
+    private final org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator generatedValues;
 
     /** Creates the executor with optional index invalidation hooks. */
     public DdlExecutor(CatalogRegistry catalogRegistry,
                 org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler,
                 Runnable schemaInvalidator) {
+        this(catalogRegistry, schemaEvolutionHandler, schemaInvalidator, null);
+    }
+
+    /** Uses the existing generated-value owner for independently qualified declarations. */
+    public DdlExecutor(CatalogRegistry catalogRegistry,
+            org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler,
+            Runnable schemaInvalidator,
+            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator generatedValues) {
+        this.generatedValues = generatedValues;
         this.catalogRegistry = catalogRegistry;
         this.tableControlOperations = new TableControlDdlOperations(catalogRegistry);
         this.schemaEvolutionHandler = schemaEvolutionHandler;
@@ -121,8 +131,21 @@ public final class DdlExecutor {
             return List.of();
         }
         var descriptor = catalogHandle.getDescriptor();
-        metadata.createTable(session, TableDeclarationCompiler.compile(new SchemaTableName(ref.schema(), ref.table()),
-                stmt));
+        var name = new SchemaTableName(ref.schema(), ref.table());
+        var declaration = generatedValues == null ? TableDeclarationCompiler.compile(name, stmt)
+                : TableDeclarationCompiler.compile(name, stmt, definitions -> {
+                    var user = context.userIdentity();
+                    if (user == null || context.tenantId() == null || context.tenantId().isBlank()) {
+                        throw invalidGeneratedColumn("SYNC DDL requires the original authenticated user and tenant");
+                    }
+                    var attributes = new java.util.HashMap<>(user.attributes());
+                    attributes.remove("tenantId");
+                    attributes.put("tenant_id", context.tenantId());
+                    generatedValues.requireSynchronousDefinition(ref, definitions,
+                            new org.pangrova.security.api.identity.UserIdentity(user.principal(), user.groups(),
+                                    attributes, user.authenticatedAt()), session, metadata);
+                });
+        metadata.createTable(session, declaration);
         registerCreatedTable(descriptor, metadata, session, ref, context);
         invalidateSchemaCache();
         LOG.info("event=table_created table={}", ref);

@@ -35,9 +35,12 @@ public final class DeferredAuthorizationScopeCodec {
             "catalog", "schema", "table", "schemaSha256", "generatedColumnsSha256", "hasGeneratedColumns", "models");
     private static final Set<String> SYNCHRONOUS_DEFINITION_FIELDS = Set.of("catalog", "schema", "table",
             "schemaSha256", "generatedColumnsSha256", "hasGeneratedColumns", "models", "synchronousWrite");
-    private static final Set<String> SYNC_FIELDS = Set.of("executionId", "planSha256", "targets", "completion");
+    private static final Set<String> SYNC_FIELDS = Set.of(
+            "executionId", "planSha256", "targets", "qualification", "completion");
     private static final Set<String> SYNC_TARGET_FIELDS = Set.of("column", "ordinal", "vectorDimension",
             "logicalModelName", "invocationId", "sourceOrdinals");
+    private static final Set<String> SYNC_QUALIFICATION_FIELDS = Set.of("coordinatorArtifactSha256",
+            "acceptanceEvidenceSha256", "nativeInventorySha256", "format");
     private static final Set<String> SYNC_COMPLETION_FIELDS = Set.of("taskId", "planEpoch", "attemptId",
             "fencingToken", "taskRequestSha256", "nativeReportSha256", "outputManifestSha256");
     private static final Set<String> MODEL_FIELDS = Set.of(
@@ -201,6 +204,12 @@ public final class DeferredAuthorizationScopeCodec {
             var sources = value.putArray("sourceOrdinals");
             target.sourceOrdinals().forEach(sources::add);
         }
+        var qualified = write.qualification();
+        var qualification = node.putObject("qualification");
+        qualification.put("coordinatorArtifactSha256", qualified.coordinatorArtifactSha256());
+        qualification.put("acceptanceEvidenceSha256", qualified.acceptanceEvidenceSha256());
+        qualification.put("nativeInventorySha256", qualified.nativeInventorySha256());
+        qualification.put("format", qualified.format().name());
         if (write.completion().isEmpty()) {
             node.putNull("completion");
             return;
@@ -238,8 +247,16 @@ public final class DeferredAuthorizationScopeCodec {
         var plan = new SynchronousGeneratedWrite.Plan(text(node.required("executionId")),
                 text(node.required("planSha256")), observed);
         var completion = node.required("completion");
-        return new SynchronousGeneratedWrite(plan, completion.isNull() ? Optional.empty()
+        return new SynchronousGeneratedWrite(plan, readSynchronousQualification(node.required("qualification")),
+                completion.isNull() ? Optional.empty()
                 : Optional.of(readSynchronousCompletion(completion)));
+    }
+
+    private static SynchronousGeneratedWrite.Qualification readSynchronousQualification(JsonNode node) {
+        requireFields(node, SYNC_QUALIFICATION_FIELDS);
+        return new SynchronousGeneratedWrite.Qualification(text(node.required("coordinatorArtifactSha256")),
+                text(node.required("acceptanceEvidenceSha256")), text(node.required("nativeInventorySha256")),
+                org.pangrova.connector.api.enums.ConnectorFormat.fromFormatName(text(node.required("format"))));
     }
 
     private static SynchronousGeneratedWrite.Completion readSynchronousCompletion(JsonNode node) {

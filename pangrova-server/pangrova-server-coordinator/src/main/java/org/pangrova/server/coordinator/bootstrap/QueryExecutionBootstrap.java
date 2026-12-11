@@ -275,7 +275,8 @@ final class QueryExecutionBootstrap {
 
         var ddlExecutor = new org.pangrova.coordinator.query.statement.DdlExecutor(
                 catalog, null,
-                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder::invalidateTableCaches);
+                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder::invalidateTableCaches,
+                generatedValueMaterialization);
         ddlExecutor.setMetadataService(metadataBootstrap.metadataService());
         if (indexing != null && indexing.getSchemaEvolutionHandler() != null) {
             ddlExecutor.setSchemaEvolutionHandler(indexing.getSchemaEvolutionHandler());

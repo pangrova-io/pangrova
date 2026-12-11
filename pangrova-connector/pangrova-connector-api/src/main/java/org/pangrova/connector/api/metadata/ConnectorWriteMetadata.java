@@ -2,6 +2,9 @@ package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.DeletionMode;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+
+import java.util.Optional;
 
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
@@ -25,6 +28,13 @@ public interface ConnectorWriteMetadata {
     /** Creates a new table with the given metadata. */
     default ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
         throw new UnsupportedOperationException("createTable not supported");
+    }
+
+    /** Connector-owned atomic generated-row write contract; absence is not a capability. */
+    @org.pangrova.common.api.annotation.Experimental
+    default Optional<ConnectorFormat> synchronousGeneratedWriteFormat(
+            ConnectorSession session, Optional<ConnectorTableHandle> existingTable) {
+        return Optional.empty();
     }
 
     /** Begins an insert operation on an existing table. */

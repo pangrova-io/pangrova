@@ -75,12 +75,13 @@ final class GeneratedWriteAuthorityResolver {
             throw new AuthorizationDeniedException("Compiled write declaration changed during authority resolution");
         }
         var user = new UserIdentity(session.getUser(), Set.of(), Map.of("tenant_id", tenant), Instant.EPOCH);
+        Optional<SynchronousGeneratedWrite.Qualification> qualified = Optional.empty();
         if (declaration.hasGeneratedColumns()) {
             if (coordinator == null) {
                 throw new AuthorizationDeniedException(
                         "Generated-column writes require an active durable materialization owner");
             }
-            coordinator.requireWriteAdmission(table, definitions, user, request.writeMode());
+            qualified = coordinator.requireCompiledWriteAdmission(request, definitions, user, metadata, handle);
         }
         Set<String> sourceColumns = definitions.getDefinitionsList().stream()
                 .flatMap(definition -> definition.getSourceColumnsList().stream()).collect(Collectors.toSet());
@@ -90,17 +91,19 @@ final class GeneratedWriteAuthorityResolver {
         if (!sourceColumns.isEmpty()) {
             reads.add(coordinator.compileSource(table, sourceColumns.stream().sorted().toList(), session).permission());
         }
-        return currentReceipt(request, tenant, declaration, GeneratedWriteReadPermissions.merge(reads), models);
+        return currentReceipt(request, tenant, declaration, GeneratedWriteReadPermissions.merge(reads), models,
+                qualified);
     }
 
     private WriteAuthorizationReceipt currentReceipt(WriteAuthorityRequest request, String tenant,
             WriteDeclarationSnapshot declaration, List<DeferredAuthorizationScope.TablePermission> reads,
-            Set<String> modelNames) {
+            Set<String> modelNames, Optional<SynchronousGeneratedWrite.Qualification> qualified) {
         String principal = request.session().getUser();
         try (var connection = dataSource.getConnection()) {
             connection.setAutoCommit(false);
             try {
-                return authorizeAndEncode(connection, request, principal, tenant, declaration, reads, modelNames);
+                return authorizeAndEncode(connection, request, principal, tenant, declaration, reads,
+                        modelNames, qualified);
             } catch (SQLException | RuntimeException failure) {
                 try {
                     connection.rollback();
@@ -117,7 +120,7 @@ final class GeneratedWriteAuthorityResolver {
     private WriteAuthorizationReceipt authorizeAndEncode(java.sql.Connection connection,
         WriteAuthorityRequest request, String principal, String tenant,
         WriteDeclarationSnapshot declaration, List<DeferredAuthorizationScope.TablePermission> reads,
-        Set<String> modelNames) throws SQLException {
+        Set<String> modelNames, Optional<SynchronousGeneratedWrite.Qualification> qualified) throws SQLException {
         publicationLock.lockPublication(connection);
         var models = modelNames.isEmpty() ? List.<DeferredAuthorizationScope.ModelSnapshot>of()
                 : modelAuthority.observe(connection, principal, modelNames);
@@ -129,7 +132,7 @@ final class GeneratedWriteAuthorityResolver {
         var scope = new DeferredAuthorizationScope(permissions,
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, models,
                         request.synchronousWritePlan().map(plan -> new SynchronousGeneratedWrite(plan,
-                                Optional.empty())))));
+                                qualified.orElseThrow(), Optional.empty())))));
         tenantAuthority.requireCurrent(connection, principal, tenant, scope,
                 request.internalMaterializationExecution()
                         ? org.pangrova.coordinator.query.security.AccessControlEnforcer

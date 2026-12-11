@@ -138,6 +138,19 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.enums.ConnectorFormat> synchronousGeneratedWriteFormat(
+            ConnectorSession session, Optional<ConnectorTableHandle> existingTable) {
+        if (existingTable.isPresent()) {
+            // The actual table must use the original declaration-fenced ordinary SDK commit.
+            writeTable(session, (IcebergTableHandle) existingTable.orElseThrow());
+        } else if (catalog.getClass() != org.apache.iceberg.jdbc.JdbcCatalog.class) {
+            // CREATE cannot claim a future table's local-Hadoop CAS or a custom SDK implementation.
+            return Optional.empty();
+        }
+        return Optional.of(org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG);
+    }
+
+    @Override
     public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
         return IcebergOutputHandles.forInsert(handle, writeTable(session, handle));

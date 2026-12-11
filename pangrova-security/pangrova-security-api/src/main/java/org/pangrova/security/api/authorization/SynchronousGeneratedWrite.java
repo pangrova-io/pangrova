@@ -2,6 +2,7 @@ package org.pangrova.security.api.authorization;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 
 import java.util.List;
 import java.util.Objects;
@@ -9,13 +10,14 @@ import java.util.Optional;
 
 /** One ordinary synchronous generated INSERT's original plan and later actual Native completion evidence. */
 @Internal
-public record SynchronousGeneratedWrite(Plan plan, Optional<Completion> completion) {
+public record SynchronousGeneratedWrite(Plan plan, Qualification qualification, Optional<Completion> completion) {
     private static final int MAX_TARGETS = 256;
     private static final int MAX_SOURCE_ORDINALS = 4_096;
     private static final int MAX_IDENTITY_LENGTH = 4_096;
 
     public SynchronousGeneratedWrite {
         Objects.requireNonNull(plan, "plan");
+        Objects.requireNonNull(qualification, "qualification");
         completion = Objects.requireNonNull(completion, "completion");
     }
 
@@ -25,7 +27,19 @@ public record SynchronousGeneratedWrite(Plan plan, Optional<Completion> completi
         if (completion.isPresent() && !completion.orElseThrow().equals(observed)) {
             throw new IllegalArgumentException("Conflicting synchronous generated write completion");
         }
-        return new SynchronousGeneratedWrite(plan, Optional.of(observed));
+        return new SynchronousGeneratedWrite(plan, qualification, Optional.of(observed));
+    }
+
+    /** The explicitly qualified release and Native inventory observed by the original write owner. */
+    @Internal
+    public record Qualification(String coordinatorArtifactSha256, String acceptanceEvidenceSha256,
+            String nativeInventorySha256, ConnectorFormat format) {
+        public Qualification {
+            digest(coordinatorArtifactSha256);
+            digest(acceptanceEvidenceSha256);
+            digest(nativeInventorySha256);
+            Objects.requireNonNull(format, "format");
+        }
     }
 
     /** Compiler-owned complete generated projection, before a Native task is dispatched. */
