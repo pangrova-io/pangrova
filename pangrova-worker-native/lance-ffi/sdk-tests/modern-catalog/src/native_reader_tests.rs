@@ -2115,6 +2115,12 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
         }
         let candidate_sha = stage.frozen.candidate_manifest_sha256;
         let candidate_version = stage.frozen.version;
+        let transaction_sha = stage.frozen.transaction_sha256;
+        let transaction_path = source_root.clone().join("_transactions")
+            .join(&stage.frozen.transaction_file);
+        store.put(&transaction_path, stage.frozen.transaction_bytes.clone().into()).await.unwrap();
+        let transaction = ExactObject::new(store.clone(),
+            observe(store.as_ref(), &transaction_path, None).await.unwrap(), 65_536).unwrap();
         let candidate_path = source_root.clone().join("_pangrova").join("prepared")
             .join(format!("{}.manifest", grant.intent));
         store.put(&candidate_path, stage.frozen.manifest_bytes.clone().into()).await.unwrap();
@@ -2127,6 +2133,9 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
                 observe(store.as_ref(), &candidate_path, None).await.unwrap(), 65_536).unwrap(),
             dataset_root: source_root, bases: HashMap::new(), objects: candidates,
         }).await.unwrap();
+        let observed_rows = crate::modern_read::scalar_index_build::observe_scalar_candidate(
+            &source, &candidate, &transaction, transaction_sha, &grant).await.unwrap();
+        assert_eq!(observed_rows, grant.rows);
         let result = candidate.indexed_i64_addresses(candidate_sha, field, 42).await.unwrap();
         let page = result.read_page(candidate_sha, 0, 16, &["key", "payload"]).await.unwrap();
         let mut actual = (0..page.batch.num_rows()).map(|row| (

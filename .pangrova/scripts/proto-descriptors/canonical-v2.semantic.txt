@@ -3471,6 +3471,7 @@ file {
     field { name: "deadline_epoch_ms" number: 8 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
     field { name: "observer_worker_id" number: 9 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "observerWorkerId" }
     field { name: "observer_worker" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "observerWorker" }
+    field { name: "object_read_budget_bytes" number: 11 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "objectReadBudgetBytes" }
   }
   message_type {
     name: "LanceScalarIndexObserveResult"
@@ -3491,6 +3492,22 @@ file {
     field { name: "index_members" number: 15 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "indexMembers" }
     field { name: "complete_membership_sha256" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "completeMembershipSha256" }
     field { name: "sdk_joined" number: 17 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkJoined" }
+  }
+  message_type {
+    name: "LanceScalarIndexRetireRequest"
+    field { name: "observation" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexObserveRequest" json_name: "observation" }
+    field { name: "observed" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceScalarIndexObserveResult" json_name: "observed" }
+    field { name: "observation_response_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "observationResponseSha256" }
+    field { name: "execution_owner" number: 4 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 5 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "deadline_epoch_ms" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "deadlineEpochMs" }
+  }
+  message_type {
+    name: "LanceScalarIndexRetireResult"
+    field { name: "proposal_fingerprint" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "proposalFingerprint" }
+    field { name: "prepare_response_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "prepareResponseSha256" }
+    field { name: "observation_response_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.Checksum" json_name: "observationResponseSha256" }
+    field { name: "sdk_retired" number: 4 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "sdkRetired" }
   }
   enum_type {
     name: "LanceScalarIndexKind"

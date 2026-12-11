@@ -102,6 +102,7 @@ message LanceScalarIndexObserveRequest {
   uint64 deadline_epoch_ms = 8;
   string observer_worker_id = 9;
   WorkerExecutionIdentity observer_worker = 10;
+  uint64 object_read_budget_bytes = 11;
 }
 
 message LanceScalarIndexObserveResult {
@@ -122,4 +123,23 @@ message LanceScalarIndexObserveResult {
   repeated LanceReadObjectReceipt index_members = 15;
   Checksum complete_membership_sha256 = 16;
   bool sdk_joined = 17;
+}
+
+// Retire only the original local closed SDK stage after the host retained the actual
+// independently joined exact candidate observation and every original physical receipt.
+// This is not an object-store DELETE, a new writer, or a publication command.
+message LanceScalarIndexRetireRequest {
+  LanceScalarIndexObserveRequest observation = 1;
+  LanceScalarIndexObserveResult observed = 2;
+  Checksum observation_response_sha256 = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+}
+
+message LanceScalarIndexRetireResult {
+  string proposal_fingerprint = 1;
+  Checksum prepare_response_sha256 = 2;
+  Checksum observation_response_sha256 = 3;
+  bool sdk_retired = 4;
 }

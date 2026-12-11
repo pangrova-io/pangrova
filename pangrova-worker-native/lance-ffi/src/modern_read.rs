@@ -234,6 +234,9 @@ pub(crate) mod index_query;
 #[cfg(feature = "official-candidate")]
 #[path = "modern/scalar_index_build.rs"]
 pub(crate) mod scalar_index_build;
+#[cfg(feature = "official-candidate")]
+#[path = "modern_scalar_index_control.rs"]
+pub(crate) mod scalar_index_control;
 
 /// Actual physical partition metadata from the immutable accepted manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]

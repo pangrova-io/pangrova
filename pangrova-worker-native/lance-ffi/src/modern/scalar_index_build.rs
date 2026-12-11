@@ -190,7 +190,7 @@ fn valid_identifier(value: &str) -> bool {
 }
 
 impl SnapshotReadSession {
-    async fn require_scalar_build(&self, grant: &ScalarBuildGrant) -> Result<Vec<u32>> {
+    pub(crate) async fn require_scalar_build(&self, grant: &ScalarBuildGrant) -> Result<Vec<u32>> {
         use index_query::{MAX_QUERY_FRAGMENTS, MAX_QUERY_ROWS, STABLE_IDENTITY_ROW_BYTES};
         self.require_complete_mutation_scope()?;
         if grant.rows == 0 || grant.rows > self.row_budget.min(MAX_QUERY_ROWS)
@@ -410,4 +410,77 @@ async fn freeze_scalar_candidate(original: &Manifest, original_sha256: [u8; 32],
         version: next_version, publication_intent_id: grant.intent.clone(),
         transaction_uuid, transaction_file, transaction_bytes, manifest_bytes: bytes.to_vec(),
     })
+}
+
+/// Independently reopen the actual candidate and its original accepted base.
+/// The provider-version receipts belong to the existing durable owner; this
+/// method returns evidence only and never writes or adopts a source revision.
+pub(crate) async fn observe_scalar_candidate(
+    original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
+    transaction_sha256: [u8; 32], grant: &ScalarBuildGrant,
+) -> Result<u64> {
+    use lance_table::transaction::Transaction;
+    let fragments = original.require_scalar_build(grant).await?;
+    let base = &original.manifest;
+    let manifest = &candidate.manifest;
+    let expected_version = base.version.checked_add(1)
+        .ok_or_else(|| invalid("Scalar observation version overflow"))?;
+    let transaction_uuid = grant.transaction_uuid.hyphenated().to_string();
+    let transaction_file = format!("{}-{transaction_uuid}.txn", base.version);
+    if manifest.version != expected_version || manifest.tag.as_ref() != Some(&grant.intent)
+        || manifest.transaction_file.as_ref() != Some(&transaction_file)
+        || manifest.timestamp_nanos != grant.timestamp_nanos
+        || manifest.schema.fields != base.schema.fields || manifest.schema.metadata != base.schema.metadata
+        || manifest.fragments != base.fragments || manifest.next_row_id != base.next_row_id
+        || manifest.max_fragment_id != base.max_fragment_id || manifest.max_allocated_field_id != base.max_allocated_field_id
+        || manifest.reader_feature_flags != base.reader_feature_flags
+        || manifest.writer_feature_flags != (base.writer_feature_flags | lance_table::feature_flags::FLAG_ROW_ADDR_INDICES)
+        || manifest.branch != base.branch || manifest.base_paths != base.base_paths
+        || manifest.config != base.config || manifest.table_metadata != base.table_metadata
+        || manifest.data_storage_format != base.data_storage_format
+        || manifest.clustering != base.clustering || manifest.max_clustering_id != base.max_clustering_id
+        || !manifest.uses_stable_row_ids() || candidate.manifest_object.size()
+            .checked_add(transaction.size()).is_none_or(|bytes| bytes > grant.metadata_bytes)
+    {
+        return Err(invalid("Observed scalar candidate does not preserve its original exact accepted base"));
+    }
+    let page = candidate.index_inventory_page(candidate.manifest_sha256, 0, 2).await?;
+    if page.total_segments != 1 || page.segments.len() != 1 || page.next_offset.is_some() {
+        return Err(invalid("Scalar candidate contains more than its one original index segment"));
+    }
+    let index = &page.segments[0];
+    require_index(index, grant, base.version, &fragments)?;
+    let mut hash = Sha256::new();
+    let mut bytes = Vec::new();
+    let mut chunks = transaction.stream_range(0..transaction.size(), IO_CHUNK).await?;
+    while let Some(chunk) = chunks.try_next().await? {
+        if bytes.len().checked_add(chunk.len()).is_none_or(|size| size as u64 > transaction.size()) {
+            return Err(invalid("Observed scalar transaction exceeds its original receipt"));
+        }
+        hash.update(&chunk);
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.len() as u64 != transaction.size() || <[u8; 32]>::from(hash.finalize()) != transaction_sha256 {
+        return Err(invalid("Observed scalar transaction content differs from its exact receipt"));
+    }
+    let transaction = Transaction::try_from(pb::Transaction::decode(bytes.as_slice())
+        .map_err(|error| invalid(error.to_string()))?)?;
+    if transaction.read_version != base.version || transaction.uuid != transaction_uuid
+        || transaction.tag.as_ref() != Some(&grant.intent)
+        || !matches!(&transaction.operation, Operation::CreateIndex { new_indices, removed_indices }
+            if new_indices.as_slice() == [index.clone()] && removed_indices.is_empty()) {
+        return Err(invalid("Observed scalar transaction differs from its exact original segment"));
+    }
+    let paths = candidate.plan_indexed_i64(candidate.manifest_sha256, grant.field).await?;
+    if paths.segment_uuid != grant.index_uuid || paths.rows != grant.rows
+        || paths.objects.len() != candidate.objects.receipts.len() {
+        return Err(invalid("Scalar candidate closure differs from the complete exact manifest dependencies"));
+    }
+    for required in &paths.objects {
+        let receipt = candidate.objects.require(required.base, &required.path)?;
+        if required.expected_bytes.is_some_and(|size| size != receipt.size()) {
+            return Err(invalid("Observed scalar dependency differs from its immutable member"));
+        }
+    }
+    candidate.observe_scalar_i64_coverage(candidate.manifest_sha256, grant.field, grant.index_uuid).await
 }

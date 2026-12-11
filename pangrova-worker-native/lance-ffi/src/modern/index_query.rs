@@ -9,7 +9,7 @@ use lance::{dataset::{builder::DatasetBuilder, rowids::row_addrs_to_row_ids, Tak
 use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}, IndexType};
 use lance_file::reader::FileReaderOptions;
 
-pub(super) const MAX_QUERY_ROWS: u64 = 4096;
+pub(crate) const MAX_QUERY_ROWS: u64 = 4096;
 pub(super) const MAX_QUERY_FRAGMENTS: usize = 64;
 const SDK_IO_BYTES: u64 = 4 * 1024 * 1024;
 // Keep both bounded SDK row-domain conversion and the independently validated
@@ -468,6 +468,97 @@ impl SnapshotReadSession {
         })
     }
 
+    async fn original_scalar_population(&self, scope: &AcceptedScalarQuery) -> Result<(Vec<u64>, Vec<u64>)> {
+        // Enumerate only the already bounded accepted physical population,
+        // not an arbitrary/full-fragment bitmap supplied by the index. Use the
+        // official row-domain conversion and independently match the accepted
+        // row-lineage owner before comparing a stable row-ID domain result.
+        let mut population = Vec::with_capacity(scope.rows as usize);
+        for &(fragment, rows) in &scope.fragments {
+            for offset in 0..rows {
+                population.push((u64::from(fragment) << 32) | offset);
+            }
+        }
+        let row_ids = if scope.stable {
+            let official = row_addrs_to_row_ids(&scope.dataset, population.iter().copied().map(Some)).await?;
+            let exact = self.stable_scope().await?;
+            if exact.visible_rows() != scope.rows || official.len() != population.len() {
+                return Err(invalid("Stable index domain differs from the accepted physical population"));
+            }
+            official.into_iter().zip(&population).map(|(id, address)| {
+                let id = id.ok_or_else(|| invalid("Official index row lacks a stable identity"))?;
+                if u64::from(exact.resolve(id)?.address()) != *address {
+                    return Err(invalid("Official index row differs from its accepted stable identity"));
+                }
+                Ok(id)
+            }).collect::<Result<Vec<_>>>()?
+        } else {
+            population.clone()
+        };
+        Ok((population, row_ids))
+    }
+
+    /// Independent positive publication observation. Compare every original
+    /// fixed-width value and its exact physical/row identity to the official
+    /// single BTree search result, including nulls. The bounded population and
+    /// same original joined read owner are retained across all distinct values.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn observe_scalar_i64_coverage(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
+    ) -> Result<u64> {
+        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        if !scope.stable || !scope.segment_address_domain || scope.segment_uuid != expected_segment {
+            return Err(invalid("Scalar observation requires its original stable full BTree"));
+        }
+        let index = scope.dataset.open_scalar_index(
+            &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
+        ).await?;
+        if index.index_type() != IndexType::BTree || !index.results_are_row_addresses() {
+            return Err(invalid("Scalar observation differs from the official BTree row domain"));
+        }
+        let (population, row_ids) = self.original_scalar_population(&scope).await?;
+        let projection = select_schema(scope.dataset.manifest(), &[scope.field_name.as_str()])?;
+        let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
+            row_ids, projection.into())?.with_row_address(true).execute().await?;
+        let addresses = batch.column_by_name(lance_core::ROW_ADDR)
+            .and_then(|value| value.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Scalar observation lacks original physical address evidence"))?;
+        let values = batch.column_by_name(&scope.field_name)
+            .and_then(|value| value.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid("Scalar observation lacks its original typed field"))?;
+        if batch.num_rows() != population.len() || addresses.null_count() != 0
+            || addresses.values().as_ref() != population.as_slice()
+            || batch.get_array_memory_size() > self.decoded_budget {
+            return Err(invalid("Scalar observation differs from its complete bounded population"));
+        }
+        let mut groups = BTreeMap::<Option<i64>, Vec<u64>>::new();
+        for (offset, address) in population.iter().enumerate() {
+            let value = (!values.is_null(offset)).then(|| values.value(offset));
+            groups.entry(value).or_default().push(*address);
+        }
+        let mut covered = 0u64;
+        for (value, expected) in groups {
+            let query = match value {
+                Some(value) => SargableQuery::Equals(ScalarValue::Int64(Some(value))),
+                None => SargableQuery::IsNull(),
+            };
+            let SearchResult::Exact(result) = index.search(&query, &NoOpMetricsCollector).await? else {
+                return Err(invalid("Scalar observation did not return a complete exact result"));
+            };
+            if result.len() != Some(expected.len() as u64)
+                || expected.iter().any(|address| !result.selected(*address)) {
+                return Err(invalid("Official BTree coverage differs from original visible values"));
+            }
+            covered = covered.checked_add(expected.len() as u64)
+                .ok_or_else(|| invalid("Scalar coverage count overflow"))?;
+        }
+        scope.require_index_consumption()?;
+        if covered != scope.rows {
+            return Err(invalid("Scalar candidate coverage differs from the original accepted population"));
+        }
+        Ok(covered)
+    }
+
     /// Official exact named/UUID-scoped integer scalar count.
     pub(crate) async fn count_indexed_i64(
         &self,
@@ -523,32 +614,7 @@ impl SnapshotReadSession {
         let matches = selection.len()
             .filter(|count| *count <= scope.rows)
             .ok_or_else(|| invalid("Selected scalar result lacks a bounded exact cardinality"))?;
-        // Enumerate only the already bounded accepted physical population,
-        // not an arbitrary/full-fragment bitmap supplied by the index. Use the
-        // official row-domain conversion and independently match the accepted
-        // row-lineage owner before comparing a stable row-ID domain result.
-        let mut population = Vec::with_capacity(scope.rows as usize);
-        for &(fragment, rows) in &scope.fragments {
-            for offset in 0..rows {
-                population.push((u64::from(fragment) << 32) | offset);
-            }
-        }
-        let row_ids = if scope.stable {
-            let official = row_addrs_to_row_ids(&scope.dataset, population.iter().copied().map(Some)).await?;
-            let exact = self.stable_scope().await?;
-            if exact.visible_rows() != scope.rows || official.len() != population.len() {
-                return Err(invalid("Stable index domain differs from the accepted physical population"));
-            }
-            official.into_iter().zip(&population).map(|(id, address)| {
-                let id = id.ok_or_else(|| invalid("Official index row lacks a stable identity"))?;
-                if u64::from(exact.resolve(id)?.address()) != *address {
-                    return Err(invalid("Official index row differs from its accepted stable identity"));
-                }
-                Ok(id)
-            }).collect::<Result<Vec<_>>>()?
-        } else {
-            population.clone()
-        };
+        let (population, row_ids) = self.original_scalar_population(&scope).await?;
         let mut addresses = Vec::with_capacity(matches as usize);
         let mut selected_ids = Vec::with_capacity(matches as usize);
         for (address, id) in population.into_iter().zip(row_ids) {
