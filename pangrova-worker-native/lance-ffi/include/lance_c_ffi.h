@@ -137,7 +137,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 23u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 24u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -389,6 +389,14 @@ int32_t lance_ffi_selected_read_task_close(LanceCSelectedReadTask* task);
 LanceCSelectedPartition* lance_ffi_selected_partition_open(LanceCSelectedReadTask* task,
     const uint8_t* canonical_partition, size_t partition_len,
     LanceCJoinedReadOwner* owners, size_t owner_count);
+// Same original task and owner-slot contract, but a whole-snapshot typed
+// LanceScalarIndexReadSelection selected one official scalar segment. The
+// private manifest-only plan returns requirements only after joining its owner.
+LanceCSelectedPartition* lance_ffi_selected_scalar_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+int32_t lance_ffi_plan_scalar_index_read(const uint8_t* canonical_request,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
 // Original full accepted base schema. Each next batch contains exactly
 // the frozen physical projection in its original order. Before and after
 // each schema/next, host checks its original lease active; cached Arrow
@@ -402,7 +410,7 @@ int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
 // Release this cursor only, not the governing task or sibling cursor.
 void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
 
-// Private ordinary maintenance role of the same official ABI23 candidate.
+// Private ordinary maintenance role of the same official ABI24 candidate.
 // Host holds complete original accepted source receipts, canonical plan and
 // V249 attempt authority, resource grants and actual retirement. No public
 // COMPACT admission, provider mutation, publication or terminal receipt.

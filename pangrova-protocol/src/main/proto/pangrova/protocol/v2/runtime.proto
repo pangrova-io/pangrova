@@ -227,6 +227,27 @@ message DatasetPlanPartitionReadRequest {
   // Alternative to the ordinary projection: one root-local Blob field in this exact manifest.
   optional int32 blob_field_id = 7;
 }
+// Private manifest-only scalar metadata command body. The original Worker
+// read owner supplies one immutable manifest, never a discovered path or a
+// query result. A separately hydrated typed selection is consumed later.
+message LanceScalarIndexReadPlanRequest {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  LancePartitionReadReceipts manifest_only = 2;
+  optional int32 field_id = 3;
+  repeated string physical_projection = 4;
+  uint64 deadline_epoch_ms = 5;
+  uint64 metadata_budget_bytes = 6;
+}
+message LanceScalarIndexReadPlanResult {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  uint64 physical_rows = 4;
+  repeated string physical_projection = 5;
+  repeated LancePartitionObjectRequirement objects = 6;
+  bool sdk_joined = 7;
+}
+
 message LancePartitionObjectRequirement {
   string relative_path = 1;
   // Absent when the accepted SDK manifest does not record a physical size.

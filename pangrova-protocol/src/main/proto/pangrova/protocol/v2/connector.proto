@@ -244,6 +244,9 @@ message FileSplitDetail {
     ScanPartitionDetail scan_partition = 6;
     // One immutable physical file, not a Dataset URI or byte-based row range.
     PhysicalFileScanDetail physical_file_scan = 7;
+    // One bounded whole-snapshot official index query. Not a physical partition
+    // or a Pangrova independent index-artifact hint.
+    LanceScalarIndexReadSelection lance_scalar_index = 9;
   }
   oneof connector {
     IcebergSplitDetail iceberg = 10;
@@ -289,6 +292,19 @@ message LancePartitionReadReceipts {
   // original manifest request has none; a dispatched selected reader must
   // carry the projection echoed by the SDK and resolved from its bound ReadRel.
   repeated string physical_projection = 6;
+}
+
+// Private typed, original accepted scalar selection. An earlier manifest-only
+// plan chose exactly one full-coverage official SDK segment by stable field ID.
+// The original complete membership seal and selected immutable receipts remain
+// separate; neither command grants credentials or public query admission.
+message LanceScalarIndexReadSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  optional sint64 equals_i64 = 4;
+  uint64 physical_rows = 5;
+  LancePartitionReadReceipts exact_read_receipts = 6;
 }
 
 message PhysicalFileScanDetail {

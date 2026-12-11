@@ -331,6 +331,9 @@ impl SnapshotReadSession {
                 }
             }
         }
+        if rows == 0 {
+            return Err(invalid("Selected scalar query requires a nonempty physical population"));
+        }
         if stable && (rows as usize).checked_mul(STABLE_IDENTITY_ROW_BYTES)
             .is_none_or(|bytes| bytes >= self.decoded_budget)
         {
@@ -372,6 +375,26 @@ impl SnapshotReadSession {
             segment_uuid: segment.uuid, segment_name: segment.name.clone(), field_name: field.name.clone(),
             segment_address_domain: segment.results_are_row_addrs(), stable, fragments, rows, objects, index_paths,
         })
+    }
+
+    /// Freeze the exact same manifest-only session after planning, using only
+    /// the original selected members which belong to its existing joined task.
+    /// No unrelated object callback may be opened before this plan is checked.
+    pub(crate) fn hydrate_scalar_exact(self: Arc<Self>, task: &Arc<JoinedReadTask>,
+        planned: &ScalarIndexPlan, selected: HashMap<(Option<u32>, Path), ExactObject>) -> Result<Arc<Self>> {
+        if !self.objects.receipts.is_empty() || self.stable_rows.get().is_some()
+            || selected.len() != planned.objects.len()
+            || planned.objects.iter().any(|required| selected.get(&(required.base, required.path.clone()))
+                .is_none_or(|receipt| receipt.location() != &required.path
+                    || required.expected_bytes.is_some_and(|size| size != receipt.size())))
+        {
+            return Err(invalid("Exact scalar hydration differs from manifest-only selected dependencies"));
+        }
+        require_joined_read_sources(task, &self.manifest_object, selected.values())?;
+        let mut session = Arc::try_unwrap(self)
+            .map_err(|_| invalid("Original scalar planning session already has an execution owner"))?;
+        session.objects.receipts = selected;
+        Ok(Arc::new(session))
     }
 
     /// Actual query execution reuses the same official manifest requirements
