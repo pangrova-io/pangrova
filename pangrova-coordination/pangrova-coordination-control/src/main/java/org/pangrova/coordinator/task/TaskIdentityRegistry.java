@@ -311,6 +311,16 @@ final class TaskIdentityRegistry {
         return new CoordinatorTaskTracker.IssuedTask(identity.request(), identity.worker(), java.util.Optional.empty());
     }
 
+    /** One local observation of an exact entered Flight task before any accepted physical release. */
+    boolean retainsDirectReadResult(SubmitTaskRequest request, WorkerInfo worker) {
+        var task = request.taskRequest();
+        var identity = identities.get(task.getAttempt().getTaskId());
+        return identity != null && identity.entered() && identity.drainReceipt() == null
+                && identity.directReadResult()
+                && request.equals(identity.request()) && worker.equals(identity.worker())
+                && task.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ;
+    }
+
     int placementLoad(WorkerExecutionIdentity worker, int heartbeatInFlight) {
         var load = workerLoads.get(worker);
         if (load == null) return heartbeatInFlight;

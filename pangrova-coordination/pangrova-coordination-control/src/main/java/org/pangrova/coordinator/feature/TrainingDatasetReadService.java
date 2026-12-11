@@ -27,6 +27,7 @@ import org.pangrova.execution.api.enums.TaskPurpose;
 import org.pangrova.execution.api.stage.TaskStage;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.context.TaskRequestFactory;
+import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -61,6 +62,8 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentSkipListMap;
+import java.util.function.BiPredicate;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.BiFunction;
 import java.util.concurrent.atomic.AtomicReference;
@@ -80,6 +83,7 @@ public final class TrainingDatasetReadService {
     private final java.util.function.Predicate<String> queryRetired;
     private final Function<String, QueryOperation> enterReadOperation;
     private final BiFunction<String, String, CoordinatorTaskTracker.IssuedTask> enteredHistoryReadTarget;
+    private final BiPredicate<SubmitTaskRequest, WorkerInfo> retainsDirectReadResult;
     private final Supplier<WorkerSelector> workerPlacement;
     private final Supplier<TaskDispatcher> taskDispatch;
     private final Function<TaskDispatcher, DispatchCanceller> dispatchCanceller;
@@ -113,8 +117,43 @@ public final class TrainingDatasetReadService {
     private static final class PendingRead {
         private final ReadRequest request;
         private boolean drained;
+        private volatile DirectReadResult directResult;
 
         PendingRead(ReadRequest request) { this.request = request; }
+    }
+
+    record DirectReadResult(SubmitTaskRequest task, WorkerInfo worker, ResultEndpoint endpoint) {
+        static DirectReadResult require(SubmitTaskRequest task, WorkerInfo worker, DispatchResult ack) {
+            if (!task.taskRequest().getAttempt().getTaskId().equals(ack.taskId())
+                    || !worker.workerId().equals(ack.workerId())
+                    || ack.resultEndpoint() == null || ack.shuffleEndpoint() != null) {
+                throw new IllegalStateException("Dataset did not receive its original Flight acknowledgement");
+            }
+            return new DirectReadResult(task, worker, ack.resultEndpoint());
+        }
+
+        QueryDispatchOutcome admit(QueryStateMachine state, BooleanSupplier held, BooleanSupplier activate) {
+            requireUnreleased(held);
+            requireDirectResultState(state.status());
+            if (!activate.getAsBoolean()) {
+                throw new IllegalStateException("Dataset result lost its original prepared lease");
+            }
+            settleDirectResultState(state);
+            requireUnreleased(held);
+            return QueryDispatchOutcome.stream(endpoint);
+        }
+
+        private static void requireUnreleased(BooleanSupplier held) {
+            if (!held.getAsBoolean()) {
+                throw new IllegalStateException("Dataset read no longer owns its exact Flight result");
+            }
+        }
+
+        boolean stillHeld(ResultEndpoint submitted, BiPredicate<SubmitTaskRequest, WorkerInfo> ownsResult,
+                Instant now) {
+            return endpoint.equals(submitted) && task.taskRequest().getDeadlineEpochMs() > now.toEpochMilli()
+                    && ownsResult.test(task, worker);
+        }
     }
 
     /** Binds the durable read lifecycle to the normal admitted query and physical drain owners. */
@@ -149,6 +188,7 @@ public final class TrainingDatasetReadService {
         queryRetired = executionOwner::isQueryRetired;
         enterReadOperation = taskOwner::enterQueryOperation;
         enteredHistoryReadTarget = taskOwner::enteredHistoryReadTarget;
+        retainsDirectReadResult = taskOwner::retainsDirectReadResult;
         workerPlacement = executionOwner::workerSelector;
         taskDispatch = executionOwner::taskDispatcher;
         dispatchCanceller = dispatcher -> new DispatchCanceller(dispatcher, taskOwner, executionOwner.cancelRetrier());
@@ -376,7 +416,8 @@ public final class TrainingDatasetReadService {
                 cancelRead.accept(readId);
                 throw new IllegalStateException("Training range no longer admits a readable endpoint");
             }
-            return new OpenedRange(range, readId, result.resultEndpoint(), lease.request().expiresAt().toEpochMilli());
+            requireHeldDirectResult(localReads.get(readId), result.resultEndpoint());
+            return new OpenedRange(range, readId, result.resultEndpoint(), request.expiresAt().toEpochMilli());
         }).whenComplete((result, failure) -> {
             if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(readId));
         });
@@ -833,6 +874,7 @@ public final class TrainingDatasetReadService {
                             || !lifecycle.activateRead(request, clock.instant())) {
                         throw new IllegalStateException("Dataset snapshot read lost its exact admission");
                     }
+                    if (pending.directResult != null) requireHeldDirectResult(pending, result.resultEndpoint());
                     return receipt.apply(new OpenedSnapshot(manifestSha256, readId, result.resultEndpoint(),
                             request.expiresAt().toEpochMilli()), request);
                 }).whenComplete((result, failure) -> {
@@ -957,6 +999,7 @@ public final class TrainingDatasetReadService {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
         DatasetReadLineage.bindPhysical(state, exact.taskRequest());
         state.markReadOnlyTaskExecution();
+        state.requireDatasetFlightResultBeforeFinish();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher, dispatchCanceller.apply(dispatcher), bound -> {
             CanonicalTaskRequests.validateForAdmission(bound.taskRequest());
@@ -969,16 +1012,52 @@ public final class TrainingDatasetReadService {
                 throw new IllegalStateException("Dataset physical read no longer admits a Worker task");
             }
         });
-        return issued.acknowledgement().thenApply(ack -> {
-            if (ack.resultEndpoint() == null || ack.shuffleEndpoint() != null
-                    || !worker.workerId().equals(ack.workerId()) || state.isTerminal()) {
-                throw new IllegalStateException("Dataset physical read did not establish its exact Flight endpoint");
+        return issued.acknowledgement().thenApply(ack -> admitDirectResult(state, localReads.get(lease.readId()),
+                issued.request(), worker, ack, false));
+    }
+
+    private QueryDispatchOutcome admitDirectResult(QueryStateMachine state, PendingRead pending,
+            SubmitTaskRequest issued, WorkerInfo worker, DispatchResult ack, boolean activateMaterialized) {
+        var result = DirectReadResult.require(issued, worker, ack);
+        var outcome = result.admit(state,
+                () -> heldDirectResult(pending, result, result.endpoint()),
+                () -> !activateMaterialized || lifecycle.activateRead(pending.request, clock.instant()));
+        pending.directResult = result;
+        return outcome;
+    }
+
+    private void requireHeldDirectResult(PendingRead pending, ResultEndpoint endpoint) {
+        var result = pending == null ? null : pending.directResult;
+        if (result == null || !heldDirectResult(pending, result, endpoint)) {
+            throw new IllegalStateException("Dataset receipt lost its original Flight result");
+        }
+    }
+
+    private boolean heldDirectResult(PendingRead pending, DirectReadResult result, ResultEndpoint endpoint) {
+        Instant now = clock.instant();
+        return pending != null && pending.request.expiresAt().isAfter(now)
+                && result.stillHeld(endpoint, retainsDirectReadResult, now);
+    }
+
+    private static void settleDirectResultState(QueryStateMachine state) {
+        // An exact Native FINISHED report can precede the submission ACK.
+        // It settles logical execution, not the independently retained Flight buffer.
+        state.tryTransition(QueryState.RUNNING);
+        var status = state.status();
+        requireDirectResultState(status);
+        if (status.state() == QueryState.SCHEDULING) {
+            throw new IllegalStateException("Dataset read lost its running ownership");
+        }
+    }
+
+    private static void requireDirectResultState(QueryStateMachine.Status status) {
+        switch (status.state()) {
+            case SCHEDULING, RUNNING, FINISHING, FINISHED -> {
+                if (!status.drained() && status.disposition() != ResultDisposition.NONE) return;
             }
-            if (!state.tryTransition(QueryState.RUNNING) && state.getState() != QueryState.RUNNING) {
-                throw new IllegalStateException("Dataset physical read lost its running ownership");
-            }
-            return QueryDispatchOutcome.stream(ack.resultEndpoint());
-        });
+            default -> { }
+        }
+        throw new IllegalStateException("Dataset read is no longer available for a Flight receipt");
     }
 
     private CompletionStage<QueryDispatchOutcome> dispatch(Range range, QueryStateMachine state,
@@ -1039,6 +1118,7 @@ public final class TrainingDatasetReadService {
         DatasetReadLineage.bindMaterialized(state, publication.version().definition().key(),
                 publication.version().readManifestSha256().orElseThrow());
         state.markReadOnlyTaskExecution();
+        state.requireDatasetFlightResultBeforeFinish();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher,
                 dispatchCanceller.apply(dispatcher), bound -> {
@@ -1072,18 +1152,8 @@ public final class TrainingDatasetReadService {
                 }
             }
         });
-        return issued.acknowledgement().thenApply(ack -> {
-            if (ack.resultEndpoint() == null || ack.shuffleEndpoint() != null
-                    || !worker.workerId().equals(ack.workerId())
-                    || state.isTerminal()
-                    || !lifecycle.activateRead(leaseRequest, clock.instant())) {
-                throw new IllegalStateException("Training read endpoint lost its prepared authority");
-            }
-            if (!state.tryTransition(QueryState.RUNNING) && state.getState() != QueryState.RUNNING) {
-                throw new IllegalStateException("Training query lost its running ownership");
-            }
-            return QueryDispatchOutcome.stream(ack.resultEndpoint());
-        });
+        return issued.acknowledgement().thenApply(ack ->
+                admitDirectResult(state, pendingRead, issued.request(), worker, ack, true));
     }
 
     record PageWorker(WorkerInfo worker, StageResourceGrant grant) {}

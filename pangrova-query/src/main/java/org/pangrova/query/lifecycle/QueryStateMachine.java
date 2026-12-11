@@ -776,6 +776,35 @@ public class QueryStateMachine {
         readOnlyTaskExecution = true;
     }
 
+    @GuardedBy("this")
+    private boolean datasetFlightResultRequired;
+    @GuardedBy("this")
+    private boolean datasetFlightCompletionDeferred;
+
+    /** This locally issued Native Dataset read cannot finish resultless while its real Flight ACK is pending. */
+    public synchronized void requireDatasetFlightResultBeforeFinish() {
+        if (!readOnlyTaskExecution || status.state() != QueryState.SCHEDULING
+                || status.disposition() != ResultDisposition.PENDING || datasetFlightResultRequired) {
+            throw new IllegalStateException("Dataset Flight result requires its one original read dispatch");
+        }
+        datasetFlightResultRequired = true;
+    }
+
+    /** Keeps successful Native completion under the original owner until its pending endpoint is published. */
+    public synchronized boolean deferDatasetFlightCompletion() {
+        if (!datasetFlightResultRequired || status.disposition() != ResultDisposition.PENDING) return false;
+        datasetFlightCompletionDeferred = true;
+        return true;
+    }
+
+    /** The existing dispatch owner consumes deferred completion only after publishing the actual result. */
+    public synchronized boolean takeDeferredDatasetFlightCompletion() {
+        if (!datasetFlightCompletionDeferred || status.disposition() != ResultDisposition.STREAM
+                || status.state() == QueryState.FAILED || status.state() == QueryState.CANCELLED) return false;
+        datasetFlightCompletionDeferred = false;
+        return true;
+    }
+
     /** Requires positive local planning evidence. Recovered executions have no such evidence. */
     public boolean hasReadOnlyTaskExecution() {
         return readOnlyTaskExecution;

@@ -664,7 +664,13 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             boolean completeFinished) {
         java.util.Objects.requireNonNull(result, "dispatch outcome");
         switch (result.resultDisposition()) {
-            case STREAM -> sm.setResultEndpoint(result.resultEndpoint());
+            case STREAM -> {
+                sm.setResultEndpoint(result.resultEndpoint());
+                if (sm.takeDeferredDatasetFlightCompletion() && queries.get(queryId) == sm) {
+                    onAllTasksFinished(queryId);
+                    return;
+                }
+            }
             case NONE -> sm.markNoResult();
             case PENDING -> { }
             default -> throw new IllegalArgumentException(
@@ -868,7 +874,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Applies logical completion after all task and write effects are ready. */
     public void onAllTasksFinished(String queryId) {
         QueryStateMachine sm = queries.get(queryId);
-        if (sm == null) {
+        if (sm == null || sm.deferDatasetFlightCompletion()) {
             return;
         }
         if (sm.getState() == QueryState.FINISHED) {

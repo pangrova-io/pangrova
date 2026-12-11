@@ -1,6 +1,19 @@
 package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.coordinator.CanonicalTaskRequestTestFixture;
+import org.pangrova.coordinator.query.execution.dispatch.dag.handler.DispatchCanceller;
+import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.StagePartitionDispatcher;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.task.CoordinatorTaskTracker;
+import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.v2.TaskExecutionOptions;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.scheduler.placement.DefaultWorkerSelector;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
@@ -28,6 +41,8 @@ import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -46,6 +61,135 @@ class TrainingDatasetReadServiceTest {
                     .setOwnerIncarnation("owner-incarnation").setFencingToken(43))
             .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
                     .setAdmissionDomainId("worker-domain").setIncarnationId("worker-incarnation")).build();
+
+    @Test
+    void successfulNativeCompletionBeforeHttpAckStillPublishesItsHeldFlightResult() {
+        var read = new DirectReadFixture();
+        read.finish();
+        assertThat(read.issued.acknowledgement()).isNotDone();
+        assertThat(read.query.getState()).isEqualTo(QueryState.SCHEDULING);
+        assertThat(read.query.resultEndpointReady()).isNotDone();
+
+        var original = read.acknowledge();
+        var outcome = original.admit(read.query, () -> read.stillHeld(original), () -> true);
+        assertThat(outcome.resultEndpoint()).isEqualTo(read.endpoint);
+        read.publish(outcome.resultEndpoint());
+        assertThat(read.query.getState()).isEqualTo(QueryState.FINISHED);
+        assertThat(read.query.status().endpoint()).isEqualTo(read.endpoint);
+        assertThat(read.tracker.executionDrainReceipt("bounded-read-task")).isEmpty();
+        assertThat(read.stillHeld(original)).isTrue();
+        var deadline = Instant.ofEpochMilli(read.issued.request().taskRequest().getDeadlineEpochMs());
+        assertThat(original.stillHeld(read.endpoint, read.tracker::retainsDirectReadResult, deadline)).isFalse();
+
+        read.release();
+        assertThat(read.stillHeld(original)).isFalse();
+        assertThatThrownBy(() -> original.admit(read.query, () -> read.stillHeld(original), () -> true))
+                .hasMessageContaining("exact Flight result");
+    }
+
+    @Test
+    void acknowledgementBeforeNativeCompletionUsesTheSameOwnedFlightResult() {
+        var read = new DirectReadFixture();
+        var original = read.acknowledge();
+        var outcome = original.admit(read.query, () -> read.stillHeld(original), () -> true);
+        read.publish(outcome.resultEndpoint());
+        assertThat(read.query.getState()).isEqualTo(QueryState.RUNNING);
+
+        read.finish();
+        assertThat(read.query.getState()).isEqualTo(QueryState.FINISHED);
+        assertThat(read.query.status().endpoint()).isEqualTo(read.endpoint);
+    }
+
+    @Test
+    void normalCloseBeforeAckCannotActivateOrReopenTheRetainedFlightResult() {
+        var read = new DirectReadFixture();
+        read.finish();
+        assertThat(read.query.tryTransition(QueryState.CANCELLED)).isTrue();
+        var original = read.acknowledge();
+        var activations = new AtomicInteger();
+
+        assertThatThrownBy(() -> original.admit(read.query, () -> read.stillHeld(original),
+                () -> activations.incrementAndGet() > 0)).hasMessageContaining("no longer available");
+        assertThat(activations).hasValue(0);
+        assertThat(read.query.getState()).isEqualTo(QueryState.CANCELLED);
+    }
+
+    @Test
+    void exactLeaseClosureOrNativeReleaseDuringActivationCannotReturnFlight() {
+        var read = new DirectReadFixture();
+        read.finish();
+        var original = read.acknowledge();
+        assertThatThrownBy(() -> original.admit(read.query, () -> read.stillHeld(original), () -> false))
+                .hasMessageContaining("original prepared lease");
+        assertThatThrownBy(() -> original.admit(read.query, () -> read.stillHeld(original), () -> {
+            read.release();
+            return true;
+        })).hasMessageContaining("exact Flight result");
+    }
+
+    private static final class DirectReadFixture {
+        private static final String READ_ID = "bounded-read";
+        private static final String TASK_ID = "bounded-read-task";
+        private final CoordinatorTaskTracker tracker = new CoordinatorTaskTracker();
+        private final WorkerInfo worker = TestWorkerInfoBuilder.active("worker-result", "localhost", 8080, 8081);
+        private final ResultEndpoint endpoint = new ResultEndpoint("localhost", 8081, "normal-ticket", "grpc");
+        private final CompletableFuture<DispatchResult> response = new CompletableFuture<>();
+        private final QueryStateMachine query = new QueryStateMachine();
+        private final StagePartitionDispatcher.Issued issued;
+
+        private DirectReadFixture() {
+            TaskDispatcher transport = new TaskDispatcher() {
+                @Override public DispatchResult dispatch(SubmitTaskRequest request, WorkerInfo target) {
+                    throw new AssertionError("Expected ordinary asynchronous dispatch");
+                }
+
+                @Override public CompletableFuture<DispatchResult> dispatchAsync(
+                        SubmitTaskRequest request, WorkerInfo target) {
+                    return response;
+                }
+            };
+            var task = SubmitTaskRequest.from(CanonicalTaskRequestTestFixture.builder(TASK_ID, READ_ID,
+                            0, 0, TaskKind.TASK_KIND_READ, new byte[] {1})
+                    .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("read")
+                            .setCpuSlots(1).setNativeMemoryBytes(1024))
+                    .setExecutionOptions(TaskExecutionOptions.newBuilder().setDirectResultOutput(true))
+                    .setDeadlineEpochMs(System.currentTimeMillis() + 10_000).build());
+            query.tryTransition(QueryState.PLANNING);
+            query.tryTransition(QueryState.SCHEDULING);
+            query.markReadOnlyTaskExecution();
+            query.requireDatasetFlightResultBeforeFinish();
+            issued = new StagePartitionDispatcher(transport, new DispatchCanceller(transport, tracker), request -> request)
+                    .dispatch(task, worker);
+        }
+
+        private void finish() {
+            assertThat(tracker.updateTaskState(READ_ID, TASK_ID, "FINISHED")).isTrue();
+            if (!query.deferDatasetFlightCompletion()) query.toFinisher().run();
+        }
+
+        private void publish(ResultEndpoint acknowledged) {
+            query.setResultEndpoint(acknowledged);
+            if (query.takeDeferredDatasetFlightCompletion()) query.toFinisher().run();
+        }
+
+        private TrainingDatasetReadService.DirectReadResult acknowledge() {
+            response.complete(new DispatchResult(worker.host(), TASK_ID, endpoint, worker.workerId()));
+            return TrainingDatasetReadService.DirectReadResult.require(
+                    issued.request(), worker, issued.acknowledgement().join());
+        }
+
+        private boolean stillHeld(TrainingDatasetReadService.DirectReadResult result) {
+            return result.stillHeld(endpoint, tracker::retainsDirectReadResult, Instant.now());
+        }
+
+        private void release() {
+            tracker.recordExecutionDrain(issued.request(), TaskReport.newBuilder()
+                    .setAttempt(issued.request().taskRequest().getAttempt())
+                    .setState(TaskState.TASK_STATE_FINISHED)
+                    .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                    .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build());
+        }
+    }
 
     @Test
     void acceptedPhysicalDrainHasExactPriorOwnerAndWorkerNotMerelyLogicalFinish() {

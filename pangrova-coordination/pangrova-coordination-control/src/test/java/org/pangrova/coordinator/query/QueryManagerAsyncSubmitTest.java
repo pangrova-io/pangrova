@@ -181,6 +181,37 @@ class QueryManagerAsyncSubmitTest {
     }
 
     @Test
+    void finishedDatasetTaskDoesNotPublishResultlessBeforeItsFlightAcknowledgement() throws Exception {
+        var endpoint = new ResultEndpoint("localhost", 9090, "training-page", "grpc");
+        var entered = new CountDownLatch(1);
+        var ack = new CompletableFuture<org.pangrova.query.lifecycle.QueryDispatchOutcome>();
+        String queryId = "native-dataset-page";
+        var pending = queryManager.submitAdmittedRead(queryId, "DATASET PHYSICAL PAGE", testSession(queryId),
+                (state, session) -> {
+                    state.tryTransition(QueryState.PLANNING);
+                    state.tryTransition(QueryState.SCHEDULING);
+                    state.markReadOnlyTaskExecution();
+                    state.requireDatasetFlightResultBeforeFinish();
+                    entered.countDown();
+                    return ack.thenApply(result -> {
+                        state.tryTransition(QueryState.RUNNING);
+                        return result;
+                    });
+                }).toCompletableFuture();
+        assertThat(entered.await(2, TimeUnit.SECONDS)).isTrue();
+        var state = queryManager.getStateMachine(queryId);
+        queryManager.onAllTasksFinished(queryId);
+        assertThat(pending).isNotDone();
+        assertThat(state.status().disposition()).isEqualTo(org.pangrova.common.enums.ResultDisposition.PENDING);
+        assertThat(state.getState()).isEqualTo(QueryState.SCHEDULING);
+
+        ack.complete(org.pangrova.query.lifecycle.QueryDispatchOutcome.stream(endpoint));
+        assertThat(pending.get(2, TimeUnit.SECONDS).resultEndpoint()).isEqualTo(endpoint);
+        assertThat(state.terminalStateReady().get(2, TimeUnit.SECONDS)).isEqualTo(QueryState.FINISHED);
+        assertThat(state.status().endpoint()).isEqualTo(endpoint);
+    }
+
+    @Test
     void serverOwnedWriteUsesNormalQueryOwnerAndWriteReadiness() throws Exception {
         var queryId = "original-input-write";
         var joined = new CompletableFuture<org.pangrova.query.lifecycle.QueryDispatchOutcome>();

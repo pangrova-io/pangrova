@@ -244,6 +244,11 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
                 ? taskIdentityStore.liveReadTarget(taskId, queryId) : null;
     }
 
+    /** Dataset may publish its accepted Flight receipt only while the exact issued result is undrained. */
+    public boolean retainsDirectReadResult(SubmitTaskRequest request, WorkerInfo worker) {
+        return taskIdentityStore.retainsDirectReadResult(request, worker);
+    }
+
     /** Original read-only history proof may observe an entered attempt before its network ACK. */
     public IssuedTask enteredHistoryReadTarget(String queryId, String taskId) {
         var issued = taskIdentityStore.liveReadTarget(taskId, queryId);
