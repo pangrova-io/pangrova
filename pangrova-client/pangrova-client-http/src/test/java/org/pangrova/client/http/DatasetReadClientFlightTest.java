@@ -24,6 +24,9 @@ import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.exception.PangrovaServerException;
 import org.pangrova.common.client.dataset.DatasetPage;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
+import org.pangrova.transport.client.ResultSchemaIdentity;
 import org.pangrova.common.client.dataset.DatasetRangeCheckpoint;
 import org.pangrova.common.client.dataset.DatasetRangeRequest;
 import org.pangrova.common.client.dataset.DatasetVersionId;
@@ -368,6 +371,52 @@ class DatasetReadClientFlightTest {
     }
 
     @Test
+    void qualifiedPhysicalMemberStreamsActualFlightIntoCallerDraftBeforeReturningCandidate() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            var selected = new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
+                    DatasetReadCapability.SNAPSHOT_SQL, DIGEST, DIGEST, COLUMNS, null, null, null,
+                    Instant.now().plusSeconds(60).toEpochMilli(), null, null,
+                    List.of(new SourceVersion("lake.raw.samples", "ICEBERG", "1"),
+                            new SourceVersion("media.raw.samples", "LANCE", "7")),
+                    new DatasetPhysicalRead(DatasetPhysicalRead.CONTRACT_VERSION, null, 64));
+            var datasets = rest.trainingDatasets();
+            var page = datasets.physicalMembers(selected, null, 8, TIMEOUT);
+            assertThat(page.members()).hasSize(1);
+            assertThat(page.next()).isEmpty();
+            var start = page.members().get(0);
+            assertThat(DatasetPhysicalCheckpoint.fromToken(start.token())).isEqualTo(start);
+            assertThat(start.confirmedPosition()).isEqualTo(-1);
+            assertThat(fixture.flightCalls).hasValue(0);
+            var draft = new ArrayList<Object[]>();
+            var candidate = datasets.readPhysicalPage(selected, start, COLUMNS, 64,
+                    new DatasetClient.PhysicalPageDraft() {
+                        @Override
+                        public void schema(List<ColumnDescriptor> projection, ResultSchemaIdentity schemaIdentity) {
+                            assertThat(projection.stream().map(ColumnDescriptor::name).toList()).isEqualTo(COLUMNS);
+                            assertThat(schemaIdentity).isNotNull();
+                        }
+
+                        @Override
+                        public void append(Object[] projectedRow) {
+                            draft.add(projectedRow.clone());
+                        }
+                    }, TIMEOUT);
+            assertThat(draft).hasSize(3);
+            assertThat(draft.get(0)).containsExactly(41L, new byte[]{1});
+            assertThat(draft.get(1)).containsExactly(42L, null);
+            assertThat(candidate.checkpoint().confirmedPosition()).isEqualTo(8);
+            assertThat(candidate.checkpoint().exhausted()).isTrue();
+            assertThat(candidate.rowCount()).isEqualTo(3);
+            assertThat(fixture.openPaths).containsExactly(
+                    "/v1/training-datasets/lake/training/samples/versions/7/physical-page");
+            assertThat(fixture.statusCalls).hasValue(1);
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(start.confirmedPosition()).isEqualTo(-1);
+        }
+    }
+
+    @Test
     void earlyCloseCancelsActualStreamThenSendsOnlyOneExactClose() throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
             fixture.holdOpen = true;
@@ -559,6 +608,7 @@ class DatasetReadClientFlightTest {
         private volatile boolean holdOpen;
         private volatile boolean wrongSchema;
         private volatile boolean dictionaryPages;
+        private volatile boolean physicalPages;
         private volatile boolean wrongLiveIdentity;
         private volatile boolean closeFailure;
         private volatile boolean nonAcknowledgingClose;
@@ -611,6 +661,19 @@ class DatasetReadClientFlightTest {
             assertThat(exchange.getRequestMethod()).isEqualTo("POST");
             String path = exchange.getRequestURI().getPath();
             JsonNode body = JsonMapperFactory.reader().readTree(exchange.getRequestBody());
+            if (path.endsWith("/physical-members")) {
+                assertThat(physicalPages).isTrue();
+                assertThat(active.get()).isNull();
+                assertThat(body.path("after").isNull()).isTrue();
+                var metadata = JsonMapperFactory.create().createObjectNode();
+                metadata.put("manifestSha256", DIGEST);
+                metadata.put("planSha256", DIGEST);
+                metadata.putArray("checkpointTokens").add(new DatasetPhysicalCheckpoint(
+                        DIGEST, "b".repeat(64), -1, false).token());
+                metadata.putNull("nextMemberId");
+                send(exchange, 200, metadata);
+                return;
+            }
             if (path.endsWith("/next-page")) {
                 // The actual consumer must release its joined prior page before the next plan.
                 assertThat(active.get()).isNull();
@@ -639,6 +702,25 @@ class DatasetReadClientFlightTest {
                 case "short-lease" -> Instant.now().plusSeconds(5).toEpochMilli();
                 default -> Instant.now().plusSeconds(30).toEpochMilli();
             };
+            if (path.endsWith("/physical-page")) {
+                assertThat(physicalPages).isTrue();
+                reply.put("manifestSha256", DIGEST);
+                reply.put("admissionDeadlineEpochMs", expiry);
+                var scope = JsonMapperFactory.create().createObjectNode();
+                scope.put("catalog", ID.catalog());
+                scope.put("schema", ID.schema());
+                scope.put("name", ID.name());
+                scope.put("version", ID.version());
+                scope.put("schemaSha256", DIGEST);
+                scope.set("columns", body.get("columns"));
+                scope.set("checkpointToken", body.get("checkpointToken"));
+                scope.set("maxRows", body.get("maxRows"));
+                var physical = JsonMapperFactory.create().createObjectNode();
+                physical.set("read", reply);
+                physical.set("scope", scope);
+                send(exchange, 200, physical);
+                return;
+            }
             if (path.endsWith("/open-snapshot")) {
                 reply.put("manifestSha256", body.get("manifestSha256").textValue());
                 reply.put("admissionDeadlineEpochMs", expiry);
@@ -707,13 +789,38 @@ class DatasetReadClientFlightTest {
                 int page = flightCalls.incrementAndGet();
                 listener.setOnCancelHandler(cancelled::countDown);
                 writer.execute(() -> {
-                    if (dictionaryPages) {
+                    if (physicalPages) {
+                        producePhysical(read, listener);
+                    } else if (dictionaryPages) {
                         DatasetReadFlightTestData.produceDictionary(
                                 allocator, rows, listener, page, () -> read.sent.set(true));
                     } else {
                         produce(read, listener);
                     }
                 });
+            }
+
+            private void producePhysical(Read read, FlightProducer.ServerStreamListener listener) {
+                var field = org.apache.arrow.vector.types.pojo.Field.notNullable(
+                        DatasetPhysicalWire.POSITION, new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true));
+                try (var root = VectorSchemaRoot.of(new BigIntVector(field, allocator),
+                        new BigIntVector("id", allocator), new VarBinaryVector("payload", allocator))) {
+                    listener.start(root);
+                    root.allocateNew();
+                    for (int row = 0; row < rows; row++) {
+                        ((BigIntVector) root.getVector(0)).setSafe(row, 2L + row * 3);
+                        ((BigIntVector) root.getVector(1)).setSafe(row, 41L + row);
+                        var binary = (VarBinaryVector) root.getVector(2);
+                        if (row == 1) binary.setNull(row);
+                        else binary.setSafe(row, new byte[]{(byte) (row + 1)});
+                    }
+                    root.setRowCount(rows);
+                    listener.putNext();
+                    read.sent.set(true);
+                    listener.completed();
+                } catch (RuntimeException failure) {
+                    listener.error(failure);
+                }
             }
 
             private void produce(Read read, FlightProducer.ServerStreamListener listener) {

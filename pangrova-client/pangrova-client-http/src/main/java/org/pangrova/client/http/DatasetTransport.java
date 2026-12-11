@@ -45,6 +45,10 @@ final class DatasetTransport {
                 bounded(observation));
     }
 
+    byte[] physicalMembers(String path, Object body, QueryObservation observation) {
+        return exchange(DatasetHttpOperation.PAGE, current(), path, body, bounded(observation));
+    }
+
     byte[] open(EndpointSelector.Selection selected, String path, Object body, QueryObservation observation) {
         return exchange(DatasetHttpOperation.OPEN, selected, path, body, bounded(observation));
     }

@@ -12,7 +12,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.regex.Pattern;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
 import java.util.TreeMap;
 import java.util.function.Consumer;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
@@ -120,10 +120,6 @@ public final class DatasetPhysicalSplitPlan {
      * Physical gaps are allowed; there is no global row offset. A short confirmed page exhausts the member.
      */
     public record Checkpoint(String planSha256, String memberId, long confirmedPosition, boolean exhausted) {
-        private static final String PREFIX = "physical-locator-checkpoint-v1:";
-        private static final Pattern TOKEN = Pattern.compile(PREFIX
-                + "([0-9a-f]{64}):([0-9a-f]{64}):(-1|0|[1-9][0-9]{0,18}):([01])");
-
         /** Preserve the existing private start/position constructor as a non-exhausted checkpoint. */
         public Checkpoint(String planSha256, String memberId, long confirmedPosition) {
             this(planSha256, memberId, confirmedPosition, false);
@@ -138,16 +134,14 @@ public final class DatasetPhysicalSplitPlan {
 
         /** Canonical opaque token shared with the Python storage client; contains no read ticket or credentials. */
         public String token() {
-            return PREFIX + planSha256 + ":" + memberId + ":" + confirmedPosition + ":" + (exhausted ? "1" : "0");
+            return new DatasetPhysicalCheckpoint(planSha256, memberId, confirmedPosition, exhausted).token();
         }
 
-        /** Restore only the exact canonical token version, never a permissive or path-based selector. */
+        /** Restore only the exact canonical shared version. */
         public static Checkpoint fromToken(String token) {
-            if (token == null) throw new IllegalArgumentException("Missing physical Dataset checkpoint");
-            var match = TOKEN.matcher(token);
-            if (!match.matches()) throw new IllegalArgumentException("Invalid physical Dataset checkpoint token");
-            return new Checkpoint(match.group(1), match.group(2), Long.parseLong(match.group(3)),
-                    "1".equals(match.group(4)));
+            var parsed = DatasetPhysicalCheckpoint.fromToken(token);
+            return new Checkpoint(parsed.planSha256(), parsed.memberId(), parsed.confirmedPosition(),
+                    parsed.exhausted());
         }
     }
 

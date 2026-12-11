@@ -54,6 +54,15 @@ public final class ResultSchemaIdentity {
                 new FieldType(field.isNullable(), field.getType(), null, field.getMetadata()), children);
     }
 
+    /** Removes one named leading internal field while retaining exact remaining type, order and metadata. */
+    public ResultSchemaIdentity withoutLeadingField(String field) {
+        var fields = logical.getFields();
+        if (fields.size() < 2 || !fields.get(0).getName().equals(field)) {
+            throw new IllegalArgumentException("Result schema lacks the original leading internal field");
+        }
+        return new ResultSchemaIdentity(new Schema(fields.subList(1, fields.size()), logical.getCustomMetadata()));
+    }
+
     Schema logical() {
         return logical;
     }
