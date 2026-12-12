@@ -246,12 +246,12 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
     /** Installs the original task resources on an already enrolled Worker custody and memory owner. */
     @Internal
     public synchronized void installRealtimeEventStage(
-            org.pangrova.worker.task.report.RemoteTaskStatusReporter reporter,
+            RealtimeEventCustodyTransport transport,
             org.pangrova.worker.file.ObjectStoreAccessorFactory stores,
             org.pangrova.worker.resource.memory.NodeMemoryPool node,
             org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator) {
         installRealtimeStageFactory((request, handle, storage) ->
-                WorkerRealtimeEventResources.open(request, handle, storage, reporter, stores, node, arbitrator));
+                WorkerRealtimeEventResources.open(request, handle, storage, transport, stores, node, arbitrator));
         realtimeStores = stores;
     }
 

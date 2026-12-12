@@ -91,7 +91,7 @@ final class OfficialIndexSelectedReadQualification {
         var dependencies = new WorkerNativeDatasetControl.Dependencies(discovery::getActiveWorkers,
                 () -> { throw new IllegalStateException("Read does not own a write journal"); }, () -> fence, () -> 1L);
         var spec = OfficialIndexTestSource.spec(vector);
-        runtime.executor().installOfficialReadQualification(new NativeOfficialReadTaskQualification(tasks, spec::equals));
+        runtime.executor().installOfficialReadQualification(new NativeOfficialReadTaskQualification(tasks.currentAdmissionOwner(), spec::equals));
         var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
                 java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture());
         var plan = queryPlan(fieldId, vector);

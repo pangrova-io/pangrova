@@ -15,7 +15,6 @@ package org.pangrova.worker.task;
 
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
-import org.pangrova.worker.task.report.TaskStatusReporter;
 import org.pangrova.worker.enums.TaskState;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;

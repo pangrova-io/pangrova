@@ -5,8 +5,6 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 
-import org.pangrova.worker.task.report.TaskStatusReporter;
-
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;

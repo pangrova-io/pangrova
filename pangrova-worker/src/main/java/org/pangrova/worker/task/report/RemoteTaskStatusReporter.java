@@ -1,5 +1,7 @@
 package org.pangrova.worker.task.report;
 
+import org.pangrova.worker.task.TaskStatusReporter;
+
 import org.pangrova.worker.jni.OrdinaryFileTransport;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;

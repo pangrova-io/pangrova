@@ -16,7 +16,7 @@ import org.pangrova.protocol.v2.QualifiedLanceOfficialIndexRead;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
-import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -26,18 +26,18 @@ import org.pangrova.protocol.v2.LanceOfficialIndexSpec;
 /** Independent private qualification of one original official ranked READ, before the existing Native creation. */
 @Internal
 public final class NativeOfficialReadTaskQualification {
-    private final NativeReadTaskChecks taskChecks;
+    private final CurrentOwner taskChecks;
     private final Predicate<LanceOfficialIndexSpec> profile;
 
     /** Installs the original independent selected-read release role of this registered Worker. */
-    public NativeOfficialReadTaskQualification(TaskManager tasks, LanceOfficialIndexQualification qualification,
+    public NativeOfficialReadTaskQualification(CurrentOwner currentOwner, LanceOfficialIndexQualification qualification,
             CapabilityInventory actualRegisteredInventory) {
-        this(tasks, qualifiedProfile(qualification, actualRegisteredInventory));
+        this(currentOwner, qualifiedProfile(qualification, actualRegisteredInventory));
     }
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
-    public NativeOfficialReadTaskQualification(TaskManager tasks, Predicate<LanceOfficialIndexSpec> profile) {
-        this.taskChecks = new NativeReadTaskChecks(tasks);
+    public NativeOfficialReadTaskQualification(CurrentOwner currentOwner, Predicate<LanceOfficialIndexSpec> profile) {
+        this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
         this.profile = Objects.requireNonNull(profile);
         var actual = NativeCapabilityLoader.loadInventory().inventory();
         if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())) {

@@ -5690,6 +5690,7 @@ artifacts:
       - org.pangrova.worker.result
       - org.pangrova.worker.shuffle
       - org.pangrova.worker.task
+      - org.pangrova.worker.task.admission
       - org.pangrova.worker.task.memory
       - org.pangrova.worker.task.report
       - org.pangrova.worker.task.state

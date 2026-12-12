@@ -1,9 +1,9 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.enums.ReportedTaskState;
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
-import org.pangrova.worker.task.report.TaskStatusReporter;
 
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
@@ -44,9 +44,12 @@ public class TaskManager implements AutoCloseable {
     private final org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation;
 
     public org.pangrova.protocol.execution.identity.WorkerExecutionIdentity workerExecutionIdentity() {
-        var identity = admissionIncarnation.identity();
-        return new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
-                identity.ownershipDomainId(), identity.incarnationId());
+        return admissionFences.currentOwner().workerExecutionIdentity();
+    }
+
+    /** Live process and owner checks borrowed by trusted read qualification at Worker startup. */
+    public WorkerAdmissionFences.CurrentOwner currentAdmissionOwner() {
+        return admissionFences.currentOwner();
     }
 
     void verifyWorkerExecutionIdentity(org.pangrova.protocol.v2.TaskAttemptId attempt) {
@@ -119,8 +122,7 @@ public class TaskManager implements AutoCloseable {
     private final WorkerTaskCancellation cancellation;
     private final TaskAdmissionControl admissionControl = new TaskAdmissionControl(this);
     private volatile SourcePreparationControl sourcePreparationControl;
-    private final ControlEpochFence controlEpochFence = new ControlEpochFence();
-    private final ExecutionOwnerFence executionOwnerFence = new ExecutionOwnerFence();
+    private final WorkerAdmissionFences admissionFences;
 
     /**
      * Full wiring constructor — accepts all dependencies via parameter object.
@@ -134,7 +136,7 @@ public class TaskManager implements AutoCloseable {
                        org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
                        TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
-        admissionIncarnation.claimAuthority("worker-task-admission");
+        admissionFences = new WorkerAdmissionFences(admissionIncarnation);
         checkNotNull(deps, "deps must not be null");
         checkNotNull(workerId, "workerId must not be null");
         this.lifecycleMetrics = checkNotNull(lifecycleMetrics, "lifecycleMetrics");
@@ -213,7 +215,7 @@ public class TaskManager implements AutoCloseable {
     TaskManager(org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
                 TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
-        admissionIncarnation.claimAuthority("worker-task-admission");
+        admissionFences = new WorkerAdmissionFences(admissionIncarnation);
         this.lifecycleMetrics = checkNotNull(lifecycleMetrics, "lifecycleMetrics");
         this.tasks = new WorkerTaskRegistry(MAX_TRACKED_TASKS, lifecycleMetrics);
         this.deps = null;
@@ -364,7 +366,7 @@ public class TaskManager implements AutoCloseable {
      * task HTTP endpoint whenever a Coordinator URL is configured.
      */
     public void requireControlEpochHandshake() {
-        controlEpochFence.requireHandshake();
+        admissionFences.requireHandshake();
     }
 
     /**
@@ -372,16 +374,16 @@ public class TaskManager implements AutoCloseable {
      * control channel. Epochs advance monotonically and can never be rolled back.
      */
     public void observeControlEpoch(long epoch) {
-        controlEpochFence.observe(epoch);
+        admissionFences.observeEpoch(epoch);
     }
 
     /** Rejects admission when the request does not carry the active control epoch. */
     public void verifyControlEpochForAdmission(Long epoch) {
-        controlEpochFence.verify(epoch);
+        admissionFences.verifyEpoch(epoch);
     }
 
     void verifyExistingCleanupControlEpoch(long epoch) {
-        controlEpochFence.verifyExistingCleanup(epoch);
+        admissionFences.verifyExistingCleanup(epoch);
     }
 
     /** Reports whether this process can execute bounded CDC ingestion in its JVM. */
@@ -420,17 +422,13 @@ public class TaskManager implements AutoCloseable {
     /** Rejects task admission when its exact query or job owner does not match. */
     public void verifyExecutionOwnerForAdmission(SubmitTaskRequest request) {
         var attempt = request.taskRequest().getAttempt();
-        executionOwnerFence.verify(
-                attempt.getQueryOrJobId(),
-                org.pangrova.protocol.rest.task.ExecutionOwnerIdentity.from(
-                        attempt.getExecutionOwner()));
+        admissionFences.verifyExecution(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
     }
 
     /** Applies the same execution-owner fence to metadata publication commands. */
     public void verifyExecutionOwnerForControl(
             String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity identity) {
-        executionOwnerFence.verify(executionId,
-                org.pangrova.protocol.rest.task.ExecutionOwnerIdentity.from(identity));
+        admissionFences.verifyExecution(executionId, identity);
     }
 
     public TaskCancelResult cancelTask(String taskId) {
@@ -701,7 +699,7 @@ public class TaskManager implements AutoCloseable {
             prop.deregisterTask(info.queryId(), taskId);
         }
         if (tasks.releaseLiveTask(info)) {
-            executionOwnerFence.retire(info.queryId());
+            admissionFences.retireExecution(info.queryId());
         }
         lifecycleMetrics.observeTerminal(info, terminal);
         drainExecutor.signalTerminalTransition();

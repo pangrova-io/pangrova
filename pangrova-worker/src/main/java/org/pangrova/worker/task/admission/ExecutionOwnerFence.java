@@ -1,4 +1,4 @@
-package org.pangrova.worker.task;
+package org.pangrova.worker.task.admission;
 
 import org.pangrova.worker.exception.ExecutionOwnerFenceException;
 
@@ -37,6 +37,16 @@ final class ExecutionOwnerFence {
         }
         entries.compute(executionId, (ignored, current) ->
                 accept(identity, current, System.currentTimeMillis()));
+    }
+
+    /** Observes a previously admitted identity without enrolling it or extending its retention. */
+    void requireCurrent(String executionId, ExecutionOwnerIdentity identity) {
+        var current = entries.get(executionId);
+        if (current == null || current.retireAt <= System.currentTimeMillis()
+                || current.fencingToken != identity.fencingToken() || !current.ownerId.equals(identity.ownerId())
+                || !current.ownerIncarnation.equals(identity.ownerIncarnation())) {
+            throw new ExecutionOwnerFenceException("Execution owner differs from the admitted identity");
+        }
     }
 
     void retire(String executionId) {

@@ -86,7 +86,7 @@ public final class WorkerTaskBootstrap {
                 var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
                 try {
                     catalogs.installRealtimeEventStage(
-                            reporter, stores, refs.nodeMemoryPool(), refs.memoryArbitrator());
+                            reporter::exchangeEvent, stores, refs.nodeMemoryPool(), refs.memoryArbitrator());
                 } catch (RuntimeException | Error failure) {
                     org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, stores::close);
                     throw failure;
@@ -117,7 +117,8 @@ public final class WorkerTaskBootstrap {
             var historyOwner = reporter.realtimeHistoryReadOwner().orElseThrow(() ->
                     new IllegalStateException("No enrolled original Dataset read owner"));
             ordinaryFileOwner.installHistoryReadQualification(
-                    new org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification(tm, historyOwner));
+                    new org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification(
+                            tm.currentAdmissionOwner(), historyOwner));
         }
         ownership.publish(tm);
         refs.setTaskManager(tm);
@@ -137,7 +138,8 @@ public final class WorkerTaskBootstrap {
             var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                     refs.nativeCapabilityInventory());
             original.installPaimonOssLogicalRead(
-                    new org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification(tasks, role, actual));
+                    new org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification(
+                            tasks.currentAdmissionOwner(), role, actual));
         });
     }
 
@@ -150,7 +152,8 @@ public final class WorkerTaskBootstrap {
                         throw new IllegalStateException("No original registered Native ranked read owner");
                     }
                     original.installOfficialReadQualification(
-                            new org.pangrova.worker.catalog.NativeOfficialReadTaskQualification(tasks, role,
+                            new org.pangrova.worker.catalog.NativeOfficialReadTaskQualification(
+                                    tasks.currentAdmissionOwner(), role,
                                     org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                             refs.nativeCapabilityInventory())));
                 });

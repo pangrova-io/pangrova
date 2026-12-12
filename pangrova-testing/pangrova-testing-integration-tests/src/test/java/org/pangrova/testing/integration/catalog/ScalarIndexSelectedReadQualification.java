@@ -86,7 +86,7 @@ final class ScalarIndexSelectedReadQualification {
         };
         var dependencies = new WorkerNativeDatasetControl.Dependencies(discovery::getActiveWorkers,
                 () -> { throw new IllegalStateException("Read does not own a write journal"); }, () -> fence, () -> 1L);
-        runtime.executor().setScalarReadQualification(new NativeScalarReadTaskQualification(tasks));
+        runtime.executor().setScalarReadQualification(new NativeScalarReadTaskQualification(tasks.currentAdmissionOwner()));
         var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
                 java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture());
         // Duplicate key across two accepted generations and a legitimate empty equality result.

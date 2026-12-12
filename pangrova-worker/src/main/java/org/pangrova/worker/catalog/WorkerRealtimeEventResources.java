@@ -10,7 +10,6 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
-import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 
 /** The original CDC task borrows its shared Worker memory and official versioned storage scope. */
 final class WorkerRealtimeEventResources implements CatalogResourceResolver.RealtimeResources {
@@ -31,8 +30,8 @@ final class WorkerRealtimeEventResources implements CatalogResourceResolver.Real
     }
 
     static WorkerRealtimeEventResources open(TaskRequest original, RealtimeCdcOutputHandle handle,
-            ObjectStoreExecutionBinding storage, RemoteTaskStatusReporter reporter, ObjectStoreAccessorFactory stores,
-            NodeMemoryPool node, MemoryArbitrator arbitrator) {
+            ObjectStoreExecutionBinding storage, RealtimeEventCustodyTransport transport,
+            ObjectStoreAccessorFactory stores, NodeMemoryPool node, MemoryArbitrator arbitrator) {
         var allocation = RealtimeEventTaskContract.requireTask(original);
         RealtimeEventTaskContract.requireOriginalHandle(original.getCdcIngest(), handle.eventAllocation());
         var accepted = original.getCdcIngest().getRealtimeOutput().getAcceptedBase();
@@ -57,7 +56,7 @@ final class WorkerRealtimeEventResources implements CatalogResourceResolver.Real
             shared = arbitrator.reserve(node, bytes);
             if (shared != bytes) throw new IllegalStateException("Event stage shared Arrow memory is unavailable");
             var stage = new WorkerRealtimeEventStage(original, location, accessor,
-                    new WorkerRealtimeEventSession(original, accepted.getDatasetUri(), reporter));
+                    new WorkerRealtimeEventSession(original, accepted.getDatasetUri(), transport));
             return new WorkerRealtimeEventResources(stage, new RootAllocator(bytes), node, arbitrator, bytes);
         } catch (RuntimeException | Error failure) {
             arbitrator.release(node, shared);

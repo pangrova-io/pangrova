@@ -15,7 +15,7 @@ import org.pangrova.protocol.v2.QualifiedLanceRealtimeHistoryRead;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
-import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -33,12 +33,12 @@ public final class NativeRealtimeHistoryReadTaskQualification {
         ByteString requireOriginalRead(TaskRequest task, LanceRealtimeHistoryReadSelection selection);
     }
 
-    private final NativeReadTaskChecks taskChecks;
+    private final CurrentOwner taskChecks;
     private final OriginalReadOwner owner;
 
     /** Installs the actual existing read owner for the independently qualified release. */
-    public NativeRealtimeHistoryReadTaskQualification(TaskManager tasks, OriginalReadOwner owner) {
-        this.taskChecks = new NativeReadTaskChecks(tasks);
+    public NativeRealtimeHistoryReadTaskQualification(CurrentOwner currentOwner, OriginalReadOwner owner) {
+        this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
         this.owner = Objects.requireNonNull(owner);
         if (!CanonicalProtocolIdentity.current().equals(NativeCapabilityLoader.loadInventory().inventory()
                 .getProtocol())) {

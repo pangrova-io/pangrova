@@ -13,18 +13,18 @@ import org.pangrova.protocol.v2.QualifiedLanceScalarRead;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
-import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
 import java.util.Optional;
 
 /** Independent private qualification of one original scalar READ, before the existing Native creation. */
 @Internal
 public final class NativeScalarReadTaskQualification {
-    private final NativeReadTaskChecks taskChecks;
+    private final CurrentOwner taskChecks;
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
-    public NativeScalarReadTaskQualification(TaskManager tasks) {
-        this.taskChecks = new NativeReadTaskChecks(tasks);
+    public NativeScalarReadTaskQualification(CurrentOwner currentOwner) {
+        this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
         var actual = NativeCapabilityLoader.loadInventory().inventory();
         if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())) {
             throw new IllegalStateException("Scalar read requires the actual matching Native inventory");

@@ -8,20 +8,19 @@ import org.pangrova.protocol.rest.task.RealtimeEventCustodyWire;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.catalog.RealtimeEventStageReceipts.Fragment;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 
 import java.util.Optional;
 
 /** One Worker-local borrowed slot observation; the existing Coordinator ledger owns all durable transitions. */
 final class WorkerRealtimeEventSession implements RealtimeEventStageAuthority.Session {
-    private final RemoteTaskStatusReporter reporter;
+    private final RealtimeEventCustodyTransport transport;
     private final TaskRequest request;
     private final String root;
     private RealtimeEventStageAuthority.Recorded active;
     private boolean closed;
 
-    WorkerRealtimeEventSession(TaskRequest request, String root, RemoteTaskStatusReporter reporter) {
-        this.reporter = reporter;
+    WorkerRealtimeEventSession(TaskRequest request, String root, RealtimeEventCustodyTransport transport) {
+        this.transport = java.util.Objects.requireNonNull(transport);
         this.request = request;
         this.root = root;
     }
@@ -37,7 +36,7 @@ final class WorkerRealtimeEventSession implements RealtimeEventStageAuthority.Se
             ExactObjectRevision.Target target) {
         requireCurrent();
         var wire = new RealtimeEventCustodyWire(request, original, target);
-        active = wire.recorded(reporter.exchangeEvent(wire, wire.reserve(), request.getDeadlineEpochMs()));
+        active = wire.recorded(transport.exchange(wire, wire.reserve(), request.getDeadlineEpochMs()));
         return active;
     }
 
@@ -59,7 +58,7 @@ final class WorkerRealtimeEventSession implements RealtimeEventStageAuthority.Se
     @Override public void start(RealtimeEventStageAuthority.Slot slot) {
         requireCurrent();
         var wire = wire(slot);
-        reporter.exchangeEvent(wire, wire.start(slot), request.getDeadlineEpochMs());
+        transport.exchange(wire, wire.start(slot), request.getDeadlineEpochMs());
         active = new RealtimeEventStageAuthority.Recorded(slot, CatalogWriteObjectState.STARTED, Optional.empty());
     }
 
@@ -68,7 +67,7 @@ final class WorkerRealtimeEventSession implements RealtimeEventStageAuthority.Se
         var wire = wire(slot);
         boolean interrupted = Thread.interrupted();
         try {
-            var result = reporter.exchangeEvent(wire, wire.acknowledge(slot, original), request.getDeadlineEpochMs());
+            var result = transport.exchange(wire, wire.acknowledge(slot, original), request.getDeadlineEpochMs());
             active = new RealtimeEventStageAuthority.Recorded(slot, CatalogWriteObjectState.ACKNOWLEDGED,
                     Optional.of(ObjectRevisionCodec.decode(result.getAcknowledged())));
         } finally {
@@ -85,7 +84,7 @@ final class WorkerRealtimeEventSession implements RealtimeEventStageAuthority.Se
             ExactObjectRevision original, String observedSha256) {
         requireCurrent();
         var wire = wire(slot);
-        var result = reporter.exchangeEvent(wire, wire.confirm(slot, original, observedSha256),
+        var result = transport.exchange(wire, wire.confirm(slot, original, observedSha256),
                 request.getDeadlineEpochMs());
         var revision = ObjectRevisionCodec.decode(result.getVerified());
         active = new RealtimeEventStageAuthority.Recorded(slot, CatalogWriteObjectState.VERIFIED,

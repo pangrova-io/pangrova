@@ -1,16 +1,11 @@
-package org.pangrova.worker.task.report;
+package org.pangrova.worker.task;
 
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
-/**
- * Reports task execution status to the Coordinator.
- *
- * <p>Implementation: {@link RemoteTaskStatusReporter} — sends a real HTTP POST
- * to the Coordinator's {@code /v1/task/status-report} endpoint via JDK HttpClient.</p>
- */
+/** Worker task lifecycle port for publishing sequenced progress and terminal reports. */
 public interface TaskStatusReporter {
 
     void report(TaskStatusReport report);

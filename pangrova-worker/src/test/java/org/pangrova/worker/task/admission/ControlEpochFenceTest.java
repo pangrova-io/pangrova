@@ -1,4 +1,4 @@
-package org.pangrova.worker.task;
+package org.pangrova.worker.task.admission;
 
 import org.pangrova.worker.enums.ControlEpochFenceReason;
 import org.pangrova.worker.exception.ControlEpochFenceException;

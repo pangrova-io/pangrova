@@ -1114,7 +1114,10 @@ task routing and Native task creation. Admission checks a compaction task agains
 JVM preparation grant. Relational execution and callbacks crossing JNI require a
 positive Native memory grant. For retained reads, admission checks the
 reader against the whole task, including the physical source projection and the
-I/O grant for export stages. Binary callback
+I/O grant for export stages. Native read qualification checks the same process
+identity, control epoch and execution owner that Worker task admission uses.
+A read can only observe its admitted execution owner. This check leaves the owner and its
+retention deadline intact. An epoch or owner change fences a read still being prepared. Binary callback
 decoding and validation apply when a callback crosses JNI. Native also validates
 the local execution request at that boundary. Worker admission, memory accounting
 and progress reports read task metadata from the canonical request. Scan split

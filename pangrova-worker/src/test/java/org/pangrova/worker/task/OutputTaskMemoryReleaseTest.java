@@ -2,7 +2,6 @@ package org.pangrova.worker.task;
 
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
-import org.pangrova.worker.task.report.TaskStatusReporter;
 
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.Location;

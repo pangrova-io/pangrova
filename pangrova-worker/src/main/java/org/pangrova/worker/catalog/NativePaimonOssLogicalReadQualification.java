@@ -12,7 +12,7 @@ import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.QualifiedPaimonOssLogicalRead;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.jni.NativeCapabilityLoader;
-import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
 import java.util.HexFormat;
 import java.util.Objects;
@@ -21,13 +21,13 @@ import java.util.Optional;
 /** Enriches an original registered Paimon READ only after its independent same-version role checks. */
 @Internal
 public final class NativePaimonOssLogicalReadQualification {
-    private final NativeReadTaskChecks taskChecks;
+    private final CurrentOwner taskChecks;
     private final PaimonOssLogicalReadQualification qualification;
 
     /** Installs only the exact signed release matching the registered Native process. */
-    public NativePaimonOssLogicalReadQualification(TaskManager tasks,
+    public NativePaimonOssLogicalReadQualification(CurrentOwner currentOwner,
             PaimonOssLogicalReadQualification qualification, CapabilityInventory registered) {
-        this.taskChecks = new NativeReadTaskChecks(tasks);
+        this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
         this.qualification = Objects.requireNonNull(qualification);
         var installed = NativeCapabilityLoader.loadInventory().inventory();
         if (!installed.equals(registered)) {
