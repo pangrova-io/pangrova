@@ -10,6 +10,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include <arrow/array/array_primitive.h>
 #include <arrow/c/bridge.h>
 #include <folly/ScopeGuard.h>
 #include "engine/columnar/ColumnarImportLayout.h"
@@ -183,6 +184,30 @@ class LanceFilterExecutionTest : public LanceDatasetTestFixture {
     return config;
   }
 
+  // Concurrent fragment receipts have no insertion-order guarantee. Bind the west
+  // input to the fragment that actually contains the first sixteen fixture rows.
+  pangrova::executor::TaskExecutorConfig routingTaskConfig(const std::string& path) {
+    auto config = copyTaskConfig(path);
+    if (config.splits.size() != 2) throw std::runtime_error("Expected two published fragments");
+    const auto& first = config.splits.front();
+    LanceStorageContext storage(first.storage_binding);
+    std::unique_ptr<LanceCReader, decltype(&lance_ffi_reader_close)> reader(
+        lance_ffi_reader_open(storage.get(), path.c_str(), datasetVersion(path),
+            reinterpret_cast<const uint8_t*>(first.lance_read_unit.data()),
+            first.lance_read_unit.size(), 0), lance_ffi_reader_close);
+    if (!reader) throw std::runtime_error(lance_ffi_last_error());
+    ArrowArray array{};
+    ArrowSchema schema{};
+    if (lance_ffi_reader_next(reader.get(), &array, &schema, 1) != 1) {
+      throw std::runtime_error("Expected a populated Lance fixture fragment");
+    }
+    const auto batch = arrow::ImportRecordBatch(&array, &schema).ValueOrDie();
+    const auto id = std::static_pointer_cast<arrow::Int64Array>(batch->column(0))->Value(0);
+    if (id == 17) std::swap(config.splits[0], config.splits[1]);
+    else if (id != 1) throw std::runtime_error("Unexpected fixture fragment identity");
+    return config;
+  }
+
   protocol::v2::TaskReport report(pangrova::executor::TaskExecutor& executor) {
     const auto bytes = pangrova::jni::serializeTaskStatus(executor);
     protocol::v2::TaskReport result;
@@ -326,7 +351,7 @@ class LanceFilterExecutionTest : public LanceDatasetTestFixture {
 TEST_F(LanceFilterExecutionTest, SameNamedTablesInTwoCatalogsReceiveOnlyTheirOriginalPartitions) {
   // Use one immutable two-fragment dataset. The source vector assigns one
   // fragment to each table, so routing by the short name duplicates real rows.
-  auto config = copyTaskConfig(writeBitmapDataset());
+  auto config = routingTaskConfig(writeBitmapDataset());
   ASSERT_EQ(config.splits.size(), 2);
   config.splits[0].table_name = "west.raw.events";
   config.splits[1].table_name = "east.raw.events";
@@ -395,7 +420,7 @@ TEST_F(LanceFilterExecutionTest, IndependentUnionTasksPreserveRowsWithEmptySibli
   const auto wire = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
   std::vector<int64_t> actual;
   for (size_t partition = 0; partition < 2; ++partition) {
-    auto config = copyTaskConfig(path);
+    auto config = routingTaskConfig(path);
     ASSERT_EQ(config.splits.size(), 2);
     auto split = config.splits[partition];
     split.table_name = partition == 0 ? "west.raw.events" : "east.raw.events";

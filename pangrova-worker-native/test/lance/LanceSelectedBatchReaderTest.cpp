@@ -4,6 +4,7 @@
 #include "CanonicalTestPlan.h"
 #include "CanonicalTestAttempt.h"
 #include "engine/executor/driver/TaskExecutor.h"
+#include "engine/executor/queue/OutputQueue.h"
 #include "command/resource/HandleRegistry.h"
 #include "command/StatusSerializer.h"
 #include "engine/velox/plan/ArtifactBuildOperator.h"
@@ -274,7 +275,8 @@ void verifyOrderedMaterializationReceipt(const std::vector<split::SplitConfig>& 
   runnerConfig.selected_lance_task = std::make_shared<SelectedLanceTaskFactory>(
       context->read_budget, tenant, static_cast<uint64_t>(context->deadline_epoch_ms),
       runnerConfig.max_memory_bytes, 1);
-  auto runner = std::make_shared<VeloxTaskRunner>(runnerConfig, converted, nullptr, nullptr,
+  pangrova::executor::OutputQueue outputQueue(2);
+  auto runner = std::make_shared<VeloxTaskRunner>(runnerConfig, converted, &outputQueue, nullptr,
       converter.scanNodeSplitOverrides());
   runner->start(originalSplits);
   auto completed = runner->startAsync();

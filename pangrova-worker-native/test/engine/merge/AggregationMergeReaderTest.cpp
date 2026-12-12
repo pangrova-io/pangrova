@@ -58,7 +58,8 @@ class TestRowReaderWrapper : public RowReaderWrapper {
 class AggregationMergeReaderTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    pool_ = pangrova::test::testLeafPool("aggregation_test");
+    root_ = pangrova::test::testRootPool("aggregation_test");
+    pool_ = root_->addLeafChild("merge");
   }
 
   // Schema: (key: BIGINT, seq: BIGINT, amount: BIGINT, count: BIGINT)
@@ -262,6 +263,7 @@ class AggregationMergeReaderTest : public ::testing::Test {
         nullptr, total, std::move(children));
   }
 
+  std::shared_ptr<facebook::velox::memory::MemoryPool> root_;
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
 };
 
