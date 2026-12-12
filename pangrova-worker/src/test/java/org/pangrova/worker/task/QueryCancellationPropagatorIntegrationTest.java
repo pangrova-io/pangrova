@@ -27,9 +27,14 @@ class QueryCancellationPropagatorIntegrationTest {
         taskManager.setCancellationPropagator(propagator);
     }
 
+    @org.junit.jupiter.api.AfterEach
+    void closeManager() {
+        taskManager.close();
+    }
+
     @Test
     void submitTask_registersWithPropagator() {
-        String taskId = taskManager.submitTask(requestForQuery("query-1"));
+        taskManager.submitTask(requestForQuery("query-1"));
 
         assertThat(propagator.trackedQueryCount()).isEqualTo(1);
         assertThat(propagator.taskCountForQuery("query-1")).isEqualTo(1);
@@ -137,18 +142,24 @@ class QueryCancellationPropagatorIntegrationTest {
     @Test
     void noPropagator_submitSucceedsWithoutError() {
         // TaskManager without propagator — validates null-safety
-        TaskManager bare = TaskManager.forHttpWiringOnly();
-        String taskId = bare.submitTask(requestForQuery("query-1"));
-        assertThat(taskId).isNotNull();
-        assertThat(bare.getTaskState(taskId))
-                .hasValue(TaskState.INITIALIZING);
+        try (var bare = TaskManager.forHttpWiringOnly()) {
+            String taskId = bare.submitTask(requestForQuery(bare, "query-1"));
+            assertThat(taskId).isNotNull();
+            assertThat(bare.getTaskState(taskId)).hasValue(TaskState.INITIALIZING);
+        }
     }
 
-    private static int taskCounter = 0;
+    private int taskCounter = 0;
 
-    private static SubmitTaskRequest requestForQuery(String queryId) {
-        return CanonicalTaskRequestTestFixture.request(
+    private SubmitTaskRequest requestForQuery(String queryId) {
+        return requestForQuery(taskManager, queryId);
+    }
+
+    private SubmitTaskRequest requestForQuery(TaskManager manager, String queryId) {
+        var request = CanonicalTaskRequestTestFixture.builder(
                 "task-" + (taskCounter++), queryId, 0, 0,
                 TaskKind.TASK_KIND_READ, "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        request.getAttemptBuilder().setWorkerExecutionIdentity(manager.workerExecutionIdentity().toProto());
+        return SubmitTaskRequest.from(request.build());
     }
 }

@@ -39,85 +39,57 @@ class UnifiedMemoryAccountingTest {
 
         TaskInfo info = buildTaskInfo(64 * 1024 * 1024L); // 64MB
 
-        // Before allocation: zero used
-        assertThat(arbitrator.getUsedMemory()).isZero();
-
-        // Allocate memory for task via requestor (the single path)
+        var nativeMemory = new NativeMemoryCoordinator(BUDGET, arbitrator);
         requestor.requestMemoryForTask(info.memoryAccount());
-
-        // Verify single counter tracks the allocation
-        long allocated = info.allocatedMemory();
-        assertThat(allocated).isEqualTo(64 * 1024 * 1024L);
-        assertThat(arbitrator.getUsedMemory()).isEqualTo(allocated);
-
-        // Allocator reads from the same source (arbitrator)
-        assertThat(allocator.resolveCurrentMemoryUsage(info.memoryAccount())).isEqualTo(allocated);
-        assertThat(allocator.resolveNativeMemoryLimit(info.memoryAccount())).isEqualTo(allocated);
-
-        // Debug assertion passes: single source of truth
-        allocator.assertMemoryConsistency(allocated);
-
-        // Release memory
-        requestor.releaseTaskMemory(info.memoryAccount());
-
-        // After release: zero used
+        long limit = allocator.resolveNativeMemoryLimit(info.memoryAccount());
+        assertThat(limit).isEqualTo(64 * 1024 * 1024L);
+        assertThat(allocator.resolveCurrentMemoryUsage(info.memoryAccount())).isZero();
         assertThat(arbitrator.getUsedMemory()).isZero();
-        allocator.assertMemoryConsistency(0);
+
+        long allocated = nativeMemory.reserve(limit);
+        assertThat(allocated).isEqualTo(limit);
+        allocator.assertMemoryConsistency(allocated);
+        requestor.releaseTaskMemory(info.memoryAccount());
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(allocated);
+        nativeMemory.unreserve(allocated);
+        assertThat(arbitrator.getUsedMemory()).isZero();
     }
 
     @Test
     void multipleAllocationsAndReleases_counterRemainsConsistent() {
-        MemoryArbitrator arbitrator = new MemoryArbitrator(BUDGET, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
-        TaskMemoryAllocator allocator = new TaskMemoryAllocator(arbitrator);
-
-        TaskInfo task1 = buildTaskInfo("q1", "t1", 32 * 1024 * 1024L);
-        TaskInfo task2 = buildTaskInfo("q2", "t2", 48 * 1024 * 1024L);
-
-        // Allocate task1
-        requestor.requestMemoryForTask(task1.memoryAccount());
-        assertThat(arbitrator.getUsedMemory()).isEqualTo(32 * 1024 * 1024L);
-
-        // Allocate task2
-        requestor.requestMemoryForTask(task2.memoryAccount());
-        long expectedTotal = 32 * 1024 * 1024L + 48 * 1024 * 1024L;
-        assertThat(arbitrator.getUsedMemory()).isEqualTo(expectedTotal);
-        allocator.assertMemoryConsistency(expectedTotal);
-
-        // Release task1
-        requestor.releaseTaskMemory(task1.memoryAccount());
-        assertThat(arbitrator.getUsedMemory()).isEqualTo(48 * 1024 * 1024L);
-
-        // Release task2
-        requestor.releaseTaskMemory(task2.memoryAccount());
+        var arbitrator = new MemoryArbitrator(BUDGET, 0);
+        var nativeMemory = new NativeMemoryCoordinator(BUDGET, arbitrator);
+        var allocator = new TaskMemoryAllocator(arbitrator);
+        var first = buildTaskInfo("q1", "t1", 32 * 1024 * 1024L);
+        var second = buildTaskInfo("q2", "t2", 48 * 1024 * 1024L);
+        long firstBytes = nativeMemory.reserve(allocator.resolveNativeMemoryLimit(first.memoryAccount()));
+        long secondBytes = nativeMemory.reserve(allocator.resolveNativeMemoryLimit(second.memoryAccount()));
+        assertThat(firstBytes).isEqualTo(32 * 1024 * 1024L);
+        assertThat(secondBytes).isEqualTo(48 * 1024 * 1024L);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(firstBytes + secondBytes);
+        nativeMemory.unreserve(firstBytes);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(secondBytes);
+        nativeMemory.unreserve(secondBytes);
         assertThat(arbitrator.getUsedMemory()).isZero();
-        allocator.assertMemoryConsistency(0);
     }
 
     @Test
     void bufferMemory_trackedInSameArbitrator() {
-        MemoryArbitrator arbitrator = new MemoryArbitrator(BUDGET, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
-        TaskMemoryAllocator allocator = new TaskMemoryAllocator(arbitrator);
-
-        TaskInfo info = buildTaskInfo(100 * 1024 * 1024L); // 100MB
-
-        // Allocate task memory + buffer memory
-        requestor.requestMemoryForTask(info.memoryAccount());
-        requestor.requestBufferMemory(info.memoryAccount());
-
-        // Both tracked in the same arbitrator
-        long taskMem = info.allocatedMemory();
-        long bufferMem = info.allocatedBufferMemory();
-        assertThat(taskMem).isEqualTo(100 * 1024 * 1024L);
-        assertThat(bufferMem).isGreaterThan(0);
-        assertThat(arbitrator.getUsedMemory()).isEqualTo(taskMem + bufferMem);
-
-        // Release both
-        requestor.releaseTaskMemory(info.memoryAccount());
-        requestor.releaseBufferMemory(info.memoryAccount());
+        var arbitrator = new MemoryArbitrator(BUDGET, 0);
+        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        var nativeMemory = new NativeMemoryCoordinator(BUDGET, arbitrator);
+        long buffer = 16L * 1024 * 1024;
+        var task = buildShuffleTaskInfo(buffer);
+        requestor.requestMemoryForTask(task.memoryAccount());
+        requestor.requestBufferMemory(task.memoryAccount());
+        assertThat(task.allocatedBufferMemory()).isEqualTo(buffer);
+        long actual = nativeMemory.reserve(8L * 1024 * 1024);
+        assertThat(actual).isEqualTo(8L * 1024 * 1024);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(actual + buffer);
+        requestor.releaseBufferMemory(task.memoryAccount());
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(actual);
+        nativeMemory.unreserve(actual);
         assertThat(arbitrator.getUsedMemory()).isZero();
-        allocator.assertMemoryConsistency(0);
     }
 
     @Test
