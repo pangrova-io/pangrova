@@ -90,6 +90,11 @@ append, managed Blob definitions and realtime initialization. The connector can
 reopen the accepted append snapshot and exact manifest receipt. The host retains
 physical slot allocation, worker issuance and publication finalization.
 
+For an admitted original-input INSERT, Calcite validates the target columns
+against the definition held by that query, tenant and table. If the statement
+also scans the table as a source, the planner must independently bind the
+source read to an authorized publication.
+
 The combined `--qualify-isolated-catalogs` option stages both independent
 closures within the same role inventory. Both catalogs are active together;
 the probe checks the shared typed declaration and distinct private Hadoop

@@ -1,5 +1,6 @@
 package org.pangrova.planner.metadata.catalog;
 
+import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
@@ -185,7 +186,26 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 catalogs.tableControl().findForRead(authority.base(), "SQL metadata discovery");
             }
             var discovery = discoverSource(authority, session, metadata);
-            return discovery == null ? null : MetadataResolvedTable.fromReadBinding(this, authority, discovery);
+            if (discovery == null) return null;
+            var definition = session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
+                    .map(ConnectorMetadataScope.class::cast).filter(scope -> !scope.isClosed())
+                    .flatMap(scope -> scope.originalInputDefinition().filter(original ->
+                            original.executionId().equals(scope.queryId()) && original.table().equals(table)
+                                    && original.tenant().equals(session.getProperties().get("tenant_id"))));
+            if (definition.isEmpty() || authority.relation().metadataKind().isPresent()) {
+                return MetadataResolvedTable.fromReadBinding(this, authority, discovery);
+            }
+            var control = tableAuthority(table);
+            if (control.enabled()) {
+                control.findForRead(table, "Admitted write definition").ifPresent(owner ->
+                        control.requireReadIdentity(owner, metadata.getTableIdentity(session, discovery.handle()),
+                                "Admitted write definition"));
+            }
+            var target = metadata.getTableReadMetadata(session, discovery.handle()).requireExactDeclaration();
+            if (!target.table().equals(new SchemaTableName(table.schema(), table.table()))) {
+                throw new IllegalStateException("Admitted write declaration belongs to another table");
+            }
+            return MetadataResolvedTable.fromDiscovery(this, authority, discovery, target);
         });
     }
 

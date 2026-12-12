@@ -105,6 +105,47 @@ class PlanningReadBindingResolverIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void admittedWriteDefinitionIsAvailableButCannotAuthorizeAReadAfterReplacement() throws Exception {
+        try (var fixture = new ReadBindingSdkFixture(warehouse)) {
+            String name = "write_target";
+            var original = fixture.create(name);
+            ReadBindingSdkFixture.write(original, 1);
+            var registry = fixture.bootstrap.catalogRegistry();
+            var identity = new QualifiedTableName("bound", "db", name);
+            var metadata = registry.getCatalog("bound").getMetadata(fixture.session);
+            var handle = metadata.getTableHandle(fixture.session, new SchemaTableName("db", name));
+            registry.tableControl().registrations().adopt("bound", "db", name, "reader",
+                    metadata.getTableIdentity(fixture.session, handle), metadata.observeVersion(fixture.session, handle));
+            var tracker = new org.pangrova.coordinator.task.CoordinatorTaskTracker();
+            var state = new org.pangrova.query.lifecycle.QueryStateMachine();
+            String query = fixture.context.queryId();
+            var authority = state.bindConnectorAuthority(tracker.openQueryIssuance(query));
+            state.retainJournalOwnership();
+            try {
+                state.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                        query, "tenant", identity));
+                var session = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                        fixture.context.withQueryAuthority(authority));
+                var owner = new PlanningReadBindingResolver(registry, session);
+                var root = new MetadataSchemaBuilder(fixture.bootstrap.metadataService(), registry)
+                        .buildRootSchema(session, owner).plus();
+                var table = (MetadataResolvedTable) root.getSubSchema("bound").getSubSchema("db").getTable(name);
+                assertThat(table.getRowType(new JavaTypeFactoryImpl()).getFieldNames()).containsExactly("id");
+                assertThat(table.getStatistic().getRowCount()).isNull();
+                fixture.sdk.dropTable(Identifier.create("db", name), false);
+                ReadBindingSdkFixture.write(fixture.create(name), 2);
+                assertThatThrownBy(() -> table.unwrap(ConnectorReadSelection.class))
+                        .hasStackTraceContaining("format identity");
+            } finally {
+                state.tryTransition(org.pangrova.query.api.enums.QueryState.CANCELLED);
+                tracker.sealQueryIssuance(query);
+                authority.cleanupMetadata().requireSuccess();
+                tracker.retireQueryIssuance(query);
+            }
+        }
+    }
+
+    @Test
     void cachedBindingCannotInheritAnotherAdoptionOfTheSamePhysicalTable() throws Exception {
         try (var fixture = new ReadBindingSdkFixture(warehouse)) {
             ReadBindingSdkFixture.write(fixture.create("cached_owner"), 1);
