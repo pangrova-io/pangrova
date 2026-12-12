@@ -231,35 +231,21 @@ class NativeSpillMemoryE2ETest extends SqlE2ETestBase {
     class SpillStatisticsInTaskStats {
 
         @Test
-        @DisplayName("TaskStats contain non-negative spill_bytes after heavy query")
-        void taskStatsContainSpillBytes() {
-            // Execute a heavy aggregation + sort query to maximize spill likelihood
-            List<TypedRow> rows = sqlRunner.execute(
-                    "SELECT l_returnflag, l_linestatus, "
-                            + "COUNT(*) AS cnt, "
+        @DisplayName("The aggregation's accepted Native attempts report memory and spill counters")
+        void aggregationReportsItsOwnMemoryAndSpill() {
+            String queryId = measuredQuery(
+                    "SELECT l_returnflag, l_linestatus, COUNT(*) AS cnt, "
                             + "SUM(l_extendedprice * (1 - l.l_discount)) AS sum_disc_price "
-                            + "FROM lineitem l "
-                            + "GROUP BY l_returnflag, l_linestatus "
-                            + "ORDER BY sum_disc_price DESC");
-
-            assertThat(rows).isNotEmpty();
-
-            // Retrieve task stats — spill_bytes should be present and non-negative
-            byte[] stats = retrieveTaskStats();
-            assertThat(stats)
-                    .as("TaskStats should be available after query execution")
-                    .isNotNull();
-            assertThat(stats.length)
-                    .as("TaskStats payload should be non-empty")
-                    .isGreaterThan(0);
-
-            // Parse spill_bytes from the stats proto
-            // The spill_bytes field is present in the TaskStats proto;
-            // a non-negative value confirms the field is correctly populated.
-            TaskStatsSnapshot snapshot = parseTaskStatsProto(stats);
-            assertThat(snapshot.spillBytes)
-                    .as("spill_bytes in TaskStats should be non-negative")
-                    .isGreaterThanOrEqualTo(0);
+                            + "FROM lineitem l GROUP BY l_returnflag, l_linestatus ORDER BY sum_disc_price DESC");
+            org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30)).untilAsserted(() -> {
+                var operators = operatorStatsRegistry().attemptStats(queryId).stream()
+                        .flatMap(attempt -> attempt.operators().stream()).toList();
+                assertThat(operators).isNotEmpty().allSatisfy(operator -> {
+                    assertThat(operator.peakMemoryBytes()).isNotNegative();
+                    assertThat(operator.spillBytes()).isNotNegative();
+                });
+                assertThat(operators).anyMatch(operator -> operator.inputRows() > 0 && operator.outputRows() > 0);
+            });
         }
 
         @Test
@@ -428,117 +414,14 @@ class NativeSpillMemoryE2ETest extends SqlE2ETestBase {
         }
     }
 
-    /**
-     * Retrieves the latest native memory snapshot via NativeRuntime.
-     * Returns empty byte array if the bridge is unavailable.
-     */
-    private static byte[] retrieveTaskStats() {
-        try {
-            byte[] stats = NativeRuntime.nativeGetMemorySnapshot();
-            return stats != null ? stats : new byte[0];
-        } catch (Exception e) {
-            return new byte[0];
-        }
+    private static String measuredQuery(String sql) {
+        Set<String> before = Set.copyOf(queryManager.getStateMachines().keySet());
+        assertThat(sqlRunner.execute(sql)).isNotEmpty();
+        Set<String> submitted = new HashSet<>(queryManager.getStateMachines().keySet());
+        submitted.removeAll(before);
+        assertThat(submitted).as("query was registered").hasSize(1);
+        return submitted.iterator().next();
     }
-
-    /**
-     * Parses a serialized MemorySnapshot proto using manual wire-format decoding.
-     * Extracts key fields: current_used_bytes, peak_used_bytes, spill_bytes.
-     *
-     * <p>Field layout (from canonical runtime.proto):
-     * <pre>
-     *   int64 current_used_bytes = 1;
-     *   int64 peak_used_bytes = 2;
-     *   int64 spill_bytes = 3;
-     *   int64 cache_used_bytes = 4;
-     *   int64 arbitrator_free_bytes = 5;
-     *   int64 arbitrator_capacity_bytes = 6;
-     *   int32 active_pool_count = 7;
-     * </pre>
-     */
-    private static TaskStatsSnapshot parseTaskStatsProto(byte[] data) {
-        long memoryBytes = 0;
-        long peakMemoryBytes = 0;
-        long spillBytes = 0;
-
-        int pos = 0;
-        while (pos < data.length) {
-            long[] tagResult = readVarintWithSize(data, pos);
-            if (tagResult == null) {
-                break;
-            }
-            long tag = tagResult[0];
-            pos += (int) tagResult[1];
-            int fieldNumber = (int) (tag >>> 3);
-            int wireType = (int) (tag & 0x07);
-
-            if (wireType == 0) {
-                // Varint field
-                long[] valResult = readVarintWithSize(data, pos);
-                if (valResult == null) {
-                    break;
-                }
-                long value = valResult[0];
-                pos += (int) valResult[1];
-
-                switch (fieldNumber) {
-                    case 1 -> memoryBytes = value;
-                    case 2 -> peakMemoryBytes = value;
-                    case 3 -> spillBytes = value;
-                    default -> { /* skip unknown varint field */ }
-                }
-            } else if (wireType == 1) {
-                // 64-bit fixed — skip 8 bytes
-                if (pos + 8 > data.length) {
-                    break;
-                }
-                pos += 8;
-            } else if (wireType == 2) {
-                // Length-delimited — skip
-                long[] lenResult = readVarintWithSize(data, pos);
-                if (lenResult == null) {
-                    break;
-                }
-                pos += (int) lenResult[1] + (int) lenResult[0];
-            } else {
-                break; // Unknown wire type
-            }
-        }
-
-        return new TaskStatsSnapshot(memoryBytes, peakMemoryBytes, spillBytes);
-    }
-
-    /**
-     * Reads a varint from the byte array at the given offset.
-     * Returns [value, bytesConsumed] or null on error.
-     */
-    private static long[] readVarintWithSize(byte[] data, int offset) {
-        long result = 0;
-        int shift = 0;
-        int pos = offset;
-        while (pos < data.length) {
-            byte b = data[pos++];
-            result |= (long) (b & 0x7F) << shift;
-            if ((b & 0x80) == 0) {
-                return new long[]{result, pos - offset};
-            }
-            shift += 7;
-            if (shift >= 64) {
-                return null;
-            }
-        }
-        return null;
-    }
-
-    /**
-     * Immutable snapshot of memory statistics parsed from MemorySnapshot proto.
-     * Focuses on memory and spill metrics relevant to this test suite.
-     */
-    record TaskStatsSnapshot(
-            long memoryBytes,
-            long peakMemoryBytes,
-            long spillBytes
-    ) {}
 
     // -----------------------------------------------------------------------
     // Coordinator Operator Telemetry — real native stats reach the profile
@@ -551,12 +434,7 @@ class NativeSpillMemoryE2ETest extends SqlE2ETestBase {
         @Test
         @DisplayName("Profile reports operators for exact Native task attempts")
         void profileUsesNativeOperatorStatsFromAcceptedReports() {
-            Set<String> before = Set.copyOf(queryManager.getStateMachines().keySet());
-            sqlRunner.execute("SELECT COUNT(*) FROM lineitem");
-            Set<String> submitted = new HashSet<>(queryManager.getStateMachines().keySet());
-            submitted.removeAll(before);
-            assertThat(submitted).as("query was registered").hasSize(1);
-            String queryId = submitted.iterator().next();
+            String queryId = measuredQuery("SELECT COUNT(*) FROM lineitem");
 
             org.awaitility.Awaitility.await().atMost(Duration.ofSeconds(30))
                     .untilAsserted(() -> {
