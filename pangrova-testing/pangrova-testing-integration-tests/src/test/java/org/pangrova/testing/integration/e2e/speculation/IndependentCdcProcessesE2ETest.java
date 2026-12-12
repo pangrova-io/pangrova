@@ -410,7 +410,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
                     await("the first CDC task is intercepted before Worker delivery").atMost(Duration.ofSeconds(45))
                             .until(() -> interrupted.get() != null);
                     var delivery = interrupted.get();
-                    assertThat(unpublished(owner)).isTrue();
+                    assertThat(atOriginalPosition(owner, change.topic())).isTrue();
                     owner.crashWorker(delivery.workerId());
                     workerExited.countDown();
                     await("a surviving Worker stages and commits the original CDC range").atMost(Duration.ofMinutes(7))
@@ -733,7 +733,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             }
             processes.crashWorker(lost.workerId());
             if (!iceberg) assertThat(paimonPayloads(processes)).isEmpty();
-            assertThat(unpublished(processes)).isTrue();
+            assertThat(atOriginalPosition(processes, change.topic())).isTrue();
 
             // An unresolved task times out at the production deadline. Its receipt stays blocked
             // while a different Worker stages the same source range and publishes a fresh intent.
@@ -833,14 +833,20 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static boolean unpublished(IndependentLocalProcesses processes) throws SQLException {
+    private static boolean atOriginalPosition(IndependentLocalProcesses processes, String topic) throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement();
-                var result = statement.executeQuery("""
+                var statement = connection.prepareStatement("""
                         SELECT NOT EXISTS (SELECT 1 FROM write_commit_receipts WHERE cdc_stream_id='orders_stream')
-                        AND NOT EXISTS (SELECT 1 FROM ingestion_stream_offsets WHERE stream_name='orders_stream')
+                            AND count(*) = 1 AND bool_and(o.topic = ? AND o.partition_id = 0
+                                AND o.committed_offset = 0 AND o.initial_position->>'nextOffset' = '0'
+                                AND o.initial_position->>'checkpointId' = s.checkpoint_id)
+                        FROM ingestion_stream_offsets o JOIN ingestion_stream_state s USING (stream_name)
+                        WHERE o.stream_name='orders_stream'
                         """)) {
-            return result.next() && result.getBoolean(1);
+            statement.setString(1, topic);
+            try (var result = statement.executeQuery()) {
+                return result.next() && result.getBoolean(1);
+            }
         }
     }
 
