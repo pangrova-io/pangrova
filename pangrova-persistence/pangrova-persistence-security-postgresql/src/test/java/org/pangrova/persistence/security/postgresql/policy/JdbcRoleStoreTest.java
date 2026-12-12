@@ -41,6 +41,44 @@ class JdbcRoleStoreTest extends ContainerTestBase {
         store = new JdbcRoleStore(dataSource);
     }
 
+    @Test
+    void readinessChecksAllRelationsWithoutScanningCatalogRows() throws Exception {
+        store.verifyReadAuthority();
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    INSERT INTO security_grants (role_name, privilege, object_type, table_name)
+                    SELECT 'analyst', 'SELECT', 'TABLE', 't' || n FROM generate_series(1, 10000) n
+                    """);
+            store.verifyReadAuthority();
+            try (var plan = statement.executeQuery("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "
+                    + JdbcRoleStore.VERIFY_READ_AUTHORITY)) {
+                assertThat(plan.next()).isTrue();
+                assertThat(plan.getString(1)).contains("Result", "actual rows=0");
+                while (plan.next()) {
+                    assertThat(plan.getString(1)).doesNotContain("Scan");
+                }
+            }
+        }
+    }
+
+    @Test
+    void readinessRequiresReadPrivilegesOnMembershipColumns() throws Exception {
+        var source = dataSource.unwrap(org.postgresql.ds.PGSimpleDataSource.class);
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("GRANT USAGE ON SCHEMA " + statement.enquoteIdentifier(connection.getSchema(), true)
+                    + " TO pg_read_all_stats");
+            statement.execute("GRANT SELECT ON pangrova_roles, security_grants, pangrova_user_roles TO pg_read_all_stats");
+            statement.execute("GRANT SELECT (role_name, mapped_by, mapped_at) ON pangrova_group_roles TO pg_read_all_stats");
+            source.setOptions("-c role=pg_read_all_stats");
+            var failure = catchThrowable(store::verifyReadAuthority);
+            assertThat(failure).isInstanceOf(IllegalStateException.class);
+            assertThat(failure.getCause()).isInstanceOfSatisfying(SQLException.class,
+                    error -> assertThat(error.getSQLState()).isEqualTo("42501"));
+            statement.execute("GRANT SELECT (group_name) ON pangrova_group_roles TO pg_read_all_stats");
+            store.verifyReadAuthority();
+        }
+    }
+
     // ---- role catalog -------------------------------------------------------
 
     @Test

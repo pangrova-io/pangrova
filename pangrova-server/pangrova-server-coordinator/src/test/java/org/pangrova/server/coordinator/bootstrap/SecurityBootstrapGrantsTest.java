@@ -163,6 +163,21 @@ class SecurityBootstrapGrantsTest extends ContainerTestBase {
     }
 
     @Test
+    void missingGrantColumnPreventsStartupOnAnEmptyAuthority() throws Exception {
+        var source = SharedPostgresContainer.migratedDataSource("rbac_startup_column");
+        try (var connection = source.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE security_grants RENAME COLUMN granted_at TO missing_granted_at");
+        }
+        var bootstrap = new SecurityBootstrap(config(), source,
+                org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
+                org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
+        assertThatThrownBy(bootstrap::start).isInstanceOf(BootstrapFailedException.class)
+                .hasRootCauseInstanceOf(java.sql.SQLException.class);
+        assertThat(bootstrap.isHealthy()).isFalse();
+        assertThat(bootstrap.accessControl()).isNull();
+    }
+
+    @Test
     void missingDatasourceFailsStartupAndClearsAuthentication() {
         var bootstrap = new SecurityBootstrap(config(), null, org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore::new,
                     org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore::new);
