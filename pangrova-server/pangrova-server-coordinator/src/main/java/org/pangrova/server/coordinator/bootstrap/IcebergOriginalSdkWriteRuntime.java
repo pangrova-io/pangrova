@@ -502,7 +502,8 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         }
         var table = handle.targetTable().orElseThrow();
         var identity = handle.tableIdentity().filter(value -> "ICEBERG".equals(value.format())).orElseThrow();
-        var selected = reads.parent(descriptor.sourceDeclaration().deployment(), new SourceTableKey(tenant, table), snapshot);
+        var selected = reads.parent(descriptor.sourceDeclaration().deployment(),
+                new SourceTableKey(tenant, table), snapshot);
         var observed = selected.parent().identity();
         if (!observed.tableUuid().equals(UUID.fromString(identity.formatTableUuid()))
                 || !observed.tableRoot().equals(identity.location())

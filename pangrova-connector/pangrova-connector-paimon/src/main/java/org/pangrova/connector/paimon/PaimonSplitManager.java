@@ -129,14 +129,17 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                 budget.check(branches.directories().size());
                 return ConnectorSplitSource.fixed(branches.directories().stream()
                         .map(directory -> (ConnectorSplit) new PaimonBranchSystemTableSplit(
-                                qualifiedName(branches.baseTable(), branches.tableName()), branches.sourceIdentity(), directory))
+                                qualifiedName(branches.baseTable(), branches.tableName()),
+                                branches.sourceIdentity(), directory))
                         .toList());
             }
             if (table instanceof PaimonFilesTableHandle files) {
                 if (!files.bound()) throw new IllegalStateException("Paimon files must be bound before split planning");
                 budget.check(files.manifests().size());
-                return ConnectorSplitSource.fixed(files.manifests().stream().map(source -> (ConnectorSplit)
-                        new PaimonFilesSystemTableSplit(qualifiedName(files.baseTable(), files.tableName()), source)).toList());
+                return ConnectorSplitSource.fixed(files.manifests().stream()
+                        .map(source -> (ConnectorSplit) new PaimonFilesSystemTableSplit(
+                                qualifiedName(files.baseTable(), files.tableName()), source))
+                        .toList());
             }
             if (table instanceof PaimonSystemTableHandle system) {
                 if (!system.bound()) {
@@ -145,7 +148,8 @@ public class PaimonSplitManager implements ConnectorSplitManager {
                 budget.check(system.objects().size());
                 return ConnectorSplitSource.fixed(system.objects().stream()
                         .map(object -> (ConnectorSplit) new PaimonSystemTableSplit(
-                                qualifiedName(system.baseTable(), system.tableName()), system.sourceIdentity(), system.kind(), object))
+                                qualifiedName(system.baseTable(), system.tableName()),
+                                system.sourceIdentity(), system.kind(), object))
                         .toList());
             }
             var handle = (PaimonTableHandle) table;

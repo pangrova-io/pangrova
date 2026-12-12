@@ -58,7 +58,8 @@ public record IcebergFileTableSplit(String catalogName, IcebergFileTableHandle s
                 .setSystemTable(system)
                 .build();
         return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
-                "iceberg", catalogName + "." + selection.baseTable().schemaName() + "." + selection.tableName(), list.manifestListLocation(),
+                "iceberg", catalogName + "." + selection.baseTable().schemaName() + "." + selection.tableName(),
+                list.manifestListLocation(),
                 manifest.uri(), manifest.uri(), 0,
                 manifest.length(), Map.of(), detail));
     }

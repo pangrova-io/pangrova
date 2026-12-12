@@ -12,7 +12,8 @@ import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
 
 /** One SHA-pinned Iceberg manifest-list object scanned by the Native Worker. */
-public record IcebergManifestTableSplit(String catalogName, IcebergManifestTableHandle selection) implements CanonicalConnectorSplit {
+public record IcebergManifestTableSplit(
+        String catalogName, IcebergManifestTableHandle selection) implements CanonicalConnectorSplit {
     public IcebergManifestTableSplit {
         Objects.requireNonNull(catalogName, "catalogName");
         Objects.requireNonNull(selection, "selection");
@@ -47,7 +48,8 @@ public record IcebergManifestTableSplit(String catalogName, IcebergManifestTable
                 .build();
         String path = selection.manifestListLocation();
         return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
-                "iceberg", catalogName + "." + selection.baseTable().schemaName() + "." + selection.tableName(), path, path,
+                "iceberg", catalogName + "." + selection.baseTable().schemaName() + "." + selection.tableName(),
+                path, path,
                 path, 0, selection.manifestListLength(), Map.of(), detail));
     }
 }
