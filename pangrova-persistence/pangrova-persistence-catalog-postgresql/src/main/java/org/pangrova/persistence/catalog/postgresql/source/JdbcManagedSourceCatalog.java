@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.RealtimeInitializationOperation;
 import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
 import org.pangrova.connector.api.enums.LogicalRowIdOperation;
@@ -2413,7 +2414,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
                 throw new IllegalStateException("Realtime command is outside its original publication state");
             }
-            if (proof.operation() == RealtimeEventInitializationEvidence.Operation.PREPARE) {
+            if (proof.operation() == RealtimeInitializationOperation.PREPARE) {
                 if (original.joined().isPresent()) {
                     throw new IllegalStateException("Original realtime preparation has already joined");
                 }

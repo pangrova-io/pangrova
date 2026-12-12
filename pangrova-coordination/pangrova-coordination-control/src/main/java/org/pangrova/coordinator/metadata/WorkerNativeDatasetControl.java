@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.enums.NativeWritePreparationOutcome;
@@ -317,7 +318,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
         /** Rechecks the actual registered process, endpoint, role and full Native inventory at selection. */
         public boolean qualifies(WorkerInfo current, LanceOfficialIndexSpec spec,
-                LanceOfficialIndexQualification.Role role) {
+                LanceIndexQualificationRole role) {
             if (!activeOfficialIndexWorker(current) || qualification.role() != role
                     || !qualification.supports(spec) || !worker.workerId().equals(current.workerId())
                     || !worker.workerExecutionIdentity().equals(current.workerExecutionIdentity())
@@ -338,8 +339,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             List<OfficialIndexWorkerEnrollment> enrolled) {
         var exact = List.copyOf(enrolled);
         return (worker, specification, observer) -> {
-            var role = observer ? LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE
-                    : LanceOfficialIndexQualification.Role.BUILD;
+            var role = observer ? LanceIndexQualificationRole.INDEPENDENT_OBSERVE
+                    : LanceIndexQualificationRole.BUILD;
             var spec = officialIndexSpec(specification);
             return exact.stream().anyMatch(item -> item.qualifies(worker, spec, role));
         };
@@ -354,7 +355,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 && worker.workerExecutionIdentity().toProto().equals(target.identity())
                 && worker.capabilityInventory().equals(target.inventory()))
                 .anyMatch(worker -> enrolled.stream().anyMatch(item -> item.qualifies(worker, spec,
-                        LanceOfficialIndexQualification.Role.SELECTED_READ)));
+                        LanceIndexQualificationRole.SELECTED_READ)));
     }
 
     /** Pins the unresolved catalog deployment; the Worker resolves credentials locally. */

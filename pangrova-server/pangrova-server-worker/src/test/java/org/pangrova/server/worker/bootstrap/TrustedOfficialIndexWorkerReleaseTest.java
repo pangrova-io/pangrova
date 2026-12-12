@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
@@ -33,9 +34,9 @@ class TrustedOfficialIndexWorkerReleaseTest {
         var read = signed(root, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_SELECTED_READ, Set.of(VECTOR, TEXT));
         var roles = new TrustedOfficialIndexWorkerRelease(Optional.of(build), Optional.of(observe), Optional.of(read));
         assertThat(roles.qualifications()).extracting(LanceOfficialIndexQualification::role).containsExactly(
-                LanceOfficialIndexQualification.Role.BUILD,
-                LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE,
-                LanceOfficialIndexQualification.Role.SELECTED_READ);
+                LanceIndexQualificationRole.BUILD,
+                LanceIndexQualificationRole.INDEPENDENT_OBSERVE,
+                LanceIndexQualificationRole.SELECTED_READ);
         assertThat(roles.qualifications()).extracting(role -> role.profiles().size()).containsExactly(1, 1, 2);
         assertThat(TrustedOfficialIndexWorkerRelease.unavailable().qualifications()).isEmpty();
         Path plugins = Files.createDirectory(root.resolve("plugins"));

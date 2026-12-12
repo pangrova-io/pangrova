@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -115,14 +116,14 @@ class JdbcPaimonFixedOutputInventoryTest {
 
     static void exerciseEmptyAppend(DataSource db) throws Exception {
         for (var provider : List.of("s3", "oss")) {
-            for (var mode : List.of(PaimonFixedIssuedOutputs.Mode.APPEND,
-                    PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT)) {
+            for (var mode : List.of(PaimonFixedWriteMode.APPEND,
+                    PaimonFixedWriteMode.PRIMARY_KEY_INSERT)) {
                 verifyEmptyAppend(db, provider, mode);
             }
         }
     }
 
-    private static void verifyEmptyAppend(DataSource db, String provider, PaimonFixedIssuedOutputs.Mode mode)
+    private static void verifyEmptyAppend(DataSource db, String provider, PaimonFixedWriteMode mode)
             throws Exception {
         String name = "empty_" + provider + "_" + mode.name().toLowerCase(java.util.Locale.ROOT);
         var definition = new CatalogDescriptor(name, CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,

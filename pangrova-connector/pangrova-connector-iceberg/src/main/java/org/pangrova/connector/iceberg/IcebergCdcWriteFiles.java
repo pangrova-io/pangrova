@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
@@ -9,7 +10,6 @@ import org.apache.iceberg.FileContent;
 import org.apache.iceberg.Table;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
 import org.pangrova.connector.iceberg.write.IcebergCdcPositionProof;
-import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
 import org.pangrova.protocol.catalog.IcebergCdcWorkerWriteReceipt;
 import org.pangrova.protocol.catalog.IcebergOriginalWriteIntent;
 
@@ -73,8 +73,8 @@ final class IcebergCdcWriteFiles {
                 || parsed.dataFiles().size() + parsed.deleteFiles().size() != receipt.outputs().size()) {
             throw new IllegalArgumentException("Original CDC mutation differs from its two verified physical roles");
         }
-        requireRole(receipt, parsed.dataFiles(), IcebergCdcIssuedWrite.Slot.DATA, FileContent.DATA, spec.specId());
-        requireRole(receipt, parsed.deleteFiles(), IcebergCdcIssuedWrite.Slot.POSITION_DELETE,
+        requireRole(receipt, parsed.dataFiles(), IcebergCdcSlotKind.DATA, FileContent.DATA, spec.specId());
+        requireRole(receipt, parsed.deleteFiles(), IcebergCdcSlotKind.POSITION_DELETE,
                 FileContent.POSITION_DELETES, spec.specId());
         return parsed;
     }
@@ -102,7 +102,7 @@ final class IcebergCdcWriteFiles {
     }
 
     private static void requireRole(IcebergCdcWorkerWriteReceipt receipt, List<? extends ContentFile<?>> files,
-            IcebergCdcIssuedWrite.Slot role, FileContent content, int specId) {
+            IcebergCdcSlotKind role, FileContent content, int specId) {
         var exact = receipt.outputs().stream().filter(output -> output.slot() == role).findFirst();
         if (files.isEmpty()) {
             if (exact.isPresent()) throw new IllegalArgumentException("Original CDC has an unexpected output ACK");

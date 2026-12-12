@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
@@ -24,7 +25,7 @@ public record IcebergCdcWorkerWriteReceipt(byte[] networkRequest, String allocat
     private static final int MAX_FRAGMENT_BYTES = 1024 * 1024;
     private static final int MAX_ENVELOPE_BYTES = 4 * 1024 * 1024;
 
-    public record Output(IcebergCdcIssuedWrite.Slot slot, CatalogObjectMembership.ExactReceipt object) {
+    public record Output(IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt object) {
         public Output {
             Objects.requireNonNull(slot);
             Objects.requireNonNull(object);

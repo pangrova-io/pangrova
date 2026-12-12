@@ -1,11 +1,11 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
-import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
 
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -67,7 +67,7 @@ final class JdbcWriteReservedObjectRows {
     }
 
     static CatalogWriteObjectReservation.Recorded adoptCdc(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, IcebergCdcIssuedWrite.Slot slot, CatalogObjectMembership.ExactReceipt original)
+            UUID event, IcebergCdcSlotKind slot, CatalogObjectMembership.ExactReceipt original)
             throws SQLException {
         return adopt(c, p, event, java.util.Objects.requireNonNull(slot).ordinal(), original);
     }
@@ -105,7 +105,7 @@ final class JdbcWriteReservedObjectRows {
     }
 
     static void requireVerifiedCdc(Connection c, CatalogWriteObjectReservation.Plan p,
-            UUID event, IcebergCdcIssuedWrite.Slot ordinal, CatalogObjectMembership.ExactReceipt original)
+            UUID event, IcebergCdcSlotKind ordinal, CatalogObjectMembership.ExactReceipt original)
             throws SQLException {
         requireVerifiedAdopted(c, p, event, java.util.Objects.requireNonNull(ordinal).ordinal(), original);
     }

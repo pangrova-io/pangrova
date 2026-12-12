@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.IcebergStageOperation;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -13,9 +14,7 @@ public final class IcebergStageExchange {
 
     private IcebergStageExchange() {}
 
-    public enum Operation { OPEN, ACTIVE, GROUP, RESERVE, START, ACKNOWLEDGE, OBSERVED, CONFIRM, VERIFIED }
-
-    public record Call(CompactionStageLocator ref, Operation operation, JsonNode value) {
+    public record Call(CompactionStageLocator ref, IcebergStageOperation operation, JsonNode value) {
         public Call {
             Objects.requireNonNull(ref);
             Objects.requireNonNull(operation);

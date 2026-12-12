@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -22,22 +23,22 @@ final class JdbcPaimonStagedObjects {
 
     static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
             String sha, UUID compactionEvent) throws SQLException {
-        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObject.Kind.ORDINARY);
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObjectKind.ORDINARY);
     }
 
     static PaimonStagedObject reservePreparation(Connection c, PaimonStagedObject.Plan plan, String uri,
             long bytes, String sha) throws SQLException {
-        return reserve(c, plan, uri, bytes, sha, null, true, PaimonStagedObject.Kind.ORDINARY);
+        return reserve(c, plan, uri, bytes, sha, null, true, PaimonStagedObjectKind.ORDINARY);
     }
 
     static PaimonStagedObject reserveMowIndex(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
             String sha, UUID compactionEvent) throws SQLException {
         if (compactionEvent == null) throw new IllegalArgumentException("MOW index requires its original stage");
-        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObject.Kind.MOW_DELETION_VECTOR);
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObjectKind.MOW_DELETION_VECTOR);
     }
 
     private static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri,
-            long bytes, String sha, UUID compactionEvent, boolean preparation, PaimonStagedObject.Kind kind)
+            long bytes, String sha, UUID compactionEvent, boolean preparation, PaimonStagedObjectKind kind)
             throws SQLException {
         var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha, kind);
         try (var query = c.prepareStatement("SELECT 1 FROM paimon_catalog_members WHERE md5(uri)=md5(?) AND uri=?")) {

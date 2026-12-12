@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
@@ -118,12 +119,12 @@ final class PaimonFixedAppendMessages {
     static CommitMessage decode(PaimonFixedWorkerWriteReceipt.Bucket bucket, int expectedBuckets,
             long schema, long parentSnapshot, String tableRoot) throws IOException {
         return decode(bucket, expectedBuckets, schema, parentSnapshot, tableRoot,
-                org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND);
+                PaimonFixedWriteMode.APPEND);
     }
 
     static CommitMessage decode(PaimonFixedWorkerWriteReceipt.Bucket bucket, int expectedBuckets,
             long schema, long parentSnapshot, String tableRoot,
-            org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode mode) throws IOException {
+            PaimonFixedWriteMode mode) throws IOException {
         byte[] wire = bucket.sdkMessage();
         var decoded = PaimonCommitMessageCodec.decode(wire);
         var message = requireFixedReceiptMessage(decoded, bucket, expectedBuckets, parentSnapshot);

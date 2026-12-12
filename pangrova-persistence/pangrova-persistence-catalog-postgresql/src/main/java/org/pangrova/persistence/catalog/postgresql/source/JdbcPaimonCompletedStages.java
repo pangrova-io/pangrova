@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
@@ -184,12 +185,12 @@ final class JdbcPaimonCompletedStages implements PaimonCompactionAuthority.Compl
                     while (rows.next()) {
                         if (result.size() >= count || !"VERIFIED".equals(rows.getString("state"))) throw mismatch();
                         var uri = rows.getString("uri");
-                        var kind = PaimonStagedObject.Kind.ORDINARY;
+                        var kind = PaimonStagedObjectKind.ORDINARY;
                         if (PaimonStagedObject.isMowIndexUri(plan, uri)) {
                             var group = PaimonMowCompactionReference.fromOriginalGroup(attempt.group()).orElseThrow(
                                     () -> new IllegalStateException("Original completed stage has no MOW index role"));
                             if (group.snapshot() != recorded.admission().publication().snapshot()) throw mismatch();
-                            kind = PaimonStagedObject.Kind.MOW_DELETION_VECTOR;
+                            kind = PaimonStagedObjectKind.MOW_DELETION_VECTOR;
                         }
                         var row = new PaimonStagedObject(rows.getObject("reservation", UUID.class), plan,
                                 uri, rows.getLong("bytes"), HexFormat.of().formatHex(rows.getBytes("sha256")), kind);

@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.enums.ClusterNodeType;
 
 import java.net.InetAddress;
@@ -236,11 +237,11 @@ public final class WorkerHttpBootstrap {
         org.pangrova.worker.dataset.NativeOfficialIndexReadControl officialRead = null;
         try {
             var build = refs.officialIndexQualification(
-                    org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.BUILD);
+                    LanceIndexQualificationRole.BUILD);
             var observe = refs.officialIndexQualification(
-                    org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE);
+                    LanceIndexQualificationRole.INDEPENDENT_OBSERVE);
             var read = refs.officialIndexQualification(
-                    org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.SELECTED_READ);
+                    LanceIndexQualificationRole.SELECTED_READ);
             if (build.isPresent() || observe.isPresent() || read.isPresent()) {
                 var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                         refs.nativeCapabilityInventory());

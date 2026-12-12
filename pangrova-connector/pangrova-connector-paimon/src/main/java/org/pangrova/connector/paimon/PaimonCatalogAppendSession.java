@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
@@ -277,9 +278,9 @@ public final class PaimonCatalogAppendSession {
         boolean primaryKey = !decoder.primaryKeys().isEmpty();
         requireFixedSchema(decoder, options, primaryKey, fixed.size());
         var mode = fixed.get(0).receipt().mode();
-        if (primaryKey == (mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND)
-                || ((mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
-                        || mode == org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE)
+        if (primaryKey == (mode == PaimonFixedWriteMode.APPEND)
+                || ((mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                        || mode == PaimonFixedWriteMode.PRIMARY_KEY_MERGE)
                         && plan.parentSnapshot() <= 0)) {
             throw new IllegalArgumentException("Fixed Paimon mutation mode differs from original SDK schema");
         }

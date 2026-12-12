@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Plan;
@@ -50,7 +51,7 @@ public final class NativeOfficialReadTaskQualification {
         if (!actual.equals(actualRegisteredInventory)) {
             throw new IllegalStateException("Official ranked read requires its actual registered Native inventory");
         }
-        qualification.requireRole(LanceOfficialIndexQualification.Role.SELECTED_READ);
+        qualification.requireRole(LanceIndexQualificationRole.SELECTED_READ);
         qualification.requireInventory(actual);
         return qualification::supports;
     }

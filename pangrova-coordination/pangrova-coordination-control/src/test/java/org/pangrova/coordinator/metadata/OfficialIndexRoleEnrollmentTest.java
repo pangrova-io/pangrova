@@ -1,11 +1,11 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
-import org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 
 import java.util.List;
@@ -25,11 +25,14 @@ final class OfficialIndexRoleEnrollmentTest {
                 "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15");
         String inventorySha = Sha256Digests.sha256Hex(buildWorker.capabilityInventory().toByteArray());
         String acceptanceSha = Sha256Digests.sha256Hex(new byte[] {1});
-        var build = LanceOfficialIndexQualification.fromCanonicalCohorts(Role.BUILD, cohorts,
+        var build = LanceOfficialIndexQualification.fromCanonicalCohorts(
+                LanceIndexQualificationRole.BUILD, cohorts,
                 acceptanceSha, inventorySha);
-        var observe = LanceOfficialIndexQualification.fromCanonicalCohorts(Role.INDEPENDENT_OBSERVE, cohorts,
+        var observe = LanceOfficialIndexQualification.fromCanonicalCohorts(
+                LanceIndexQualificationRole.INDEPENDENT_OBSERVE, cohorts,
                 acceptanceSha, inventorySha);
-        var read = LanceOfficialIndexQualification.fromCanonicalCohorts(Role.SELECTED_READ, cohorts,
+        var read = LanceOfficialIndexQualification.fromCanonicalCohorts(
+                LanceIndexQualificationRole.SELECTED_READ, cohorts,
                 acceptanceSha, inventorySha);
         var enrolled = List.of(new WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment(buildWorker, build),
                 new WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment(observeWorker, observe),

@@ -1,5 +1,6 @@
 package org.pangrova.worker.dataset;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ThreadSafe;
@@ -65,8 +66,8 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
             Optional<LanceOfficialIndexQualification> build, Optional<LanceOfficialIndexQualification> observe,
             CapabilityInventory actualRegisteredInventory) {
         this(workerId, tasks, catalogs, allocation, authority,
-                requireProfile(build, LanceOfficialIndexQualification.Role.BUILD, actualRegisteredInventory),
-                requireProfile(observe, LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE,
+                requireProfile(build, LanceIndexQualificationRole.BUILD, actualRegisteredInventory),
+                requireProfile(observe, LanceIndexQualificationRole.INDEPENDENT_OBSERVE,
                         actualRegisteredInventory));
     }
 
@@ -85,7 +86,7 @@ public final class NativeOfficialIndexControl implements AutoCloseable {
     }
 
     private static Predicate<LanceOfficialIndexSpec> requireProfile(Optional<LanceOfficialIndexQualification> evidence,
-            LanceOfficialIndexQualification.Role role, CapabilityInventory actualRegisteredInventory) {
+            LanceIndexQualificationRole role, CapabilityInventory actualRegisteredInventory) {
         var actual = NativeCapabilityLoader.loadInventory().inventory();
         if (!actual.equals(actualRegisteredInventory)) {
             throw new IllegalStateException("Official index requires its actual registered Native inventory");

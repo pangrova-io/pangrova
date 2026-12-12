@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -51,7 +52,7 @@ final class PaimonReservedObjectWriter {
         // Validate before making a ledger mutation, then validate the returned durable slot as well.
         var candidate = draft(uri, bytes, sha256);
         requireWritableTarget(candidate);
-        var reserved = candidate.kind() == PaimonStagedObject.Kind.MOW_DELETION_VECTOR
+        var reserved = candidate.kind() == PaimonStagedObjectKind.MOW_DELETION_VECTOR
                 ? ledger.reserveMowIndex(plan, uri, bytes, sha256) : ledger.reserve(plan, uri, bytes, sha256);
         if (reserved.kind() != candidate.kind() || !reserved.uri().equals(uri) || reserved.bytes() != bytes
                 || !Sha256Digests.equalSha256(reserved.sha256(), sha256)) {
@@ -62,12 +63,12 @@ final class PaimonReservedObjectWriter {
     }
 
     PaimonStagedObject draft(String uri, long bytes, String sha256) {
-        var kind = PaimonStagedObject.Kind.ORDINARY;
+        var kind = PaimonStagedObjectKind.ORDINARY;
         if (ledger instanceof org.pangrova.protocol.catalog.PaimonCompactionAuthority.StageReservations stage
                 && org.pangrova.protocol.catalog.PaimonMowCompactionReference.fromOriginalGroup(stage.attempt().group())
                         .filter(reference -> reference.snapshot() == plan.parentSnapshot()).isPresent()
                 && PaimonStagedObject.isMowIndexUri(plan, uri)) {
-            kind = PaimonStagedObject.Kind.MOW_DELETION_VECTOR;
+            kind = PaimonStagedObjectKind.MOW_DELETION_VECTOR;
         }
         return new PaimonStagedObject(new java.util.UUID(0, 0), plan, uri, bytes, sha256, kind);
     }

@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import com.aliyun.sdk.service.oss2.hash.CRC64;
 import org.eclipse.jetty.server.Server;
@@ -682,9 +683,9 @@ public class PaimonIssuedWorkerIntegrationTest {
                 } else {
                     receipt.requireAllocation(fixed.allocation());
                     assertThat(receipt.mode()).isEqualTo(merge
-                        ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE
-                        : delete ? org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
-                        : org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT);
+                        ? PaimonFixedWriteMode.PRIMARY_KEY_MERGE
+                        : delete ? PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                        : PaimonFixedWriteMode.PRIMARY_KEY_INSERT);
                     assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().inputRows()).sum())
                             .isEqualTo(empty ? 0L : merge ? 5L : delete ? 8L : 32L);
                     assertThat(receipt.results().stream().mapToLong(b -> b.primaryKeyEffect().logicalRows()).sum())

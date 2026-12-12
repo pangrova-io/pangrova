@@ -1,11 +1,11 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
 import java.nio.file.Files;
@@ -41,9 +41,9 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         assertThat(enrollments).extracting(enrollment -> enrollment.worker().workerId())
                 .containsExactly("producer", "observer", "reader");
         assertThat(enrollments).extracting(enrollment -> enrollment.qualification().role()).containsExactly(
-                LanceOfficialIndexQualification.Role.BUILD,
-                LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE,
-                LanceOfficialIndexQualification.Role.SELECTED_READ);
+                LanceIndexQualificationRole.BUILD,
+                LanceIndexQualificationRole.INDEPENDENT_OBSERVE,
+                LanceIndexQualificationRole.SELECTED_READ);
         for (var enrollment : enrollments) {
             var qualification = enrollment.qualification();
             assertThat(enrollment.qualifies(enrollment.worker(), qualification.profiles().iterator().next(),

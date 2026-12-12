@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.shuffle.nativewire.NativeShuffleWorkerFactory;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -143,7 +144,7 @@ public final class WorkerTaskBootstrap {
     private static void installOfficialIndexReadQualification(WorkerComponentRefs refs,
             NativeTaskExecutor original, TaskManager tasks) {
         refs.officialIndexQualification(
-                org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.SELECTED_READ)
+                LanceIndexQualificationRole.SELECTED_READ)
                 .ifPresent(role -> {
                     if (original == null) {
                         throw new IllegalStateException("No original registered Native ranked read owner");

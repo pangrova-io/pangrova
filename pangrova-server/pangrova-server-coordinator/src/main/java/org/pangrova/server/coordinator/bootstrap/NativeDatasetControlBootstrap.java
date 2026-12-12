@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.metadata.NativeDatasetControlClient;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl;
@@ -190,7 +191,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized Optional<WorkerNativeDatasetControl.OfficialIndexWorkerQualification>
             currentOfficialIndexQualification() {
         if (closed || officialIndexRoles.stream().noneMatch(role -> role.qualification().role()
-                == org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.BUILD)) {
+                == LanceIndexQualificationRole.BUILD)) {
             return Optional.empty();
         }
         return Optional.of(WorkerNativeDatasetControl.officialIndexQualification(officialIndexRoles));

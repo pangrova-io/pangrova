@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
@@ -65,8 +66,8 @@ class IcebergCdcWorkerWriteReceiptTest {
         var receipts = allocation.uris().stream().map(uri -> new CatalogObjectMembership.ExactReceipt(uri,
                 new ExactObjectRevision(StorageType.OSS, scope.namespaceId(),
                         URI.create(uri).getRawPath().substring(1), "version-1", 4), "c".repeat(64))).toList();
-        var outputs = List.of(new IcebergCdcWorkerWriteReceipt.Output(IcebergCdcIssuedWrite.Slot.DATA, receipts.get(0)),
-                new IcebergCdcWorkerWriteReceipt.Output(IcebergCdcIssuedWrite.Slot.POSITION_DELETE, receipts.get(1)));
+        var outputs = List.of(new IcebergCdcWorkerWriteReceipt.Output(IcebergCdcSlotKind.DATA, receipts.get(0)),
+                new IcebergCdcWorkerWriteReceipt.Output(IcebergCdcSlotKind.POSITION_DELETE, receipts.get(1)));
         var receipt = IcebergCdcWorkerWriteReceipt.issued(request, allocation, outputs,
                 "{\"operation\":\"CDC_MERGE\",\"dataFiles\":[{}],\"deleteFiles\":[{}]}".getBytes(StandardCharsets.UTF_8));
         var decoded = IcebergCdcWorkerWriteReceipt.decode(receipt.encode());

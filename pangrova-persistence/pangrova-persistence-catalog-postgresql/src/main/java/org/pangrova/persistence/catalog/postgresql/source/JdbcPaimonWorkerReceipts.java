@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
@@ -226,7 +227,7 @@ final class JdbcPaimonWorkerReceipts {
         return List.copyOf(workers);
     }
 
-    private static boolean matchesMode(String original, PaimonFixedIssuedOutputs.Mode mode) {
+    private static boolean matchesMode(String original, PaimonFixedWriteMode mode) {
         return switch (mode) {
             case APPEND, PRIMARY_KEY_INSERT -> "INSERT".equals(original);
             case PRIMARY_KEY_DELETE -> "DELETE".equals(original);

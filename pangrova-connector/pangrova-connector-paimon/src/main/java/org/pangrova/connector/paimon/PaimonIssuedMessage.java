@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.table.sink.CommitMessage;
@@ -64,11 +65,11 @@ final class PaimonIssuedMessage {
     }
 
     static void requireFile(DataFileMeta file, long schema) throws IOException {
-        requireFile(file, schema, org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode.APPEND);
+        requireFile(file, schema, PaimonFixedWriteMode.APPEND);
     }
 
     static void requireFile(DataFileMeta file, long schema,
-            org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode mode) throws IOException {
+            PaimonFixedWriteMode mode) throws IOException {
         long deletes = file.deleteRowCount().orElse(0L);
         boolean validDeletes = switch (mode) {
             case APPEND, PRIMARY_KEY_INSERT -> deletes == 0;

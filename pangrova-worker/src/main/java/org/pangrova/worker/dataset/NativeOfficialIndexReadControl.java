@@ -1,5 +1,6 @@
 package org.pangrova.worker.dataset;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
@@ -67,7 +68,7 @@ public final class NativeOfficialIndexReadControl implements AutoCloseable {
         if (!actual.equals(actualRegisteredInventory)) {
             throw new IllegalStateException("Official ranked read requires its actual registered Native inventory");
         }
-        qualification.requireRole(LanceOfficialIndexQualification.Role.SELECTED_READ);
+        qualification.requireRole(LanceIndexQualificationRole.SELECTED_READ);
         qualification.requireInventory(actual);
         return qualification::supports;
     }

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
@@ -30,12 +31,12 @@ public final class PaimonEmptyAppendReceipt {
     private static final int FIXED_PRIMARY_INSERT = 2;
     private static final int MAX_ENVELOPE_BYTES = MAX_SEAL_BYTES + MAX_PREFIX_BYTES + 128;
 
-    private record Fixed(String seedSha256, int buckets, int slots, PaimonFixedIssuedOutputs.Mode mode) {
+    private record Fixed(String seedSha256, int buckets, int slots, PaimonFixedWriteMode mode) {
         Fixed {
             if (!Sha256Digests.isSha256Hex(seedSha256) || buckets <= 0 || slots <= 0
                     || buckets > PaimonFixedIssuedOutputs.MAX_SLOTS / slots || buckets * slots < 2
-                    || (mode != PaimonFixedIssuedOutputs.Mode.APPEND
-                            && mode != PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT)) {
+                    || (mode != PaimonFixedWriteMode.APPEND
+                            && mode != PaimonFixedWriteMode.PRIMARY_KEY_INSERT)) {
                 throw new IllegalArgumentException("Expected the original fixed APPEND output layout");
             }
         }
@@ -136,7 +137,7 @@ public final class PaimonEmptyAppendReceipt {
                 if (fixed.isEmpty()) out.writeByte(0);
                 else {
                     var layout = fixed.orElseThrow();
-                    out.writeByte(layout.mode() == PaimonFixedIssuedOutputs.Mode.APPEND
+                    out.writeByte(layout.mode() == PaimonFixedWriteMode.APPEND
                             ? FIXED_APPEND : FIXED_PRIMARY_INSERT);
                     out.write(HexFormat.of().parseHex(layout.seedSha256()));
                     out.writeInt(layout.buckets());
@@ -164,9 +165,9 @@ public final class PaimonEmptyAppendReceipt {
             var prefix = new String(field(input, MAX_PREFIX_BYTES), StandardCharsets.US_ASCII);
             var layout = switch (input.readUnsignedByte()) {
                 case 0 -> Optional.<Fixed>empty();
-                case FIXED_APPEND -> Optional.of(readFixed(input, PaimonFixedIssuedOutputs.Mode.APPEND));
+                case FIXED_APPEND -> Optional.of(readFixed(input, PaimonFixedWriteMode.APPEND));
                 case FIXED_PRIMARY_INSERT ->
-                    Optional.of(readFixed(input, PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT));
+                    Optional.of(readFixed(input, PaimonFixedWriteMode.PRIMARY_KEY_INSERT));
                 default -> throw new IOException("Unknown original Paimon APPEND layout");
             };
             var receipt = new PaimonEmptyAppendReceipt(seal, sha, parent, prefix, layout);
@@ -179,7 +180,7 @@ public final class PaimonEmptyAppendReceipt {
         }
     }
 
-    private static Fixed readFixed(DataInputStream input, PaimonFixedIssuedOutputs.Mode mode) throws IOException {
+    private static Fixed readFixed(DataInputStream input, PaimonFixedWriteMode mode) throws IOException {
         return new Fixed(digest(input), input.readInt(), input.readInt(), mode);
     }
 

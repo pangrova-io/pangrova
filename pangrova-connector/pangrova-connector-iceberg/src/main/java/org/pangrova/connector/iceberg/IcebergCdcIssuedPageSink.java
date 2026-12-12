@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.Table;
 import org.pangrova.batch.api.page.Page;
@@ -84,8 +85,8 @@ final class IcebergCdcIssuedPageSink implements ConnectorCdcPageSink {
             throw new IllegalStateException("Original Iceberg accepted member roster changed");
         }
         var outputs = new ArrayList<IcebergCdcWorkerWriteReceipt.Output>(2);
-        collect(all, files.dataFiles(), IcebergCdcIssuedWrite.Slot.DATA, outputs);
-        collect(all, files.deleteFiles(), IcebergCdcIssuedWrite.Slot.POSITION_DELETE, outputs);
+        collect(all, files.dataFiles(), IcebergCdcSlotKind.DATA, outputs);
+        collect(all, files.deleteFiles(), IcebergCdcSlotKind.POSITION_DELETE, outputs);
         if (all.size() != parent.size() + outputs.size()) {
             throw new IllegalStateException("Original CDC staged unreported physical objects");
         }
@@ -94,7 +95,7 @@ final class IcebergCdcIssuedPageSink implements ConnectorCdcPageSink {
     }
 
     private void collect(Map<String, CatalogObjectMembership.Receipt> all, List<? extends ContentFile<?>> files,
-            IcebergCdcIssuedWrite.Slot slot, List<IcebergCdcWorkerWriteReceipt.Output> outputs) {
+            IcebergCdcSlotKind slot, List<IcebergCdcWorkerWriteReceipt.Output> outputs) {
         if (files.size() > 1) throw new IllegalStateException("Original CDC output exceeds its fixed role");
         if (files.isEmpty()) return;
         var file = files.get(0);

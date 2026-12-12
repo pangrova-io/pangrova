@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -12,12 +13,10 @@ import java.util.Objects;
 import java.util.UUID;
 
 /** A reservation for one real SDK-generated immutable name, before its first physical submission. */
-public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long bytes, String sha256, Kind kind) {
-    /** SDK physical effect type; this value is not a reservation permission. */
-    public enum Kind { ORDINARY, MOW_DELETION_VECTOR }
-
+public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long bytes, String sha256,
+        PaimonStagedObjectKind kind) {
     public PaimonStagedObject(UUID reservation, Plan plan, String uri, long bytes, String sha256) {
-        this(reservation, plan, uri, bytes, sha256, Kind.ORDINARY);
+        this(reservation, plan, uri, bytes, sha256, PaimonStagedObjectKind.ORDINARY);
     }
 
     public record Plan(PaimonRetainedPublication.Root root, UUID parentRevision, long parentSnapshot,
@@ -54,8 +53,8 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
 
     private static String objectKey(String uri) { return URI.create(uri).getPath().substring(1); }
 
-    private static boolean eligible(String relative, Kind kind) {
-        if (kind == Kind.MOW_DELETION_VECTOR) return officialIndexName(relative);
+    private static boolean eligible(String relative, PaimonStagedObjectKind kind) {
+        if (kind == PaimonStagedObjectKind.MOW_DELETION_VECTOR) return officialIndexName(relative);
         String first = relative.split("/", 2)[0];
         // Scope deliberately excludes direct snapshot, tag, branch and changelog authority.
         return !List.of("snapshot", "tag", "branch", "changelog", "statistics", "index").contains(first)
@@ -87,7 +86,7 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
 
     /** Original ordinary write owners do not own the separately admitted maintenance index role. */
     public void requireOrdinary() {
-        if (kind != Kind.ORDINARY) {
+        if (kind != PaimonStagedObjectKind.ORDINARY) {
             throw new IllegalArgumentException("Expected an ordinary Paimon reservation");
         }
     }

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 
@@ -31,7 +32,7 @@ class PaimonMowCompactionReferenceTest {
         var plan = new PaimonStagedObject.Plan(root, new UUID(0, 5), 5, "b".repeat(64));
         String index = scope.tableRoot() + "/index/index-00000000-0000-0000-0000-000000000002-0";
         var slot = new PaimonStagedObject(new UUID(0, 3), plan, index, 64, "c".repeat(64),
-                PaimonStagedObject.Kind.MOW_DELETION_VECTOR);
+                PaimonStagedObjectKind.MOW_DELETION_VECTOR);
         var restored = CompactionStageFrames.read(CompactionStageFrames.value(slot), PaimonStagedObject.class);
         assertThat(restored).isEqualTo(slot);
         var revision = new org.pangrova.common.file.ExactObjectRevision(org.pangrova.common.enums.StorageType.S3,
@@ -40,7 +41,7 @@ class PaimonMowCompactionReferenceTest {
         assertThat(restored.verified(revision, "c".repeat(64)).version()).isEqualTo("fixture-vector-version");
         var ordinary = new PaimonStagedObject(new UUID(0, 4), plan, scope.tableRoot()
                 + "/bucket-1/data.parquet", 200, "d".repeat(64));
-        assertThat(ordinary.kind()).isEqualTo(PaimonStagedObject.Kind.ORDINARY);
+        assertThat(ordinary.kind()).isEqualTo(PaimonStagedObjectKind.ORDINARY);
         assertThat(CompactionStageFrames.read(CompactionStageFrames.value(ordinary), PaimonStagedObject.class))
                 .isEqualTo(ordinary);
     }

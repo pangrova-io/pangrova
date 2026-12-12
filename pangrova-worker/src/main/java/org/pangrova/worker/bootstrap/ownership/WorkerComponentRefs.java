@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap.ownership;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.dataset.OrdinaryPublicationControl;
@@ -184,7 +185,7 @@ public final class WorkerComponentRefs {
         paimonOssLogicalRead = java.util.Optional.of(role);
     }
 
-    private java.util.Map<org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role,
+    private java.util.Map<LanceIndexQualificationRole,
             org.pangrova.protocol.catalog.LanceOfficialIndexQualification> officialIndexQualifications =
                     java.util.Map.of();
     private java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
@@ -196,7 +197,7 @@ public final class WorkerComponentRefs {
     }
 
     public java.util.Optional<org.pangrova.protocol.catalog.LanceOfficialIndexQualification>
-            officialIndexQualification(org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role role) {
+            officialIndexQualification(LanceIndexQualificationRole role) {
         return java.util.Optional.ofNullable(officialIndexQualifications.get(role));
     }
 
@@ -206,9 +207,9 @@ public final class WorkerComponentRefs {
         if (!officialIndexQualifications.isEmpty() || roles.isEmpty()) {
             throw new IllegalStateException("Missing or already installed independent official index roles");
         }
-        var qualifications = new java.util.EnumMap<org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role,
+        var qualifications = new java.util.EnumMap<LanceIndexQualificationRole,
                 org.pangrova.protocol.catalog.LanceOfficialIndexQualification>(
-                        org.pangrova.protocol.catalog.LanceOfficialIndexQualification.Role.class);
+                        LanceIndexQualificationRole.class);
         for (var role : roles) {
             if (qualifications.putIfAbsent(role.role(), role) != null) {
                 throw new IllegalArgumentException("Duplicate official index role");

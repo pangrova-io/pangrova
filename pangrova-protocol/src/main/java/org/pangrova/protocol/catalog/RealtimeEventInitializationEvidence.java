@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.RealtimeInitializationOperation;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -21,22 +22,21 @@ import java.util.Objects;
 public final class RealtimeEventInitializationEvidence {
     private RealtimeEventInitializationEvidence() {}
 
-    public enum Operation { PREPARE, OBSERVE }
-
     /** Authenticated registered-worker projection used only by the existing catalog owner. */
     public static final class CommandProof {
-        private final Operation operation;
+        private final RealtimeInitializationOperation operation;
         private final PrepareRealtimeEventInitializationRequest original;
         private final ObserveRealtimeEventInitializationRequest observation;
 
-        private CommandProof(Operation operation, PrepareRealtimeEventInitializationRequest original,
+        private CommandProof(RealtimeInitializationOperation operation,
+                PrepareRealtimeEventInitializationRequest original,
                 ObserveRealtimeEventInitializationRequest observation) {
             this.operation = operation;
             this.original = original;
             this.observation = observation;
         }
 
-        public Operation operation() { return operation; }
+        public RealtimeInitializationOperation operation() { return operation; }
         public AcceptedSourceSnapshot source() {
             return NativeRealtimeEventInitializationCodec.requireRequest(original);
         }
@@ -86,13 +86,13 @@ public final class RealtimeEventInitializationEvidence {
                 var request = command.getPayload().unpack(PrepareRealtimeEventInitializationRequest.class);
                 NativeRealtimeEventInitializationCodec.requireRequest(request);
                 requirePeer(workerId, peer, request.getTargetWorkerId(), request.getTargetWorker());
-                yield new CommandProof(Operation.PREPARE, request, null);
+                yield new CommandProof(RealtimeInitializationOperation.PREPARE, request, null);
             }
             case RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION -> {
                 var request = command.getPayload().unpack(ObserveRealtimeEventInitializationRequest.class);
                 NativeRealtimeEventInitializationCodec.requireObservationRequest(request);
                 requirePeer(workerId, peer, request.getTargetWorkerId(), request.getTargetWorker());
-                yield new CommandProof(Operation.OBSERVE, request.getPreparation(), request);
+                yield new CommandProof(RealtimeInitializationOperation.OBSERVE, request.getPreparation(), request);
             }
             default -> throw new IllegalArgumentException("Not an original realtime initialization command");
         };

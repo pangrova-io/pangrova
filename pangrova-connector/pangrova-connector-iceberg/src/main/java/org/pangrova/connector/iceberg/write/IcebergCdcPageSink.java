@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.ContentFileParser;
@@ -105,7 +106,7 @@ public final class IcebergCdcPageSink implements ConnectorCdcPageSink {
             throw new IllegalArgumentException("Issued CDC sink differs from its original output");
         }
         return new IcebergCdcPageSink(table, handle, new IssuedOutputs(allocation.uri(),
-                allocation.uri(IcebergCdcIssuedWrite.Slot.POSITION_DELETE), discardUnsubmitted));
+                allocation.uri(IcebergCdcSlotKind.POSITION_DELETE), discardUnsubmitted));
     }
 
     record IssuedOutputs(String data, String deletes, Runnable discardUnsubmitted) {

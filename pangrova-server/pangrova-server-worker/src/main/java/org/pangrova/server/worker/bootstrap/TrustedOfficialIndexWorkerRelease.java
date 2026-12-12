@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -32,16 +33,16 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
     List<LanceOfficialIndexQualification> qualifications() {
         return Stream.of(
                 build.map(proof -> require(proof, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_BUILD,
-                        LanceOfficialIndexQualification.Role.BUILD)),
+                        LanceIndexQualificationRole.BUILD)),
                 observe.map(proof -> require(proof, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
-                        LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE)),
+                        LanceIndexQualificationRole.INDEPENDENT_OBSERVE)),
                 read.map(proof -> require(proof, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_SELECTED_READ,
-                        LanceOfficialIndexQualification.Role.SELECTED_READ)))
+                        LanceIndexQualificationRole.SELECTED_READ)))
                 .flatMap(Optional::stream).toList();
     }
 
     private static LanceOfficialIndexQualification require(TrustedReleaseEvidence.VerifiedRole proof,
-            TrustedReleaseEvidence.Role expected, LanceOfficialIndexQualification.Role role) {
+            TrustedReleaseEvidence.Role expected, LanceIndexQualificationRole role) {
         var acceptance = proof.acceptance();
         if (acceptance.role() != expected) {
             throw new IllegalArgumentException("Expected a separate original official index role acceptance");

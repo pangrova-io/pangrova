@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.metadata.WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment;
@@ -32,7 +33,7 @@ public record TrustedOfficialIndexCoordinatorRelease(List<WorkerRole> workers,
         }
     }
 
-    private record WorkerRoleKey(String workerId, LanceOfficialIndexQualification.Role role) {}
+    private record WorkerRoleKey(String workerId, LanceIndexQualificationRole role) {}
 
     List<OfficialIndexWorkerEnrollment> enrollments() {
         var first = workers.get(0).acceptance();
@@ -47,9 +48,9 @@ public record TrustedOfficialIndexCoordinatorRelease(List<WorkerRole> workers,
             }
             var acceptance = proof.acceptance();
             var role = switch (acceptance.role()) {
-                case OFFICIAL_INDEX_BUILD -> LanceOfficialIndexQualification.Role.BUILD;
-                case OFFICIAL_INDEX_INDEPENDENT_OBSERVE -> LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE;
-                case OFFICIAL_INDEX_SELECTED_READ -> LanceOfficialIndexQualification.Role.SELECTED_READ;
+                case OFFICIAL_INDEX_BUILD -> LanceIndexQualificationRole.BUILD;
+                case OFFICIAL_INDEX_INDEPENDENT_OBSERVE -> LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
+                case OFFICIAL_INDEX_SELECTED_READ -> LanceIndexQualificationRole.SELECTED_READ;
                 default -> throw new IllegalArgumentException(
                         "Expected independent original official index acceptance");
             };
@@ -61,7 +62,7 @@ public record TrustedOfficialIndexCoordinatorRelease(List<WorkerRole> workers,
                             acceptance.acceptanceSha256(), proof.observedArtifacts().inventorySha256())));
         }
         if (originalReadOwner.isPresent() != roles.stream().anyMatch(enrollment ->
-                enrollment.qualification().role() == LanceOfficialIndexQualification.Role.SELECTED_READ)) {
+                enrollment.qualification().role() == LanceIndexQualificationRole.SELECTED_READ)) {
             throw new IllegalArgumentException("Original selected read requires its independent role and pin owner");
         }
         requireIndependentPublicationPairs(roles);
@@ -71,10 +72,10 @@ public record TrustedOfficialIndexCoordinatorRelease(List<WorkerRole> workers,
     private static void requireIndependentPublicationPairs(List<OfficialIndexWorkerEnrollment> roles) {
         for (var enrolled : roles) {
             var role = enrolled.qualification().role();
-            if (role == LanceOfficialIndexQualification.Role.SELECTED_READ) continue;
-            var counterpart = role == LanceOfficialIndexQualification.Role.BUILD
-                    ? LanceOfficialIndexQualification.Role.INDEPENDENT_OBSERVE
-                    : LanceOfficialIndexQualification.Role.BUILD;
+            if (role == LanceIndexQualificationRole.SELECTED_READ) continue;
+            var counterpart = role == LanceIndexQualificationRole.BUILD
+                    ? LanceIndexQualificationRole.INDEPENDENT_OBSERVE
+                    : LanceIndexQualificationRole.BUILD;
             for (var spec : enrolled.qualification().profiles()) {
                 if (roles.stream().noneMatch(other -> other.qualification().role() == counterpart
                         && other.qualification().supports(spec) && distinctProcesses(enrolled, other))) {

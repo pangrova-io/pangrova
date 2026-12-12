@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
@@ -17,10 +18,8 @@ import java.util.Set;
 
 /** Independent exact official index release evidence; never a source grant, credential or request. */
 @Internal
-public record LanceOfficialIndexQualification(Role role, Set<LanceOfficialIndexSpec> profiles,
+public record LanceOfficialIndexQualification(LanceIndexQualificationRole role, Set<LanceOfficialIndexSpec> profiles,
         String acceptanceEvidenceSha256, String nativeInventorySha256) {
-    public enum Role { BUILD, INDEPENDENT_OBSERVE, SELECTED_READ }
-
     private static final int FIXTURE_VECTOR_DIMENSIONS = 4;
     private static final int MAX_PROFILES = 2;
     private static final String VECTOR_COHORT = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4";
@@ -45,7 +44,8 @@ public record LanceOfficialIndexQualification(Role role, Set<LanceOfficialIndexS
     }
 
     /** Converts only the existing exact S3 qualification fixtures, not a general SDK dimension range. */
-    public static LanceOfficialIndexQualification fromCanonicalCohorts(Role role, Set<String> cohorts,
+    public static LanceOfficialIndexQualification fromCanonicalCohorts(
+            LanceIndexQualificationRole role, Set<String> cohorts,
             String acceptanceEvidenceSha256, String nativeInventorySha256) {
         var profiles = new HashSet<LanceOfficialIndexSpec>();
         for (String cohort : Set.copyOf(cohorts)) {
@@ -60,7 +60,7 @@ public record LanceOfficialIndexQualification(Role role, Set<LanceOfficialIndexS
     }
 
     /** Each approved release role is independent. */
-    public void requireRole(Role expected) {
+    public void requireRole(LanceIndexQualificationRole expected) {
         if (role != Objects.requireNonNull(expected)) {
             throw new IllegalArgumentException("Official index acceptance belongs to another role");
         }

@@ -1,5 +1,6 @@
 package org.pangrova.testing.integration.catalog;
 
+import org.pangrova.protocol.catalog.enums.IcebergCdcSlotKind;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableMetadata;
@@ -442,7 +443,7 @@ public class IcebergIssuedWorkerIntegrationTest {
                 case EMPTY, EMPTY_INSERT -> List.of();
                 case DATA, INSERT_ONLY -> List.of(allocation.uri());
                 case DELETE, PARTIAL_DELETE -> List.of(
-                        allocation.uri(org.pangrova.protocol.catalog.IcebergCdcIssuedWrite.Slot.POSITION_DELETE));
+                        allocation.uri(IcebergCdcSlotKind.POSITION_DELETE));
             };
         }
 

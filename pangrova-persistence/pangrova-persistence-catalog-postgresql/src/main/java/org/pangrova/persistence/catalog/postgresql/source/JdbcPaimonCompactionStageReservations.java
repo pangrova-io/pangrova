@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionStage;
@@ -184,7 +185,7 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
 
     private void requireSlot(Connection c, PaimonStagedObject slot) throws SQLException {
         if (!plan.equals(slot.plan())) throw new IllegalArgumentException("Paimon reservation has another owner plan");
-        if (slot.kind() == PaimonStagedObject.Kind.MOW_DELETION_VECTOR) requireMowGroup();
+        if (slot.kind() == PaimonStagedObjectKind.MOW_DELETION_VECTOR) requireMowGroup();
         try (var select = c.prepareStatement("""
                 SELECT 1 FROM paimon_reserved_append_objects
                 WHERE reservation=? AND compaction_issuance_event=? AND fingerprint=? FOR UPDATE

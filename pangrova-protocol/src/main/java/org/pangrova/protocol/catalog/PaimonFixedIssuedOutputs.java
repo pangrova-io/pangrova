@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -14,17 +15,14 @@ import java.util.Objects;
 /** Exact pre-dispatch Paimon fixed append output set; bucket layout is owned by the qualified SDK format. */
 @Internal
 public record PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSha256,
-        int bucketCount, int slotsPerBucket, Mode mode) implements OriginalSdkWriteIssuance {
+        int bucketCount, int slotsPerBucket, PaimonFixedWriteMode mode) implements OriginalSdkWriteIssuance {
     public static final int MAX_SLOTS = 256;
-
-    /** The exact format-owned insertion mode determines whether this task is the sole bucket writer. */
-    public enum Mode { APPEND, PRIMARY_KEY_INSERT, PRIMARY_KEY_DELETE, PRIMARY_KEY_MERGE }
 
     public record Slot(int bucket, int ordinal, String uri) {}
 
     public PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSha256, int bucketCount,
             int slotsPerBucket) {
-        this(original, seedSha256, bucketCount, slotsPerBucket, Mode.APPEND);
+        this(original, seedSha256, bucketCount, slotsPerBucket, PaimonFixedWriteMode.APPEND);
     }
 
     public PaimonFixedIssuedOutputs {
@@ -87,7 +85,7 @@ public record PaimonFixedIssuedOutputs(PaimonIssuedWrite original, String seedSh
         return original.matchesCanonicalSeal(originalSeal);
     }
 
-    public boolean requiresExclusiveWriter() { return mode != Mode.APPEND; }
+    public boolean requiresExclusiveWriter() { return mode != PaimonFixedWriteMode.APPEND; }
 
     @Override public String allocationSha256() {
         var digest = Sha256Digests.sha256();

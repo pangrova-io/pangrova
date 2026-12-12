@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
@@ -49,8 +50,8 @@ class PaimonEmptyAppendReceiptTest {
         assertThat(decoded.parentRevision()).isEqualTo(parent);
         assertThat(decoded.restoreSingle(plan, original.outputHandleSha256())).isEqualTo(original);
         assertThat(decoded.encode()).containsExactly(single);
-        for (var mode : List.of(PaimonFixedIssuedOutputs.Mode.APPEND,
-                PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT)) {
+        for (var mode : List.of(PaimonFixedWriteMode.APPEND,
+                PaimonFixedWriteMode.PRIMARY_KEY_INSERT)) {
             var issued = new PaimonFixedIssuedOutputs(original, "e".repeat(64), 2, 2, mode);
             byte[] fixed = PaimonEmptyAppendReceipt.issued(issued).encode();
             var restored = PaimonEmptyAppendReceipt.decode(fixed);

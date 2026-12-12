@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.write.CommittedWrite;
@@ -13,7 +14,6 @@ import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
-import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -93,8 +93,8 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             seal = org.pangrova.protocol.catalog.PaimonEmptyAppendReceipt.decode(metadata).seal();
         } else if (PaimonFixedWorkerWriteReceipt.isEnvelope(metadata)) {
             var receipt = PaimonFixedWorkerWriteReceipt.decode(metadata);
-            if (receipt.mode() != PaimonFixedIssuedOutputs.Mode.APPEND
-                    && receipt.mode() != PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT) {
+            if (receipt.mode() != PaimonFixedWriteMode.APPEND
+                    && receipt.mode() != PaimonFixedWriteMode.PRIMARY_KEY_INSERT) {
                 throw new IllegalArgumentException("Selected Paimon receipt differs from original APPEND mode");
             }
             seal = receipt.seal();
@@ -205,10 +205,10 @@ final class PaimonOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         byte[] wire = intent.fragments().get(0);
         if (!PaimonFixedWorkerWriteReceipt.isEnvelope(wire)) return CommittedWrite.unproven();
         var receipt = PaimonFixedWorkerWriteReceipt.decode(wire);
-        if (receipt.mode() == PaimonFixedIssuedOutputs.Mode.APPEND) return CommittedWrite.unproven();
+        if (receipt.mode() == PaimonFixedWriteMode.APPEND) return CommittedWrite.unproven();
         long physical = receipt.results().stream().mapToLong(bucket -> bucket.primaryKeyEffect().physicalRows())
                 .reduce(0L, Math::addExact);
-        Long affected = receipt.mode() == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+        Long affected = receipt.mode() == PaimonFixedWriteMode.PRIMARY_KEY_DELETE
                 ? receipt.results().stream().mapToLong(bucket -> bucket.primaryKeyEffect().logicalRows())
                         .reduce(0L, Math::addExact) : null;
         return new CommittedWrite(physical, affected);

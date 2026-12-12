@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.options.Options;
@@ -13,7 +14,6 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.utils.SerializationUtils;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt;
-import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs.Mode;
 
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -67,11 +67,11 @@ final class PaimonFixedPrimaryKeyWriteEffect {
 
     static long physicalRows(List<DataFileMeta> files, long schema, long priorMax, long inputRows)
             throws IOException {
-        return physicalRows(files, schema, priorMax, inputRows, Mode.PRIMARY_KEY_INSERT);
+        return physicalRows(files, schema, priorMax, inputRows, PaimonFixedWriteMode.PRIMARY_KEY_INSERT);
     }
 
     static long physicalRows(List<DataFileMeta> files, long schema, long priorMax, long inputRows,
-            Mode mode) throws IOException {
+            PaimonFixedWriteMode mode) throws IOException {
         if (priorMax < -1 || inputRows <= 0 || files.isEmpty()) {
             throw new IOException("Paimon primary-key INSERT needs its original nonempty bucket input");
         }
@@ -93,12 +93,14 @@ final class PaimonFixedPrimaryKeyWriteEffect {
     /** Read solely the actual SDK-authored new group; the accepted historical parent is not counted twice. */
     static PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect inspect(FileStoreTable table, CommitMessageImpl message,
             long parentSnapshot, long priorMax, long inputRows, long maxRowBytes) throws IOException {
-        return inspect(table, message, parentSnapshot, priorMax, inputRows, maxRowBytes, Mode.PRIMARY_KEY_INSERT);
+        return inspect(table, message, parentSnapshot, priorMax, inputRows, maxRowBytes,
+                PaimonFixedWriteMode.PRIMARY_KEY_INSERT);
     }
 
     static PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect inspect(FileStoreTable table, CommitMessageImpl message,
-            long parentSnapshot, long priorMax, long inputRows, long maxRowBytes, Mode mode) throws IOException {
-        boolean mutation = mode != Mode.PRIMARY_KEY_INSERT;
+            long parentSnapshot, long priorMax, long inputRows, long maxRowBytes,
+            PaimonFixedWriteMode mode) throws IOException {
+        boolean mutation = mode != PaimonFixedWriteMode.PRIMARY_KEY_INSERT;
         if (!supportsInsert(table.schema()) || maxRowBytes <= 0 || (mutation && parentSnapshot <= 0)) {
             throw new IOException("Paimon primary-key INSERT needs its original bounded SDK reader");
         }
@@ -119,14 +121,14 @@ final class PaimonFixedPrimaryKeyWriteEffect {
             }
             sdkRead = inner.forceKeepDelete();
         }
-        var expected = mode == Mode.PRIMARY_KEY_DELETE ? org.apache.paimon.types.RowKind.DELETE
+        var expected = mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE ? org.apache.paimon.types.RowKind.DELETE
                 : org.apache.paimon.types.RowKind.INSERT;
         try (var reader = sdkRead.createReader(split);
                 var output = new DataOutputStream(new DigestOutputStream(OutputStream.nullOutputStream(), digest))) {
             for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
                 try {
                     for (var row = batch.next(); row != null; row = batch.next()) {
-                        if (logical == physical || !(mode == Mode.PRIMARY_KEY_MERGE
+                        if (logical == physical || !(mode == PaimonFixedWriteMode.PRIMARY_KEY_MERGE
                                 ? List.of(org.apache.paimon.types.RowKind.INSERT,
                                         org.apache.paimon.types.RowKind.DELETE,
                                         org.apache.paimon.types.RowKind.UPDATE_AFTER).contains(row.getRowKind())
@@ -148,7 +150,7 @@ final class PaimonFixedPrimaryKeyWriteEffect {
                 }
             }
         }
-        if (mode == Mode.PRIMARY_KEY_DELETE && logical != inputRows) {
+        if (mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE && logical != inputRows) {
             throw new IOException("Paimon primary-key DELETE lost or duplicated original matched rows");
         }
         return new PaimonFixedWorkerWriteReceipt.PrimaryKeyEffect(priorMax, inputRows, physical, logical,

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonFixedWriteMode;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
@@ -74,11 +75,11 @@ public final class PaimonFixedWorkerWriteReceipt {
     private final String seedSha256;
     private final int buckets;
     private final int slots;
-    private final PaimonFixedIssuedOutputs.Mode mode;
+    private final PaimonFixedWriteMode mode;
     private final List<Bucket> results;
 
     private PaimonFixedWorkerWriteReceipt(byte[] seal, String allocationSha256, String dataPrefix,
-            String seedSha256, int buckets, int slots, PaimonFixedIssuedOutputs.Mode mode, List<Bucket> results) {
+            String seedSha256, int buckets, int slots, PaimonFixedWriteMode mode, List<Bucket> results) {
         this.seal = seal.clone();
         this.allocationSha256 = allocationSha256;
         this.dataPrefix = dataPrefix;
@@ -106,8 +107,8 @@ public final class PaimonFixedWorkerWriteReceipt {
         var uris = new HashSet<String>();
         for (var result : results) {
             if (result.bucket() <= priorBucket || result.bucket() >= buckets || result.outputs().size() > slots
-                    || (mode != PaimonFixedIssuedOutputs.Mode.APPEND) != (result.primaryKeyEffect() != null)
-                    || (mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
+                    || (mode != PaimonFixedWriteMode.APPEND) != (result.primaryKeyEffect() != null)
+                    || (mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE
                         && result.primaryKeyEffect().inputRows() != result.primaryKeyEffect().logicalRows())) {
                 throw new IllegalArgumentException("Fixed Paimon Worker bucket order or bound differs");
             }
@@ -143,14 +144,14 @@ public final class PaimonFixedWorkerWriteReceipt {
     public String allocationSha256() { return allocationSha256; }
     public String seedSha256() { return seedSha256; }
     public List<Bucket> results() { return results; }
-    public PaimonFixedIssuedOutputs.Mode mode() { return mode; }
+    public PaimonFixedWriteMode mode() { return mode; }
     public boolean emptyDelete() {
-        return mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE && results.isEmpty();
+        return mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE && results.isEmpty();
     }
     public boolean emptyMutation() { return mutationMode(mode) && results.isEmpty(); }
-    private static boolean mutationMode(PaimonFixedIssuedOutputs.Mode mode) {
-        return mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE
-                || mode == PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE;
+    private static boolean mutationMode(PaimonFixedWriteMode mode) {
+        return mode == PaimonFixedWriteMode.PRIMARY_KEY_DELETE
+                || mode == PaimonFixedWriteMode.PRIMARY_KEY_MERGE;
     }
 
     /** Reconstructs the immutable original allocation from the locked plan and handle. */
@@ -213,7 +214,7 @@ public final class PaimonFixedWorkerWriteReceipt {
         }
     }
 
-    private static void writeBucket(DataOutputStream out, Bucket bucket, PaimonFixedIssuedOutputs.Mode mode)
+    private static void writeBucket(DataOutputStream out, Bucket bucket, PaimonFixedWriteMode mode)
             throws IOException {
         out.writeInt(bucket.bucket());
         out.writeInt(bucket.outputs().size());
@@ -225,7 +226,7 @@ public final class PaimonFixedWorkerWriteReceipt {
             text(out, receipt.sha256(), 64);
         }
         field(out, bucket.sdkMessage(), MAX_MESSAGE_BYTES);
-        if (mode != PaimonFixedIssuedOutputs.Mode.APPEND) {
+        if (mode != PaimonFixedWriteMode.APPEND) {
             var effect = bucket.primaryKeyEffect();
             out.writeLong(effect.priorMaxSequence());
             out.writeLong(effect.inputRows());
@@ -250,10 +251,10 @@ public final class PaimonFixedWorkerWriteReceipt {
         }
         try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
             var mode = switch (in.readInt()) {
-                case MAGIC -> PaimonFixedIssuedOutputs.Mode.APPEND;
-                case PRIMARY_KEY_MAGIC -> PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_INSERT;
-                case PRIMARY_KEY_DELETE_MAGIC -> PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_DELETE;
-                case PRIMARY_KEY_MERGE_MAGIC -> PaimonFixedIssuedOutputs.Mode.PRIMARY_KEY_MERGE;
+                case MAGIC -> PaimonFixedWriteMode.APPEND;
+                case PRIMARY_KEY_MAGIC -> PaimonFixedWriteMode.PRIMARY_KEY_INSERT;
+                case PRIMARY_KEY_DELETE_MAGIC -> PaimonFixedWriteMode.PRIMARY_KEY_DELETE;
+                case PRIMARY_KEY_MERGE_MAGIC -> PaimonFixedWriteMode.PRIMARY_KEY_MERGE;
                 default -> throw new IOException("Invalid original fixed Paimon receipt mode");
             };
             byte[] seal = field(in, MAX_SEAL_BYTES);
@@ -279,7 +280,7 @@ public final class PaimonFixedWorkerWriteReceipt {
         }
     }
 
-    private static Bucket readBucket(DataInputStream in, PaimonFixedIssuedOutputs.Mode mode) throws IOException {
+    private static Bucket readBucket(DataInputStream in, PaimonFixedWriteMode mode) throws IOException {
         int bucket = in.readInt();
         int count = boundedCount(in.readInt());
         var outputs = new ArrayList<Output>(count);
@@ -290,7 +291,7 @@ public final class PaimonFixedWorkerWriteReceipt {
             outputs.add(new Output(ordinal, new CatalogObjectMembership.ExactReceipt(uri, revision, text(in, 64))));
         }
         var message = field(in, MAX_MESSAGE_BYTES);
-        var effect = mode != PaimonFixedIssuedOutputs.Mode.APPEND
+        var effect = mode != PaimonFixedWriteMode.APPEND
                 ? new PrimaryKeyEffect(in.readLong(), in.readLong(), in.readLong(), in.readLong(), text(in, 64))
                 : null;
         return new Bucket(bucket, outputs, message, effect);
