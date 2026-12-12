@@ -12,6 +12,7 @@ import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import java.nio.file.Files;
@@ -31,8 +32,8 @@ class TrustedExternalLanceReleaseBootstrapTest {
     @Test
     void independentlyAcceptedExternalMetadataRoleReachesExistingNativeControl(@TempDir Path directory)
             throws Exception {
-        var proof = signed(directory, StorageType.S3, TrustedReleaseEvidence.Role.LANCE_EXTERNAL_REGISTRATION);
-        var ossProof = signed(directory, StorageType.OSS, TrustedReleaseEvidence.Role.LANCE_OSS_EXTERNAL_REGISTRATION);
+        var proof = signed(directory, StorageType.S3, TrustedReleaseRole.LANCE_EXTERNAL_REGISTRATION);
+        var ossProof = signed(directory, StorageType.OSS, TrustedReleaseRole.LANCE_OSS_EXTERNAL_REGISTRATION);
         long bytes = 32L * 1024 * 1024;
         var external = new TrustedExternalLanceRegistration(Optional.of(proof), bytes,
                 Optional.of(new TrustedExternalLanceRegistration.OssEvidence(ossProof, bytes / 2)));
@@ -83,7 +84,7 @@ class TrustedExternalLanceReleaseBootstrapTest {
     }
 
     private static TrustedReleaseEvidence.VerifiedRole signed(Path directory, StorageType storage,
-            TrustedReleaseEvidence.Role role) throws Exception {
+            TrustedReleaseRole role) throws Exception {
         var coordinator = Files.writeString(directory.resolve("coordinator"), "fixture coordinator");
         var worker = Files.writeString(directory.resolve("worker"), "fixture worker");
         var nativeArtifact = Files.writeString(directory.resolve("native"), "fixture native");

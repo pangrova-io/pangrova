@@ -13,6 +13,7 @@ import org.pangrova.protocol.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
+import org.pangrova.worker.jni.enums.OrdinaryFileReceiptPhase;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 
 import java.net.URI;
@@ -103,10 +104,11 @@ public final class NativeOrdinaryFileCallbacks {
         var file = file(role, ordinal, size, sha256);
         var result = reporter.exchangeFile(file, file.start(), original.getDeadlineEpochMs());
         return switch (result.getOutcomeCase()) {
-            case PUT_ONCE -> new StartReceipt(Phase.PUT_ONCE, ByteString.EMPTY);
-            case UNCERTAIN -> new StartReceipt(Phase.UNCERTAIN, ByteString.EMPTY);
-            case ACKNOWLEDGED -> new StartReceipt(Phase.ACKNOWLEDGED, result.getAcknowledged().toByteString());
-            case VERIFIED -> new StartReceipt(Phase.VERIFIED, result.getVerified().toByteString());
+            case PUT_ONCE -> new StartReceipt(OrdinaryFileReceiptPhase.PUT_ONCE, ByteString.EMPTY);
+            case UNCERTAIN -> new StartReceipt(OrdinaryFileReceiptPhase.UNCERTAIN, ByteString.EMPTY);
+            case ACKNOWLEDGED -> new StartReceipt(OrdinaryFileReceiptPhase.ACKNOWLEDGED,
+                    result.getAcknowledged().toByteString());
+            case VERIFIED -> new StartReceipt(OrdinaryFileReceiptPhase.VERIFIED, result.getVerified().toByteString());
             default -> throw new IllegalStateException("Unknown original file start outcome");
         };
     }
@@ -187,11 +189,9 @@ public final class NativeOrdinaryFileCallbacks {
         return HexFormat.of().formatHex(value);
     }
 
-    public enum Phase { PUT_ONCE, UNCERTAIN, ACKNOWLEDGED, VERIFIED }
-
     /** Process-local typed projection of the durable, correlated HTTP reply. */
     @Internal
-    public record StartReceipt(Phase phase, ByteString exactRevision) {
+    public record StartReceipt(OrdinaryFileReceiptPhase phase, ByteString exactRevision) {
         public StartReceipt {
             exactRevision = ByteString.copyFrom(exactRevision.asReadOnlyByteBuffer());
         }

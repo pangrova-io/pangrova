@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.util.List;
 import java.util.Objects;
@@ -44,19 +45,19 @@ public record TrustedDatasetRelease(
         proofs.forEach(proof -> requireSameCoordinatorRelease(first, proof));
         synchronousAcceptance.ifPresent(proof -> requireSameCoordinatorRelease(first, proof));
         var policy = physicalVector.map(proof -> DatasetPhysicalServingPolicy.forQualifiedRelease(artifact,
-                qualification(proof, TrustedReleaseEvidence.Role.DATASET_PHYSICAL_VECTOR)))
+                qualification(proof, TrustedReleaseRole.DATASET_PHYSICAL_VECTOR)))
                 .orElseGet(DatasetPhysicalServingPolicy::unavailable);
         if (terminalExport.isPresent()) {
             policy = policy.withQualifiedTerminalExport(artifact, qualification(terminalExport.orElseThrow(),
-                    TrustedReleaseEvidence.Role.DATASET_TERMINAL_EXPORT));
+                    TrustedReleaseRole.DATASET_TERMINAL_EXPORT));
         }
         if (computeExport.isPresent()) {
             policy = policy.withQualifiedComputeExport(artifact, qualification(computeExport.orElseThrow(),
-                    TrustedReleaseEvidence.Role.DATASET_COMPUTE_EXPORT));
+                    TrustedReleaseRole.DATASET_COMPUTE_EXPORT));
         }
         if (publicMaterialized.isPresent()) {
             policy = policy.withQualifiedPublicMaterialized(artifact, qualification(publicMaterialized.orElseThrow(),
-                    TrustedReleaseEvidence.Role.DATASET_PUBLIC_MATERIALIZED));
+                    TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED));
         }
         return Optional.of(policy);
     }
@@ -71,7 +72,7 @@ public record TrustedDatasetRelease(
     }
 
     private static DatasetPhysicalServingPolicy.Qualification qualification(
-            TrustedReleaseEvidence.VerifiedRole proof, TrustedReleaseEvidence.Role expected) {
+            TrustedReleaseEvidence.VerifiedRole proof, TrustedReleaseRole expected) {
         var acceptance = proof.acceptance();
         if (acceptance.role() != expected) {
             throw new IllegalArgumentException("Wrong independent Dataset release role");

@@ -16,9 +16,9 @@ import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
-import org.pangrova.worker.jni.NativeOrdinaryFileCallbacks;
 
 import javax.sql.DataSource;
+import org.pangrova.worker.jni.enums.OrdinaryFileReceiptPhase;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -74,7 +74,7 @@ public class LanceOrdinaryLateAcknowledgementIntegrationTest {
                 var callback = transport.callbacks(task, ByteString.copyFrom(
                         HexFormat.of().parseHex(scope.revisionScopeSha256())));
                 assertThat(callback.start(body.length, sha).phase())
-                        .isEqualTo(NativeOrdinaryFileCallbacks.Phase.PUT_ONCE);
+                        .isEqualTo(OrdinaryFileReceiptPhase.PUT_ONCE);
                 var allocation = task.getExecutionOptions().getWrite().getOutputBinding().getLance().getOrdinaryFile();
                 var path = allocation.getDataUri().substring(task.getExecutionOptions().getWrite().getOutputBinding()
                         .getLance().getDatasetUri().length() + 1);

@@ -4403,6 +4403,7 @@ artifacts:
     path: pangrova-server/pangrova-server-bootstrap
     mainPackages:
       - org.pangrova.server.bootstrap
+      - org.pangrova.server.bootstrap.enums
     pomDependencies:
       pangrova-config: compile
     imports:
@@ -4411,6 +4412,7 @@ artifacts:
       test: []
     exportedPackages:
       - org.pangrova.server.bootstrap
+      - org.pangrova.server.bootstrap.enums
     providers:
       {}
   pangrova-server-coordinator:
@@ -5676,6 +5678,7 @@ artifacts:
       - org.pangrova.worker.http
       - org.pangrova.worker.http.endpoint
       - org.pangrova.worker.jni
+      - org.pangrova.worker.jni.enums
       - org.pangrova.worker.maintenance
       - org.pangrova.worker.memory
       - org.pangrova.worker.resource
@@ -5800,6 +5803,7 @@ artifacts:
       - org.pangrova.worker.http
       - org.pangrova.worker.http.endpoint
       - org.pangrova.worker.jni
+      - org.pangrova.worker.jni.enums
       - org.pangrova.worker.maintenance
       - org.pangrova.worker.memory
       - org.pangrova.worker.resource

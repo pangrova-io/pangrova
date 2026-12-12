@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.protocol.catalog.enums.IcebergCompactionGroupKind;
 
 import java.util.List;
 import java.util.Map;
@@ -52,10 +53,8 @@ public interface IcebergCompactionPlanningFormat
         }
     }
 
-    enum GroupKind { ORDINARY, DELETE_AWARE, NATIVE_SORT, UNRECOGNIZED }
-
     /** The installed format, not generic scheduling code, interprets the immutable group descriptor. */
-    GroupKind groupKind(CompactionPlan.Group group);
+    IcebergCompactionGroupKind groupKind(CompactionPlan.Group group);
 
     /** Independently recover the admitted group's exact SDK inputs on the trusted metadata host. */
     default List<CatalogObjectMembership.Required> originalStageInputs(StageHeader original,

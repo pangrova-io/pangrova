@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,7 +30,7 @@ class TrustedOssBlobReadReleaseTest {
         Path report = Files.writeString(root.resolve("report"), "fixture independent OSS retained Blob read");
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(workerArtifact),
                 digest(nativeArtifact), digest(inventory));
-        var statement = new TrustedReleaseEvidence.Acceptance(TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ,
+        var statement = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.OSS_RETAINED_BLOB_READ,
                 release, artifacts, "fixture-original-oss-read", digest(report), Set.of("OSS"));
         var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signature = Signature.getInstance("Ed25519");

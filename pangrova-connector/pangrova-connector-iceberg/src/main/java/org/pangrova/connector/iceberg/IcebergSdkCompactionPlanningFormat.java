@@ -8,6 +8,7 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat;
+import org.pangrova.protocol.catalog.enums.IcebergCompactionGroupKind;
 
 import java.util.List;
 import java.util.Map;
@@ -39,11 +40,11 @@ public final class IcebergSdkCompactionPlanningFormat implements IcebergCompacti
     }
 
     @Override
-    public GroupKind groupKind(CompactionPlan.Group group) {
-        if (IcebergCompactionGroupCodec.isOrdinaryReference(group)) return GroupKind.ORDINARY;
-        if (IcebergCompactionGroupCodec.isSortedReference(group)) return GroupKind.NATIVE_SORT;
-        if (IcebergCompactionAdmission.isDeleteAwareReference(group)) return GroupKind.DELETE_AWARE;
-        return GroupKind.UNRECOGNIZED;
+    public IcebergCompactionGroupKind groupKind(CompactionPlan.Group group) {
+        if (IcebergCompactionGroupCodec.isOrdinaryReference(group)) return IcebergCompactionGroupKind.ORDINARY;
+        if (IcebergCompactionGroupCodec.isSortedReference(group)) return IcebergCompactionGroupKind.NATIVE_SORT;
+        if (IcebergCompactionAdmission.isDeleteAwareReference(group)) return IcebergCompactionGroupKind.DELETE_AWARE;
+        return IcebergCompactionGroupKind.UNRECOGNIZED;
     }
 
     @Override

@@ -18,6 +18,7 @@ import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.TaskRequest;
 import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
 import org.pangrova.protocol.http.OrdinaryPublicationCandidateSubmission;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
@@ -194,9 +195,9 @@ public final class OrdinaryFileCustodyExchange {
             throw new IllegalArgumentException("Receipt does not match the original task and Worker");
         }
         var role = switch (request.getRole()) {
-            case DATA -> LanceOrdinaryFileAuthority.Role.DATA;
-            case TRANSACTION -> LanceOrdinaryFileAuthority.Role.TRANSACTION;
-            case EMPTY_TRANSACTION -> LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
+            case DATA -> LanceOrdinaryFileRole.DATA;
+            case TRANSACTION -> LanceOrdinaryFileRole.TRANSACTION;
+            case EMPTY_TRANSACTION -> LanceOrdinaryFileRole.EMPTY_TRANSACTION;
             default -> throw new IllegalArgumentException("Missing original file role");
         };
         var output = new Output(

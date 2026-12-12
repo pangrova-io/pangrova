@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 
 import java.util.EnumMap;
 import java.util.HashMap;
@@ -26,10 +27,10 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         Objects.requireNonNull(paimon);
         Objects.requireNonNull(icebergOss);
         Objects.requireNonNull(paimonOss);
-        iceberg.ifPresent(value -> Format.ICEBERG_S3.requireRole(value.verified()));
-        paimon.ifPresent(value -> Format.PAIMON_S3.requireRole(value.verified()));
-        icebergOss.ifPresent(value -> Format.ICEBERG_OSS.requireRole(value.verified()));
-        paimonOss.ifPresent(value -> Format.PAIMON_OSS.requireRole(value.verified()));
+        iceberg.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.ICEBERG_S3, value.verified()));
+        paimon.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.PAIMON_S3, value.verified()));
+        icebergOss.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.ICEBERG_OSS, value.verified()));
+        paimonOss.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.PAIMON_OSS, value.verified()));
     }
 
     public static TrustedExternalTableMetadataRelease unavailable() {
@@ -48,11 +49,11 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
     }
 
     Roles resolve(Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
-        var selected = new EnumMap<Format, Enrollment>(Format.class);
-        iceberg.ifPresent(value -> selected.put(Format.ICEBERG_S3, value));
-        paimon.ifPresent(value -> selected.put(Format.PAIMON_S3, value));
-        icebergOss.ifPresent(value -> selected.put(Format.ICEBERG_OSS, value));
-        paimonOss.ifPresent(value -> selected.put(Format.PAIMON_OSS, value));
+        var selected = new EnumMap<ExternalMetadataReleaseCohort, Enrollment>(ExternalMetadataReleaseCohort.class);
+        iceberg.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.ICEBERG_S3, value));
+        paimon.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.PAIMON_S3, value));
+        icebergOss.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.ICEBERG_OSS, value));
+        paimonOss.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.PAIMON_OSS, value));
         if (selected.isEmpty()) return new Roles("", Map.of());
         var original = selected.values().iterator().next().verified();
         var qualifications = new HashMap<ExternalTableMetadataControl.Cohort,
@@ -61,7 +62,9 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
             var verified = enrollment.verified();
             requireSameCoordinator(original, verified);
             var artifact = verified.externalMetadataArtifact().orElseThrow();
-            qualifications.put(format.cohort, new ExternalTableMetadataControl.Qualification(format.cohort,
+            var cohort = new ExternalTableMetadataControl.Cohort(
+                    format.provider(), StorageType.valueOf(format.storage()));
+            qualifications.put(cohort, new ExternalTableMetadataControl.Qualification(cohort,
                     verified.observedArtifacts().coordinatorSha256(), artifact.qualificationEvidenceSha256(),
                     artifact.serviceArtifactSha256(), artifact.loaderClosureSha256(),
                     enrollment.totalObservationBytes()));
@@ -79,25 +82,12 @@ public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, 
         }
     }
 
-    private enum Format {
-        ICEBERG_S3("iceberg", StorageType.S3, TrustedReleaseEvidence.Role.ICEBERG_EXTERNAL_METADATA),
-        PAIMON_S3("paimon", StorageType.S3, TrustedReleaseEvidence.Role.PAIMON_EXTERNAL_METADATA),
-        ICEBERG_OSS("iceberg", StorageType.OSS, TrustedReleaseEvidence.Role.ICEBERG_OSS_EXTERNAL_METADATA),
-        PAIMON_OSS("paimon", StorageType.OSS, TrustedReleaseEvidence.Role.PAIMON_OSS_EXTERNAL_METADATA);
-
-        private final ExternalTableMetadataControl.Cohort cohort;
-        private final TrustedReleaseEvidence.Role role;
-
-        Format(String provider, StorageType storage, TrustedReleaseEvidence.Role role) {
-            this.cohort = new ExternalTableMetadataControl.Cohort(provider, storage);
-            this.role = role;
-        }
-
-        private void requireRole(TrustedReleaseEvidence.VerifiedRole verified) {
-            if (verified.acceptance().role() != role || !verified.acceptance().cohorts().equals(Set.of(name()))
-                    || !verified.externalMetadataArtifact().orElseThrow().cohort().equals(name())) {
-                throw new IllegalArgumentException("Expected independently signed exact external metadata role");
-            }
+    private static void requireRole(ExternalMetadataReleaseCohort cohort,
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        if (verified.acceptance().role() != cohort.role()
+                || !verified.acceptance().cohorts().equals(Set.of(cohort.name()))
+                || !verified.externalMetadataArtifact().orElseThrow().cohort().equals(cohort.name())) {
+            throw new IllegalArgumentException("Expected independently signed exact external metadata role");
         }
     }
 

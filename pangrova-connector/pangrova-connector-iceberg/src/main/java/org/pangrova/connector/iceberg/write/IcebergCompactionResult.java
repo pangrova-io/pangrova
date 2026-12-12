@@ -11,6 +11,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.enums.MaintenanceStageResultShape;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
@@ -67,7 +68,6 @@ public final class IcebergCompactionResult {
         }
         return effect;
     }
-
 
     private IcebergCompactionResult() {}
 
@@ -148,7 +148,7 @@ public final class IcebergCompactionResult {
         var sizes = physicalDataSizes(attempt, scope, settled, checkpoint);
         var files = new ArrayList<DataFile>(sizes.size());
         boolean deleteAware = IcebergCompactionAdmission.isDeleteAwareReference(attempt.group());
-        if (settled.shape() == MaintenanceStageObjectAuthority.ResultShape.RESULT_ONLY && !deleteAware) {
+        if (settled.shape() == MaintenanceStageResultShape.RESULT_ONLY && !deleteAware) {
             throw new IllegalStateException("Original plain Iceberg stage cannot settle only a format result");
         }
         visitSdkInventory(attempt, decodeReference(exactResult), spec, sizes.size(), sizes::get, files::add,

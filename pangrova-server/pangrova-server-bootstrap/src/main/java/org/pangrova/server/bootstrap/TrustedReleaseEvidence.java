@@ -1,5 +1,8 @@
 package org.pangrova.server.bootstrap;
 
+import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -34,30 +37,6 @@ public final class TrustedReleaseEvidence {
 
     private TrustedReleaseEvidence() {}
 
-    /** Independently signed role; each additional role must have its own typed installation contract. */
-    public enum Role {
-        SYNCHRONOUS_GENERATED_WRITE,
-        DATASET_PHYSICAL_VECTOR,
-        DATASET_TERMINAL_EXPORT,
-        DATASET_COMPUTE_EXPORT,
-        DATASET_PUBLIC_MATERIALIZED,
-        REALTIME_HISTORY_READ,
-        REALTIME_EVENT_INITIALIZATION,
-        REALTIME_EVENT_PUBLICATION,
-        OSS_RETAINED_BLOB_READ,
-        OFFICIAL_INDEX_BUILD,
-        OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
-        OFFICIAL_INDEX_SELECTED_READ,
-        LANCE_GENERATED_SOURCE,
-        LANCE_EXTERNAL_REGISTRATION,
-        ICEBERG_EXTERNAL_METADATA,
-        PAIMON_EXTERNAL_METADATA,
-        PAIMON_OSS_LOGICAL_READ,
-        ICEBERG_OSS_EXTERNAL_METADATA,
-        PAIMON_OSS_EXTERNAL_METADATA,
-        LANCE_OSS_EXTERNAL_REGISTRATION
-    }
-
     /** Release identity observed by the deployment owner, and included in independent acceptance. */
     public record Release(String sourceCommit, String releaseTag, String classifier,
             String ciRunId, String ciRunAttempt) {
@@ -91,7 +70,7 @@ public final class TrustedReleaseEvidence {
      * not merely a capture of native capabilities. Cohort keys are canonical names in the role's
      * existing typed contract; they never carry data-source or request permissions.
      */
-    public record Acceptance(Role role, Release release, Artifacts artifacts,
+    public record Acceptance(TrustedReleaseRole role, Release release, Artifacts artifacts,
             String acceptanceName, String acceptanceSha256, Set<String> cohorts) {
         public Acceptance {
             Objects.requireNonNull(role);
@@ -118,9 +97,9 @@ public final class TrustedReleaseEvidence {
                     cohort -> !validToken(cohort))) {
                 throw new IllegalArgumentException("Expected explicit independent accepted cohort");
             }
-            var externalCohort = externalMetadataCohort(role);
-            if (externalCohort != null && !cohorts.equals(Set.of(externalCohort))) {
-                throw new IllegalArgumentException("External metadata role requires its exact isolated S3 cohort");
+            var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
+            if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
+                throw new IllegalArgumentException("External metadata role requires its exact storage cohort");
             }
         }
 
@@ -222,28 +201,18 @@ public final class TrustedReleaseEvidence {
                 || !equalDigest(observed.inventorySha256(), expected.inventorySha256())) {
             throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
         }
-        var externalCohort = externalMetadataCohort(acceptance.role());
-        if (externalCohort == null) {
+        var externalCohort = ExternalMetadataReleaseCohort.forRole(acceptance.role());
+        if (externalCohort.isEmpty()) {
             if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
                 throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
             }
             return new VerifiedRole(acceptance, observed, Optional.empty());
         }
         var report = ExternalMetadataArtifactReport.verify(
-                observation.acceptanceReport(), externalCohort, acceptance.acceptanceSha256());
+                observation.acceptanceReport(), externalCohort.orElseThrow().name(), acceptance.acceptanceSha256());
         return new VerifiedRole(acceptance, observed, Optional.of(new ExternalMetadataArtifact(
                 report.cohort(), report.serviceArtifactSha256(), report.loaderClosureSha256(),
                 report.qualificationEvidenceSha256())));
-    }
-
-    private static String externalMetadataCohort(Role role) {
-        return switch (role) {
-            case ICEBERG_EXTERNAL_METADATA -> "ICEBERG_S3";
-            case PAIMON_EXTERNAL_METADATA -> "PAIMON_S3";
-            case ICEBERG_OSS_EXTERNAL_METADATA -> "ICEBERG_OSS";
-            case PAIMON_OSS_EXTERNAL_METADATA -> "PAIMON_OSS";
-            default -> null;
-        };
     }
 
     private static String digest(Path artifact) throws IOException, GeneralSecurityException {

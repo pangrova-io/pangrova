@@ -14,6 +14,7 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -218,8 +219,9 @@ public interface LanceOrdinaryFileAuthority {
             };
         }
 
-        public long maximumBytes(Role role) {
-            return role == Role.DATA ? maximumFileBytes : inventory.ordinaryTransaction().maximumBytes();
+        public long maximumBytes(LanceOrdinaryFileRole role) {
+            return role == LanceOrdinaryFileRole.DATA ? maximumFileBytes
+                    : inventory.ordinaryTransaction().maximumBytes();
         }
 
         public long maximumFileBytes() { return maximumFileBytes; }
@@ -229,18 +231,16 @@ public interface LanceOrdinaryFileAuthority {
         public String authorizationSha256() { return Sha256Digests.sha256Hex(authority.authorizationScope()); }
     }
 
-    enum Role { DATA, TRANSACTION, EMPTY_TRANSACTION }
-
     /** Actual SDK-closed file facts, before the original provider submission. */
-    record Output(Role role, int ordinal, long bytes, String sha256) {
-        public Output(Role role, long bytes, String sha256) {
+    record Output(LanceOrdinaryFileRole role, int ordinal, long bytes, String sha256) {
+        public Output(LanceOrdinaryFileRole role, long bytes, String sha256) {
             this(role, 0, bytes, sha256);
         }
 
         public Output {
             if (role == null || bytes <= 0 || !Sha256Digests.isSha256Hex(sha256)
                     || ordinal < 0 || ordinal >= LanceOrdinaryFilePlan.MAXIMUM_FILES
-                    || (role != Role.DATA && ordinal != 0)) {
+                    || (role != LanceOrdinaryFileRole.DATA && ordinal != 0)) {
                 throw new IllegalArgumentException("Ordinary file requires closed positive encoding facts");
             }
         }

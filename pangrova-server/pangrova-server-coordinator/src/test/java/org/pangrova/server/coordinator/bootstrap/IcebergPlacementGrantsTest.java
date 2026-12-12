@@ -13,8 +13,9 @@ import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.protocol.catalog.enums.IcebergCompactionGroupKind;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat.GroupKind;
+
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
@@ -49,7 +50,8 @@ class IcebergPlacementGrantsTest {
         var winner = TestWorkerInfoBuilder.active("winner", "localhost", 8080, 8181);
         var peer = new IcebergCompactionQualification.Peer(winner.workerId(), winner.workerExecutionIdentity());
         var budget = new NativeSortBudget(1024, 8192, 2048, 8192, 2);
-        var active = new AtomicReference<>(new IcebergPlacementGrants.Group(GroupKind.NATIVE_SORT, Map.of(peer, budget)));
+        var active = new AtomicReference<>(new IcebergPlacementGrants.Group(
+                IcebergCompactionGroupKind.NATIVE_SORT, Map.of(peer, budget)));
         var policy = new IcebergPlacementGrants((worker, security, work) -> {
             originalChecks.incrementAndGet();
             return Optional.of(ORIGINAL);
@@ -68,7 +70,8 @@ class IcebergPlacementGrantsTest {
         assertThat(groupReads.get()).isEqualTo(1);
         assertThat(NativeSortBudget.original(policy.grant(winner, TENANT, work).orElseThrow())).isEqualTo(budget);
         // A new admission after withdrawing this exact peer may not reuse the successful placement's result.
-        active.set(new IcebergPlacementGrants.Group(GroupKind.NATIVE_SORT, Map.of()));
+        active.set(new IcebergPlacementGrants.Group(
+                IcebergCompactionGroupKind.NATIVE_SORT, Map.of()));
         assertThat(policy.grant(winner, TENANT, work)).isEmpty();
         assertThat(groupReads.get()).isEqualTo(3);
         assertThat(originalChecks.get()).isEqualTo(131);
@@ -78,7 +81,8 @@ class IcebergPlacementGrantsTest {
     void deleteAwareUsesOnlyTheExactProvisionedPeerAndTheOriginalResourceGrant() {
         var original = TestWorkerInfoBuilder.active("delete-aware", "localhost", 8080, 8181);
         var peer = new IcebergCompactionQualification.Peer(original.workerId(), original.workerExecutionIdentity());
-        var group = new IcebergPlacementGrants.Group(GroupKind.DELETE_AWARE, Map.of(), java.util.Set.of(peer));
+        var group = new IcebergPlacementGrants.Group(
+                IcebergCompactionGroupKind.DELETE_AWARE, Map.of(), java.util.Set.of(peer));
         var policy = new IcebergPlacementGrants((worker, security, work) -> Optional.of(ORIGINAL),
                 (security, work) -> group);
         var work = work("iceberg");
@@ -120,7 +124,8 @@ class IcebergPlacementGrantsTest {
             return Optional.of(ORIGINAL);
         }, (security, group) -> {
             resolves.incrementAndGet();
-            return new IcebergPlacementGrants.Group(GroupKind.ORDINARY, Map.of());
+            return new IcebergPlacementGrants.Group(
+                IcebergCompactionGroupKind.ORDINARY, Map.of());
         });
         var now = Instant.now();
         var deadline = now.plusSeconds(600);

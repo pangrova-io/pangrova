@@ -10,9 +10,10 @@ import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Issued;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Recorded;
-import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Role;
+
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Slot;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
 
 import java.net.URI;
 import java.sql.Connection;
@@ -155,9 +156,10 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             read.setString(1, original.fingerprint());
             try (var rows = read.executeQuery()) {
                 while (rows.next()) {
-                    var role = Role.valueOf(rows.getString("ordinary_slot_role"));
-                    if (role == Role.EMPTY_TRANSACTION || output.role() == Role.EMPTY_TRANSACTION
-                            || role != Role.DATA || !"VERIFIED".equals(rows.getString("state"))
+                    var role = LanceOrdinaryFileRole.valueOf(rows.getString("ordinary_slot_role"));
+                    if (role == LanceOrdinaryFileRole.EMPTY_TRANSACTION
+                            || output.role() == LanceOrdinaryFileRole.EMPTY_TRANSACTION
+                            || role != LanceOrdinaryFileRole.DATA || !"VERIFIED".equals(rows.getString("state"))
                             || rows.getInt("ordinal") != verifiedData) {
                         throw new IllegalStateException("Original file custody differs from its closed data prefix");
                     }
@@ -165,8 +167,8 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
                 }
             }
         }
-        if ((output.role() == Role.DATA && output.ordinal() != verifiedData)
-                || (output.role() == Role.TRANSACTION && verifiedData == 0)) {
+        if ((output.role() == LanceOrdinaryFileRole.DATA && output.ordinal() != verifiedData)
+                || (output.role() == LanceOrdinaryFileRole.TRANSACTION && verifiedData == 0)) {
             throw new IllegalStateException("Original next slot has no independently verified data prefix");
         }
     }
@@ -244,13 +246,13 @@ final class JdbcLanceOrdinaryFileSlots implements LanceOrdinaryFileAuthority.Ses
             insert.setLong(i++, slot.output().bytes());
             insert.setBytes(i++, HexFormat.of().parseHex(slot.output().sha256()));
             insert.setString(i++, slot.output().role().name());
-            if (slot.output().role() == Role.DATA) insert.setInt(i, slot.output().ordinal());
+            if (slot.output().role() == LanceOrdinaryFileRole.DATA) insert.setInt(i, slot.output().ordinal());
             else insert.setNull(i, java.sql.Types.INTEGER);
             if (insert.executeUpdate() != 1) throw new IllegalStateException("Ordinary physical slot was not reserved");
         }
     }
 
-    private Optional<Recorded> retained(Connection c, Role role, int ordinal) throws SQLException {
+    private Optional<Recorded> retained(Connection c, LanceOrdinaryFileRole role, int ordinal) throws SQLException {
         try (var read = c.prepareStatement(
                 "SELECT * FROM write_commit_reserved_objects WHERE fingerprint=? "
                         + "AND ordinary_slot_role=? AND COALESCE(ordinary_data_ordinal,0)=? FOR UPDATE")) {

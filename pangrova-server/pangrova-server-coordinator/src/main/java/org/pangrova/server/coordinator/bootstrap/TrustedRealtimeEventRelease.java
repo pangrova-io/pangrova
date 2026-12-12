@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer;
 import org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.util.EnumMap;
 import java.util.List;
@@ -46,11 +47,11 @@ public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.Verifi
                 datasets.computeExport(), datasets.publicMaterialized())) {
             slot.ifPresent(role -> requireSameCoordinator(first, role));
         }
-        initializeS3.ifPresent(role -> requireRole(role, TrustedReleaseEvidence.Role.REALTIME_EVENT_INITIALIZATION,
+        initializeS3.ifPresent(role -> requireRole(role, TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION,
                 StorageType.S3));
-        initializeOss.ifPresent(role -> requireRole(role, TrustedReleaseEvidence.Role.REALTIME_EVENT_INITIALIZATION,
+        initializeOss.ifPresent(role -> requireRole(role, TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION,
                 StorageType.OSS));
-        publishS3.ifPresent(role -> requireRole(role, TrustedReleaseEvidence.Role.REALTIME_EVENT_PUBLICATION,
+        publishS3.ifPresent(role -> requireRole(role, TrustedReleaseRole.REALTIME_EVENT_PUBLICATION,
                 StorageType.S3));
 
         var initializer = initializeS3.or(() -> initializeOss).map(role -> {
@@ -68,7 +69,7 @@ public record TrustedRealtimeEventRelease(Optional<TrustedReleaseEvidence.Verifi
     }
 
     private static void requireRole(TrustedReleaseEvidence.VerifiedRole role,
-            TrustedReleaseEvidence.Role expected, StorageType provider) {
+            TrustedReleaseRole expected, StorageType provider) {
         if (role.acceptance().role() != expected
                 || !role.acceptance().cohorts().equals(Set.of(provider.name()))) {
             throw new IllegalArgumentException("Expected independent realtime event provider acceptance");

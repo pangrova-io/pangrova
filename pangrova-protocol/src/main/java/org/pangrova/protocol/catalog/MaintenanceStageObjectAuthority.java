@@ -6,6 +6,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.protocol.catalog.enums.MaintenanceStageResultShape;
 
 import java.util.List;
 import java.util.Map;
@@ -62,15 +63,12 @@ public interface MaintenanceStageObjectAuthority {
                 "version", receipt.revision().versionId(), "sha256", receipt.sha256()));
     }
 
-    /** A result-only rewrite is not an empty/no-op task and still owns its original result object. */
-    enum ResultShape { DATA_AND_RESULT, RESULT_ONLY }
-
     /** The independently reopened original terminal stage and exactly one result object with its data outputs. */
     record Settled(CompactionStage.Receipt receipt, CatalogObjectMembership.ExactReceipt result,
-            List<CatalogObjectMembership.ExactReceipt> data, ResultShape shape) {
+            List<CatalogObjectMembership.ExactReceipt> data, MaintenanceStageResultShape shape) {
         public Settled(CompactionStage.Receipt receipt, CatalogObjectMembership.ExactReceipt result,
                 List<CatalogObjectMembership.ExactReceipt> data) {
-            this(receipt, result, data, ResultShape.DATA_AND_RESULT);
+            this(receipt, result, data, MaintenanceStageResultShape.DATA_AND_RESULT);
         }
 
         public Settled {
@@ -78,7 +76,8 @@ public interface MaintenanceStageObjectAuthority {
             Objects.requireNonNull(result);
             data = List.copyOf(data);
             Objects.requireNonNull(shape);
-            if (data.isEmpty() != (shape == ResultShape.RESULT_ONLY) || receipt.outputFiles() != data.size() + 1
+            if (data.isEmpty() != (shape == MaintenanceStageResultShape.RESULT_ONLY)
+                    || receipt.outputFiles() != data.size() + 1
                     || !resultReference(result).equals(receipt.receiptReference())) {
                 throw new IllegalArgumentException("Settled stage differs from its original result reference");
             }

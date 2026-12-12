@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.postgresql.ds.PGSimpleDataSource;
 
 import java.nio.file.Files;
@@ -28,9 +29,9 @@ class TrustedRealtimeEventReleaseBootstrapTest {
     void independentProviderInitializationAndPublicationReachOriginalOwner(@TempDir Path directory)
             throws Exception {
         var fixture = new EvidenceFixture(directory);
-        var s3 = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_EVENT_INITIALIZATION, StorageType.S3);
-        var oss = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_EVENT_INITIALIZATION, StorageType.OSS);
-        var publication = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_EVENT_PUBLICATION, StorageType.S3);
+        var s3 = fixture.verify(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION, StorageType.S3);
+        var oss = fixture.verify(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION, StorageType.OSS);
+        var publication = fixture.verify(TrustedReleaseRole.REALTIME_EVENT_PUBLICATION, StorageType.S3);
         var release = new TrustedRealtimeEventRelease(Optional.of(s3), Optional.of(oss), Optional.of(publication));
         var roles = release.resolve(Optional.empty(), TrustedDatasetRelease.unavailable(), Optional.empty());
         assertThat(roles.initializer().orElseThrow().providerAcceptanceSha256()).containsExactlyInAnyOrderEntriesOf(
@@ -79,7 +80,7 @@ class TrustedRealtimeEventReleaseBootstrapTest {
             keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         }
 
-        private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseEvidence.Role role, StorageType provider)
+        private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseRole role, StorageType provider)
                 throws Exception {
             String scope = role.name() + ":" + provider.name();
             Path report = Files.writeString(root.resolve(role.name() + "-" + provider.name()),

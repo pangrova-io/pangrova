@@ -5,10 +5,10 @@ import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.protocol.catalog.LanceOrdinaryAcknowledgement;
-import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import javax.sql.DataSource;
+import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
 import java.net.URI;
 import java.sql.Connection;
 import java.sql.ResultSet;
@@ -114,7 +114,7 @@ public final class JdbcLanceOrdinaryAcknowledgements {
         String uri = evidence.originalUri(allocation);
         var revision = evidence.revision();
         var output = evidence.output();
-        long maximum = output.role() == LanceOrdinaryFileAuthority.Role.DATA ? row.getLong("worker_write_file_bytes")
+        long maximum = output.role() == LanceOrdinaryFileRole.DATA ? row.getLong("worker_write_file_bytes")
                 : allocation.ordinaryTransaction().maximumBytes();
         if (!row.getString("query_id").equals(row.getString("execution_id"))
                 || !allocation.tenantId().equals(row.getString("tenant_id"))

@@ -18,6 +18,7 @@ import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -148,7 +149,7 @@ public final class PangrovaCoordinatorMain {
     static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(
             TrustedReleaseEvidence.VerifiedRole verified, TrustedCoordinatorRelease release) {
         var accepted = verified.acceptance();
-        if (accepted.role() != TrustedReleaseEvidence.Role.LANCE_GENERATED_SOURCE
+        if (accepted.role() != TrustedReleaseRole.LANCE_GENERATED_SOURCE
                 || !accepted.cohorts().equals(java.util.Set.of("S3"))) {
             throw new IllegalArgumentException("Expected independent fixed S3 Lance generated-source acceptance");
         }
@@ -198,7 +199,7 @@ public final class PangrovaCoordinatorMain {
     static org.pangrova.coordinator.feature.TrainingDatasetReadService.HistoryReadRole retainedHistoryPolicy(
             TrustedReleaseEvidence.VerifiedRole verified, long explicitSourceReadBytesPerTask) {
         var accepted = verified.acceptance();
-        if (accepted.role() != TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ
+        if (accepted.role() != TrustedReleaseRole.REALTIME_HISTORY_READ
                 || !accepted.cohorts().equals(java.util.Set.of("S3"))) {
             throw new IllegalArgumentException("Expected independently accepted fixed S3 history read cohort");
         }
@@ -209,7 +210,7 @@ public final class PangrovaCoordinatorMain {
 
     static SynchronousGeneratedWritePolicy synchronousPolicy(TrustedReleaseEvidence.VerifiedRole verified) {
         var accepted = verified.acceptance();
-        if (accepted.role() != TrustedReleaseEvidence.Role.SYNCHRONOUS_GENERATED_WRITE) {
+        if (accepted.role() != TrustedReleaseRole.SYNCHRONOUS_GENERATED_WRITE) {
             throw new IllegalArgumentException("Expected independent synchronous generated-write acceptance");
         }
         var formats = accepted.cohorts().stream().map(ConnectorFormat::fromFormatName)

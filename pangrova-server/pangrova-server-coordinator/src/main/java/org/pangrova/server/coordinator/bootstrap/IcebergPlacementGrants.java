@@ -3,7 +3,8 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat.GroupKind;
+import org.pangrova.protocol.catalog.enums.IcebergCompactionGroupKind;
+
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -20,9 +21,9 @@ import static java.util.Objects.requireNonNull;
 
 /** Reuses only immutable, format-owned group classification during one synchronous placement. */
 final class IcebergPlacementGrants implements QualifiedGrantPolicy {
-    record Group(GroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets,
+    record Group(IcebergCompactionGroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets,
             Set<IcebergCompactionQualification.Peer> deleteAware) {
-        Group(GroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets) {
+        Group(IcebergCompactionGroupKind kind, Map<IcebergCompactionQualification.Peer, NativeSortBudget> budgets) {
             this(kind, budgets, Set.of());
         }
 
@@ -33,7 +34,7 @@ final class IcebergPlacementGrants implements QualifiedGrantPolicy {
         }
 
         static Group unavailable() {
-            return new Group(GroupKind.UNRECOGNIZED, Map.of());
+            return new Group(IcebergCompactionGroupKind.UNRECOGNIZED, Map.of());
         }
 
         Optional<StageResourceGrant> qualify(WorkerInfo worker, StageResourceGrant original) {

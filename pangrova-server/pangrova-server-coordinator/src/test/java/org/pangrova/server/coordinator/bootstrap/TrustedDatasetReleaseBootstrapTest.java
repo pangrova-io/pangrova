@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,10 +27,10 @@ class TrustedDatasetReleaseBootstrapTest {
         var release = new TrustedReleaseEvidence.Release("b".repeat(40), "candidate-fixture",
                 "linux-x86_64", "2", "1");
         var fixture = new EvidenceFixture(directory, release);
-        var physical = fixture.verify(TrustedReleaseEvidence.Role.DATASET_PHYSICAL_VECTOR, Set.of("ICEBERG:PAIMON"));
-        var terminal = fixture.verify(TrustedReleaseEvidence.Role.DATASET_TERMINAL_EXPORT, Set.of("ICEBERG:LANCE"));
-        var compute = fixture.verify(TrustedReleaseEvidence.Role.DATASET_COMPUTE_EXPORT, Set.of("LANCE:PAIMON"));
-        var materialized = fixture.verify(TrustedReleaseEvidence.Role.DATASET_PUBLIC_MATERIALIZED,
+        var physical = fixture.verify(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR, Set.of("ICEBERG:PAIMON"));
+        var terminal = fixture.verify(TrustedReleaseRole.DATASET_TERMINAL_EXPORT, Set.of("ICEBERG:LANCE"));
+        var compute = fixture.verify(TrustedReleaseRole.DATASET_COMPUTE_EXPORT, Set.of("LANCE:PAIMON"));
+        var materialized = fixture.verify(TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED,
                 Set.of("ICEBERG:LANCE:PAIMON"));
         var roles = new TrustedDatasetRelease(Optional.of(physical), Optional.of(terminal), Optional.of(compute),
                 Optional.of(materialized));
@@ -49,7 +50,7 @@ class TrustedDatasetReleaseBootstrapTest {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "history-fixture",
                 "linux-x86_64", "2", "1");
         var fixture = new EvidenceFixture(location, release);
-        var proof = fixture.verify(TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ, Set.of("S3"));
+        var proof = fixture.verify(TrustedReleaseRole.REALTIME_HISTORY_READ, Set.of("S3"));
         var role = PangrovaCoordinatorMain.retainedHistoryPolicy(proof, 128L * 1024 * 1024);
         assertThat(role.acceptanceEvidenceSha256()).isEqualTo(proof.acceptance().acceptanceSha256());
         assertThat(role.nativeInventorySha256()).isEqualTo(proof.observedArtifacts().inventorySha256());
@@ -81,7 +82,7 @@ class TrustedDatasetReleaseBootstrapTest {
             keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         }
 
-        private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseEvidence.Role role, Set<String> cohorts)
+        private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseRole role, Set<String> cohorts)
                 throws Exception {
             Path report = Files.writeString(directory.resolve(role.name()), "fixture positive " + role);
             var accepted = new TrustedReleaseEvidence.Acceptance(role, release, identities, "fixture-" + role.name(),

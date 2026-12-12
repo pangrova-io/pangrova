@@ -14,6 +14,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
+import org.pangrova.protocol.catalog.enums.IcebergCompactionGroupKind;
 
 import java.io.IOException;
 import java.nio.file.Path;
@@ -82,7 +83,7 @@ class IcebergCompactionDeleteCoverageTest {
                     && !IcebergCompactionGroupCodec.isOrdinaryReference(group));
             var role = new org.pangrova.connector.iceberg.IcebergSdkCompactionPlanningFormat();
             assertThat(groups).allMatch(group -> role.groupKind(group)
-                    == org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat.GroupKind.DELETE_AWARE);
+                    == IcebergCompactionGroupKind.DELETE_AWARE);
             var worker = IcebergCompactionMaintenance.configuredRetainedPlanning(table);
             for (var group : groups) {
                 var attempt = new org.pangrova.connector.api.compaction.CompactionStage.Attempt(plan, group,

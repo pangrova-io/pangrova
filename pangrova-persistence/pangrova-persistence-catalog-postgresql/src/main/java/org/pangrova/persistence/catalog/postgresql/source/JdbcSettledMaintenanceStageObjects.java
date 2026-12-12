@@ -7,6 +7,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.enums.MaintenanceStageResultShape;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -123,8 +124,8 @@ final class JdbcSettledMaintenanceStageObjects {
                         .equals(receipt.outputInventorySha256())) {
             throw new IllegalStateException("Settled physical inventory differs from its original terminal result");
         }
-        var shape = data.isEmpty() ? MaintenanceStageObjectAuthority.ResultShape.RESULT_ONLY
-                : MaintenanceStageObjectAuthority.ResultShape.DATA_AND_RESULT;
+        var shape = data.isEmpty() ? MaintenanceStageResultShape.RESULT_ONLY
+                : MaintenanceStageResultShape.DATA_AND_RESULT;
         return new Verified(owner, new MaintenanceStageObjectAuthority.Settled(receipt, result.object(), data, shape),
                 result, slots);
     }

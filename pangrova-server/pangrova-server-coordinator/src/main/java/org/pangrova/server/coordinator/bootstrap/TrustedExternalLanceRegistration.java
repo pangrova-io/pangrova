@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.time.Clock;
 import java.time.Duration;
@@ -57,8 +58,8 @@ public record TrustedExternalLanceRegistration(Optional<TrustedReleaseEvidence.V
     private static Enrollment resolve(TrustedCoordinatorRelease release, TrustedReleaseEvidence.VerifiedRole proof,
             StorageType storage, long totalObservationBytes) {
         var signed = proof.acceptance();
-        var role = storage == StorageType.S3 ? TrustedReleaseEvidence.Role.LANCE_EXTERNAL_REGISTRATION
-                : TrustedReleaseEvidence.Role.LANCE_OSS_EXTERNAL_REGISTRATION;
+        var role = storage == StorageType.S3 ? TrustedReleaseRole.LANCE_EXTERNAL_REGISTRATION
+                : TrustedReleaseRole.LANCE_OSS_EXTERNAL_REGISTRATION;
         if (signed.role() != role || !signed.cohorts().equals(Set.of(storage.name()))) {
             throw new IllegalArgumentException("Expected independent original external Lance storage acceptance");
         }

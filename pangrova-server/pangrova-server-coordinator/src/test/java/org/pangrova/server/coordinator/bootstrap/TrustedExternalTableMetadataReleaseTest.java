@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -29,13 +30,13 @@ class TrustedExternalTableMetadataReleaseTest {
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var release = new TrustedReleaseEvidence.Release("a".repeat(40), "v-test", "linux-x86_64", "101", "1");
         var iceberg = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
-                TrustedReleaseEvidence.Role.ICEBERG_EXTERNAL_METADATA, "ICEBERG_S3");
+                TrustedReleaseRole.ICEBERG_EXTERNAL_METADATA, "ICEBERG_S3");
         var paimon = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
-                TrustedReleaseEvidence.Role.PAIMON_EXTERNAL_METADATA, "PAIMON_S3");
+                TrustedReleaseRole.PAIMON_EXTERNAL_METADATA, "PAIMON_S3");
         var icebergOss = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
-                TrustedReleaseEvidence.Role.ICEBERG_OSS_EXTERNAL_METADATA, "ICEBERG_OSS");
+                TrustedReleaseRole.ICEBERG_OSS_EXTERNAL_METADATA, "ICEBERG_OSS");
         var paimonOss = acceptance(key, release, coordinator, worker, nativeArtifact, inventory,
-                TrustedReleaseEvidence.Role.PAIMON_OSS_EXTERNAL_METADATA, "PAIMON_OSS");
+                TrustedReleaseRole.PAIMON_OSS_EXTERNAL_METADATA, "PAIMON_OSS");
         var icebergS3Key = new ExternalTableMetadataControl.Cohort("iceberg", StorageType.S3);
         var paimonS3Key = new ExternalTableMetadataControl.Cohort("paimon", StorageType.S3);
         var icebergOssKey = new ExternalTableMetadataControl.Cohort("iceberg", StorageType.OSS);
@@ -67,7 +68,7 @@ class TrustedExternalTableMetadataReleaseTest {
 
     private TrustedReleaseEvidence.VerifiedRole acceptance(KeyPair key, TrustedReleaseEvidence.Release release,
             Path coordinator, Path worker, Path nativeArtifact, Path inventory,
-            TrustedReleaseEvidence.Role role, String cohort) throws Exception {
+            TrustedReleaseRole role, String cohort) throws Exception {
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                 digest(nativeArtifact), digest(inventory));
         var report = directory.resolve(cohort + ".manifest");

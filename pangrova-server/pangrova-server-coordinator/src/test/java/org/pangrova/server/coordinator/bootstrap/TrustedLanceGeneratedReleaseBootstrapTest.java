@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,7 +33,7 @@ class TrustedLanceGeneratedReleaseBootstrapTest {
         Path report = Files.writeString(root.resolve("report"), "fixture independent generated-source observation");
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(workerArtifact),
                 digest(nativeArtifact), digest(inventory));
-        var acceptance = new TrustedReleaseEvidence.Acceptance(TrustedReleaseEvidence.Role.LANCE_GENERATED_SOURCE,
+        var acceptance = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.LANCE_GENERATED_SOURCE,
                 release, artifacts, "fixture-generated-source", digest(report), Set.of("S3"));
         var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signature = Signature.getInstance("Ed25519");

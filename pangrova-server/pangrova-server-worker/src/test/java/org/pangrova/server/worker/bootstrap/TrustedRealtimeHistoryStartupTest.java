@@ -5,6 +5,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
@@ -25,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class TrustedRealtimeHistoryStartupTest {
     @Test
     void verifiedHistoryAcceptanceUsesOriginalRoleAndOwners(@TempDir Path root) throws Exception {
-        var verified = signedFixture(root, TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ, "S3");
+        var verified = signedFixture(root, TrustedReleaseRole.REALTIME_HISTORY_READ, "S3");
         var qualification = PangrovaWorkerMain.realtimeHistoryQualification(verified);
         assertThat(qualification.acceptanceEvidenceSha256()).isEqualTo(verified.acceptance().acceptanceSha256());
         assertThat(qualification.nativeInventorySha256()).isEqualTo(
@@ -35,8 +36,8 @@ class TrustedRealtimeHistoryStartupTest {
 
     @Test
     void separatelyVerifiedReadRolesUseTheSameWorkerArtifact(@TempDir Path root) throws Exception {
-        var history = signedFixture(root, TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ, "S3");
-        var oss = signedFixture(root, TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ, "OSS");
+        var history = signedFixture(root, TrustedReleaseRole.REALTIME_HISTORY_READ, "S3");
+        var oss = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "OSS");
         var ossQualification = PangrovaWorkerMain.ossBlobReadQualification(oss);
         assertThat(ossQualification.acceptanceEvidenceSha256()).isEqualTo(oss.acceptance().acceptanceSha256());
         assertThat(ossQualification.nativeInventorySha256()).isEqualTo(oss.observedArtifacts().inventorySha256());
@@ -72,7 +73,7 @@ class TrustedRealtimeHistoryStartupTest {
     }
 
     private static TrustedReleaseEvidence.VerifiedRole signedFixture(Path root,
-            TrustedReleaseEvidence.Role role, String provider) throws Exception {
+            TrustedReleaseRole role, String provider) throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "candidate-fixture",
                 "linux-x86_64", "3", "1");
         Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator role");

@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -34,7 +35,7 @@ class TrustedSyncReleaseBootstrapTest {
         var identities = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                 digest(nativeArtifact), digest(inventory));
         var accepted = new TrustedReleaseEvidence.Acceptance(
-                TrustedReleaseEvidence.Role.SYNCHRONOUS_GENERATED_WRITE, release, identities,
+                TrustedReleaseRole.SYNCHRONOUS_GENERATED_WRITE, release, identities,
                 "fixture-sync-positive", digest(report), Set.of("ICEBERG", "PAIMON"));
 
         // A test-only, ephemeral acceptance authority. Nothing here signs or qualifies a real release.

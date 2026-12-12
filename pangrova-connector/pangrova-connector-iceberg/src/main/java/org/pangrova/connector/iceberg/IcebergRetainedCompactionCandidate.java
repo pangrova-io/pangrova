@@ -25,6 +25,7 @@ import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.catalog.IcebergCatalogPublication;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
+import org.pangrova.protocol.catalog.enums.MaintenanceStageResultShape;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -292,8 +293,7 @@ public final class IcebergRetainedCompactionCandidate {
                 }
                 if (group.output().isEmpty()) {
                     if (!IcebergCompactionAdmission.isDeleteAwareReference(attempt.group())
-                            || result.shape() != org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority
-                                    .ResultShape.RESULT_ONLY) {
+                            || result.shape() != MaintenanceStageResultShape.RESULT_ONLY) {
                         throw new IllegalStateException("Original Iceberg rewrite has no qualified result-only stage");
                     }
                     hasResultOnly = true;

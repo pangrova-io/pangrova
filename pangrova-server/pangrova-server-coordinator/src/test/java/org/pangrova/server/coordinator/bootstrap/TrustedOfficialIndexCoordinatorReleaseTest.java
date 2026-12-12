@@ -7,6 +7,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -30,12 +31,12 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var reader = TestWorkerInfoBuilder.active("reader", "worker-c", 8082, 9092);
         var release = new TrustedOfficialIndexCoordinatorRelease(List.of(
                 new TrustedOfficialIndexCoordinatorRelease.WorkerRole(producer,
-                        signed(root, producer, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_BUILD, Set.of(VECTOR))),
+                        signed(root, producer, TrustedReleaseRole.OFFICIAL_INDEX_BUILD, Set.of(VECTOR))),
                 new TrustedOfficialIndexCoordinatorRelease.WorkerRole(observer,
-                        signed(root, observer, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
+                        signed(root, observer, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE,
                                 Set.of(VECTOR))),
                 new TrustedOfficialIndexCoordinatorRelease.WorkerRole(reader,
-                        signed(root, reader, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_SELECTED_READ, Set.of(TEXT)))),
+                        signed(root, reader, TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ, Set.of(TEXT)))),
                 Optional.of((query, snapshot, intent) -> Optional.empty()));
         var enrollments = release.enrollments();
         assertThat(enrollments).extracting(enrollment -> enrollment.worker().workerId())
@@ -52,7 +53,7 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
     }
 
     private static TrustedReleaseEvidence.VerifiedRole signed(Path root, WorkerInfo worker,
-            TrustedReleaseEvidence.Role role, Set<String> cohorts) throws Exception {
+            TrustedReleaseRole role, Set<String> cohorts) throws Exception {
         var release = new TrustedReleaseEvidence.Release("a".repeat(40), "index-fixture",
                 "linux-x86_64", "7", "1");
         Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator");

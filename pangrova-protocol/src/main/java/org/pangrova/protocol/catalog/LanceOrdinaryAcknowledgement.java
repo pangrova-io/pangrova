@@ -7,6 +7,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Output;
+import org.pangrova.protocol.catalog.enums.LanceOrdinaryFileRole;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
@@ -43,9 +44,9 @@ public final class LanceOrdinaryAcknowledgement {
             throw new IllegalArgumentException("Expected the original ordinary acknowledgement");
         }
         var role = switch (request.getRole()) {
-            case DATA -> LanceOrdinaryFileAuthority.Role.DATA;
-            case TRANSACTION -> LanceOrdinaryFileAuthority.Role.TRANSACTION;
-            case EMPTY_TRANSACTION -> LanceOrdinaryFileAuthority.Role.EMPTY_TRANSACTION;
+            case DATA -> LanceOrdinaryFileRole.DATA;
+            case TRANSACTION -> LanceOrdinaryFileRole.TRANSACTION;
+            case EMPTY_TRANSACTION -> LanceOrdinaryFileRole.EMPTY_TRANSACTION;
             default -> throw new IllegalArgumentException("Expected the original ordinary role");
         };
         var output = new Output(role, request.getDataOrdinal(), request.getFileBytes(),
@@ -93,7 +94,7 @@ public final class LanceOrdinaryAcknowledgement {
         if (!"lance".equals(allocation.provider()) || allocation.ordinaryTransaction() == null) {
             throw new IllegalArgumentException("Receipt has no original ordinary physical allocation");
         }
-        String location = output.role() == LanceOrdinaryFileAuthority.Role.DATA
+        String location = output.role() == LanceOrdinaryFileRole.DATA
                 ? allocation.locations().get(output.ordinal())
                 : allocation.ordinaryTransaction().prefix() + "/transaction-" + output.sha256() + ".pb";
         if (revision.provider() != StorageObjectScope.requireRemoteProvider(location)) {

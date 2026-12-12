@@ -45,6 +45,7 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import org.pangrova.persistence.catalog.postgresql.projection.PostgresTableProjectionRepository;
 import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
 import org.pangrova.persistence.catalog.postgresql.synchronization.PostgresMetadataSyncRepository;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 /**
  * Orchestrates the full Coordinator startup/shutdown sequence.
@@ -847,7 +848,7 @@ public final class CoordinatorBootstrap {
     @org.pangrova.common.api.annotation.Internal
     public void installVerifiedPaimonOssLogicalRead(TrustedReleaseEvidence.VerifiedRole verified) {
         if (!lifecycle.isRunning() || nativeDatasetControl == null
-                || verified.acceptance().role() != TrustedReleaseEvidence.Role.PAIMON_OSS_LOGICAL_READ) {
+                || verified.acceptance().role() != TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ) {
             throw new IllegalStateException("Paimon OSS logical read requires the verified original Coordinator role");
         }
         var proof = new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(
@@ -868,7 +869,7 @@ public final class CoordinatorBootstrap {
     static WorkerNativeDatasetControl.OriginalOssBlobReader verifiedOriginalOssBlobReader(
             TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
         var acceptance = verified.acceptance();
-        if (acceptance.role() != TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ
+        if (acceptance.role() != TrustedReleaseRole.OSS_RETAINED_BLOB_READ
                 || !acceptance.cohorts().equals(java.util.Set.of("OSS"))) {
             throw new IllegalArgumentException("Expected independent original OSS retained Blob read acceptance");
         }

@@ -7,6 +7,7 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.security.audit.LoggingAuditEventWriter;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
@@ -29,9 +30,9 @@ class TrustedOfficialIndexWorkerReleaseTest {
 
     @Test
     void separatelyAcceptedProfilesFollowOriginalWorkerComposition(@TempDir Path root) throws Exception {
-        var build = signed(root, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_BUILD, Set.of(VECTOR));
-        var observe = signed(root, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_INDEPENDENT_OBSERVE, Set.of(TEXT));
-        var read = signed(root, TrustedReleaseEvidence.Role.OFFICIAL_INDEX_SELECTED_READ, Set.of(VECTOR, TEXT));
+        var build = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_BUILD, Set.of(VECTOR));
+        var observe = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE, Set.of(TEXT));
+        var read = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ, Set.of(VECTOR, TEXT));
         var roles = new TrustedOfficialIndexWorkerRelease(Optional.of(build), Optional.of(observe), Optional.of(read));
         assertThat(roles.qualifications()).extracting(LanceOfficialIndexQualification::role).containsExactly(
                 LanceIndexQualificationRole.BUILD,
@@ -65,7 +66,7 @@ class TrustedOfficialIndexWorkerReleaseTest {
         }
     }
 
-    private static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseEvidence.Role role,
+    private static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,
             Set<String> cohorts) throws Exception {
         var release = new TrustedReleaseEvidence.Release("a".repeat(40), "index-fixture",
                 "linux-x86_64", "7", "1");

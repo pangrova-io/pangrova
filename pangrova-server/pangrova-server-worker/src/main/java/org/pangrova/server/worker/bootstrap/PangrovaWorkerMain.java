@@ -10,6 +10,7 @@ import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -143,7 +144,7 @@ public final class PangrovaWorkerMain {
     static org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalReadQualification(
             TrustedReleaseEvidence.VerifiedRole verified) {
         var acceptance = verified.acceptance();
-        if (acceptance.role() != TrustedReleaseEvidence.Role.PAIMON_OSS_LOGICAL_READ) {
+        if (acceptance.role() != TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ) {
             throw new IllegalArgumentException("Expected independent original Paimon OSS logical read acceptance");
         }
         return new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(acceptance.cohorts(),
@@ -152,7 +153,7 @@ public final class PangrovaWorkerMain {
 
     static LanceOssBlobReadQualification ossBlobReadQualification(TrustedReleaseEvidence.VerifiedRole verified) {
         var acceptance = verified.acceptance();
-        if (acceptance.role() != TrustedReleaseEvidence.Role.OSS_RETAINED_BLOB_READ
+        if (acceptance.role() != TrustedReleaseRole.OSS_RETAINED_BLOB_READ
                 || !acceptance.cohorts().equals(java.util.Set.of("OSS"))) {
             throw new IllegalArgumentException("Expected independent original OSS retained Blob read acceptance");
         }
@@ -175,7 +176,7 @@ public final class PangrovaWorkerMain {
     static NativeRealtimeHistoryControl.Qualification realtimeHistoryQualification(
             TrustedReleaseEvidence.VerifiedRole verified) {
         var acceptance = verified.acceptance();
-        if (acceptance.role() != TrustedReleaseEvidence.Role.REALTIME_HISTORY_READ
+        if (acceptance.role() != TrustedReleaseRole.REALTIME_HISTORY_READ
                 || !acceptance.cohorts().equals(java.util.Set.of("S3"))) {
             throw new IllegalArgumentException("Expected independent original S3 history-read acceptance");
         }
