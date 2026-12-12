@@ -699,6 +699,19 @@ example. This is an external interchange file, **not** a new Pangrova
 connector or a server-side export/publication capability. No new SDK
 dependency is required beyond its existing Arrow extra.
 
+A local check exported 16 ordered `BIGINT`/`INTEGER` pairs, including IDs above
+2⁵³, from a frozen materialized version. Hugging Face Datasets 4.0.0 and Ray Data
+2.60.1 reopened the Parquet file and matched the row order and value digest from
+PyTorch and JAX readers of the same version. TensorFlow 2.22.0 matched that digest
+after writing and reopening a TFRecord with serialized INT64 and INT32 tensors.
+The macOS check ran PyArrow 20.0.0 and TensorFlow in separate processes because
+loading their native libraries together failed during initialization.
+
+LeRobot 0.7.1 also reopened the numeric pairs as two offline episodes. Its
+declared feature schema preserved the INT32 action, while its default scalar
+reader returned an INT64 tensor. The consumer checked the value range before
+converting the action back to INT32. This check covered numeric frames.
+
 ```bash
 python examples/python/parquet_dataset_export.py \
   --dataset lake.training.samples --version 7 \
