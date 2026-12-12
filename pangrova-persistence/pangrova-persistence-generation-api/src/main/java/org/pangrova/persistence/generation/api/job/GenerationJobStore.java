@@ -108,8 +108,11 @@ public interface GenerationJobStore {
             String tenantId, String artifactId, String generation,
             String sourceSnapshot, String executionId);
 
-    /** Returns runnable jobs in stable age order; page claiming remains fenced and atomic. */
-    List<GenerationJobKey> listRunnableJobs(int limit, Instant now);
+    /** Immutable memory demand selected with the runnable job, before any attempt is claimed. */
+    record RunnableJob(GenerationJobKey key, long maxMemoryBytes) {}
+
+    /** Lists runnable jobs that fit the largest available Worker grant, in stable age order. */
+    List<RunnableJob> listRunnableJobs(int limit, long availableMemoryBytes, Instant now);
 
     /**
      * Nonterminal pre-claim source deferral of one exact observed runnable job.

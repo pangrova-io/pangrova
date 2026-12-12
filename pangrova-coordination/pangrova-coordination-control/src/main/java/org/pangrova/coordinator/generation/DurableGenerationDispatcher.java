@@ -227,19 +227,18 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
             return 0;
         }
         int dispatched = 0;
-        Map<org.pangrova.generation.api.identity.GenerationJobKey, Long> memoryGrants =
-                new java.util.HashMap<>();
         boolean madeProgress;
         do {
             madeProgress = false;
-            for (var jobKey : store.listRunnableJobs(capacity - dispatched, now)) {
-                long requestedMemory = memoryGrants.computeIfAbsent(jobKey, key ->
-                        store.findDispatchSpec(key.tenantId(), key.jobId())
-                                .orElseThrow().maxMemoryBytes());
-                if (workerManager.getActiveWorkers().stream().noneMatch(
-                        worker -> hasUnreservedMemory(worker, requestedMemory))) {
+            var workers = workerManager.getActiveWorkers();
+            long largestGrant = workers.stream().mapToLong(this::unreservedMemory).max().orElse(0);
+            if (largestGrant <= 0) break;
+            for (var candidate : store.listRunnableJobs(capacity - dispatched, largestGrant, now)) {
+                // An earlier dispatch in this pass may already have consumed the available credit.
+                if (workers.stream().noneMatch(worker -> unreservedMemory(worker) >= candidate.maxMemoryBytes())) {
                     continue;
                 }
+                var jobKey = candidate.key();
                 var claimed = claimAuthorizedPage(jobKey, epoch, now);
                 if (claimed.isEmpty()) {
                     continue;
@@ -352,13 +351,12 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         return active.size();
     }
 
-    private boolean hasUnreservedMemory(WorkerInfo worker, long requestedMemory) {
+    private long unreservedMemory(WorkerInfo worker) {
         long reserved = active.values().stream()
                 .filter(attempt -> attempt.worker.workerId().equals(worker.workerId()))
                 .mapToLong(attempt -> attempt.memoryGrantBytes)
                 .sum();
-        return worker.availableMemoryBytes() >= requestedMemory
-                && worker.availableMemoryBytes() - requestedMemory >= reserved;
+        return Math.max(0, worker.availableMemoryBytes() - reserved);
     }
 
     private void registerGraphBeforeSend(PreparedTask task, SubmitTaskRequest bound) {
@@ -420,7 +418,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
         var support = sourceReads.workerSupport(prepared.job(), prepared.request());
         List<WorkerInfo> candidates = scheduler.eligibleWorkersForTenant(
                 prepared.maxMemoryBytes(), workerManager.getActiveWorkers(), lease.tenantId()).stream()
-                .filter(candidate -> hasUnreservedMemory(candidate, prepared.maxMemoryBytes()))
+                .filter(candidate -> unreservedMemory(candidate) >= prepared.maxMemoryBytes())
                 .filter(candidate -> support.test(candidate.capabilityInventory()))
                 .toList();
         WorkerInfo worker = scheduler.selectWorkerWithBindings(

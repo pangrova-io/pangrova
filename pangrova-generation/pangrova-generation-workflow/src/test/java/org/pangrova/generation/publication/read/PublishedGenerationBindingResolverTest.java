@@ -408,8 +408,8 @@ class PublishedGenerationBindingResolverTest {
 
         @Override public void createJob(GenerationJob job, GenerationDispatchSpec spec,
                 List<GenerationPage> pages) { throw unsupported(); }
-        @Override public List<GenerationJobKey> listRunnableJobs(
-                int limit, Instant now) { throw unsupported(); }
+        @Override public List<RunnableJob> listRunnableJobs(
+                int limit, long availableMemoryBytes, Instant now) { throw unsupported(); }
         @Override public boolean deferUnqualifiedRunnableJob(
                 GenerationJob observed, Instant available, String reason, Instant now) { throw unsupported(); }
         @Override public List<GenerationJobKey> listReadyForPublication(

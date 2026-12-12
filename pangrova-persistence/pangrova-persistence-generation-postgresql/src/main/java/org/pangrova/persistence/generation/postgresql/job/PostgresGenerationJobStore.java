@@ -319,29 +319,31 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
-    public List<GenerationJobKey> listRunnableJobs(int limit, Instant now) {
-        if (limit <= 0) {
-            throw new IllegalArgumentException("limit must be positive");
+    public List<RunnableJob> listRunnableJobs(int limit, long availableMemoryBytes, Instant now) {
+        if (limit <= 0 || availableMemoryBytes < 0) {
+            throw new IllegalArgumentException("Expected a positive limit and nonnegative Worker capacity");
         }
         Objects.requireNonNull(now, "now must not be null");
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
-                     "SELECT j.tenant_id,j.job_id FROM artifact_build_jobs j "
-                             + "WHERE j.state IN ('QUEUED','RUNNING') AND EXISTS ("
+                     "SELECT j.tenant_id,j.job_id,s.max_memory_bytes FROM artifact_build_jobs j "
+                             + "JOIN artifact_build_dispatch_specs s ON s.tenant_id=j.tenant_id AND s.job_id=j.job_id "
+                             + "WHERE s.max_memory_bytes<=? AND j.state IN ('QUEUED','RUNNING') AND EXISTS ("
                              + "SELECT 1 FROM artifact_build_pages p "
                              + "WHERE p.tenant_id=j.tenant_id AND p.job_id=j.job_id "
                              + "AND ((p.state='PENDING' AND p.next_available_at<=?) "
                              + "OR (p.state='LEASED' AND p.lease_expires_at<?)) "
                              + PostgresGenerationPageSelection.READY_PAGE_INPUTS + ") "
                              + "ORDER BY j.updated_at,j.tenant_id,j.job_id LIMIT ?")) {
-            setInstant(statement, 1, now);
+            statement.setLong(1, availableMemoryBytes);
             setInstant(statement, 2, now);
-            statement.setInt(3, limit);
-            List<GenerationJobKey> jobs = new ArrayList<>();
+            setInstant(statement, 3, now);
+            statement.setInt(4, limit);
+            List<RunnableJob> jobs = new ArrayList<>();
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
-                    jobs.add(new GenerationJobKey(
-                            result.getString(1), result.getString(2)));
+                    jobs.add(new RunnableJob(new GenerationJobKey(result.getString(1), result.getString(2)),
+                            result.getLong(3)));
                 }
             }
             return List.copyOf(jobs);

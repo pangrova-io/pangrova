@@ -42,6 +42,8 @@ SDK, Coordinator, Worker, Client DTOs or provider implementations.
 
 The protocol source package defines the wire representation shared by task validation and storage consumers. For an exact Paimon logical read on OSS it checks the retained table root, member revisions and total bytes against the original task grant. For CDC event output it checks the original storage allocation, checkpoint and authorization digest. The catalog layer selects qualified readers and owns durable event receipts.
 
+For durable artifact work the Coordinator computes the largest available Worker memory grant after outstanding dispatch reservations. PostgreSQL applies that bound before ordering and limiting runnable jobs. An oversized job remains pending with its attempt count intact while smaller jobs can run. Dispatch checks the selected Worker's current capacity again before submission.
+
 ## 1. End-to-End Query Flow
 
 

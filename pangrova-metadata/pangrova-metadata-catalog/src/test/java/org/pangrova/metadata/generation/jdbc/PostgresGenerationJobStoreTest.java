@@ -2,6 +2,7 @@ package org.pangrova.metadata.generation.jdbc;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.testing.testkit.postgres.JdbcMutationFault;
 import static org.assertj.core.api.Assertions.catchThrowable;
 import static org.pangrova.metadata.generation.jdbc.GenerationTransactionFailureAssertions.assertFailure;
@@ -271,7 +272,8 @@ class PostgresGenerationJobStoreTest {
         store.createJob(job(2), dispatchSpec(TENANT, pages(2)), pages(2));
         store.createJob(job(2), dispatchSpec(TENANT, pages(2)), pages(2));
 
-        assertThat(store.listRunnableJobs(10, START))
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, START))
+                .extracting(GenerationJobStore.RunnableJob::key)
                 .containsExactly(new GenerationJobKey(TENANT, "job-1"));
         assertThat(store.findDispatchSpec(TENANT, "job-1")).contains(dispatchSpec(TENANT, pages(2)));
 
@@ -476,8 +478,26 @@ class PostgresGenerationJobStoreTest {
                 .isOne();
         assertThat(store.findJob(TENANT, "job-1").orElseThrow().state())
                 .isEqualTo(GenerationJobState.CANCELLED);
-        assertThat(store.listRunnableJobs(10, START.plusSeconds(2))).isEmpty();
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, START.plusSeconds(2))).isEmpty();
         assertThat(store.listReadyForPublication(10, START.plusSeconds(2))).isEmpty();
+    }
+
+    @Test
+    void memoryEligibilityPrecedesTheQueueLimitWithoutClaimingTheOlderJob() {
+        var pages = pages(1);
+        var large = TENANT;
+        var small = "tenant-2";
+        var spec = dispatchSpec(large, pages);
+        store.createJob(job(large, 1), new GenerationDispatchSpec(spec.jobId(), spec.stageGraph(), large,
+                spec.principal(), spec.authorizationScope(), 8192, spec.maxThreads(), spec.maxSpillBytes(),
+                spec.taskTimeoutMillis()), pages);
+        store.createJob(job(small, 1), dispatchSpec(small, pages), pages);
+
+        assertThat(store.listRunnableJobs(1, 4095, START)).isEmpty();
+        assertThat(store.listRunnableJobs(1, 4096, START)).containsExactly(
+                new GenerationJobStore.RunnableJob(new GenerationJobKey(small, "job-1"), 4096));
+        assertThat(store.listRunnableJobs(1, 8192, START)).containsExactly(
+                new GenerationJobStore.RunnableJob(new GenerationJobKey(large, "job-1"), 8192));
     }
 
     @Test
@@ -487,7 +507,8 @@ class PostgresGenerationJobStoreTest {
         store.createJob(job(otherTenant, 1), dispatchSpec(otherTenant, pages(1)), pages(1));
 
         assertThat(store.findJob("unknown-tenant", "job-1")).isEmpty();
-        assertThat(store.listRunnableJobs(10, START))
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, START))
+                .extracting(GenerationJobStore.RunnableJob::key)
                 .containsExactlyInAnyOrder(
                         new GenerationJobKey(TENANT, "job-1"),
                         new GenerationJobKey(otherTenant, "job-1"));

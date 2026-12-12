@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
@@ -245,7 +246,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 org.pangrova.types.enums.PangrovaType.VARCHAR, java.util.OptionalInt.of(fields.size() + 1)));
         connector.evolveCurrentDeclaration(evolved);
         coordinator.onCommit(event);
-        var first = jobs.listRunnableJobs(10, Instant.now());
+        var first = jobs.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()).stream()
+                .map(GenerationJobStore.RunnableJob::key).toList();
         assertThat(first).hasSize(2);
         var actual = new java.util.HashMap<String, String>();
         for (var key : first) {
@@ -267,13 +269,15 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(actual).containsExactlyInAnyOrderEntriesOf(Map.of("embedding", "title", "body_embedding", "body"));
         assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
         coordinator.onCommit(event);
-        assertThat(jobs.listRunnableJobs(10, Instant.now())).containsExactlyInAnyOrderElementsOf(first);
+        assertThat(jobs.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()))
+                .extracting(GenerationJobStore.RunnableJob::key).containsExactlyInAnyOrderElementsOf(first);
         // A second independently COMMITTED write with the same source generation acknowledges
         // only its own redo anchor; the original pin owner and first write remain immutable.
         coordinator.onCommit(new CommitEvent(TENANT, "lake", "sales", "documents", List.of(), List.of(),
                 Instant.now(), SNAPSHOT, CommitEventType.APPEND, later));
         assertThat(journal.isDeferredWorkAcknowledged(later)).isTrue();
-        assertThat(jobs.listRunnableJobs(10, Instant.now())).containsExactlyInAnyOrderElementsOf(first);
+        assertThat(jobs.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()))
+                .extracting(GenerationJobStore.RunnableJob::key).containsExactlyInAnyOrderElementsOf(first);
         for (var key : first) {
             var held = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, key.jobId()).orElseThrow();
             assertThat(held.reservation().source().commitFingerprint()).isEqualTo(fingerprint);
@@ -546,7 +550,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 definitions(), TABLE, SNAPSHOT, session()))
                 .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
                 .hasMessageContaining("jointly advertises");
-        assertThat(store.listRunnableJobs(10, Instant.now())).isEmpty();
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).isEmpty();
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isFalse();
     }
 
@@ -575,7 +579,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 List.of("s3://bucket/object-0.parquet"), List.of(), Instant.now(),
                 SNAPSHOT, CommitEventType.APPEND, fingerprint));
 
-        assertThat(store.listRunnableJobs(10, Instant.now()))
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()))
+                .extracting(GenerationJobStore.RunnableJob::key)
                 .singleElement()
                 .satisfies(key -> {
                     assertThat(key).isEqualTo(new GenerationJobKey(
@@ -599,7 +604,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 + "FOR EACH ROW EXECUTE FUNCTION reject_generated_descriptor()");
         assertThatThrownBy(() -> service.submitCommitted(write, definitions(), TABLE, SNAPSHOT, session()))
                 .isInstanceOf(org.pangrova.persistence.catalog.api.exception.MetastoreException.class);
-        assertThat(store.listRunnableJobs(10, Instant.now())).isEmpty();
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).isEmpty();
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isFalse();
         sql("DROP TRIGGER reject_generated_descriptor ON generated_value_artifacts");
         assertThat(service.submitCommitted(write, definitions(), TABLE, SNAPSHOT, session())).hasSize(1);
@@ -631,7 +636,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         coordinator.onCommit(event);
         assertThat(compilations).hasValue(beforeReplay);
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
-        assertThat(store.listRunnableJobs(10, Instant.now())).hasSize(1);
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).hasSize(1);
     }
 
     private void sql(String statement) throws java.sql.SQLException {
