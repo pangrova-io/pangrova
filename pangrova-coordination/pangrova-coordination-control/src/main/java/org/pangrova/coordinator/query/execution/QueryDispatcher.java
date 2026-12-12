@@ -75,6 +75,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     private final DefaultWorkerSelector workerSelector;
     private final WriteAuthorityResolver writeAuthorityResolver;
     private final ShuffleLifecycleManager shuffleLifecycleManager;
+    private volatile java.util.concurrent.Executor realtimeCreateCompletionExecutor;
     private final org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts;
 
     public QueryDispatcher(QueryDispatcherContext deps,
@@ -214,8 +215,24 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
             org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission) {
         var authorized = bindConnectorAuthority(state, session);
         admission.requireOwner(authorized);
+        var completionExecutor = java.util.Objects.requireNonNull(realtimeCreateCompletionExecutor,
+                "Original realtime CREATE requires the bounded query executor");
         return trackExecution(session.queryId(),
-                () -> pipelineExecutor.startRealtimeCreate(state, authorized, admission));
+                () -> pipelineExecutor.startRealtimeCreate(state, authorized, admission))
+                .thenCompose(result -> schedulingEngine.awaitRealtimeInitialWriteDrain(
+                        state, authorized, admission, result, completionExecutor));
+    }
+
+    /** Reuses the existing original bounded query executor for realtime control work after the actual drain. */
+    @org.pangrova.common.api.annotation.Internal
+    public void setRealtimeCreateCompletionExecutor(java.util.concurrent.Executor executor) {
+        realtimeCreateCompletionExecutor = java.util.Objects.requireNonNull(executor);
+    }
+
+    /** Rejects pending and future private control continuations before closing their shared executor. */
+    @org.pangrova.common.api.annotation.Internal
+    public void stopRealtimeCreateCompletions() {
+        taskTracker.closeRealtimeInitialWrites();
     }
 
     /** Internal CTAS entry only; the ordinary client DML route has no admission argument. */

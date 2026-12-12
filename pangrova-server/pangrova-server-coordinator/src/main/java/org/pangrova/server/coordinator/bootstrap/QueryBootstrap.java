@@ -452,6 +452,7 @@ final class QueryBootstrap {
                         .map(org.pangrova.coordinator.materialization.QueryReaderPinLifecycle::new), sqlSessions);
         queryManager = queryManagerResult.queryManager();
         asyncSubmitExecutor = queryManagerResult.asyncExecutor();
+        queryDispatcher.setRealtimeCreateCompletionExecutor(asyncSubmitExecutor);
         submitDeadlines = queryManagerResult.submitDeadlines();
         durableRecovery.installShuffleCleanup(queryManager, queryDispatcher);
         taskStatusReceiver = buildTaskStatusReceiver();
@@ -618,6 +619,7 @@ final class QueryBootstrap {
         if (trainingPublicationPoll != null) trainingPublicationPoll.cancel(false);
         if (trainingRetentionPoll != null) trainingRetentionPoll.close();
         if (selfIntelligence != null) selfIntelligence.stopScheduling();
+        if (queryDispatcher != null) queryDispatcher.stopRealtimeCreateCompletions();
         if (asyncSubmitExecutor != null) {
             org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(
                     asyncSubmitExecutor, EXECUTOR_DRAIN_TIMEOUT_MILLIS);

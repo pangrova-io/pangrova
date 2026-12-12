@@ -465,10 +465,48 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
             queryDrainProgressListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private void notifyQueryDrainProgress(String queryId) {
+        completeRealtimeInitialWriteDrain(queryId);
         if (taskIdentityStore.queryOperationsDrained(queryId)) {
             queryDrainProgressListeners.forEach(listener -> listener.accept(queryId));
         }
     }
+
+    /** Seals only the actual successful original realtime v1 Worker roster, not the parent lifetime. */
+    @org.pangrova.common.api.annotation.Internal
+    public RealtimeInitialWriteDrain sealRealtimeInitialWrite(String queryId, String taskId, String workerId) {
+        var wait = taskIdentityStore.sealRealtimeInitialWrite(queryId, taskId,
+                java.util.Objects.requireNonNull(workerId, "Original realtime write Worker"));
+        wait.completion().whenComplete((ignored, failure) -> taskIdentityStore.forgetRealtimeInitialWriteDrain(
+                queryId, wait));
+        completeRealtimeInitialWriteDrain(queryId);
+        return wait;
+    }
+
+    /** Seals only this optional CREATE control continuation, not ordinary task issuance. */
+    @org.pangrova.common.api.annotation.Internal
+    public void closeRealtimeInitialWrites() {
+        for (var wait : taskIdentityStore.closeRealtimeInitialWrites()) {
+            wait.completion().completeExceptionally(
+                    new IllegalStateException("Original realtime CREATE continuation is closed"));
+        }
+    }
+
+    /** Guards an already-settled continuation that sat in the original executor queue during shutdown. */
+    @org.pangrova.common.api.annotation.Internal
+    public void requireOpenRealtimeInitialWrites() {
+        taskIdentityStore.requireOpenRealtimeInitialWrites();
+    }
+
+    private void completeRealtimeInitialWriteDrain(String queryId) {
+        var wait = taskIdentityStore.settledRealtimeInitialWrite(queryId);
+        // No continuation runs under the identity lock. The production caller schedules
+        // its already-admitted control work outside this report/notification call stack.
+        if (wait != null) wait.completion().complete(null);
+    }
+
+    /** Process-local wait, never durable proof or a new admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public record RealtimeInitialWriteDrain(long deadlineEpochMs, CompletableFuture<Void> completion) {}
 
     /** Retains the listener's original host context until the actual query operations drain. */
     public void addQueryDrainProgressListener(java.util.function.Consumer<String> listener) {

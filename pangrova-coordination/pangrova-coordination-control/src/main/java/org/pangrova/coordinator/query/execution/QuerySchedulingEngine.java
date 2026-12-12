@@ -682,6 +682,19 @@ final class QuerySchedulingEngine {
 
     // ── Task completion ──
 
+    CompletionStage<DispatchResult> awaitRealtimeInitialWriteDrain(QueryStateMachine query, QuerySession session,
+            org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission, DispatchResult result,
+            java.util.concurrent.Executor executor) {
+        admission.requireOwner(session);
+        java.util.Objects.requireNonNull(result, "Original realtime initial write result");
+        var drain = deps.taskTracker().sealRealtimeInitialWrite(session.queryId(), result.taskId(), result.workerId());
+        return RealtimeInitialWriteCompletion.await(query, result, drain, deps.dagEngine()::armDeadline,
+                System::currentTimeMillis, () -> {
+                    deps.taskTracker().requireOpenRealtimeInitialWrites();
+                    admission.requireOwner(session);
+                }, executor);
+    }
+
     static CompletableFuture<QueryState> requireWriteCompletion(QueryStateMachine query, String queryId,
             String taskId) {
         return query.nativeWriteCompletionReady().thenApply(terminal -> {
