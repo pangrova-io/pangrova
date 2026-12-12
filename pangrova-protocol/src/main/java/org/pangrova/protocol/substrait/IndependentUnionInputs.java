@@ -3,6 +3,7 @@ package org.pangrova.protocol.substrait;
 import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
 import io.substrait.proto.Expression;
+import io.substrait.proto.ReadRel;
 import io.substrait.proto.Rel;
 import io.substrait.proto.RelRoot;
 import io.substrait.proto.SetRel;
@@ -90,6 +91,17 @@ public final class IndependentUnionInputs {
             }
             validated.add(selected);
         }
+        // The eventual page must be able to attach its own locator. Keep this check out of
+        // the ordinary union proof, since SQL and training snapshots may use these names.
+        if (SubstraitRelationLayout.containsPhysicalLocatorName(root.getNamesList())) {
+            throw new IllegalArgumentException("Physical union output already uses the row locator name");
+        }
+        for (var branch : branches) {
+            var read = linearRead(branch.relation()).orElseThrow();
+            if (SubstraitRelationLayout.containsPhysicalLocatorName(read.getBaseSchema().getNamesList())) {
+                throw new IllegalArgumentException("Physical union source already uses the row locator name");
+            }
+        }
         return new PhysicalBranches(plan, List.copyOf(validated));
     }
 
@@ -101,6 +113,10 @@ public final class IndependentUnionInputs {
     }
 
     private static Optional<String> linearSource(Rel relation) {
+        return linearRead(relation).map(read -> String.join(".", read.getNamedTable().getNamesList()));
+    }
+
+    private static Optional<ReadRel> linearRead(Rel relation) {
         Rel current = relation;
         while (current.hasFilter() || current.hasProject()) {
             current = current.hasFilter() ? current.getFilter().getInput() : current.getProject().getInput();
@@ -111,7 +127,7 @@ public final class IndependentUnionInputs {
                 || read.hasProjection() || read.getNamedTable().getNamesList().stream().anyMatch(String::isBlank)) {
             return Optional.empty();
         }
-        return Optional.of(String.join(".", read.getNamedTable().getNamesList()));
+        return Optional.of(read);
     }
 
     /**

@@ -20,6 +20,7 @@ import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.sql.type.SqlTypeName;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -54,6 +55,7 @@ import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN;
 
 class FeatureExportAllocationTest {
     private static final String SOURCE = "lake.raw.source";
@@ -275,6 +277,86 @@ class FeatureExportAllocationTest {
         assertThatThrownBy(() -> IndependentUnionInputs.branchPlan(inconsistent, Set.of(sources.get(0)), 2))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Physical source pages require a proven independent union");
+    }
+
+    @Test
+    void independentlyCompiledPhysicalUnionRejectsExactlyThePageLocatorCollisions() throws Exception {
+        var sources = Set.of(SOURCE, "lake.raw.other");
+        var original = "SELECT id FROM lake.raw.source UNION ALL SELECT id FROM lake.raw.other";
+        var withAlias = """
+                SELECT id AS "%s" FROM lake.raw.source UNION ALL SELECT id AS "%s" FROM lake.raw.other
+                """;
+        String aliasSql = withAlias.formatted(PHYSICAL_ROW_POSITION_COLUMN, PHYSICAL_ROW_POSITION_COLUMN);
+        var aliasedOutput = physicalUnionSql(aliasSql, false);
+        var existingBaseField = physicalUnionSql(original, true);
+        verifyLogicalSnapshot(aliasSql, aliasedOutput, PHYSICAL_ROW_POSITION_COLUMN);
+        verifyLogicalSnapshot(original, existingBaseField, "id");
+        var collision = aliasedOutput.planBytes();
+        var base = existingBaseField.planBytes();
+        assertThat(IndependentUnionInputs.prove(collision, sources).orElseThrow()).hasSize(2);
+        assertThat(IndependentUnionInputs.prove(base, sources).orElseThrow()).hasSize(2);
+        assertPhysicalLocatorCollision(collision, sources, "Physical union output already uses the row locator name");
+        assertPhysicalLocatorCollision(base, sources, "Physical union source already uses the row locator name");
+
+        // Do not restrict similar aliases or change the locator/visible schema of ordinary physical members.
+        var shifted = PHYSICAL_ROW_POSITION_COLUMN + "_example";
+        var similar = physicalUnionSql(withAlias.formatted(shifted, shifted), false).planBytes();
+        var branches = IndependentUnionInputs.prove(similar, sources).orElseThrow();
+        var physical = IndependentUnionInputs.branchPlans(similar, sources);
+        assertThat(physical).hasSize(2);
+        for (var branch : branches) {
+            byte[] one = IndependentUnionInputs.branchPlan(similar, sources, branch.ordinal());
+            assertThat(one).isEqualTo(physical.get(branch.ordinal()));
+            var source = List.of(branch.sourceId().split("\\."));
+            byte[] page = new PhysicalLocatorPagePlan(one, source).page(-1, 2, List.of(shifted));
+            assertThat(CompiledScanSchemas.occurrences(page))
+                    .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(branch.sourceId());
+        }
+        assertSelectedBranchesPreserveOriginalWire(physicalUnionSql(original, false).planBytes(), sources);
+    }
+
+    private static void assertPhysicalLocatorCollision(byte[] plan, Set<String> sources, String message) {
+        assertThatThrownBy(() -> IndependentUnionInputs.branchPlans(plan, sources))
+                .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        // Single-member specialization must check all original reads, even when this member alone works.
+        for (int selected : List.of(0, 1)) {
+            assertThatThrownBy(() -> IndependentUnionInputs.branchPlan(plan, sources, selected))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessage(message);
+        }
+    }
+
+    private static void verifyLogicalSnapshot(String sql, AuthorizedRelation relation, String field) throws Exception {
+        assertThat(relation.outputNames()).containsExactly(field);
+        var definition = CanonicalJsonMapper.writeValueAsString(Map.of(
+                "source_snapshots", Map.of(SOURCE, "101", "lake.raw.other", "102"),
+                "source_query", sql, "schema", Map.of(field, "BIGINT"),
+                "lineage", List.of(SOURCE, "lake.raw.other"), "retention_until_epoch_ms", 1_893_456_000_000L,
+                "read_strategy", "SNAPSHOT"));
+        var validator = new TrainingDatasetDefinitionValidator();
+        var output = validator.verifyCompiled(validator.validatePublic(definition, false), relation);
+        assertThat(output).isNotNull();
+    }
+
+    private static AuthorizedRelation physicalUnionSql(String sql, boolean leftContainsLocator) {
+        var root = CalciteSchema.createRootSchema(false);
+        var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());
+        var columns = List.of(leftContainsLocator ? PHYSICAL_ROW_POSITION_COLUMN : "label", "label");
+        var names = List.of("source", "other");
+        for (int index = 0; index < names.size(); index++) {
+            String name = columns.get(index);
+            schema.add(names.get(index), new AbstractTable() {
+                @Override public RelDataType getRowType(RelDataTypeFactory factory) {
+                    return factory.builder().add("id", SqlTypeName.BIGINT).add(name, SqlTypeName.BIGINT).build();
+                }
+            });
+        }
+        var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
+        var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
+        var planned = planner.plan(sql).toPlannedQuery();
+        byte[] bytes = planned.serializeValidated(compiler);
+        return new AuthorizedRelation(bytes, planned.splitSources(), planned.columnNames(),
+                planned.queryOutputColumnTypeNames(), planned.effectivePlanDigest(), planned.isSplitIndependent(),
+                CompiledScanSchemas.extract(bytes), Map.of(), planned.serializeAuthorizedStageGraph(compiler, 1));
     }
 
     private static void assertSelectedBranchesPreserveOriginalWire(byte[] admitted, Set<String> sources) {

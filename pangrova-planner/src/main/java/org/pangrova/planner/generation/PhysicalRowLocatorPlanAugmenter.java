@@ -42,7 +42,7 @@ public final class PhysicalRowLocatorPlanAugmenter {
         Augmented augmented = augment(root.getInput(), source);
         var output = SubstraitRelationLayout.describe(root.getInput()).outputSchema();
         if (root.getNamesCount() != output.getNamesCount()
-                || root.getNamesList().contains(PHYSICAL_ROW_POSITION_COLUMN)) {
+                || SubstraitRelationLayout.containsPhysicalLocatorName(root.getNamesList())) {
             throw new IllegalArgumentException("Authorized root output schema is invalid");
         }
         RelCommon.Emit.Builder order = RelCommon.Emit.newBuilder()
@@ -81,7 +81,7 @@ public final class PhysicalRowLocatorPlanAugmenter {
         ReadRel read = relation.getRead();
         if (!read.hasNamedTable() || !read.getNamedTable().getNamesList().equals(source)
                 || !read.hasBaseSchema() || read.hasProjection()
-                || read.getBaseSchema().getNamesList().contains(PHYSICAL_ROW_POSITION_COLUMN)) {
+                || SubstraitRelationLayout.containsPhysicalLocatorName(read.getBaseSchema().getNamesList())) {
             throw new IllegalArgumentException("Authorized read must name the exact physical source");
         }
         int inputFields = read.getBaseSchema().getStruct().getTypesCount();
