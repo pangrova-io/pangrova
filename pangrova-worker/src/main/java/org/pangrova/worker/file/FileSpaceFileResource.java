@@ -177,10 +177,12 @@ public final class FileSpaceFileResource implements AutoCloseable {
         try {
             Response.ResponseBuilder response = readMetadata(read.stat(),
                     read.partial() ? Response.Status.PARTIAL_CONTENT : Response.Status.OK)
-                    .entity((jakarta.ws.rs.core.StreamingOutput) output -> {
+                    // Jersey invokes the writer after get() returns. Join only a writer that actually entered.
+                    .entity((jakarta.ws.rs.core.StreamingOutput) output -> operations.call(() -> {
                         deliver(read, output);
                         completed(checked, AuditEventType.FILE_DOWNLOADED, read.stat().size());
-                    });
+                        return null;
+                    }));
             if (read.partial()) {
                 long end = read.offset() + read.stat().size() - 1;
                 response.header("Content-Range", "bytes " + read.offset() + "-" + end + "/"
