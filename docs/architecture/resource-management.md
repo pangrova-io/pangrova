@@ -1493,5 +1493,6 @@ serves descriptor-only task admission. Canonical task admission bypasses that
 branch, and there is no production registration of `DiskSpillableBuffer` candidates.
 The Java shuffle classes have a separate optional `ShuffleDiskSpiller` implementation;
 no production construction of those classes is wired to this manager. Native
-operators use their task grant and Velox spill lifecycle. Java component IO tests
+operators use their task grant and Velox spill lifecycle. Velox writes and
+reopens internal sort runs with its named Presto serializer. Java component IO tests
 do not qualify those production execution paths.

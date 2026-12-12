@@ -4,11 +4,13 @@
 
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
 #include "engine/memory/PangrovaArbitrator.h"
 #include "engine/memory/BlockAllocationListener.h"
 #include "engine/memory/MemoryPressure.h"
+#include "velox/common/memory/SharedArbitrator.h"
 
 // AsyncDataCache for memory pressure signaling and cache stats.
 #include "engine/compat/NativeFeatureDetection.h"
@@ -59,8 +61,13 @@ VeloxMemoryGovernor::VeloxMemoryGovernor(
     // Production path: PangrovaArbitrator delegates to Java via Listener chain.
     pangrova::memory::PangrovaArbitrator::registerFactory(listener_);
     options.arbitratorKind = pangrova::memory::PangrovaArbitrator::kKind;
+  } else {
+    // The embedded runtime has no Java grant listener. Select the Velox arbitrator
+    // explicitly so bounded query pools can reclaim and spill under pressure.
+    static std::once_flag register_shared;
+    std::call_once(register_shared, facebook::velox::memory::SharedArbitrator::registerFactory);
+    options.arbitratorKind = "SHARED";
   }
-  // else: test-only path — uses Velox default SharedArbitrator (no JNI).
 
   // Isolated Velox MemoryManager initialization.
   // See initVeloxMemoryManagerSingleton() for upgrade guide.

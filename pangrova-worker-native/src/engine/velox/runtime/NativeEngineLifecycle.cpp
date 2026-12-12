@@ -354,9 +354,11 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
   if (!facebook::velox::isRegisteredVectorSerde()) {
     facebook::velox::serializer::presto::PrestoVectorSerde::registerVectorSerde();
   }
+  // Velox spill readers and writers look up their serializer by kind.
+  facebook::velox::serializer::presto::PrestoVectorSerde::tryRegisterNamedVectorSerde();
 #endif
 
-  // The default SDK serde above is used for SDK-internal spill only. Every
+  // The Presto serializer is used for SDK-internal spill. Every
   // Pangrova result and Exchange selects this sole named wire serde; unsupported
   // values fail before payload publication, without another execution path.
   if (!facebook::velox::isRegisteredNamedVectorSerde(
