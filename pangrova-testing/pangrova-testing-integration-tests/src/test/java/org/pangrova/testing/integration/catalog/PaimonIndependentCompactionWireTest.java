@@ -50,7 +50,8 @@ class PaimonIndependentCompactionWireTest {
 
     static void exerciseOss(DataSource db, Path directory, boolean multiplePartitions) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
-        OssSdkWireFixture.exercise(directory, "paimon-compact-wire", fixture -> {
+        // Generated-value validation reopens the persisted declaration through a fresh serving connector.
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "paimon-compact-wire", fixture -> {
             var storage = new PaimonOssSdkWireTest.OfficialOss(fixture);
             var coordinator = Files.createDirectory(directory.resolve("coordinator"));
             PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
