@@ -18,6 +18,7 @@
 #include "engine/shuffle/ShuffleTicketKeys.h"
 #include "engine/shuffle/TicketSigner.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
+#include <arrow/array.h>
 #include <arrow/flight/client.h>
 #include <arrow/io/memory.h>
 #include <arrow/ipc/reader.h>
