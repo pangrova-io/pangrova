@@ -19,6 +19,8 @@ authority. The connector never opens its own JDBC connection.
 > nested in arrays or rows, are rejected at CREATE and write allocation because
 > the pinned SDK cannot encode their dataset schema.
 
+The packaged Lance SDK enables its S3 provider for dataset operations. Workers pass the storage settings captured for the catalog revision when opening and writing S3 datasets.
+
 ### Physical cleanup after commit or abort
 
 For a transaction sidecar on versioned S3, the Worker records the version ID returned by its
