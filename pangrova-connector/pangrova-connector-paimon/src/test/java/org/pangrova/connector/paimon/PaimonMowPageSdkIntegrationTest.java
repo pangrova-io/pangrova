@@ -156,6 +156,12 @@ class PaimonMowPageSdkIntegrationTest {
                     PaimonManifestClosure.Budget.maximum());
             var selected = PaimonSnapshotCommitPolicy.mowReadMembership(input.head(), parent, bound, input.io(),
                     () -> {});
+            var publication = admission.publication();
+            var membership = selected.sealed().membership();
+            assertThat(membership.matches(publication)).isTrue();
+            assertThat(membership.matches(new PaimonRetainedPublication(root, publication.revision(),
+                    publication.snapshot(), publication.fingerprint(), publication.requestSha256(),
+                    publication.membershipSha256(), publication.memberCount() - 1))).isFalse();
             var table = selected.table();
             var retained = input.io().retainedInventory();
             var source = new PaimonAppendCompactionStage.OriginalMowGroup(issued, retained, root.scope());

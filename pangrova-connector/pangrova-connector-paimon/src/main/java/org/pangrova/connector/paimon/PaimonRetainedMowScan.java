@@ -14,7 +14,6 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.ReadBuilder;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
@@ -191,11 +190,8 @@ final class PaimonRetainedMowScan {
         }
         var verified = PaimonSnapshotCommitPolicy.mowReadMembership(input.head(), snapshot, bound, input.io(),
                 checkpoint);
-        String membership = CatalogObjectMembership.retained(publication.root().scope(),
-                PaimonCatalogAppendSession.checkpointed(verified.sealed().receipts().iterator(), checkpoint))
-                .digest(publication.root().scope());
-        if (!Sha256Digests.equalSha256(membership, publication.membershipSha256())
-                || verified.sealed().receipts().size() != publication.memberCount()) {
+        checkpoint.run();
+        if (!verified.sealed().membership().matches(publication)) {
             throw new IOException("Paimon MOW differs from the complete original accepted manifest and index closure");
         }
         var table = FileStoreTableFactory.create(input.io(), new Path(input.head().tableRoot()), bound.schema(),

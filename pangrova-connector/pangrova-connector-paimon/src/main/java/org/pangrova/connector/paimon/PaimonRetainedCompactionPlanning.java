@@ -185,18 +185,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             PaimonRetainedMowMaintenance mow = null;
             PaimonCompactionMaintenance maintenance = null;
             if (qualifiedMow) {
-                var verified = PaimonSnapshotCommitPolicy.mowReadMembership(input.head(), snapshot, bound,
-                        input.io(), checkpoint);
-                var scope = publication.root().scope();
-                String digest = CatalogObjectMembership.retained(scope,
-                        PaimonCatalogAppendSession.checkpointed(verified.sealed().receipts().iterator(), checkpoint))
-                        .digest(scope);
-                if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(digest, publication.membershipSha256())
-                        || verified.sealed().receipts().size() != publication.memberCount()) {
-                    throw new IOException("MOW plan differs from its original accepted complete membership");
-                }
+                var inventory = PaimonSnapshotCommitPolicy.mowPlanningSelection(input.head(), snapshot, bound,
+                        input.io(), publication, checkpoint);
                 mow = new PaimonRetainedMowMaintenance(admission, table, snapshot,
-                        verified.inventory(), input.io().retainedInventory(), groupBudget);
+                        inventory, input.io().retainedInventory(), groupBudget);
             } else {
                 maintenance = PaimonFixedPrimaryKeyCompaction.supports(table)
                         ? PaimonCompactionMaintenance.fixedPrimaryKey(() -> table, groupBudget, () -> {

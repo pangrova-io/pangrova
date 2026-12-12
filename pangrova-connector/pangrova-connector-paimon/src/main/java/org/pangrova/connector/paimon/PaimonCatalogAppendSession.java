@@ -221,11 +221,8 @@ public final class PaimonCatalogAppendSession {
             throws IOException {
         var verified = PaimonSnapshotCommitPolicy.fixedPrimaryKeyReadMembership(
                 selected.head(), snapshot, bound, selected.io(), checkpoint);
-        var scope = accepted.accepted().root().scope();
-        String actual = CatalogObjectMembership.retained(scope,
-                checkpointed(verified.sealed().receipts().iterator(), checkpoint)).digest(scope);
         checkpoint.run();
-        if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
+        if (!verified.sealed().membership().matches(accepted.accepted())) {
             throw new IOException("Paimon fixed primary-key read differs from its accepted manifest closure");
         }
         return verified;
@@ -246,11 +243,8 @@ public final class PaimonCatalogAppendSession {
             case COMPACT -> PaimonSnapshotCommitPolicy.compactionSelection(
                     selected.head(), snapshot, bound, selected.io(), checkpoint);
         };
-        var scope = accepted.accepted().root().scope();
-        String actual = CatalogObjectMembership.retained(scope,
-                checkpointed(verified.receipts().iterator(), checkpoint)).digest(scope);
         checkpoint.run();
-        if (!Sha256Digests.equalSha256(actual, accepted.accepted().membershipSha256())) {
+        if (!verified.membership().matches(accepted.accepted())) {
             throw new IOException("Paimon read differs from the accepted manifest closure");
         }
         return verified;

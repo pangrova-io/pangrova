@@ -7,6 +7,7 @@ import org.apache.paimon.utils.JsonSerdeUtil;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -79,6 +80,13 @@ public final class PaimonSnapshotCommitPolicy {
         private Membership(CatalogObjectMembership objects, Map<String, Long> immediate) {
             this.objects = objects;
             this.immediate = Map.copyOf(immediate);
+        }
+
+        /** Compare the stream that already passed closure, namespace, ordering and root checks. */
+        boolean matches(PaimonRetainedPublication publication) {
+            var scope = publication.root().scope();
+            return objects.objectCount(scope) == publication.memberCount()
+                    && Sha256Digests.equalSha256(objects.digest(scope), publication.membershipSha256());
         }
     }
 
@@ -192,29 +200,70 @@ public final class PaimonSnapshotCommitPolicy {
     /** The same original immutable membership owner, with the SDK index dependency closure included. */
     static MowVerified mowReadMembership(Head head, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
             PaimonSharedObjectFileIO historical, Runnable checkpoint) throws IOException {
-        checkpoint.run();
-        historical.requireRetainedScope(head.scope());
-        var selected = PaimonManifestClosure.inspectFixedMowSelection(
-                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
+        var selected = selectMow(head, snapshot, bound, historical, checkpoint);
         return new MowVerified(bound.table(), selected,
                 sealSelection(head, snapshot, selected.physical(), historical, checkpoint));
+    }
+
+    /** Planning needs the validated SDK inventory, without a second retained list of original receipts. */
+    static PaimonManifestClosure.MowSelection mowPlanningSelection(Head head, Snapshot snapshot,
+            PaimonRetainedSchema.Bound bound, PaimonSharedObjectFileIO historical,
+            PaimonRetainedPublication publication, Runnable checkpoint) throws IOException {
+        var selected = selectMow(head, snapshot, bound, historical, checkpoint);
+        var membership = verifyRetainedMembers(head, snapshot, selected.physical(), historical, checkpoint,
+                ignored -> {});
+        if (!membership.matches(publication)) {
+            throw new IOException("MOW plan differs from its original accepted complete membership");
+        }
+        return selected;
+    }
+
+    private static PaimonManifestClosure.MowSelection selectMow(Head head, Snapshot snapshot,
+            PaimonRetainedSchema.Bound bound, PaimonSharedObjectFileIO historical, Runnable checkpoint)
+            throws IOException {
+        checkpoint.run();
+        historical.requireRetainedScope(head.scope());
+        return PaimonManifestClosure.inspectFixedMowSelection(
+                bound.table(), snapshot, historical, bound.remaining(), checkpoint);
     }
 
     private static VerifiedSelection sealSelection(Head head, Snapshot snapshot,
             PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint)
             throws IOException {
-        var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
-        for (var object : selected.objects()) {
-            checkpoint.run();
-            var member = historical.admittedMember(object.uri());
-            var revision = member.revision();
-            exact.add(new CatalogObjectMembership.Receipt(member.namespace(), object.uri(), revision.versionId(),
-                    revision.sizeBytes(), member.sha256()));
-        }
-        var membership = verifySelection(head, snapshot, selected.objects().iterator(),
-                PaimonCatalogAppendSession.checkpointed(exact.iterator(), checkpoint));
-        checkpoint.run();
+        var exact = new java.util.ArrayList<CatalogObjectMembership.Receipt>(selected.objects().size());
+        var membership = verifyRetainedMembers(head, snapshot, selected, historical, checkpoint, exact::add);
         return new VerifiedSelection(membership, exact, selected.dataFiles());
+    }
+
+    private static Membership verifyRetainedMembers(Head head, Snapshot snapshot,
+            PaimonManifestClosure.Selection selected, PaimonSharedObjectFileIO historical, Runnable checkpoint,
+            java.util.function.Consumer<CatalogObjectMembership.Receipt> retain) throws IOException {
+        var required = selected.objects().iterator();
+        var receipts = new Iterator<CatalogObjectMembership.Receipt>() {
+            @Override public boolean hasNext() { return required.hasNext(); }
+
+            @Override public CatalogObjectMembership.Receipt next() {
+                checkpoint.run();
+                var object = required.next();
+                try {
+                    var member = historical.admittedMember(object.uri());
+                    var revision = member.revision();
+                    var receipt = new CatalogObjectMembership.Receipt(member.namespace(), object.uri(),
+                            revision.versionId(), revision.sizeBytes(), member.sha256());
+                    retain.accept(receipt);
+                    return receipt;
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }
+        };
+        try {
+            var membership = verifySelection(head, snapshot, selected.objects().iterator(), receipts);
+            checkpoint.run();
+            return membership;
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
+        }
     }
 
     record VerifiedSelection(Membership membership, java.util.List<CatalogObjectMembership.Receipt> receipts,

@@ -5,7 +5,6 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.io.DataFileMeta;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.text.Utf8Order;
@@ -144,11 +143,8 @@ final class PaimonRetainedMergeScan {
         }
         var verified = PaimonSnapshotCommitPolicy.fixedPrimaryKeyReadMembership(
                 input.head(), snapshot, bound, input.io(), checkpoint);
-        var scope = publication.root().scope();
-        String actual = CatalogObjectMembership.retained(scope,
-                PaimonCatalogAppendSession.checkpointed(verified.sealed().receipts().iterator(), checkpoint))
-                .digest(scope);
-        if (!Sha256Digests.equalSha256(actual, publication.membershipSha256())) {
+        checkpoint.run();
+        if (!verified.sealed().membership().matches(publication)) {
             throw new IOException("Paimon merge differs from its original accepted manifest closure");
         }
         return verified;
