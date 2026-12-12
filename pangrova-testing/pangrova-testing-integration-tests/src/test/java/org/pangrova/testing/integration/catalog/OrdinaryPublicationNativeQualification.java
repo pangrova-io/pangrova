@@ -477,7 +477,7 @@ public final class OrdinaryPublicationNativeQualification {
         private final NativeWriteExecutor writer;
         private final String token;
 
-        Deployment(CatalogDescriptor descriptor) throws Exception {
+        Deployment(CatalogDescriptor descriptor) throws java.io.IOException {
             token = UUID.randomUUID().toString();
             var response = new CatalogDeploymentResponse(descriptor.name(), descriptor.provider(),
                     descriptor.incarnationId(), descriptor.revision(), descriptor.properties(),

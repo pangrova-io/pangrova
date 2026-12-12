@@ -300,13 +300,28 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         return acquirePrivateDeclaration(binding, tenantId, declaration -> {});
     }
 
+    /** Hold tenant and catalog identity for pure Native schema work without resolving any storage credentials. */
+    CatalogControlLease leaseSchema(CatalogExecutionBinding binding, String tenant) {
+        enterPrivateDeclaration();
+        try {
+            var verified = verifyDeclaration(binding, tenant);
+            if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                    verified.storageContract(), verified.declaration().properties())) {
+                throw new IllegalArgumentException("Catalog does not own Native dataset schemas");
+            }
+            var identity = org.pangrova.protocol.v2.ObjectStoreExecutionBinding.newBuilder()
+                    .setCatalog(binding).setTenantId(tenant).build();
+            return new CatalogControlLease(this::releasePrivateDeclaration, identity);
+        } catch (RuntimeException | Error failure) {
+            releasePrivateDeclaration();
+            throw failure;
+        }
+    }
+
     /** Qualify the immutable raw declaration before any secret resolution or physical access. */
     DeclarationLease acquirePrivateDeclaration(CatalogExecutionBinding binding, String tenantId,
             java.util.function.Consumer<SourceCatalogDeclaration> qualify) {
-        synchronized (catalogLock) {
-            requireOpen();
-            privateDeclarations = Math.incrementExact(privateDeclarations);
-        }
+        enterPrivateDeclaration();
         try {
             var accepted = verifyDeclaration(binding, tenantId);
             qualify.accept(accepted.declaration());
@@ -314,6 +329,13 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         } catch (RuntimeException | Error failure) {
             releasePrivateDeclaration();
             throw failure;
+        }
+    }
+
+    private void enterPrivateDeclaration() {
+        synchronized (catalogLock) {
+            requireOpen();
+            privateDeclarations = Math.incrementExact(privateDeclarations);
         }
     }
 

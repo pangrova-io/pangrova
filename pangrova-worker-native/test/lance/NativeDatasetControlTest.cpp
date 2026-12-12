@@ -81,7 +81,9 @@ proto::RuntimeCommandResponse dispatch(proto::RuntimeCommandType type, const Req
   } else {
     *binding.mutable_catalog() = request.catalog();
     binding.set_tenant_id(request.security().tenant_id());
-    binding.set_warehouse_uri(pangrova::test::LanceManagedSourceTestAuthority::warehouse().string());
+    if constexpr (!std::is_same_v<Request, proto::DatasetSchemaFingerprintRequest>) {
+      binding.set_warehouse_uri(pangrova::test::LanceManagedSourceTestAuthority::warehouse().string());
+    }
   }
   *command.add_worker_local_storage_bindings() = binding;
   const auto serialized = command.SerializeAsString();
@@ -611,7 +613,7 @@ TEST_F(NativeDatasetControlTest, EnumeratesPinnedManifestPagesAndReadsEachPartit
   EXPECT_FALSE(dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, request).success());
 }
 
-TEST_F(NativeDatasetControlTest, MetadataCannotUseUnboundOrCrossScopeWorkerStorage) {
+TEST_F(NativeDatasetControlTest, SchemaRequiresOnlyItsExactWorkerLocalIdentity) {
   const auto request = schemaRequest();
   proto::RuntimeCommand command;
   command.mutable_protocol()->set_major(2);
@@ -628,13 +630,18 @@ TEST_F(NativeDatasetControlTest, MetadataCannotUseUnboundOrCrossScopeWorkerStora
   auto* binding = command.add_worker_local_storage_bindings();
   *binding->mutable_catalog() = request.catalog();
   binding->set_tenant_id("other-tenant");
-  binding->set_warehouse_uri(directory_.path().string());
   EXPECT_FALSE(execute().success());
   binding->set_tenant_id(request.security().tenant_id());
   binding->mutable_catalog()->set_catalog_revision(request.catalog().catalog_revision() + 1);
   EXPECT_FALSE(execute().success());
   *binding->mutable_catalog() = request.catalog();
   EXPECT_TRUE(execute().success());
+  binding->set_warehouse_uri(directory_.path().string());
+  EXPECT_FALSE(execute().success());
+  binding->clear_warehouse_uri();
+  binding->mutable_oss()->set_region("cn-hangzhou");
+  EXPECT_FALSE(execute().success());
+  binding->clear_oss();
   *command.add_worker_local_storage_bindings() = *binding;
   EXPECT_FALSE(execute().success());
 }

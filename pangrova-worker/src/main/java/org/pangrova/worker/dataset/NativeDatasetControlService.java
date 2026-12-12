@@ -254,8 +254,11 @@ public final class NativeDatasetControlService implements AutoCloseable {
                 return RuntimeCommandResponse.newBuilder().setSuccess(true)
                         .setPayload(com.google.protobuf.Any.pack(settled)).build().toByteArray();
             }
-            try (var catalog =
-                    catalogs.leaseControl(intent.catalog(), intent.security(), intent.output())) {
+            boolean schemaOnly = command.getCommandType()
+                    == RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT;
+            try (var catalog = schemaOnly
+                    ? catalogs.leaseSchema(intent.catalog(), intent.security())
+                    : catalogs.leaseControl(intent.catalog(), intent.security(), intent.output())) {
                 return executeCatalog(command, intent, catalog);
             }
         }

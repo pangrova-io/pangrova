@@ -19,22 +19,18 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
-import org.pangrova.protocol.v2.DatasetSchemaFingerprintResult;
 import org.pangrova.protocol.v2.LanceBm25TokenizerProfile;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceIvfFlatL2Spec;
 import org.pangrova.protocol.v2.LanceOfficialIndexRowDomain;
 import org.pangrova.protocol.v2.LanceOfficialIndexSpec;
 import org.pangrova.protocol.v2.LanceUtf8Bm25Spec;
-import org.pangrova.protocol.v2.RuntimeCommandType;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.types.VectorType;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.enums.VectorElementType;
 import org.pangrova.types.primitive.BigIntType;
 import org.pangrova.types.primitive.VarcharType;
-import org.pangrova.worker.jni.NativeCommandBuilder;
-import org.pangrova.worker.jni.NativeRuntime;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -118,15 +114,7 @@ final class OfficialIndexTestSource {
                         : LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD)
                 .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("alice"))
                 .setDeadlineEpochMs(System.currentTimeMillis() + 60_000).build();
-        var request = NativeCommandBuilder.buildCommand(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT,
-                observed);
-        var response = NativeCommandBuilder.requireSuccess(NativeRuntime.nativeCommand(0, request), "official source schema");
-        try {
-            return response.getPayload().unpack(DatasetSchemaFingerprintResult.class)
-                    .getPhysicalSchemaSha256().getDigest().toByteArray();
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Original official source schema observation differs", failure);
-        }
+        return OrdinaryPublicationNativeProducer.observeSchema(descriptor, observed);
     }
 
     /** Independent official SDK reads the exact accepted provider versions and supplies the actual stable field ID. */

@@ -603,6 +603,14 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Authenticates a schema-only command against the installed deployment and retains it until JNI returns. */
+    public CatalogControlLease leaseSchema(CatalogExecutionBinding binding, SecurityContext security) {
+        if (security.getTenantId().isBlank() || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Native schema control requires tenant and principal");
+        }
+        return catalogs.leaseSchema(binding, security.getTenantId());
+    }
+
     /** Leases an exact tenant deployment for metadata control, without acquiring a PageSink. */
     public CatalogControlLease leaseControl(
             CatalogExecutionBinding binding,

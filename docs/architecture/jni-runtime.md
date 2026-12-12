@@ -44,6 +44,11 @@ parsed by C++ classes generated from the exact same canonical descriptor. There
 is no v1 fallback, version negotiation, dual parser or compatibility shim.
 Manual cross-file alignment is not an accepted mechanism.
 
+Native schema fingerprinting validates the installed catalog revision, its tenant
+and principal, then passes only catalog and tenant identity to JNI. The Worker
+computes Arrow and managed Blob input schemas in memory. Storage operations
+acquire their own operation-specific provider leases.
+
 ### 1.3 Messages That Cross the JNI Boundary
 
 | Message family | Direction | Contract |

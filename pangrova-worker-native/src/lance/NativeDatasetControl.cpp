@@ -21,7 +21,6 @@
 
 #include "engine/velox/type/CanonicalPhysicalTypes.h"
 #include "engine/resource/WorkerStorageAuthority.h"
-#include "lance/LanceStorageContext.h"
 #include "lance/LanceBlobStageOwner.h"
 #include "engine/resource/TaskObjectReadBudget.h"
 #include "engine/resource/ExactObjectRoute.h"
@@ -98,8 +97,13 @@ proto::RuntimeCommandResponse NativeDatasetControl::schemaFingerprint(
   try {
     const auto request = unpack<proto::DatasetSchemaFingerprintRequest>(command);
     lance::LanceDatasetPublication::validateSchemaRequest(request);
-    lance::LanceStorageContext storage(pangrova::resource::workerLocalStorage(command.worker_local_storage_bindings(),
-        request.catalog(), request.security().tenant_id(), ""));
+    proto::ObjectStoreExecutionBinding identity;
+    *identity.mutable_catalog() = request.catalog();
+    identity.set_tenant_id(request.security().tenant_id());
+    if (command.worker_local_storage_bindings_size() != 1 ||
+        command.worker_local_storage_bindings(0).SerializeAsString() != identity.SerializeAsString()) {
+      throw std::invalid_argument("Native schema requires the exact worker-local catalog and tenant identity");
+    }
     if (!governor) throw std::runtime_error("Dataset schema fingerprint requires an initialized Native runtime");
     auto pool = governor->veloxMemoryManager()->addLeafPool("dataset-schema-fingerprint");
     const auto type = capability::canonicalPhysicalSchema(request.schema());

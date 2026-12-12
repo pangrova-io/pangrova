@@ -137,15 +137,24 @@ final class OrdinaryPublicationNativeProducer {
             request.addColumnTypes(LogicalType.newBuilder().setCanonicalSql(types.get(i))
                     .setSubstraitType(schema.getStruct().getTypes(i)));
         }
-        var runtime = NativeCommandBuilder.buildCommand(
-                RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request.build());
-        var response = NativeCommandBuilder.requireSuccess(NativeRuntime.nativeCommand(0, runtime), "schema fingerprint");
-        try {
+        return observeSchema(descriptor, request.build());
+    }
+
+    static byte[] observeSchema(CatalogDescriptor descriptor, DatasetSchemaFingerprintRequest request) {
+        try (var deployment = new OrdinaryPublicationNativeQualification.Deployment(descriptor);
+                var lease = deployment.catalogs().leaseSchema(request.getCatalog(), request.getSecurity())) {
+            var runtime = org.pangrova.protocol.v2.RuntimeCommand.newBuilder()
+                    .setProtocol(org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current())
+                    .setCommandType(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT)
+                    .setPayload(com.google.protobuf.Any.pack(request)).addWorkerLocalStorageBindings(lease.storageBinding())
+                    .build();
+            var response = NativeCommandBuilder.requireSuccess(
+                    NativeRuntime.nativeCommand(0, runtime.toByteArray()), "schema fingerprint");
             var digest = response.getPayload().unpack(DatasetSchemaFingerprintResult.class).getPhysicalSchemaSha256();
             assertThat(digest.getDigest().size()).isEqualTo(32);
             return digest.getDigest().toByteArray();
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Native schema observation has the wrong type", failure);
+        } catch (java.io.IOException failure) {
+            throw new java.io.UncheckedIOException("Cannot observe the original deployed Native schema", failure);
         }
     }
 
