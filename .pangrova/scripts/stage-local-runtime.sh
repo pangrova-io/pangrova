@@ -91,12 +91,14 @@ bundle_name="$(basename "$root"/pangrova-native-bundle/target/pangrova-native-bu
 native_sha="$(python3 - "$stage/lib/$bundle_name" "$native_entry" <<'PY'
 import hashlib, sys, zipfile
 with zipfile.ZipFile(sys.argv[1]) as bundle:
-    print(hashlib.sha256(bundle.read(sys.argv[2])).hexdigest())
+    with bundle.open(sys.argv[2]) as library:
+        print(hashlib.file_digest(library, "sha256").hexdigest())
 PY
 )"
 expected_sha="$(python3 - "$native_library" <<'PY'
 import hashlib, sys
-print(hashlib.sha256(open(sys.argv[1], 'rb').read()).hexdigest())
+with open(sys.argv[1], "rb") as library:
+    print(hashlib.file_digest(library, "sha256").hexdigest())
 PY
 )"
 [[ "$native_sha" == "$expected_sha" ]] \
@@ -117,7 +119,8 @@ def frozen(directory):
 
 
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    with path.open("rb") as artifact:
+        return hashlib.file_digest(artifact, "sha256").hexdigest()
 
 
 cli = frozen(stage / "cli")

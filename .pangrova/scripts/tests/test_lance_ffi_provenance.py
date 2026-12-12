@@ -21,11 +21,12 @@ FILESYSTEM_HEADER = "uint32_t pangrova_fs_abi_version(void);\n"
 
 
 def nm_stub(directory, symbols):
-    path = Path(directory) / "nm"
-    path.write_text("#!/bin/sh\n" + "".join(
-        f"echo '0000000000000000 T {symbol}'\n" for symbol in symbols))
-    path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
-    return path
+    listing = "#!/bin/sh\n" + "".join(
+        f"echo '0000000000000000 T {symbol}'\n" for symbol in symbols)
+    for executable in ("llvm-nm", "nm"):
+        path = Path(directory) / executable
+        path.write_text(listing)
+        path.chmod(path.stat().st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
 
 class LanceArchiveProvenanceTest(unittest.TestCase):
