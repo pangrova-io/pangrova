@@ -56,7 +56,6 @@ import javax.sql.DataSource;
 import java.nio.file.Path;
 import java.util.Iterator;
 import java.util.Map;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
@@ -643,7 +642,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 Consumer<TypedRow> consumer) throws Exception {
             var input = retainedInput(reference, owner);
             var callbacks = new PaimonHostCallbacks();
-            format.read(input.accepted(), callbacks.iterator(input.members().iterator()), input.resolvedCatalog(),
+            format.read(input.accepted(), callbacks.iterator(input.members()), input.resolvedCatalog(),
                     callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.consumer(consumer));
             requireComplete(input, owner);
         }
@@ -663,7 +662,7 @@ public final class PaimonAuthoritativeCatalogFactory {
             var input = retainedInput(reference, owner, checkpoint);
             var publication = input.accepted().accepted();
             var callbacks = new PaimonHostCallbacks();
-            var selection = format.inspect(input.accepted(), callbacks.iterator(input.members().iterator()),
+            var selection = format.inspect(input.accepted(), callbacks.iterator(input.members()),
                     input.resolvedCatalog(), input.declaration(),
                     callbacks.consumer(proof -> retained.validate(proof, owner)), callbacks.checkpoint(checkpoint),
                     callbacks.consumer(candidates -> {
@@ -683,10 +682,11 @@ public final class PaimonAuthoritativeCatalogFactory {
             return selection;
         }
 
-        private record RetainedInput(PaimonAcceptedRequest accepted, List<CatalogObjectMembership.Receipt> members,
+        private record RetainedInput(PaimonAcceptedRequest accepted,
+                Iterator<CatalogObjectMembership.Receipt> members,
                 SourceCatalogDeclaration declaration, Map<String, String> resolvedCatalog) {
             private RetainedInput {
-                members = List.copyOf(members);
+                Objects.requireNonNull(members);
                 resolvedCatalog = Map.copyOf(resolvedCatalog);
             }
         }
@@ -705,12 +705,16 @@ public final class PaimonAuthoritativeCatalogFactory {
             }
             checkpoint.run();
             var accepted = retained.acceptedRequest(publication, owner);
-            var members = publication.sdkMembers(start -> retained.members(publication, owner, start, 256), checkpoint);
+            var members = publication.sdkMembers(
+                    start -> retained.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             return new RetainedInput(accepted, members, declaration,
                     resolved(current(deployment), publication.root().tenant()));
         }
 
         private void requireComplete(RetainedInput input, SnapshotPinOwner owner) {
+            if (input.members().hasNext()) {
+                throw new IllegalStateException("Paimon reader did not consume the complete retained membership");
+            }
             var publication = input.accepted().accepted();
             retained.validate(publication, owner);
             if (!input.declaration().equals(requireEnrolled(publication.root()))) {

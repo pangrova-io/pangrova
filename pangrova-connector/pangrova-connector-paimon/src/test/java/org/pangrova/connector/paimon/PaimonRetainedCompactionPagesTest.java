@@ -114,9 +114,13 @@ class PaimonRetainedCompactionPagesTest {
         var request = new PaimonAcceptedRequest(publication, captured.proposal(), PaimonAcceptedRequestKind.APPEND);
         var files = captured.receipts().stream().filter(receipt -> receipt.uri().endsWith(".parquet")).toList();
         long bytes = files.stream().mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
-        try (var scan = PaimonRetainedFileScan.open(request, captured.receipts().iterator(), location,
+        var receipts = captured.receipts();
+        var members = publication.sdkMembers(start -> receipts.subList(start, Math.min(start + 5, receipts.size())),
+                () -> {});
+        try (var scan = PaimonRetainedFileScan.open(request, members, location,
                 () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                 observed -> assertThat(observed).isEqualTo(publication))) {
+            assertThat(members.hasNext()).isFalse();
             var selected = scan.readSelection();
             assertThat(selected.snapshotId()).hasValue(publication.snapshot());
             assertThat(selected.statistics()).isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));

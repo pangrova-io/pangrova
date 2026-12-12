@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.protocol.catalog.PaimonCatalogFormat;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 
@@ -61,11 +62,12 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
                 budget.check(0);
                 if (authority.isClosed()) throw new IllegalStateException("Paimon generated read scope closed");
             };
-            var members = publication.sdkMembers(start -> host.members(publication, owner, start, 256), checkpoint);
+            var members = publication.sdkMembers(
+                    start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             int[] confirmed = {0};
             // This is the original protected physical SDK inspection, not the ordinary merge-on-read
             // route or a Dataset qualification. The host confirms each actual SDK candidate.
-            var observed = format.inspect(host.acceptedRequest(publication, owner), members.iterator(), config,
+            var observed = format.inspect(host.acceptedRequest(publication, owner), members, config,
                     selected.declaration(), value -> host.validate(value, owner), checkpoint,
                     candidates -> {
                         checkpoint.run();
@@ -75,6 +77,9 @@ final class PaimonGeneratedSnapshotPinProvider implements SnapshotPinProvider {
                             throw new IllegalStateException("Paimon generated candidate membership changed");
                         }
                     });
+            if (members.hasNext() || observed.statistics().sourceWorkUnits() != confirmed[0]) {
+                throw new IllegalStateException("Paimon generated read did not confirm the complete SDK selection");
+            }
             requireSelection(publication, observed, expected);
             host.validate(publication, owner);
             checkpoint.run();

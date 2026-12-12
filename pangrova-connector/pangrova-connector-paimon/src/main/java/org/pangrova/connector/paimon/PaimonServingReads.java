@@ -50,6 +50,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.PaimonServingCatalog.Selected;
@@ -439,9 +440,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 budget.check(0);
                 if (authority.isClosed()) throw new IllegalStateException("Paimon query admission closed");
             };
-            var members = publication.sdkMembers(start -> host.members(publication, owner, start, 256), checkpoint);
+            var members = publication.sdkMembers(
+                    start -> host.members(publication, owner, start, PaimonRetainedFileRead.MAX_BATCH), checkpoint);
             var splits = new ArrayList<ConnectorSplit>();
-            var checked = format.inspectServing(host.acceptedRequest(publication, owner), members.iterator(), config,
+            var checked = format.inspectServing(host.acceptedRequest(publication, owner), members, config,
                     selected.declaration(), selected.seed(), host::supportsOssLogicalRead,
                     value -> host.validate(value, owner), checkpoint,
                     candidates -> {
@@ -466,8 +468,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     || !binding.schemaIdentity().equals(checked.schemaIdentity())) {
                 throw new IllegalStateException("Paimon SDK scan differs from the selected publication");
             }
-            if (checked.statistics().sourceWorkUnits() != splits.size()) {
-                throw new IllegalStateException("Paimon retained split count differs from the verified SDK plan");
+            if (members.hasNext() || checked.statistics().sourceWorkUnits() != splits.size()) {
+                throw new IllegalStateException(
+                        "Paimon retained membership or split count differs from the verified SDK plan");
             }
             return ConnectorSplitSource.fixed(splits);
         } catch (IOException failure) {

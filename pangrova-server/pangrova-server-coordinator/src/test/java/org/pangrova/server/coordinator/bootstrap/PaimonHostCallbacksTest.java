@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PaimonHostCallbacksTest {
     @Test
@@ -67,6 +68,59 @@ class PaimonHostCallbacksTest {
         assertThat(observed).containsExactly(row);
         assertThat(operations).containsExactly("checkpoint", "unissued", "parent", "restore", "reserve", "start",
                 "acknowledge", "observed", "confirm");
+    }
+
+    @Test
+    void retainedMembershipFetchesOnlyDemandedPagesInHostContext() throws Exception {
+        var thread = Thread.currentThread();
+        ClassLoader host = thread.getContextClassLoader();
+        var callbacks = new PaimonHostCallbacks();
+        var root = createPlan().root();
+        var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), 1, "c".repeat(64),
+                "d".repeat(64), "e".repeat(64), 513);
+        var starts = new ArrayList<Integer>();
+        var members = callbacks.iterator(publication.sdkMembers(start -> {
+            assertThat(thread.getContextClassLoader()).isSameAs(host);
+            starts.add(start);
+            return java.util.stream.IntStream.range(start, Math.min(start + 256, 513))
+                    .mapToObj(i -> new CatalogObjectMembership.Receipt(root.scope().namespaceId(),
+                            root.scope().tableRoot() + "/data-" + i, "version-" + i, 17, "a".repeat(64))).toList();
+        }, () -> assertThat(thread.getContextClassLoader()).isSameAs(host)));
+        try (var plugin = new URLClassLoader(new URL[0], host)) {
+            thread.setContextClassLoader(plugin);
+            try {
+                assertThat(members.hasNext()).isTrue();
+                assertThat(starts).isEmpty();
+                for (int i = 0; i < 513; i++) {
+                    assertThat(members.next().version()).isEqualTo("version-" + i);
+                    assertThat(starts).hasSize(i / 256 + 1);
+                    assertThat(thread.getContextClassLoader()).isSameAs(plugin);
+                }
+                assertThat(members.hasNext()).isFalse();
+                assertThatThrownBy(members::next).isInstanceOf(java.util.NoSuchElementException.class);
+                assertThat(starts).containsExactly(0, 256, 512);
+            } finally {
+                thread.setContextClassLoader(host);
+            }
+        }
+    }
+
+    @Test
+    void retainedMembershipKeepsTheIdentityLimitAcrossPages() {
+        var root = createPlan().root();
+        var publication = new PaimonRetainedPublication(root, UUID.randomUUID(), 1, "c".repeat(64),
+                "d".repeat(64), "e".repeat(64), 4096);
+        var receipt = new CatalogObjectMembership.Receipt(root.scope().namespaceId(),
+                root.scope().tableRoot() + "/" + "x".repeat(4096), "version", 17, "a".repeat(64));
+        long limit = PaimonRetainedPublication.MAX_SDK_IDENTITY_BYTES
+                / PaimonRetainedPublication.sdkIdentityBytes(receipt);
+        var members = publication.sdkMembers(start -> java.util.Collections.nCopies(256, receipt), () -> {});
+        for (long i = 0; i < limit; i++) assertThat(members.next()).isEqualTo(receipt);
+        assertThatThrownBy(members::next).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("identity budget");
+        var stopped = publication.sdkMembers(start -> List.of(), () -> {});
+        assertThatThrownBy(stopped::next).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("accepted count");
     }
 
     private static PaimonStagedObject.Plan createPlan() {
