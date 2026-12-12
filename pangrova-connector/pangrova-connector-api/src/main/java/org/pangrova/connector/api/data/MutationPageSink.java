@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.data;
 
+import org.pangrova.connector.api.enums.RowMutationAction;
+
 import org.pangrova.batch.api.reader.ReadableBatch;
 import org.pangrova.common.api.annotation.Experimental;
 

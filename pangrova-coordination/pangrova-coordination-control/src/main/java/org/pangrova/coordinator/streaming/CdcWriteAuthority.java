@@ -20,7 +20,7 @@ import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.streaming.api.checkpoint.StreamState;
-import org.pangrova.common.cdc.CdcTargetKind;
+import org.pangrova.common.enums.CdcTargetKind;
 
 import java.util.EnumSet;
 import java.util.List;

@@ -533,6 +533,12 @@ fragment with `finishWithMetadata()`; the Coordinator publishes it with
 `BoundCdcPageSinkWriter` and publishes their fragments through the same connector commit
 contract and the durable write journal.
 
+Connector implementations import `RowMutationAction` and `NativeDatasetSchemaProfile`
+from `org.pangrova.connector.api.enums`. Use `RowMutationAction.code()` for the row action
+carried by a write. `NativeDatasetSchemaProfile` identifies the declared schema semantics.
+The shared `org.pangrova.common.enums.CdcTargetKind` interprets the `cdc.target.kind`
+property for stream definitions and event tables.
+
 **Relationship between ClassLoader isolation and the Native layer**: Java ClassLoader isolation applies only to Java-layer Connector plugins (metadata, Split planning, transaction management). The Native-layer DataSourceFactory is registered by the `connector_type` string (such as `"iceberg"`, `"paimon"`); it is a global, stateless format reader and is not affected by Java ClassLoader isolation. When multiple Connectors need to read the Parquet format, the Native layer shares the same `ParquetFormatReader` instance and distinguishes the semantics of different lakehouse formats via `SplitInfo.connector_info` (oneof) (such as Iceberg Delete File handling vs Paimon LSM Merge). Therefore, Java-layer ClassLoader isolation and Native-layer DataSourceFactory registration are two independent dimensions that do not interfere with each other.
 
 ### 5.2 Properties Key Specification

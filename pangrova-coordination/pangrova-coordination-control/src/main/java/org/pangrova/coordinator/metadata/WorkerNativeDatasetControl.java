@@ -695,7 +695,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     @Override
     public byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
-            org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile profile) {
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
         return schemaObservation(session, columns, false, List.of(), profile)
                 .getPhysicalSchemaSha256().getDigest().toByteArray();
     }
@@ -739,13 +739,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
             List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns) {
         return schemaObservation(session, columns, includeInputSchema, managedBlobColumns,
-                org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD);
+                org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD);
     }
 
     private DatasetSchemaFingerprintResult schemaObservation(ConnectorSession session,
             List<ConnectorTableMetadata.Column> columns, boolean includeInputSchema, List<String> managedBlobColumns,
-            org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile profile) {
-        if (profile != org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
+        if (profile != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
                 && !managedBlobColumns.isEmpty()) {
             throw new IllegalArgumentException("Realtime event schema does not declare original Blob input");
         }

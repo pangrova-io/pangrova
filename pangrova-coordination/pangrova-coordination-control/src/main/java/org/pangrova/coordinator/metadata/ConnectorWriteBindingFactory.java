@@ -85,7 +85,7 @@ public final class ConnectorWriteBindingFactory {
     private static WriteOutputBinding lance(CatalogExecutionBinding catalog,
             SerializedConnectorOutputHandle serialized, NativeWriteAllocation nativeOutput,
             java.util.Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> baseSnapshot,
-            org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile profile) {
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
         if (!nativeOutput.writeColumnNames().equals(serialized.getWriteColumnNamesList())) {
             throw new IllegalArgumentException("Native allocation columns differ from connector handle");
         }
@@ -107,7 +107,7 @@ public final class ConnectorWriteBindingFactory {
             case DELETE -> throw new IllegalArgumentException(
                     "Row deletion uses the control-plane path, not distributed write binding");
         };
-        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && operation != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
             throw new IllegalArgumentException("Realtime event schema is reserved for the original empty CREATE");
         }

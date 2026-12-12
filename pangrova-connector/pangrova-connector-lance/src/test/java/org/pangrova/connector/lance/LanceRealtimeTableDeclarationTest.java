@@ -1,8 +1,8 @@
 package org.pangrova.connector.lance;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.cdc.CdcTargetKind;
-import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.common.enums.CdcTargetKind;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.types.mapping.PangrovaTypeConverter;
 

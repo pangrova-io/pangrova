@@ -1,7 +1,7 @@
 package org.pangrova.protocol.write;
 
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
-import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.protocol.type.VectorLogicalType;
 import org.pangrova.protocol.v2.OrdinaryDatasetVectorColumn;
 import org.pangrova.types.VectorType;

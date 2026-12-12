@@ -4,7 +4,7 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
-import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.file.ExactObjectRevision;

@@ -76,7 +76,7 @@ final class NativeWriteSession {
 
     boolean mutationActions() { return mutationActions; }
 
-    void requireMutationPhase(org.pangrova.connector.api.data.RowMutationAction action) {
+    void requireMutationPhase(org.pangrova.connector.api.enums.RowMutationAction action) {
         if (action.phase() < mutationPhase) {
             throw new IllegalArgumentException("Original MERGE retractions must precede additions");
         }

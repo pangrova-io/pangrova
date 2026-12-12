@@ -63,8 +63,8 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
                         org.pangrova.types.mapping.PangrovaTypeConverter.toType(column.type()).getTypeSignature()))
                 .toList();
         var names = columns.stream().map(LanceColumn::name).toList();
-        var properties = Map.of(org.pangrova.common.cdc.CdcTargetKind.PROPERTY,
-                org.pangrova.common.cdc.CdcTargetKind.EVENT_TABLE.name());
+        var properties = Map.of(org.pangrova.common.enums.CdcTargetKind.PROPERTY,
+                org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE.name());
         // This is the durable, metadata-only original v0 definition, not a fabricated Native publication.
         byte[] fence = org.pangrova.common.crypto.Sha256Digests.sha256().digest(
                 String.join(",", names).getBytes(java.nio.charset.StandardCharsets.UTF_8));

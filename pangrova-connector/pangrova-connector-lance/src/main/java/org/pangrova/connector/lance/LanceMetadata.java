@@ -321,12 +321,12 @@ public final class LanceMetadata implements ConnectorMetadata,
         requireManagedDeclaration(metadata);
         List<LanceColumn> columns = createColumns(metadata);
         var declaredProfile = LanceRealtimeTableDeclaration.profile(metadata.properties(), columns);
-        var profile = declaredProfile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD
+        var profile = declaredProfile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
                 && (qualifiedS3Ordinary || warehouse.startsWith("oss://"))
                 && columns.stream().anyMatch(column ->
                         column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
-                ? org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.ORDINARY_VECTOR : declaredProfile;
-        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+                ? org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR : declaredProfile;
+        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && !nativeControl().supportsRealtimeEventTableCreate()) {
             throw new UnsupportedOperationException("Formal realtime event CREATE is not qualified");
         }
@@ -338,7 +338,7 @@ public final class LanceMetadata implements ConnectorMetadata,
         // Event v1 must retain its actual EMPTY_TRANSACTION and the two
         // exact final metadata receipts before the independent v2 operation.
         if (qualifiedS3Ordinary || (profile
-                == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.REALTIME_EVENT
+                == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && table.datasetUri().startsWith("s3://"))) {
             return allocateQualifiedS3Ordinary(session, table);
         }
@@ -665,10 +665,10 @@ public final class LanceMetadata implements ConnectorMetadata,
             List<LanceColumn> columns, Map<String, String> properties) {
         LanceFileDeclaration.requireExact(columns, properties);
         var profile = LanceRealtimeTableDeclaration.profile(properties, columns);
-        if (profile == org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.STANDARD
+        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
                 && current.datasetUri().startsWith("oss://") && columns.stream().anyMatch(column ->
                         column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)) {
-            profile = org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+            profile = org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR;
         }
         byte[] schema = nativeControl().schemaFingerprint(session,
                 columns.stream().map(LanceColumn::metadata).toList(), profile);

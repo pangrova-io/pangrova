@@ -1,7 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.task;
 
 import org.junit.jupiter.api.Test;
-import org.pangrova.common.cdc.CdcTargetKind;
+import org.pangrova.common.enums.CdcTargetKind;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.Identifier;

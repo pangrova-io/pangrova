@@ -11,7 +11,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.data.MutationPageSink;
-import org.pangrova.connector.api.data.RowMutationAction;
+import org.pangrova.connector.api.enums.RowMutationAction;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;

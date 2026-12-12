@@ -21,7 +21,7 @@ class LanceRealtimeCdcOutputHandleTest {
                 "event-table", "file:///warehouse/events", RealtimeCdcEventSchema.columns().stream()
                 .map(column -> new LanceColumn(column.name(), column.type(),
                         PangrovaTypeConverter.toType(column.type()).getTypeSignature())).toList(),
-                Map.of(org.pangrova.common.cdc.CdcTargetKind.PROPERTY, "EVENT_TABLE"), new byte[32], 7, 1, 0);
+                Map.of(org.pangrova.common.enums.CdcTargetKind.PROPERTY, "EVENT_TABLE"), new byte[32], 7, 1, 0);
         var base = new AcceptedSourceSnapshot(new SourceCatalogDeployment("catalog", "incarnation", 1),
                 "tenant", "event-table", 1, table.datasetUri(), 7,
                 "_pangrova/prepared/" + "1".repeat(64) + ".manifest", new byte[32], new byte[32], 20,

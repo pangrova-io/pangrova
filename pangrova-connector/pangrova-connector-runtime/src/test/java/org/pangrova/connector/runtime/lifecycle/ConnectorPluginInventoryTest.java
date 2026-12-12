@@ -10,7 +10,7 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.batch.arrow.ColumnarBatch;
 import org.pangrova.connector.api.data.MutationPageSink;
-import org.pangrova.connector.api.data.RowMutationAction;
+import org.pangrova.connector.api.enums.RowMutationAction;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;

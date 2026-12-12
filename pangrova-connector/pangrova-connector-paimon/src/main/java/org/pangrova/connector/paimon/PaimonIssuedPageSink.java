@@ -386,7 +386,7 @@ public final class PaimonIssuedPageSink implements ColumnarPageSink,
     }
 
     @Override public synchronized void appendMutationBatch(ReadableBatch batch,
-            java.util.function.IntFunction<org.pangrova.connector.api.data.RowMutationAction> actions) {
+            java.util.function.IntFunction<org.pangrova.connector.api.enums.RowMutationAction> actions) {
         requireOpen();
         if (fixed == null || !fixed.output().slots().primaryKeyMerge() || !columns.equals(batch.columns())) {
             stopped = true;

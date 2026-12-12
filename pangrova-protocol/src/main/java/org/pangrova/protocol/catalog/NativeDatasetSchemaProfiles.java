@@ -1,6 +1,6 @@
 package org.pangrova.protocol.catalog;
 
-import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 
 /** Canonical projection of the connector-owned explicit Native schema profile. */

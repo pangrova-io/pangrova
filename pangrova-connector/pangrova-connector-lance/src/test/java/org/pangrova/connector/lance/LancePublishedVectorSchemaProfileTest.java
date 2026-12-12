@@ -17,7 +17,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
-import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.connector.api.metadata.NativeWritePreparation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;

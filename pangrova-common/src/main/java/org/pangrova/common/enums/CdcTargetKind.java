@@ -1,4 +1,4 @@
-package org.pangrova.common.cdc;
+package org.pangrova.common.enums;
 
 import org.pangrova.common.api.annotation.Experimental;
 

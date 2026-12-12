@@ -4,7 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
-import org.pangrova.connector.api.metadata.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.protocol.type.VectorLogicalType;

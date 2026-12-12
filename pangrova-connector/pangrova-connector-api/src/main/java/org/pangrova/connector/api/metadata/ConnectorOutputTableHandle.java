@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
+
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;

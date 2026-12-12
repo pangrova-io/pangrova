@@ -1,7 +1,7 @@
 package org.pangrova.streaming.api.checkpoint;
 
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
-import org.pangrova.common.cdc.CdcTargetKind;
+import org.pangrova.common.enums.CdcTargetKind;
 
 import java.time.Instant;
 import java.util.Map;

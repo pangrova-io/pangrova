@@ -18,7 +18,7 @@ import org.apache.calcite.rex.RexShuttle;
 import org.apache.calcite.rex.RexUtil;
 import org.apache.calcite.sql.fun.SqlStdOperatorTable;
 import org.apache.calcite.sql.type.SqlTypeName;
-import org.pangrova.connector.api.data.RowMutationAction;
+import org.pangrova.connector.api.enums.RowMutationAction;
 import org.pangrova.planner.metadata.PlanTable;
 
 import java.math.BigDecimal;

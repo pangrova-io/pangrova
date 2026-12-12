@@ -1,4 +1,4 @@
-package org.pangrova.connector.api.metadata;
+package org.pangrova.connector.api.enums;
 
 import org.pangrova.common.api.annotation.Experimental;
 

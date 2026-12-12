@@ -46,8 +46,8 @@ class CdcWriteAuthorityTest {
         var ordinary = state("UPDATE,DELETE");
         var events = ordinary.toBuilder().streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY,
                 "UPDATE,DELETE", StreamState.TARGET_KIND_PROPERTY, "EVENT_TABLE")).build();
-        assertThat(ordinary.targetKind()).isEqualTo(org.pangrova.common.cdc.CdcTargetKind.BUSINESS_ROWS);
-        assertThat(events.targetKind()).isEqualTo(org.pangrova.common.cdc.CdcTargetKind.EVENT_TABLE);
+        assertThat(ordinary.targetKind()).isEqualTo(org.pangrova.common.enums.CdcTargetKind.BUSINESS_ROWS);
+        assertThat(events.targetKind()).isEqualTo(org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE);
         assertThat(CdcWriteAuthority.privileges(events)).containsExactlyInAnyOrder(Privilege.UPDATE, Privilege.DELETE);
         var mode = new org.pangrova.coordinator.query.task.write.WriteAllocationIntent(
                 org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE, Map.of());

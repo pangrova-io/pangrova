@@ -30,7 +30,7 @@ import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
 import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
-import org.pangrova.common.cdc.CdcTargetKind;
+import org.pangrova.common.enums.CdcTargetKind;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.planner.metadata.DdlTypeMapper;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;

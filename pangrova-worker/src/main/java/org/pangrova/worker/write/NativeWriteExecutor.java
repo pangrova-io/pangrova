@@ -319,12 +319,12 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             throw new IllegalArgumentException("Original MERGE batch has no exact action channel");
         }
         int actionOrdinal = session.columnNames().size();
-        java.util.function.IntFunction<org.pangrova.connector.api.data.RowMutationAction> actions = row -> {
+        java.util.function.IntFunction<org.pangrova.connector.api.enums.RowMutationAction> actions = row -> {
             var value = batch.value(row, actionOrdinal);
             if (!(value instanceof Integer code)) {
                 throw new IllegalArgumentException("Original MERGE action is not an INTEGER");
             }
-            return org.pangrova.connector.api.data.RowMutationAction.fromCode(code);
+            return org.pangrova.connector.api.enums.RowMutationAction.fromCode(code);
         };
         for (int row = 0; row < batch.rowCount(); row++) session.requireMutationPhase(actions.apply(row));
         int[] ordinals = java.util.stream.IntStream.range(0, actionOrdinal).toArray();
