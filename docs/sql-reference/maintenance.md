@@ -448,6 +448,12 @@ advance the accepted publication together with the SDK pointer. For data
 compaction, rewritten files use the
 original planning snapshot's data sequence number so later delete files still apply.
 
+For an ordinary JDBC Iceberg table, five small files in one partition meet
+the default BinPack minimum. After five single-row commits, `COMPACT` can
+report `files_compacted = 5` and `files_produced = 1`. Read the result row
+from the command. Use `FOR VERSION AS OF` with the snapshot IDs from before
+and after compaction to compare their contents.
+
 Iceberg expiration is metadata-only. Dry runs use the official SDK planner on
 an immutable observed metadata base, including retained tags, branches and
 retention defaults. A successful mutation reports the number of expired
