@@ -3,6 +3,7 @@
 
 #include "engine/memory/ColumnarMemoryPool.h"
 #include "engine/velox/serde/CanonicalArrowBatchBridge.h"
+#include "engine/velox/serde/CanonicalArrowSchema.h"
 #include "velox/vector/LazyVector.h"
 #include "velox/vector/SelectivityVector.h"
 
@@ -27,15 +28,15 @@ LanceBlobInputWriter::LanceBlobInputWriter(
   }
   // A plan may use synthetic top-level names. Resolve them once against the
   // original connector allocation, preserving the actual nested physical types.
-  logical_output_ = facebook::velox::ROW(allocation.schema()->field_names(), plan_output_->children());
+  auto namedOutput = facebook::velox::ROW(allocation.schema()->field_names(), plan_output_->children());
   auto empty = std::dynamic_pointer_cast<facebook::velox::RowVector>(
-      facebook::velox::BaseVector::create(logical_output_, 0, pool_.get()));
+      facebook::velox::BaseVector::create(namedOutput, 0, pool_.get()));
   velox::validateArrowExportTypes(empty);
-  const auto physical = velox::exportArrowRecordBatch(empty, pool_.get())->schema();
+  named_physical_schema_ = velox::exportArrowRecordBatch(empty, pool_.get())->schema();
   arrow_pool_ = std::make_shared<memory::ColumnarMemoryPool>(pool_);
   spool_ = std::make_unique<LanceBlobInputSpool>(std::move(config.privateDirectory),
       allocation.schema(), arrow_pool_.get(), config.maximumRows, config.maximumObjectBytes,
-      config.maximumTotalBytes, config.maximumObjects, std::move(config.stopped), physical);
+      config.maximumTotalBytes, config.maximumObjects, std::move(config.stopped), named_physical_schema_);
 }
 
 std::unique_ptr<LanceBlobInputWriter> LanceBlobInputWriter::fromAllocation(
@@ -99,10 +100,9 @@ void LanceBlobInputWriter::writeBatch(const facebook::velox::RowVectorPtr& batch
     }
     facebook::velox::LazyVector::ensureLoadedRows(
         batch, facebook::velox::SelectivityVector(batch->size()));
-    auto named = std::make_shared<facebook::velox::RowVector>(pool_.get(),
-        logical_output_, batch->nulls(), batch->size(), batch->children());
-    velox::validateArrowExportTypes(named);
-    spool_->appendPhysical(velox::exportArrowRecordBatch(named, pool_.get()));
+    velox::validateArrowExportTypes(batch);
+    auto physical = velox::exportArrowRecordBatch(batch, pool_.get());
+    spool_->appendPhysical(velox::bindCanonicalArrowSchema(physical, named_physical_schema_));
   } catch (...) {
     closed_ = true;
     throw;

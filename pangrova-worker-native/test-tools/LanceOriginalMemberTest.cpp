@@ -189,6 +189,11 @@ void sdkInventoryAndTransfer() {
 
   auto vector = pangrova::velox::importArrowRecordBatch(*batch, pool.get());
   auto planType = std::dynamic_pointer_cast<const facebook::velox::RowType>(vector->type());
+  const auto computed = checked(arrow::StructArray::Make({payloads, uris},
+      {arrow::field("field_0", arrow::binary()), arrow::field("field_1", arrow::utf8())}));
+  auto physical = arrow::RecordBatch::Make(arrow::schema({arrow::field("column_0", arrow::int64()),
+      arrow::field("column_1", computed->type())}), 1, {ids, computed});
+  auto computedVector = pangrova::velox::importArrowRecordBatch(*physical, pool.get());
   // Two independent Native output attempts each produce and retain a
   // complete Arrow stream under their own originally reserved root.
   FileContentDigest allocationDigest;
@@ -218,7 +223,7 @@ void sdkInventoryAndTransfer() {
     pangrova::executor::OutputQueue queue(1);
     auto outcome = std::make_shared<std::atomic<pangrova::executor::WriteProducerOutcome>>(
         pangrova::executor::WriteProducerOutcome::RUNNING);
-    require(queue.tryPush(vector), "actual Native output queue");
+    require(queue.tryPush(partition == 0 ? computedVector : vector), "actual Native output queue");
     require(pangrova::executor::markWriteProducerSucceeded(outcome), "completed producer");
     queue.close();
     auto facts = pangrova::executor::drainOutputToOriginalLanceInput(&queue, outcome, *original);

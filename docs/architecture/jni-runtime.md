@@ -49,6 +49,11 @@ and principal, then passes only catalog and tenant identity to JNI. The Worker
 computes Arrow and managed Blob input schemas in memory. Storage operations
 acquire their own operation-specific provider leases.
 
+For an original Arrow write, the Worker obtains nested field names from the
+Substrait DML root. It binds the computed Velox batch to those names before
+checking the connector's frozen Arrow layout and writing the retained segments.
+The binding preserves the original buffers and validates scalar representations.
+
 ### 1.3 Messages That Cross the JNI Boundary
 
 | Message family | Direction | Contract |

@@ -50,7 +50,7 @@ class LanceBlobInputWriter final {
   const std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
   const facebook::velox::RowTypePtr plan_output_;
   const LanceBlobInputSchema allocation_;
-  facebook::velox::RowTypePtr logical_output_;
+  std::shared_ptr<arrow::Schema> named_physical_schema_;
   std::shared_ptr<memory::ColumnarMemoryPool> arrow_pool_;
   std::unique_ptr<LanceBlobInputSpool> spool_;
   bool closed_ = false;
