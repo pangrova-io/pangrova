@@ -20,7 +20,15 @@ public record WriteAuthorityRequest(
         QualifiedTableName table, ConnectorSession session, String writeMode,
         List<TablePermission> observedReadPermissions, Set<Privilege> requiredWritePrivileges,
         WriteDeclarationSnapshot compiledDeclaration, boolean internalMaterializationExecution,
-        Optional<SynchronousGeneratedWrite.Plan> synchronousWritePlan) {
+        Optional<SynchronousGeneratedWrite.Plan> synchronousWritePlan, Optional<String> retainedMediaColumn) {
+    public WriteAuthorityRequest(QualifiedTableName table, ConnectorSession session, String writeMode,
+            List<TablePermission> observedReadPermissions, Set<Privilege> requiredWritePrivileges,
+            WriteDeclarationSnapshot compiledDeclaration, boolean internalMaterializationExecution,
+            Optional<SynchronousGeneratedWrite.Plan> synchronousWritePlan) {
+        this(table, session, writeMode, observedReadPermissions, requiredWritePrivileges, compiledDeclaration,
+                internalMaterializationExecution, synchronousWritePlan, Optional.empty());
+    }
+
     public WriteAuthorityRequest(QualifiedTableName table, ConnectorSession session, String writeMode,
             List<TablePermission> observedReadPermissions, Set<Privilege> requiredWritePrivileges,
             WriteDeclarationSnapshot compiledDeclaration, boolean internalMaterializationExecution) {
@@ -55,5 +63,27 @@ public record WriteAuthorityRequest(
                 || permission.readMode() != AuthorizedReadMode.SECURITY_TRANSFORMED)) {
             throw new IllegalArgumentException("Write reads require actual protected compilation observations");
         }
+        Objects.requireNonNull(retainedMediaColumn);
+        if (retainedMediaColumn.isPresent()) {
+            if (internalMaterializationExecution || compiledDeclaration.hasGeneratedColumns()
+                    || !"INSERT".equals(writeMode) || !requiredWritePrivileges.equals(Set.of(Privilege.INSERT))
+                    || observedReadPermissions.size() != 1) {
+                throw new IllegalArgumentException("Retained media requires its single original INSERT read");
+            }
+            var read = observedReadPermissions.get(0);
+            if (!read.table().equals(table) || !read.columns().equals(Set.of(retainedMediaColumn.orElseThrow()))
+                    || read.observedPolicy().rowFilter().isPresent()
+                    || read.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent)) {
+                throw new IllegalArgumentException("Retained media requires its exact untransformed column");
+            }
+        }
+    }
+
+    /** The transaction rechecks RAW_READ before admitting a physical retained-cell read. */
+    public List<TablePermission> readsForAuthorization() {
+        if (retainedMediaColumn.isEmpty()) return observedReadPermissions;
+        return List.of(new TablePermission(table, Set.of(retainedMediaColumn.orElseThrow()), Privilege.SELECT,
+                AuthorizedReadMode.RAW_READ,
+                org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty()));
     }
 }

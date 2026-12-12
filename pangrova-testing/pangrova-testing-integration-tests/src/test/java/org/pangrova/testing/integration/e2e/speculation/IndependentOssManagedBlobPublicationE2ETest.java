@@ -23,7 +23,6 @@ import javax.sql.DataSource;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
-import java.util.HexFormat;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.awaitility.Awaitility.await;
@@ -77,6 +76,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                 var input = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
                         ProcessSecurityAuthority.TENANT, true, append, held ? processes.originalOssHeldRead() : null);
+                OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
                 var staging = directory.resolve("input.staging");
                 JsonMapperFactory.shared().writeValue(staging.toFile(), input);
                 Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
@@ -116,7 +116,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
 
     private static void verifyOriginal(DataSource db, ManagedBlobQualificationMain.InitialOss initial,
             OssVersionedObjectFixture wire, long version) throws Exception {
-        var committed = new JdbcWriteCommitJournal(db).getEntry(initial.executionId()).orElseThrow();
+        var committed = new JdbcWriteCommitJournal(db).getReceipt(initial.executionId()).orElseThrow();
         assertThat(committed.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(committed.publication().publishedVersion()).isEqualTo(version);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
@@ -156,7 +156,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
     private static void verifyHeldMedia(DataSource db, ManagedBlobQualificationMain.OssHeldGenerations generations,
             OssVersionedObjectFixture wire) throws Exception {
         var referenced = generations.referenced();
-        var entry = new JdbcWriteCommitJournal(db).getEntry(referenced.executionId()).orElseThrow();
+        var entry = OriginalBlobAdmissionEvidence.read(db, referenced.executionId());
         var original = org.pangrova.protocol.v2.WriteOutputBinding.parseFrom(entry.writeOutputBinding())
                 .getLance().getOriginalInputAllocation();
         assertThat(original.hasRetainedMedia()).isTrue();
@@ -170,7 +170,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 Math.toIntExact(media.getRangeOffset()), Math.toIntExact(media.getRangeOffset() + media.getRangeLength()));
         assertThat(media.getRangeSha256().getDigest().toByteArray()).isEqualTo(Sha256Digests.sha256().digest(expected));
         var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
-                .decode(entry.authorizationReceipt().authorizationScope());
+                .decode(entry.authorizationScope());
         assertThat(scope.permissions()).anyMatch(permission ->
                 permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
                 && permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
@@ -243,7 +243,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                     String version = row.getString("version_id");
                     var stored = wire.historicalObject(path, version).orElseThrow();
                     assertThat(stored.bytes()).isEqualTo(row.getLong("bytes"));
-                    assertThat(stored.sha256()).isEqualTo(HexFormat.of().formatHex(row.getBytes("sha256")));
+                    assertThat(stored.sha256()).isEqualTo(row.getString("sha256"));
                     var calls = wire.requests().stream().filter(call -> call.path().equals(path)).toList();
                     assertThat(calls.stream().filter(call -> call.method().equals("PUT"))).hasSize(1);
                     assertThat(calls.stream().filter(call -> call.method().equals("HEAD")

@@ -102,6 +102,13 @@ against the definition held by that query, tenant and table. If the statement
 also scans the table as a source, the planner must independently bind the
 source read to an authorized publication.
 
+An admitted retained-media INSERT selects one Blob field from the accepted
+parent snapshot. The Coordinator checks the SELECT policy during planning
+and rechecks permission to read the physical field in the write authorization
+transaction. Row filters and column masks preclude this physical read. At
+commit and recovery, the Coordinator verifies the held selection against
+the original execution, connector allocation, parent snapshot and field.
+
 The combined `--qualify-isolated-catalogs` option stages both independent
 closures within the same role inventory. Both catalogs are active together;
 the probe checks the shared typed declaration and distinct private Hadoop

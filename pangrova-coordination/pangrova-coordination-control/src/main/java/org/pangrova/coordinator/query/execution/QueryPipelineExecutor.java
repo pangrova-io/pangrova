@@ -435,7 +435,10 @@ final class QueryPipelineExecutor {
         if (admission.resolvedMedia().isPresent()) {
             throw new IllegalArgumentException("Original retained media must resolve in the current host");
         }
-        var observation = prepared.context().dmlWriteContext().orElseThrow().policyObservation().orElseThrow();
+        var compiledWrite = prepared.context().dmlWriteContext().orElseThrow();
+        admission.requireTarget(session, compiledWrite.targetTable(), compiledWrite.writeMode(),
+                compiledWrite.partitionSpec());
+        var observation = compiledWrite.policyObservation().orElseThrow();
         if (!observation.reads().isEmpty() || observation.declaration().hasGeneratedColumns()) {
             throw new IllegalArgumentException("Original retained media requires a singleton literal-row INSERT");
         }
@@ -509,11 +512,13 @@ final class QueryPipelineExecutor {
             // An uncertain producer/read outcome retains this existing source hold.
             input = port.originalRetainedMedia(connector, key, pin, snapshot, cell);
         }
-        var permission = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
-                source, java.util.Set.of(cell.column()), org.pangrova.security.api.enums.Privilege.SELECT,
-                org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ,
-                org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot.empty());
-        return new RetainedMedia(input, permission);
+        var protectedRead = permissions.get(0);
+        var projection = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
+                source, java.util.Set.of(cell.column()), protectedRead.privilege(), protectedRead.readMode(),
+                new org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot(
+                        protectedRead.observedPolicy().rowFilter(), java.util.Map.of(cell.column(),
+                                protectedRead.observedPolicy().columnMasks().get(cell.column()))));
+        return new RetainedMedia(input, projection);
     }
 
     private static String quoted(String component) {

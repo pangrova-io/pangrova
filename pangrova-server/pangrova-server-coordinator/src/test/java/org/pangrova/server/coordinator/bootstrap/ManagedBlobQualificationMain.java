@@ -15,7 +15,7 @@ import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmi
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.parser.syntax.AntlrSqlParser;
-import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
+import org.pangrova.persistence.query.api.commit.WriteCommitReceipt;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.query.api.enums.QueryState;
@@ -203,7 +203,7 @@ public final class ManagedBlobQualificationMain {
             certificate = (java.security.cert.X509Certificate) java.security.cert.CertificateFactory
                     .getInstance("X.509").generateCertificate(input);
         }
-        if (!actual.workerExecutionIdentity().toProto().equals(custody.verifiedPeers().apply(certificate).orElseThrow())) {
+        if (!identity.equals(custody.verifiedPeers().apply(certificate).orElseThrow())) {
             throw new IllegalStateException("Original fixture certificate did not resolve the actual current Worker");
         }
         var tls = org.pangrova.transport.http.tls.PemMutualTls.context(Path.of(fixture.custodyCertificate()),
@@ -243,7 +243,7 @@ public final class ManagedBlobQualificationMain {
         @Override public void close() { server.stop(0); }
     }
 
-    private static WriteCommitEntry submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
+    private static WriteCommitReceipt submitWrite(CoordinatorBootstrap bootstrap, QuerySession caller,
             String tenant, int version,
             Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell> media)
             throws Exception {
@@ -267,7 +267,7 @@ public final class ManagedBlobQualificationMain {
             throw new IllegalStateException("Original Blob write failed: " + queryId);
         }
         var journal = new JdbcWriteCommitJournal(bootstrap.metadataDataSource());
-        var entry = journal.getEntry(queryId).orElseThrow();
+        var entry = journal.getReceipt(queryId).orElseThrow();
         if (entry.state() != WriteCommitState.COMMITTED || entry.publication() == null
                 || entry.publication().publishedVersion() != version) {
             throw new IllegalStateException("Original Blob write has no actual committed publication");
@@ -275,7 +275,7 @@ public final class ManagedBlobQualificationMain {
         return entry;
     }
 
-    private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, WriteCommitEntry entry,
+    private static Receipt receipt(CoordinatorBootstrap bootstrap, QuerySession caller, WriteCommitReceipt entry,
             int version, int row) throws Exception {
         var read = readRetainedBlob(bootstrap, caller, entry.commitFingerprint(), version, row);
         return new Receipt(entry.queryId(), entry.commitFingerprint(), read.owner(), read.payload().bytes(),

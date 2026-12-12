@@ -80,11 +80,14 @@ final class LanceCommitFragments {
 
     private static long validateOriginalInput(LanceOutputHandle output, LanceWriteBinding binding,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
-        var original = OriginalArrowInputAllocationCodec.encode(output.nativeOriginalArrowInputAllocation()
-                .orElseThrow());
-        if (!binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask()
-                || !binding.getOriginalInputAllocation().equals(original)) {
+        var original = output.nativeOriginalArrowInputAllocation().orElseThrow();
+        if (binding.hasOriginalInputTask()
+                || !OriginalArrowInputAllocationCodec.matchesConnectorAllocation(original, binding)) {
             throw new IllegalArgumentException("Managed Blob write differs from its original retained allocation");
+        }
+        var input = binding.getOriginalInputAllocation();
+        if (input.hasRetainedMedia() && !context.executionId().equals(input.getRetainedMedia().getExecutionId())) {
+            throw new IllegalArgumentException("Retained Blob input differs from the original commit execution");
         }
         Set<String> workUnits = new HashSet<>();
         Set<String> locations = new HashSet<>();
@@ -95,12 +98,12 @@ final class LanceCommitFragments {
             var attempt = winner.getTaskAttempt();
             if (!attempt.getQueryOrJobId().equals(context.executionId())
                     || !workUnits.add(attempt.getStageId() + ":" + attempt.getPartitionId())
-                    || winner.getRowsWritten() > original.getMaximumRows() - rows
-                    || winner.getInputBytes() > original.getMaximumTotalBytes() - bytes) {
+                    || winner.getRowsWritten() > original.maximumRows() - rows
+                    || winner.getInputBytes() > original.maximumTotalBytes() - bytes) {
                 throw new IllegalArgumentException("Managed Blob original winners differ from the allocated cohort");
             }
             for (var object : winner.getObjectsList()) {
-                if (!locations.add(object.getOpaqueUri()) || locations.size() > original.getMaximumObjects()) {
+                if (!locations.add(object.getOpaqueUri()) || locations.size() > original.maximumObjects()) {
                     throw new IllegalArgumentException("Managed Blob original winner objects are not a bounded cohort");
                 }
             }

@@ -280,7 +280,9 @@ final class QuerySchedulingEngine {
                     sdkWrite);
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
-                    session.internalMaterializationExecution(), queryId);
+                    session.internalMaterializationExecution(), queryId,
+                    originalInput.flatMap(OriginalInputInsertAdmission::resolvedMedia)
+                            .map(media -> media.getSelection().getFieldName()));
             var reservation = writeCommitTracker.reserveWriteContext(queryId);
             if (!reservation.owner()) {
                 if (materialization.isPresent()) {
@@ -473,7 +475,7 @@ final class QuerySchedulingEngine {
             org.pangrova.connector.api.metadata.table.QualifiedTableName table,
             ConnectorMetadata metadata, ConnectorTableHandle handle,
             ConnectorSession session, String writeMode, WritePolicyObservation observation,
-            boolean internalMaterializationExecution, String queryId) {
+            boolean internalMaterializationExecution, String queryId, Optional<String> retainedMediaColumn) {
         var currentMetadata = metadata.getTableMetadata(session, handle);
         var definitions = org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec.decode(
                 currentMetadata.properties());
@@ -487,7 +489,7 @@ final class QuerySchedulingEngine {
                 new WriteAuthorityRequest(table, session, writeMode,
                         observation.reads(), observation.writePrivileges(), observation.declaration(),
                         internalMaterializationExecution,
-                        observation.synchronousInsert().map(proof -> proof.forExecution(queryId))),
+                        observation.synchronousInsert().map(proof -> proof.forExecution(queryId)), retainedMediaColumn),
                 definitions, writeAuthorityResolver);
     }
 

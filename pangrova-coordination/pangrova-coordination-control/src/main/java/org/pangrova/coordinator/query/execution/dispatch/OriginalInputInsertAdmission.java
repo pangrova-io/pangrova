@@ -33,10 +33,20 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
         Objects.requireNonNull(limits);
         Objects.requireNonNull(mediaCell);
         Objects.requireNonNull(resolvedMedia);
-        if ((mediaCell.isPresent() && limits.maximumRows() != 1)
-                || (resolvedMedia.isPresent() && (mediaCell.isEmpty()
-                        || !resolvedMedia.orElseThrow().getExecutionId().equals(executionId)))) {
+        if (mediaCell.isPresent() && limits.maximumRows() != 1) {
             throw new IllegalArgumentException("Original retained media requires its singleton current execution");
+        }
+        if (resolvedMedia.isPresent()) {
+            var input = resolvedMedia.orElseThrow();
+            var selected = input.getSelection();
+            var actual = new RetainedMediaCell(selected.getFieldName(), selected.getPartitionId(),
+                    selected.getPhysicalOffset(), selected.getStableRowId(), selected.getFieldId(),
+                    input.getRangeOffset(), input.getRangeLength());
+            if (!mediaCell.equals(Optional.of(actual)) || !actual.column().equals(input.getDestinationColumn())
+                    || !executionId.equals(input.getExecutionId())
+                    || !tenantId.equals(selected.getAcceptedSnapshot().getTenantId())) {
+                throw new IllegalArgumentException("Resolved media differs from the admitted cell or write owner");
+            }
         }
     }
 
@@ -52,10 +62,18 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
     /** Reconfirm the protected plan's ordinary target after query/tenant admission. */
     public void require(QuerySession session, QualifiedTableName actual, String writeMode,
             java.util.List<String> partitions) {
+        requireTarget(session, actual, writeMode, partitions);
+        if (mediaCell.isPresent() != resolvedMedia.isPresent()) {
+            throw new IllegalArgumentException("Original input requires its resolved media selection");
+        }
+    }
+
+    /** Check the compiled target before taking a retained source hold or reading its bytes. */
+    public void requireTarget(QuerySession session, QualifiedTableName actual, String writeMode,
+            java.util.List<String> partitions) {
         if (!executionId.equals(session.queryId()) || !tenantId.equals(session.tenantId())
                 || !target.equals(actual) || !"INSERT".equals(writeMode) || !partitions.isEmpty()
-                || session.internalMaterializationExecution() || session.stageImportWrite().isPresent()
-                || (mediaCell.isPresent() != resolvedMedia.isPresent())) {
+                || session.internalMaterializationExecution() || session.stageImportWrite().isPresent()) {
             throw new IllegalArgumentException("Original input requires its admitted plain INSERT");
         }
     }

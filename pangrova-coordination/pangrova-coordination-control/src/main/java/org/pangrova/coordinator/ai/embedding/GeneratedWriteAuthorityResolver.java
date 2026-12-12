@@ -87,7 +87,7 @@ final class GeneratedWriteAuthorityResolver {
                 .flatMap(definition -> definition.getSourceColumnsList().stream()).collect(Collectors.toSet());
         Set<String> models = definitions.getDefinitionsList().stream()
                 .map(definition -> definition.getLogicalModelName()).collect(Collectors.toSet());
-        var reads = new ArrayList<>(request.observedReadPermissions());
+        var reads = new ArrayList<>(request.readsForAuthorization());
         if (!sourceColumns.isEmpty()) {
             reads.add(coordinator.compileSource(table, sourceColumns.stream().sorted().toList(), session).permission());
         }

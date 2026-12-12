@@ -268,12 +268,22 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
 
     private static void validateDecodedHandle(WriteCommitEntry entry, SchemaTableName table,
             ConnectorCatalogHandle catalog, WriteOutputBinding binding, ConnectorOutputTableHandle handle) {
-        // Rebuilding the complete binding verifies the payload, columns and native allocation together.
+        var canonical = ConnectorWriteBindingFactory.create(catalog, handle);
+        var input = binding.getLance().getOriginalInputAllocation();
+        if (input.hasRetainedMedia()) {
+            var media = input.getRetainedMedia();
+            if (!entry.queryId().equals(media.getExecutionId())) {
+                throw new IllegalArgumentException("Retained media belongs to a different write execution");
+            }
+            // The host selects the held cell after the connector has allocated the sink.
+            // Reapply the original parent, field and range checks against the decoded allocation.
+            canonical = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(
+                    canonical, media);
+        }
         if (!handle.targetTable().equals(Optional.of(table))
                 || !handle.writeMode().equals(entry.writeMode())
                 || handle.writeBaseSnapshotId().orElse(-1L) != entry.baseSnapshotId()
-                || !ConnectorWriteBindingFactory
-                        .create(catalog, handle).equals(binding)) {
+                || !canonical.equals(binding)) {
             throw new IllegalArgumentException("Decoded output allocation differs from durable write intent");
         }
     }

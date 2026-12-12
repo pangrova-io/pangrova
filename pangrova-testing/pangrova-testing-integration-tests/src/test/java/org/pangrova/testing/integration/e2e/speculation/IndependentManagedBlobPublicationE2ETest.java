@@ -72,6 +72,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", ResultProtocol.GRPC_TLS);
                     var request = new ManagedBlobQualificationMain.Input(processes.authenticatedFixtureActor(),
                             ProcessSecurityAuthority.TENANT);
+                    OriginalBlobAdmissionEvidence.install(processes.metadataDataSource());
                     var staging = directory.resolve("input.staging");
                     JsonMapperFactory.shared().writeValue(staging.toFile(), request);
                     Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
@@ -135,7 +136,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
     private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
             Map<String, WorkerExecutionIdentity> registeredWorkers, int version, long priorData, String inherited)
             throws Exception {
-        var entry = new JdbcWriteCommitJournal(db).getEntry(receipt.executionId()).orElseThrow();
+        var entry = new JdbcWriteCommitJournal(db).getReceipt(receipt.executionId()).orElseThrow();
         assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
         assertThat(entry.commitFingerprint()).isEqualTo(receipt.fingerprint());
         assertThat(entry.publication().publishedVersion()).isEqualTo(version);
@@ -246,9 +247,9 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(row.next()).isFalse();
             }
         }
-        var entry = new JdbcWriteCommitJournal(db).getEntry(execution).orElseThrow();
+        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
         var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
-                .decode(entry.authorizationReceipt().authorizationScope());
+                .decode(entry.authorizationScope());
         assertThat(scope.permissions()).anyMatch(permission ->
                 permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
                 && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
