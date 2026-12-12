@@ -175,7 +175,9 @@ class IndependentMaterializedDatasetE2ETest extends ContainerTestBase {
     private static void requireNonemptySchemaAndValue(byte[] ipc, Schema expectedSchema) throws Exception {
         try (var allocator = new RootAllocator(8 * 1024 * 1024);
              var arrow = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
-            assertThat(arrow.getVectorSchemaRoot().getSchema()).isEqualTo(expectedSchema);
+            Schema actual = arrow.getVectorSchemaRoot().getSchema();
+            assertThat(actual).as("Arrow schema %s, expected %s", actual.toJson(), expectedSchema.toJson())
+                    .isEqualTo(expectedSchema);
             assertThat(arrow.loadNextBatch()).isTrue();
             var root = arrow.getVectorSchemaRoot();
             assertThat(root.getRowCount()).isOne();

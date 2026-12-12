@@ -2,8 +2,8 @@
 #include "engine/result/ResultPayloadQueue.h"
 #include "engine/result/ResultFrameCredit.h"
 #include "engine/columnar/CanonicalBatchStream.h"
+#include "engine/columnar/ResultSchemaOrdinals.h"
 
-#include <arrow/util/key_value_metadata.h>
 #include <folly/ScopeGuard.h>
 
 #include <algorithm>
@@ -244,12 +244,9 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> resultFlightStre
     if (!sameFieldLayout(*storage->field(i), *fields[i])) {
       return arrow::Status::TypeError("Result presentation changes the admitted output type at ordinal ", i);
     }
-    auto metadata = fields[i]->metadata()
-        ? fields[i]->metadata()->Copy() : std::make_shared<arrow::KeyValueMetadata>();
-    metadata->Append("pangrova:result:ordinal", std::to_string(i));
-    fields[i] = fields[i]->WithMetadata(metadata)->WithName(info.column_labels[i]);
+    fields[i] = fields[i]->WithName(info.column_labels[i]);
   }
-  auto display = arrow::schema(std::move(fields), typed->metadata());
+  ARROW_ASSIGN_OR_RAISE(auto display, columnar::resultSchemaWithOrdinals(std::move(fields), typed->metadata()));
   const auto ownership = info.ownership;
   try {
     return std::make_unique<ResultFlightStream>(

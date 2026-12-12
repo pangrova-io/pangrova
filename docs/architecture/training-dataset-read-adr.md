@@ -93,7 +93,9 @@ receipt through the canonical ordered generation report and durable page
 acceptance. It does not reuse the S3 version field. The Native ordered
 writer projects the original scoped provider acknowledgement, and the
 Training Read operator uses the same typed authority and existing scoped
-artifact cache. The cache binds the complete original receipt, generation
+artifact cache. A published empty materialization carries the same top-level field metadata as a Flight result,
+including each projected column's zero-based `pangrova:result:ordinal`.
+The cache binds the complete original receipt, generation
 root and catalog scope before exact-version read or reuse. Typed OSS
 artifacts use the existing bounded provider transfer rather than an
 unversioned filesystem read. The private materialized-vector planner
