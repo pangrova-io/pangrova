@@ -108,7 +108,7 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
         });
         var connector = new LanceConnector(pinned.catalog(), warehouse, Map.of(),
                 Optional.of(scan), Optional.of(fixture.authority()));
-        var actor = session("tenant-a");
+        var actor = session(pinned.tenantId(), pinned.catalog(), pinned.table().schema());
         var metadata = connector.getMetadata(actor);
         var selected = metadata.bindRead(actor, historical.table());
         assertThat(selected.statistics().sourceWorkUnits()).isEqualTo(43);
@@ -199,6 +199,10 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
     }
 
     static ConnectorSession session(String tenant) {
+        return session(tenant, "lance_catalog", "db");
+    }
+
+    private static ConnectorSession session(String tenant, String catalog, String schema) {
         return new ConnectorSession() {
             @Override
             public java.util.Optional<org.pangrova.connector.api.query.ConnectorQueryAuthority> getQueryAuthority() {
@@ -206,8 +210,8 @@ class LanceSplitManagerTest extends org.pangrova.testing.testkit.ContainerTestBa
             }
 
             @Override public String getUser() { return "test-user"; }
-            @Override public Optional<String> getCatalog() { return Optional.of("lance_catalog"); }
-            @Override public Optional<String> getSchema() { return Optional.of("db"); }
+            @Override public Optional<String> getCatalog() { return Optional.of(catalog); }
+            @Override public Optional<String> getSchema() { return Optional.of(schema); }
             @Override public Map<String, String> getProperties() { return Map.of("tenant_id", tenant); }
         };
     }

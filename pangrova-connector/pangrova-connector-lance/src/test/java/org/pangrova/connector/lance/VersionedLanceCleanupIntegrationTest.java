@@ -1,5 +1,7 @@
 package org.pangrova.connector.lance;
 
+import com.lancedb.lance.Dataset;
+import com.lancedb.lance.ReadOptions;
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -77,6 +79,16 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
 
             var pages = sdk.prepare(allocation, List.of(fragment));
             var accepted = sdk.accept(allocation, pages);
+            var sourceVersions = new HashMap<String, String>();
+            for (var page : pages) {
+                for (var object : page.getObjectPage().getObjectsList()) {
+                    if (object.getPurpose() == org.pangrova.protocol.v2.SourceObjectPurpose.SOURCE_OBJECT_PURPOSE_SOURCE) {
+                        var initial = versions(minio, key(URI_TABLE, object.getRelativePath()));
+                        assertThat(initial).hasSize(1).containsValue(false);
+                        sourceVersions.put(object.getRelativePath(), initial.keySet().iterator().next());
+                    }
+                }
+            }
             var request = fixture.cleanupRequest(allocation.executionId()).orElseThrow();
             assertThat(request.getObjectsList()).singleElement().satisfies(object -> {
                 assertThat(object.getRelativePath()).isEqualTo(sidecar.getRelativeObjectKey());
@@ -123,7 +135,40 @@ class VersionedLanceCleanupIntegrationTest extends ContainerTestBase {
             assertThat(fixture.cleanupRequest(allocation.executionId())).isEmpty();
             assertThat(versions(minio, path)).containsExactlyInAnyOrderEntriesOf(remaining);
             try (var allocator = new RootAllocator()) {
-                assertThat(sdk.read(accepted, allocator)).containsExactly(List.of(7), List.of(11));
+                // Sidecar custody alone does not grant Native access to the published data files.
+                assertThatThrownBy(() -> sdk.read(accepted, allocator))
+                        .hasMessageContaining("original manifest receipt");
+                // Reopen the original source bytes with the official SDK. PostgreSQL publishes its
+                // own manifest location, so expose that verified file under the SDK checkout name.
+                var checkout = Files.createDirectory(directory.resolve("published.lance"));
+                assertThat(sourceVersions).containsKey(accepted.getManifestRelativePath());
+                for (var source : sourceVersions.entrySet()) {
+                    var object = key(URI_TABLE, source.getKey());
+                    assertThat(versions(minio, object)).containsExactlyEntriesOf(Map.of(source.getValue(), false));
+                    byte[] bytes = readVersion(minio, object, source.getValue());
+                    var destination = checkout.resolve(source.getKey());
+                    if (source.getKey().equals(accepted.getManifestRelativePath())) {
+                        assertThat(bytes.length).isEqualTo(accepted.getSizeBytes());
+                        assertThat(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(bytes))
+                                .isEqualTo(accepted.getManifestSha256());
+                        destination = checkout.resolve("_versions").resolve(accepted.getVersion() + ".manifest");
+                    }
+                    Files.createDirectories(destination.getParent());
+                    Files.write(destination, bytes);
+                }
+                var options = new ReadOptions.Builder().setVersion(Math.toIntExact(accepted.getVersion())).build();
+                try (var published = Dataset.open(allocator, checkout.toString(), options);
+                        var scan = published.newScan(); var reader = scan.scanBatches()) {
+                    assertThat(published.version()).isEqualTo(accepted.getVersion());
+                    var values = new java.util.ArrayList<Object>();
+                    while (reader.loadNextBatch()) {
+                        var batch = reader.getVectorSchemaRoot();
+                        for (int row = 0; row < batch.getRowCount(); row++) {
+                            values.add(batch.getVector(0).getObject(row));
+                        }
+                    }
+                    assertThat(values).containsExactly(7, 11);
+                }
             }
         }
     }
