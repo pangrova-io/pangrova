@@ -45,13 +45,17 @@ public final class ExactSourceReadContract {
 
     /** Keeps the original object namespace of an accepted Iceberg catalog publication. */
     public static DataSplit attachIceberg(DataSplit split, ExactObjectRevision revision, String tableRoot) {
-        if (!"iceberg".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Iceberg split");
+        if (!ConnectorFormat.ICEBERG.connectorId().equals(split.getConnectorId())) {
+            throw new IllegalArgumentException("Expected Iceberg split");
+        }
         return attach(split, revision, Optional.of(tableRoot));
     }
 
     /** Attaches the table-scoped namespace from an independently accepted Paimon publication. */
     public static DataSplit attachPaimon(DataSplit split, ExactObjectRevision revision, String tableRoot) {
-        if (!"paimon".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Paimon split");
+        if (!ConnectorFormat.PAIMON.connectorId().equals(split.getConnectorId())) {
+            throw new IllegalArgumentException("Expected Paimon split");
+        }
         return attach(split, revision, Optional.of(tableRoot));
     }
 
@@ -281,7 +285,7 @@ public final class ExactSourceReadContract {
     }
 
     private static void requireShape(DataSplit split, ExactObjectRevision revision) {
-        requireMatchingCatalog(split);
+        var domain = requireMatchingCatalog(split);
         var publication = publicationScope(split);
         if (publication.isPresent()) {
             var scope = publication.orElseThrow();
@@ -292,16 +296,13 @@ public final class ExactSourceReadContract {
             StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
                     split.getOpaqueLocation());
         }
-        requireWholeObject(PhysicalLocatorDomain.forFormat(
-                ConnectorFormat.fromConnectorId(split.getConnectorId())), split, revision);
+        requireWholeObject(domain, split, revision);
         requireCanonicalUri(split.getOpaqueLocation(), revision);
     }
 
-    private static void requireMatchingCatalog(DataSplit split) {
+    private static PhysicalLocatorDomain requireMatchingCatalog(DataSplit split) {
         var catalog = split.getCatalog();
-        if (!split.hasCatalog() || (!"iceberg".equals(split.getConnectorId())
-                && !"paimon".equals(split.getConnectorId()))
-                || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+        if (!split.hasCatalog() || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32
@@ -310,6 +311,7 @@ public final class ExactSourceReadContract {
                 || !catalog.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
         }
+        return PhysicalLocatorDomain.forFormat(ConnectorFormat.fromConnectorId(split.getConnectorId()));
     }
 
     // Both domains use the already version-aware DWIO whole-file reader. The
@@ -399,14 +401,15 @@ public final class ExactSourceReadContract {
             field(digest, split.getFileDetail().getIceberg().toByteArray());
             field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
         }
-        if ("paimon".equals(split.getConnectorId())) {
+        boolean paimon = ConnectorFormat.PAIMON.connectorId().equals(split.getConnectorId());
+        if (paimon) {
             // Preserve the already committed Iceberg v1 identity. Paimon's new private
             // cohort also commits its exact physical schema/row/partition declaration.
             field(digest, isPaimonMerge(split) ? "paimon-primary-key-mor-v1"
                     : isPaimonMow(split) ? "paimon-primary-key-mow-v1" : "paimon-append-whole-file-v1");
             field(digest, split.getFileDetail().toByteArray());
         }
-        if ("paimon".equals(split.getConnectorId()) || split.hasIcebergExactTableRoot()) {
+        if (paimon || split.hasIcebergExactTableRoot()) {
             field(digest, Integer.toString(split.getPartitionValuesCount()));
             split.getPartitionValuesList().forEach(value -> field(digest, value.toByteArray()));
         }
