@@ -1110,7 +1110,9 @@ original canonical bytes and scoped ticket in `TaskSubmission.copy`. The
 Worker keeps the ticket outside the Native request. HTTP admission verifies the
 immutable task structure and plan checksum in Worker Java. The HTTP adapter
 retains the validated submission and its typed callback context together through
-task routing and Native task creation. For retained reads, admission checks the
+task routing and Native task creation. Admission checks a compaction task against its
+JVM preparation grant. Relational execution and callbacks crossing JNI require a
+positive Native memory grant. For retained reads, admission checks the
 reader against the whole task, including the physical source projection and the
 I/O grant for export stages. Binary callback
 decoding and validation apply when a callback crosses JNI. Native also validates

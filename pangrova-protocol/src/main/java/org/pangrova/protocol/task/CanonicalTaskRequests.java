@@ -119,12 +119,7 @@ public final class CanonicalTaskRequests {
     /** Validates the same admitted task authority used by every Native callback. */
     public static ExecutionCallbackContext callbackFor(TaskRequest request) {
         validateForAdmission(request);
-        var callback = projectCallbackContext(request);
-        validateCallback(callback);
-        return callback;
-    }
 
-    private static ExecutionCallbackContext projectCallbackContext(TaskRequest request) {
         var callback = ExecutionCallbackContext.newBuilder()
                 .setProtocol(request.getProtocol()).setSecurity(request.getSecurity())
                 .setAttempt(request.getAttempt()).setResourceGrant(request.getResourceGrant())
@@ -135,7 +130,7 @@ public final class CanonicalTaskRequests {
         return callback.build();
     }
 
-    /** Validates the same admitted task authority used by every Native callback. */
+    /** Validates the authority received across the Native execution boundary. */
     public static void validateCallback(ExecutionCallbackContext context) {
         if (context == null || !context.getUnknownFields().asMap().isEmpty()
                 || !context.hasProtocol() || !context.hasAttempt() || !context.hasSecurity()
@@ -147,7 +142,11 @@ public final class CanonicalTaskRequests {
         requireSecurityContext(context.getSecurity());
         requireDeadline(context.getDeadlineEpochMs());
         StageResourceGrants.validate(context.getResourceGrant());
-        if (!context.getTraceContext().getUnknownFields().asMap().isEmpty()) {
+        requireKnownTraceContext(context.getTraceContext());
+    }
+
+    private static void requireKnownTraceContext(org.pangrova.protocol.v2.TraceContext trace) {
+        if (!trace.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Callback trace context contains unknown fields");
         }
     }
@@ -190,6 +189,7 @@ public final class CanonicalTaskRequests {
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
         requireTaskReadersSupported(request);
+        requireKnownTraceContext(request.getTraceContext());
         boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
         if (!compact && request.getResourceGrant().hasCompactionNativeSort()) {
             throw new IllegalArgumentException("A Native sort reservation requires its original COMPACT stage");

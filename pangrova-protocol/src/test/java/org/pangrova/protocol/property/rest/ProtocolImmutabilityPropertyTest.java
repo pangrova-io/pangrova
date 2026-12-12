@@ -10,6 +10,8 @@ import org.pangrova.common.file.StagePreparationCapability;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -87,7 +89,8 @@ class ProtocolImmutabilityPropertyTest {
 
     @Test
     void resultAddressAndReportEvidenceAreIncludedInTheImmutableDtoAudit() {
-        assertThat(ALL_DTO_CLASSES).contains(ResultEndpoint.class, TaskReportEvidence.class);
+        assertThat(ALL_DTO_CLASSES).contains(ResultEndpoint.class, TaskReportEvidence.class,
+                SubmitTaskRequest.class, ValidatedTaskSubmission.class);
     }
 
     /**
@@ -209,8 +212,8 @@ class ProtocolImmutabilityPropertyTest {
                 || type.getPackageName().startsWith(root + "."))) {
             return true;
         }
-        // The envelope's final fields are checked separately by the DTO audit.
-        return type == TaskReportEvidence.class && ALL_DTO_CLASSES.contains(type);
+        // Every discovered final envelope is independently checked for final fields, field types and setters.
+        return Modifier.isFinal(type.getModifiers()) && ALL_DTO_CLASSES.contains(type);
     }
 
     private static boolean hasImmutableValueComponents(Class<?> type) {
