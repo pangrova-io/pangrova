@@ -37,7 +37,8 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
     }
 
     /** Only exact targets and byte identities enter the existing physical reservation ledger. */
-    public record Output(LanceIndexObjectRole role, String relativePath, ExactObjectRevision.Target target, String sha256) {
+    public record Output(LanceIndexObjectRole role, String relativePath,
+            ExactObjectRevision.Target target, String sha256) {
         public Output {
             Objects.requireNonNull(role);
             Objects.requireNonNull(target);

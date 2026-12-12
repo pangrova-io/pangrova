@@ -67,7 +67,8 @@ public final class LanceScalarIndexCommandProof {
             }
             case RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX -> {
                 var observe = command.getPayload().unpack(LanceScalarIndexObserveRequest.class);
-                yield new LanceScalarIndexCommandProof(LanceIndexCommandOperation.OBSERVE, observe.getOriginal(), observe,
+                yield new LanceScalarIndexCommandProof(LanceIndexCommandOperation.OBSERVE,
+                        observe.getOriginal(), observe,
                         observe.getExecutionOwner(), observe.getControlEpoch(), observe.getDeadlineEpochMs(),
                         observe.getObserverWorkerId(), observe.getObserverWorker());
             }

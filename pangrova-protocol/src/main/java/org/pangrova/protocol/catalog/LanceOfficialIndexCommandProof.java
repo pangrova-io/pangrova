@@ -38,7 +38,8 @@ public final class LanceOfficialIndexCommandProof {
     private final Lease lease;
     private final Worker worker;
 
-    private LanceOfficialIndexCommandProof(LanceIndexCommandOperation operation, LanceOfficialIndexPrepareRequest original,
+    private LanceOfficialIndexCommandProof(LanceIndexCommandOperation operation,
+            LanceOfficialIndexPrepareRequest original,
             Message body, ExecutionOwnerIdentity owner, long epoch, long deadline,
             String workerId, WorkerExecutionIdentity identity) {
         this.operation = operation;
@@ -68,7 +69,8 @@ public final class LanceOfficialIndexCommandProof {
             }
             case RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX -> {
                 var observe = command.getPayload().unpack(LanceOfficialIndexObserveRequest.class);
-                yield new LanceOfficialIndexCommandProof(LanceIndexCommandOperation.OBSERVE, observe.getOriginal(), observe,
+                yield new LanceOfficialIndexCommandProof(LanceIndexCommandOperation.OBSERVE,
+                        observe.getOriginal(), observe,
                         observe.getExecutionOwner(), observe.getControlEpoch(), observe.getDeadlineEpochMs(),
                         observe.getObserverWorkerId(), observe.getObserverWorker());
             }
