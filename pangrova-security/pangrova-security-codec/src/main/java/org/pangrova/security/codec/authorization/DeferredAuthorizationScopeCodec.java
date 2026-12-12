@@ -29,6 +29,9 @@ public final class DeferredAuthorizationScopeCodec {
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
     private static final int MAX_BYTES = 1024 * 1024;
     private static final int MAX_SYNC_SOURCE_ORDINALS = 4_096;
+    private static final Set<String> SCOPE_FIELDS = Set.of("permissions", "definition");
+    private static final Set<String> REALTIME_CREATE_SCOPE_FIELDS = Set.of(
+            "permissions", "definition", "originalRealtimeCreate");
     private static final Set<String> PERMISSION_FIELDS = Set.of(
             "catalog", "schema", "table", "columns", "privilege", "readMode", "rowFilter", "columnMasks");
     private static final Set<String> DEFINITION_FIELDS = Set.of(
@@ -69,6 +72,29 @@ public final class DeferredAuthorizationScopeCodec {
             throw new IllegalArgumentException("Write receipt must use canonical exact authority encoding");
         }
         return receipt;
+    }
+
+    /** Retains original CREATE identity without changing the resolved authorization or definition. */
+    public static org.pangrova.connector.api.commit.WriteAuthorizationReceipt withOriginalRealtimeCreate(
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt,
+            org.pangrova.security.api.authorization.OriginalRealtimeCreateWrite original) {
+        var scope = decode(receipt.authorizationScope());
+        if (!encodeWriteReceipt(scope).equals(receipt)
+                || scope.originalRealtimeCreate().filter(value -> !value.equals(original)).isPresent()) {
+            throw new IllegalArgumentException("Original realtime CREATE differs from the retained write receipt");
+        }
+        return encodeWriteReceipt(new DeferredAuthorizationScope(
+                scope.permissions(), scope.definitionSnapshot(), Optional.of(original)));
+    }
+
+    /** Reopens only the separately typed provenance from the canonical existing write receipt. */
+    public static Optional<org.pangrova.security.api.authorization.OriginalRealtimeCreateWrite> originalRealtimeCreate(
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) {
+        var scope = decode(receipt.authorizationScope());
+        if (!encodeWriteReceipt(scope).equals(receipt)) {
+            throw new IllegalArgumentException("Original realtime CREATE requires a canonical write receipt");
+        }
+        return scope.originalRealtimeCreate();
     }
 
     /** Reads the typed synchronous write from the exact encoded original receipt, without any metadata lookup. */
@@ -134,6 +160,8 @@ public final class DeferredAuthorizationScopeCodec {
         }
         scope.definitionSnapshot().ifPresentOrElse(snapshot -> writeDefinition(root.putObject("definition"), snapshot),
                 () -> root.putNull("definition"));
+        scope.originalRealtimeCreate().ifPresent(value ->
+                OriginalRealtimeCreateWriteCodec.write(root.putObject("originalRealtimeCreate"), value));
         try {
             byte[] bytes = MAPPER.writeValueAsBytes(root);
             if (bytes.length > MAX_BYTES) {
@@ -150,7 +178,8 @@ public final class DeferredAuthorizationScopeCodec {
         requireBoundedBytes(bytes);
         try {
             JsonNode root = MAPPER.readTree(bytes);
-            requireFields(root, Set.of("permissions", "definition"));
+            boolean realtimeCreate = root.has("originalRealtimeCreate");
+            requireFields(root, realtimeCreate ? REALTIME_CREATE_SCOPE_FIELDS : SCOPE_FIELDS);
             var permissionNodes = root.required("permissions");
             if (!permissionNodes.isArray() || permissionNodes.isEmpty() || permissionNodes.size() > 256) {
                 throw new IllegalArgumentException("Deferred authorization requires bounded table permissions");
@@ -161,7 +190,9 @@ public final class DeferredAuthorizationScopeCodec {
             }
             var definition = root.required("definition");
             return new DeferredAuthorizationScope(permissions,
-                    definition.isNull() ? Optional.empty() : Optional.of(readDefinition(definition)));
+                    definition.isNull() ? Optional.empty() : Optional.of(readDefinition(definition)),
+                    realtimeCreate ? Optional.of(OriginalRealtimeCreateWriteCodec.read(
+                            root.required("originalRealtimeCreate"))) : Optional.empty());
         } catch (IOException failure) {
             throw new IllegalArgumentException("Cannot decode deferred authorization scope", failure);
         }

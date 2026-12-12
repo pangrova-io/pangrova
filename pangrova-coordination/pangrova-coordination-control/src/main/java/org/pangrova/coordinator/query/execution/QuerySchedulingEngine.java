@@ -387,11 +387,15 @@ final class QuerySchedulingEngine {
             }
             byte[] binding = issued.toByteArray();
             var originalBinding = issued;
+            var authority = admission.context().realtimeCreate().map(exact ->
+                    org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                            .withOriginalRealtimeCreate(admission.authority(), exact.retainedWriteEvidence()))
+                    .orElse(admission.authority());
             var scope = admission.materialization().map(prepared ->
                     prepared.persist(allocated, originalBinding, admission.authority()));
             reservation.publish(() -> writeCommitTracker.registerWriteContext(
                     admission.queryId(), admission.catalogName(),
-                    allocated, admission.session(), binding, admission.authority(), admission.intent(), null,
+                    allocated, admission.session(), binding, authority, admission.intent(), null,
                     null));
             return scope;
         } catch (RuntimeException | Error failure) {

@@ -111,6 +111,15 @@ public final class OriginalRealtimeEventCreate implements Runnable {
         }
     }
 
+    /** Captures the original live CREATE identity in the existing immutable v1 write receipt. */
+    public org.pangrova.security.api.authorization.OriginalRealtimeCreateWrite retainedWriteEvidence() {
+        return new org.pangrova.security.api.authorization.OriginalRealtimeCreateWrite(
+                owner.queryId(), actor.principal(), source.key().tenant(), source.tableId(), source.datasetUri(),
+                deployment.incarnationId(), deployment.revision(), source.generation(), source.revision(),
+                source.version(), java.util.HexFormat.of().formatHex(source.schemaSha256()),
+                org.pangrova.common.crypto.Sha256Digests.sha256Hex(source.payload()));
+    }
+
     private boolean sameSource(SourceTableState actual) {
         return source.key().equals(actual.key()) && source.tableId().equals(actual.tableId())
                 && source.datasetUri().equals(actual.datasetUri()) && source.generation() == actual.generation()

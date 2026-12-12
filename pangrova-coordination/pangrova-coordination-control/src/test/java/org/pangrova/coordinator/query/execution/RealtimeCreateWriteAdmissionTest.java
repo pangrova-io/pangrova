@@ -67,6 +67,8 @@ class RealtimeCreateWriteAdmissionTest {
     private static final QualifiedTableName TABLE = new QualifiedTableName("lake", "dbo", "events");
     private static final SchemaTableName NAME = new SchemaTableName(TABLE.schema(), TABLE.table());
     private static final Map<String, String> PROPERTIES = Map.of(CdcTargetKind.PROPERTY, "EVENT_TABLE");
+    private static final String ORIGINAL = "360aed51-6edd-4956-872e-d1b12599e518";
+    private static final String REPLACED = "0e067823-9412-4ed5-a678-3e1fe184a59d";
 
     @Test
     void originalCreatePinsTheActualEmptyLanceAllocationBeforeWriteContextPublication() {
@@ -76,15 +78,24 @@ class RealtimeCreateWriteAdmissionTest {
 
         var retained = fixture.tracker.peekWriteState(fixture.session.queryId());
         assertThat(retained).isNotNull();
-        assertThat(retained.outputHandle().nativeDatasetFileSource().orElseThrow().tableId()).isEqualTo("original");
+        assertThat(retained.outputHandle().nativeDatasetFileSource().orElseThrow().tableId()).isEqualTo(ORIGINAL);
         assertThat(retained.outputHandle().nativeWriteAllocation().orElseThrow().writeId()).isEqualTo("v1-write");
         assertThat(fixture.metadata.inserts).isOne();
+        var proof = DeferredAuthorizationScopeCodec.originalRealtimeCreate(retained.authorizationReceipt())
+                .orElseThrow();
+        assertThat(proof.executionId()).isEqualTo(fixture.session.queryId());
+        assertThat(proof.tableId()).isEqualTo(ORIGINAL);
+        assertThat(proof.principal()).isEqualTo("alice");
+        assertThat(proof.sourceVersion()).isZero();
+        var scope = DeferredAuthorizationScopeCodec.decode(retained.authorizationReceipt().authorizationScope());
+        assertThat(scope.permissions()).singleElement()
+                .satisfies(permission -> assertThat(permission.privilege()).isEqualTo(Privilege.INSERT));
     }
 
     @Test
     void normalRecreatedV0AllocationCannotBecomeTheOriginalCreateWriteContext() {
         var fixture = new Fixture();
-        fixture.metadata.allocationTable = metadataHandle("replacement");
+        fixture.metadata.allocationTable = metadataHandle(REPLACED);
 
         assertThatThrownBy(() -> fixture.engine.ensureWriteContextRegistered(fixture.session, fixture.original))
                 .hasRootCauseMessage("Realtime empty write allocation differs from its original definition");
@@ -196,7 +207,7 @@ class RealtimeCreateWriteAdmissionTest {
         @Override public ConnectorOutputTableHandle createTable(ConnectorSession session,
                 ConnectorTableMetadata table) {
             declaration = table;
-            created = metadataHandle("original");
+            created = metadataHandle(ORIGINAL);
             allocationTable = created;
             return allocate(created, "declaration");
         }
@@ -233,7 +244,7 @@ class RealtimeCreateWriteAdmissionTest {
 
         @Override public ConnectorOutputTableHandle beginOriginalRealtimeEventInsert(ConnectorSession session,
                 ConnectorTableHandle table, ConnectorOutputTableHandle original) {
-            assertThat(original.nativeDatasetFileSource().orElseThrow().tableId()).isEqualTo("original");
+            assertThat(original.nativeDatasetFileSource().orElseThrow().tableId()).isEqualTo(ORIGINAL);
             inserts++;
             return allocate(allocationTable, "v1-write");
         }
