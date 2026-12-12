@@ -79,8 +79,8 @@ pub(crate) fn build_initial_snapshot(
     Ok((transaction, transaction_bytes, manifest))
 }
 
-/// Decode the official immutable accepted manifest after the host's exact OSS
-/// version read. Only the stable ordinary V2.0 append cohort is admitted.
+/// Decode the official immutable accepted manifest after the host's version-pinned S3 or OSS
+/// read. Only the stable ordinary V2.0 append cohort is admitted.
 #[cfg(feature = "official-candidate")]
 pub(crate) async fn read_original_ordinary_base(
     bytes: &[u8],
@@ -94,9 +94,10 @@ pub(crate) async fn read_original_ordinary_base(
         .map_err(Error::invalid_input)?;
     let schema_fence = crate::managed_reference::exact_digest32(reference.physical_schema_sha256.as_ref())
         .map_err(Error::invalid_input)?;
+    crate::managed_reference::ordinary_provider(&reference.dataset_uri).map_err(Error::invalid_input)?;
     if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 || bytes.len() as u64 != reference.size_bytes
         || <[u8; 32]>::from(Sha256::digest(bytes)) != expected || reference.version == 0
-        || !reference.dataset_uri.starts_with("oss://") || reference.exact_revision_scope_sha256.len() != 32
+        || reference.exact_revision_scope_sha256.len() != 32
         || reference.naming_scheme != "V2" || reference.membership_id.len() != 64 {
         return Err(invalid("Original APPEND manifest differs from its exact accepted bytes"));
     }
@@ -509,6 +510,13 @@ mod initial_ordinary_tests {
                 ..Default::default()
             };
             let base = read_original_ordinary_base(&frozen.manifest_bytes, &exact).await.unwrap();
+            let mut s3 = exact.clone();
+            s3.dataset_uri = "s3://bucket/original".into();
+            assert_eq!(read_original_ordinary_base(&frozen.manifest_bytes, &s3).await.unwrap().version, base.version);
+            s3.manifest_sha256.as_mut().unwrap().digest[0] ^= 1;
+            assert!(read_original_ordinary_base(&frozen.manifest_bytes, &s3).await.is_err());
+            let local = AcceptedSourceSnapshotRef { dataset_uri: "file:///original".into(), ..exact.clone() };
+            assert!(read_original_ordinary_base(&frozen.manifest_bytes, &local).await.is_err());
             let mut writer = ModernStagedWriter::open_for_accepted_schema(&std::env::temp_dir(),
                 1024 * 1024, 64 * 1024, ConcreteFileVersion::V2_0, &base.schema).unwrap();
             let batch = RecordBatch::try_new(arrow.clone(), vec![

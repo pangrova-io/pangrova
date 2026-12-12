@@ -185,7 +185,11 @@ public final class LanceOrdinaryFilePlan {
         long localMemory = Math.addExact(file.getWriterCacheBytes(), Math.multiplyExact(2L, baseBytes));
         if (grant.getNativeMemoryBytes() < localMemory || grant.getSpillBytes() < fileBytes
                 || grant.getObjectStoreReadBytes() < overhead || grant.getObjectStoreWriteBytes() < transaction) {
-            throw new IllegalArgumentException("Ordinary Dataset exceeds its existing task resource grant");
+            throw new IllegalArgumentException("Ordinary Dataset exceeds its existing task resource grant"
+                    + " (granted/required bytes: native=" + grant.getNativeMemoryBytes() + "/" + localMemory
+                    + ", spill=" + grant.getSpillBytes() + "/" + fileBytes
+                    + ", object read=" + grant.getObjectStoreReadBytes() + "/" + overhead
+                    + ", object write=" + grant.getObjectStoreWriteBytes() + "/" + transaction + ")");
         }
         long count = Math.min(maximumFiles(file), Math.min(grant.getSpillBytes() / fileBytes,
                 Math.min((grant.getObjectStoreReadBytes() - overhead) / fileBytes,

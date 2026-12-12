@@ -21,6 +21,11 @@ authority. The connector never opens its own JDBC connection.
 
 The packaged Lance SDK enables its S3 provider for dataset operations. Workers pass the storage settings captured for the catalog revision when opening and writing S3 datasets.
 
+For ordinary scalar INSERT on versioned S3, configure the [Worker receipt channel](../../configuration/security.md#private-native-file-receipts)
+and grant the task enough spill space for its bounded data files. Each Worker reports the exact versions
+of its closed data and transaction files. The Coordinator claims the write journal and enrolls its
+reservation in the same PostgreSQL transaction. A subsequent append opens the accepted manifest version.
+
 ### Physical cleanup after commit or abort
 
 For a transaction sidecar on versioned S3, the Worker records the version ID returned by its

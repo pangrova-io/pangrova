@@ -381,7 +381,7 @@ public final class LanceMetadata implements ConnectorMetadata,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
         var output = oss && operation == NativeWriteOperation.APPEND
                 ? newOriginalOssBlobAppendOutput(current, originalScope)
-                : newOutput(current, operation, "INSERT");
+                : newOutput(current, operation, "INSERT", false);
         return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
                 limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
     }
@@ -403,7 +403,7 @@ public final class LanceMetadata implements ConnectorMetadata,
         var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
                 warehouse + "/" + tableId + ".lance", columns, metadata.properties(),
                 observed.physicalSchemaSha256(), 0, 1, 0);
-        var output = newOutput(table, NativeWriteOperation.CREATE, "INSERT");
+        var output = newOutput(table, NativeWriteOperation.CREATE, "INSERT", false);
         var frozen = LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
         var original = output.withOriginalInput(frozen);
         // Validate both original declaration and exact input before persisting the definition.
@@ -942,6 +942,11 @@ public final class LanceMetadata implements ConnectorMetadata,
 
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        requireWritableDefinition(table);
+        return newOutput(table, operation, mode, false);
+    }
+
+    private void requireWritableDefinition(LanceTableHandle table) {
         if (LanceManagedBlobDeclaration.declared(table.properties())) {
             throw new UnsupportedOperationException(
                     "Managed Blob requires the qualified original-input and source-publication host");
@@ -951,11 +956,10 @@ public final class LanceMetadata implements ConnectorMetadata,
             var current = store.get().load(table.catalog(), table.tenantId(), table.table());
             LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
         }
-        return newOutput(table, operation, mode);
     }
 
     /**
-     * Explicit private original S3 exact allocation; the existing normal S3 allocation remains unchanged.
+     * Exact S3 allocation for explicitly admitted schema profiles.
      * Only already admitted INSERT execution may opt into the same closed-file custody contract.
      */
     LanceOutputHandle allocateQualifiedS3Ordinary(ConnectorSession session, ConnectorTableHandle handle) {
@@ -966,14 +970,8 @@ public final class LanceMetadata implements ConnectorMetadata,
                 throw new IllegalArgumentException("Qualified ordinary S3 allocation requires its original S3 source");
             }
             var operation = table.version() == 0 ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND;
-            var ordinary = allocate(table, operation, "INSERT");
-            if (operation == NativeWriteOperation.CREATE) {
-                return new LanceOutputHandle(table, ordinary.allocation(), "INSERT", null, null, null,
-                        LanceOutputHandle.newOrdinaryLimits());
-            }
-            var original = store.get().ordinaryAppendBase(table);
-            return new LanceOutputHandle(table, ordinary.allocation(), "INSERT", original.snapshot().reference(),
-                    null, original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
+            requireWritableDefinition(table);
+            return newOutput(table, operation, "INSERT", true);
         }
     }
 
@@ -987,19 +985,26 @@ public final class LanceMetadata implements ConnectorMetadata,
         return new LanceOutputHandle(table, allocation, "INSERT", parent.reference());
     }
 
-    private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode) {
+    private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode,
+            boolean qualifiedS3) {
         String writeId = UUID.randomUUID().toString();
         var allocation = new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),
                 table.columns().stream().map(LanceColumn::name).toList());
-        if (table.version() > 0 && operation == NativeWriteOperation.APPEND
-                && table.datasetUri().startsWith("oss://")) {
+        boolean ordinaryS3 = table.datasetUri().startsWith("s3://")
+                && !LanceManagedBlobDeclaration.declared(table.properties())
+                && LanceRealtimeTableDeclaration.profile(table.properties(), table.columns())
+                        == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && table.columns().stream().noneMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR);
+        boolean exactFiles = qualifiedS3 || ordinaryS3 || table.datasetUri().startsWith("oss://");
+        if (table.version() > 0 && operation == NativeWriteOperation.APPEND && exactFiles) {
             var original = store.get().ordinaryAppendBase(table);
             return new LanceOutputHandle(table, allocation, mode, original.snapshot().reference(), null,
                     original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
         }
         if (table.version() == 0 && operation == NativeWriteOperation.CREATE
-                && table.datasetUri().startsWith("oss://") && "INSERT".equals(mode)
+                && exactFiles && "INSERT".equals(mode)
                 && !LanceManagedBlobDeclaration.declared(table.properties())) {
             return new LanceOutputHandle(
                     table, allocation, mode, null, null, null, LanceOutputHandle.newOrdinaryLimits());
