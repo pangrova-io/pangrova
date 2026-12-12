@@ -78,7 +78,9 @@ message RuntimeInitConfig {
 enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_UNSPECIFIED = 0;
   RUNTIME_COMMAND_TYPE_GET_CAPABILITIES = 1;
-  RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT = 2;
+  // A task's Native growth limit is fixed by its admitted StageResourceGrant.
+  reserved 2;
+  reserved "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT";
   RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER = 3;
   RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS = 4;
   RUNTIME_COMMAND_TYPE_EVICT_CACHE = 5;
@@ -582,12 +584,6 @@ message RuntimeCommandResponse {
   bool success = 1;
   google.protobuf.Any payload = 2;
   ExecutionError error = 3;
-}
-
-// Process-local resource updates are expressed with the same grant contract
-// used at task admission; there is no separate "memory limit" wire shape.
-message UpdateResourceGrantRequest {
-  StageResourceGrant resource_grant = 1;
 }
 
 // Cache prefetch consumes canonical v2 DataSplit locations and typed file details.

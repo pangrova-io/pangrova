@@ -3,13 +3,11 @@ package org.pangrova.worker.task.memory;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
-import org.pangrova.worker.jni.NativeRuntime;
-import org.pangrova.worker.jni.NativeCommandBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Manages native memory limit propagation and memory usage tracking for tasks.
+ * Tracks admitted memory and observed usage for Worker task reports.
  *
  * <p>The {@link MemoryArbitrator} accounts for actual Native allocations through
  * the Native allocation callback. A canonical task's Native grant is a hard
@@ -41,31 +39,6 @@ public final class TaskMemoryAllocator {
      */
     public MemoryArbitrator getArbitrator() {
         return arbitrator;
-    }
-
-    /**
-     * Propagates the task memory limit to the native C++ MemoryManager via JNI.
-     */
-    public void propagateMemoryLimitToNative(TaskMemoryAccount info, long handle) {
-        long memoryLimit = handle != 0 ? resolveNativeMemoryLimit(info) : 0;
-        if (memoryLimit <= 0) {
-            return;
-        }
-        sendNativeMemoryLimit(info, handle, memoryLimit);
-    }
-
-    private void sendNativeMemoryLimit(TaskMemoryAccount info, long handle, long memoryLimit) {
-        try {
-            byte[] cmd = NativeCommandBuilder.updateMemoryLimit(memoryLimit);
-            NativeRuntime.nativeCommand(handle, cmd);
-            LOG.debug("event=memory_limit_propagated taskId={} bytes={}", info.taskId(), memoryLimit);
-        } catch (UnsatisfiedLinkError | ExceptionInInitializerError | NoClassDefFoundError e) {
-            LOG.debug("event=memory_limit_propagation_skipped taskId={} reason=native_unavailable",
-                    info.taskId());
-        } catch (Exception e) {
-            LOG.warn("event=memory_limit_propagation_failed taskId={} error={}",
-                    info.taskId(), e.getMessage(), e);
-        }
     }
 
     /**

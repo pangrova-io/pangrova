@@ -607,12 +607,15 @@ TEST_F(NativeCommandExchangeTest, RejectsWrongPayloadAndUnknownCommand) {
   ASSERT_FALSE(malformed.success());
   EXPECT_EQ(malformed.error().code(), "INVALID_COMMAND_PAYLOAD");
 
-  auto unknown = command(static_cast<proto::RuntimeCommandType>(999));
-  std::vector<uint8_t> bytes(unknown.ByteSizeLong());
-  ASSERT_TRUE(unknown.SerializeToArray(bytes.data(), bytes.size()));
-  auto response = parseResponse(dispatchCommandWithHandle(bytes, handle_));
-  ASSERT_FALSE(response.success());
-  EXPECT_EQ(response.error().code(), "UNKNOWN_COMMAND_TYPE");
+  // A live handle and a valid attempt cannot change the grant after admission.
+  for (int number : {2, 999}) {
+    auto unknown = command(static_cast<proto::RuntimeCommandType>(number));
+    std::vector<uint8_t> bytes(unknown.ByteSizeLong());
+    ASSERT_TRUE(unknown.SerializeToArray(bytes.data(), bytes.size()));
+    auto response = parseResponse(dispatchCommandWithHandle(bytes, handle_));
+    ASSERT_FALSE(response.success());
+    EXPECT_EQ(response.error().code(), "UNKNOWN_COMMAND_TYPE");
+  }
 }
 
 } // namespace

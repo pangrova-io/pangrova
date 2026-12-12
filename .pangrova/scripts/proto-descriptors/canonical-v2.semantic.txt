@@ -5354,10 +5354,6 @@ file {
     field { name: "error" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionError" json_name: "error" }
   }
   message_type {
-    name: "UpdateResourceGrantRequest"
-    field { name: "resource_grant" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.StageResourceGrant" json_name: "resourceGrant" }
-  }
-  message_type {
     name: "PrefetchArtifactsRequest"
     field { name: "splits" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.DataSplit" json_name: "splits" }
   }
@@ -5895,7 +5891,6 @@ file {
     name: "RuntimeCommandType"
     value { name: "RUNTIME_COMMAND_TYPE_UNSPECIFIED" number: 0 }
     value { name: "RUNTIME_COMMAND_TYPE_GET_CAPABILITIES" number: 1 }
-    value { name: "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT" number: 2 }
     value { name: "RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER" number: 3 }
     value { name: "RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS" number: 4 }
     value { name: "RUNTIME_COMMAND_TYPE_EVICT_CACHE" number: 5 }
@@ -5951,6 +5946,8 @@ file {
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN" number: 55 }
     value { name: "RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL" number: 56 }
     value { name: "RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE" number: 57 }
+    reserved_range { start: 2 end: 2 }
+    reserved_name: "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT"
   }
   enum_type {
     name: "ExecutorCreationState"

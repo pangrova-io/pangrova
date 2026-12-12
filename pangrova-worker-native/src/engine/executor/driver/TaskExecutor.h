@@ -285,9 +285,6 @@ class TaskExecutor {
   // Dynamic filter injection.
   void injectDynamicFilter(const protocol::v2::RuntimeFilterBinding& binding);
 
-  // Memory limit update from Java side — delegates to VeloxMemoryGovernor.
-  void updateMemoryLimit(int64_t new_limit_bytes);
-
   // Set trace ID for observability propagation (called before start).
   void setTraceId(const std::string& trace_id);
 

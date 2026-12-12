@@ -12,7 +12,6 @@ import org.pangrova.protocol.v2.ExchangeInputBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.shuffle.api.ShuffleServerHandle;
-import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.pangrova.worker.task.memory.TaskMemoryRequestor;
 import org.pangrova.worker.shuffle.NativeShuffleProducerRegistrar;
 import org.slf4j.Logger;
@@ -41,7 +40,6 @@ final class TaskLifecycleManager {
 
     private final TaskManagerContext deps;
     private final TaskMemoryRequestor memoryRequestor;
-    private final TaskMemoryAllocator memoryAllocator;
     private final TaskStatusCollector statusCollector;
     private final TaskCompletionMonitor completionMonitor;
     private final NativeShuffleProducerRegistrar shuffleProducers;
@@ -55,11 +53,9 @@ final class TaskLifecycleManager {
 
     TaskLifecycleManager(TaskManagerContext deps,
                          TaskMemoryRequestor memoryRequestor,
-                         TaskMemoryAllocator memoryAllocator,
                          TaskStatusCollector statusCollector) {
         this.deps = deps;
         this.memoryRequestor = memoryRequestor;
-        this.memoryAllocator = memoryAllocator;
         this.statusCollector = statusCollector;
         this.completionMonitor = new TaskCompletionMonitor(deps, statusCollector);
         this.shuffleProducers = deps.shuffleProducers();
@@ -413,13 +409,6 @@ final class TaskLifecycleManager {
             traceTaskExecute(taskId, info);
         });
         requireNotCancelled(info);
-        // Propagate memory limit before startTask(), which launches a
-        // background thread that calls NativeMemoryGovernor::
-        // createTaskPool() → addRootPool(). If propagateMemoryLimitToNative
-        // runs concurrently (it reads from the same MemoryManager via
-        // usedMemory()/getTotalBytes()), the concurrent read+write can
-        // corrupt the native engine's internal F14 hash table.
-        propagateMemoryLimitToNative(info);
         return handle;
     }
 
@@ -557,12 +546,6 @@ final class TaskLifecycleManager {
             span.setAttribute("stageId", info.stageId());
         }
         span.end();
-    }
-
-    private void propagateMemoryLimitToNative(TaskInfo info) {
-        if (memoryAllocator != null && !info.isWorkerExecuted()) {
-            memoryAllocator.propagateMemoryLimitToNative(info.memoryAccount(), info.executorHandle());
-        }
     }
 
     /**

@@ -298,34 +298,6 @@ void handleInjectRuntimeFilter(const proto::RuntimeCommand& cmd,
   resp = successResponse();
 }
 
-void handleUpdateResourceGrant(const proto::RuntimeCommand& cmd,
-                               int64_t executor_handle,
-                               proto::RuntimeCommandResponse& resp) {
-  proto::UpdateResourceGrantRequest payload;
-  if (!unpackPayload(cmd, &payload, resp,
-                     "pangrova.protocol.v2.UpdateResourceGrantRequest")) {
-    return;
-  }
-  if (!payload.has_resource_grant() ||
-      payload.resource_grant().native_memory_bytes() == 0) {
-    resp =
-        errorResponse("Resource grant requires positive native_memory_bytes");
-    return;
-  }
-
-  std::shared_ptr<pangrova::executor::TaskExecutor> executor;
-  try {
-    executor = HandleRegistry::instance().acquire(executor_handle);
-  } catch (const std::runtime_error& e) {
-    resp = errorResponse(e.what());
-    return;
-  }
-
-  executor->updateMemoryLimit(
-      static_cast<int64_t>(payload.resource_grant().native_memory_bytes()));
-  resp = successResponse();
-}
-
 void handlePrefetchArtifacts(const proto::RuntimeCommand& cmd,
                              proto::RuntimeCommandResponse& resp) {
   proto::PrefetchArtifactsRequest payload;
@@ -1177,9 +1149,6 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
       break;
     case proto::RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER:
       handleInjectRuntimeFilter(cmd, executor_handle, resp);
-      break;
-    case proto::RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT:
-      handleUpdateResourceGrant(cmd, executor_handle, resp);
       break;
     case proto::RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS:
       handlePrefetchArtifacts(cmd, resp);

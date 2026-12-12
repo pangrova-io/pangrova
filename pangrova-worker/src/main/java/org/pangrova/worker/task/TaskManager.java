@@ -153,7 +153,7 @@ public class TaskManager implements AutoCloseable {
         this.statusCollector = new TaskStatusCollector(
                 deps.reporter(), workerId, memoryAllocator);
         this.lifecycleManager = new TaskLifecycleManager(
-                deps, memoryRequestor, memoryAllocator, statusCollector);
+                deps, memoryRequestor, statusCollector);
         this.lifecycleCallback = buildLifecycleCallback();
         this.taskExecutor = deps.taskExecutor();
         this.drainExecutor = new TaskDrainExecutor(tasks, lifecycleManager,

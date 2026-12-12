@@ -767,7 +767,6 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeGetTaskStats0(
 // nativeNoMoreExchangeSources — REMOVED: exchange path migrated to native PangrovaExchangeSource.
 
 // nativeInjectDynamicFilter — REMOVED: migrated to unified command channel.
-// nativeUpdateMemoryLimit — REMOVED: migrated to unified command channel.
 
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTaskWithReadiness0(

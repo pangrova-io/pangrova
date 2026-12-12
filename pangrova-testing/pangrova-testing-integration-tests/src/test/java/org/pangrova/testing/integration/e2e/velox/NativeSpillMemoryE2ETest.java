@@ -4,8 +4,6 @@ import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.integration.e2e.fixture.catalog.TestConnectorFactory;
-import org.pangrova.worker.jni.NativeRuntime;
-import org.pangrova.worker.jni.NativeCommandBuilder;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -24,14 +22,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * End-to-end tests verifying spill-to-disk and memory governance through
  * the complete Native Velox execution pipeline.
  *
- * <p>Tests exercise memory-constrained scenarios where Velox PangrovaArbitrator
- * triggers automatic spill-to-disk for large aggregation/sort queries.
- * Memory limit updates are issued via the unified command channel
- * ({@link NativeRuntime#nativeCommand}) using
- * {@link NativeCommandBuilder#updateMemoryLimit}.</p>
- *
- * <p>Spill statistics are verified through TaskStats (spill_bytes field)
- * collected after query execution.</p>
+ * <p>Native task pools enforce the original memory grant throughout the query.
+ * Spill and memory observations come from accepted reports for that query's attempts.</p>
  *
  * <p>The deployment installs a real {@code NativeMemoryCoordinator} listener
  * (see {@code SqlE2ETestBase}), so this exercises the production
@@ -263,47 +255,29 @@ class NativeSpillMemoryE2ETest extends SqlE2ETestBase {
     }
 
     // -----------------------------------------------------------------------
-    // updateMemoryLimit Verification
-    // Calling updateMemoryLimit via the command channel should update the
-    // Velox MemoryManager capacity. Subsequent queries should still execute
-    // correctly under the new limit.
-    // Validates: Requirements 6.6
-    // -----------------------------------------------------------------------
+    // Ordinary aggregation and top-N under the configured task and Worker budgets.
 
     @Nested
-    @DisplayName("updateMemoryLimit Command Verification")
-    class UpdateMemoryLimitVerification {
+    @DisplayName("Queries with admitted task memory")
+    class AdmittedTaskMemory {
 
         @Test
-        @DisplayName("updateMemoryLimit command succeeds and subsequent query completes")
-        void updateMemoryLimitAndQueryCompletes() {
-            // Issue updateMemoryLimit via the unified command channel.
-            // Set a reasonable limit that still allows query execution.
-            long newLimitBytes = 2L * 1024 * 1024 * 1024; // 2 GB
-            issueUpdateMemoryLimit(newLimitBytes);
-
-            // Execute a query to verify the system operates under the new limit
+        @DisplayName("Grouped counts cover every source row under the admitted budget")
+        void countsEverySourceRow() {
             List<TypedRow> rows = sqlRunner.execute(
                     "SELECT l_returnflag, COUNT(*) AS cnt "
                             + "FROM lineitem "
                             + "GROUP BY l_returnflag");
 
             assertThat(rows).isNotEmpty();
-            // R2 fix: verify numeric content
-            long totalNumeric = sumPartialCounts(rows);
-            assertThat(totalNumeric)
-                    .as("Query after updateMemoryLimit must produce positive numeric values")
-                    .isGreaterThan(0);
+            long expected = sumPartialCounts(sqlRunner.execute("SELECT COUNT(*) FROM lineitem"));
+            assertThat(expected).isPositive();
+            assertThat(sumPartialCounts(rows)).isEqualTo(expected);
         }
 
         @Test
-        @DisplayName("Reducing memory limit still allows queries to complete via spill")
-        void reducedMemoryLimitTriggersSpillButQueryCompletes() {
-            // Reduce memory limit to a smaller value to increase spill probability
-            long reducedLimitBytes = 512L * 1024 * 1024; // 512 MB
-            issueUpdateMemoryLimit(reducedLimitBytes);
-
-            // Execute a query — should complete via spill if memory is insufficient
+        @DisplayName("Top-N returns the requested rows in descending order under the admitted budget")
+        void orderedTopNCompletes() {
             List<TypedRow> rows = sqlRunner.execute(
                     "SELECT l_extendedprice "
                             + "FROM lineitem "
@@ -324,9 +298,6 @@ class NativeSpillMemoryE2ETest extends SqlE2ETestBase {
                         .isLessThanOrEqualTo(prices.get(i - 1));
             }
 
-            // Restore original memory limit
-            long originalLimitBytes = 4L * 1024 * 1024 * 1024; // 4 GB
-            issueUpdateMemoryLimit(originalLimitBytes);
         }
     }
 
@@ -399,20 +370,6 @@ class NativeSpillMemoryE2ETest extends SqlE2ETestBase {
     // -----------------------------------------------------------------------
     // Helper methods
     // -----------------------------------------------------------------------
-
-    /**
-     * Issues an updateMemoryLimit command via the unified command channel.
-     * Uses executor handle 0 (global scope) to update the Velox MemoryManager capacity.
-     */
-    private static void issueUpdateMemoryLimit(long newLimitBytes) {
-        try {
-            byte[] cmd = NativeCommandBuilder.updateMemoryLimit(newLimitBytes);
-            NativeRuntime.nativeCommand(0, cmd);
-        } catch (Exception e) {
-            // Command channel may not be fully wired in test environment;
-            // log and continue — the test validates query execution behavior.
-        }
-    }
 
     private static String measuredQuery(String sql) {
         Set<String> before = Set.copyOf(queryManager.getStateMachines().keySet());

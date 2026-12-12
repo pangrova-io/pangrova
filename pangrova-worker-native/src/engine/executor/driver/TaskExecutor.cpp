@@ -13,7 +13,6 @@
 
 #include "jni/RuntimeInitializer.h"
 #include "pangrova/protocol/v2/result.pb.h"
-#include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/runner/VeloxTaskRunner.h"
 
 // Logging for dynamic filter column index out-of-bounds warnings.
@@ -468,41 +467,6 @@ void TaskExecutor::injectDynamicFilter(const protocol::v2::RuntimeFilterBinding&
         "TaskExecutor: Native execution driver is unavailable");
   }
   execution_driver_->injectDynamicFilter(binding);
-}
-
-void TaskExecutor::updateMemoryLimit(int64_t new_limit_bytes) {
-  // Velox SharedArbitrator capacity is fixed at initialization and cannot
-  // be dynamically resized. Instead, we use memory pressure signaling:
-  // when the new limit is lower than current usage, trigger AsyncDataCache
-  // shrink to free cached data and reduce memory footprint.
-  auto* memGovernor = pangrova::jni::globalVeloxMemoryGovernor();
-  if (!memGovernor) {
-    return;
-  }
-
-  int64_t current_used = memGovernor->usedMemory();
-
-#if __has_include(<glog/logging.h>)
-  LOG(INFO) << "memory_limit_update"
-            << " task_id=" << config_.task_id
-            << " trace_id=" << trace_id_
-            << " new_limit_bytes=" << new_limit_bytes
-            << " current_used_bytes=" << current_used
-            << " total_capacity_bytes=" << memGovernor->totalMemory();
-#endif
-
-  if (new_limit_bytes > 0 && current_used > new_limit_bytes) {
-    // Current usage exceeds the new limit — signal memory pressure
-    // to AsyncDataCache to evict cached data and free memory.
-    auto* cache = pangrova::jni::globalAsyncDataCache();
-    if (cache) {
-      double usage_pct = (memGovernor->totalMemory() > 0)
-          ? (static_cast<double>(current_used) /
-             static_cast<double>(memGovernor->totalMemory()) * 100.0)
-          : 100.0;
-      memGovernor->signalMemoryPressure(cache, usage_pct);
-    }
-  }
 }
 
 void TaskExecutor::setTraceId(const std::string& trace_id) {

@@ -798,102 +798,24 @@ worker:
 
 The Java-layer MemoryArbitrator (§4) and the Native-layer Velox MemoryArbitrator (native-execution.md §5.6) each manage memory independently. This section defines the coordination mechanism between the two layers to avoid resource waste or OOM caused by fragmented memory management.
 
-### 12.1 Coordination Model
+### 12.1 Task admission and Native allocation
 
-```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│                    Java-Native Memory Coordination Protocol                      │
-├─────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                  │
-│  Model: Java sets the upper limit + Native manages independently + Java polling monitoring + dynamic adjustment│
-│                                                                                  │
-│  ┌─────────────────────────────────────────────────────────────────────────┐   │
-│  │  Java MemoryArbitrator                                                   │   │
-│  │  • Global budget: 60GB                                                  │   │
-│  │  • Allocate a Native memory quota (max_memory_bytes) to each Task       │   │
-│  │  • Poll actual Native usage via nativeGetTaskStats()                    │   │
-│  │  • Dynamically adjust the quota based on actual usage                   │   │
-│  └──────────────────────────────┬──────────────────────────────────────────┘   │
-│                                 │ TaskRequest.resource_limit.max_memory_bytes   │
-│                                 │ (initial quota)                               │
-│                                 ▼                                                │
-│  ┌─────────────────────────────────────────────────────────────────────────┐   │
-│  │  Native Velox MemoryArbitrator                                           │   │
-│  │  • Arbitrate independently within the max_memory_bytes upper limit      │   │
-│  │  • Trigger Spill on its own when exceeding the limit (OrderBy/HashBuild/HashAgg/Window)│   │
-│  │  • Still insufficient after Spill: return an error code; the Java layer detects it via│   │
-│  │    a return value < 0 from nativeGetNextBatch()                         │   │
-│  └─────────────────────────────────────────────────────────────────────────┘   │
-│                                                                                  │
-│  Key constraints:                                                                │
-│  • The Native layer does not call back into Java to request more memory (Pull-model principle)│
-│  • The Java layer does not directly interfere with Native-internal memory allocation/reclamation│
-│  • Coordination is achieved in three steps: "quota setting + polling monitoring + dynamic adjustment"│
-│                                                                                  │
-└─────────────────────────────────────────────────────────────────────────────────┘
-```
+The Coordinator sets `TaskRequest.resource_grant.native_memory_bytes` for each task attempt.
+The Worker validates the request before executor creation. The Native parser checks that the grant fits
+a signed 64-bit byte count. The execution driver passes it to the task root pool as its maximum capacity.
+Starting another task leaves existing task ceilings and the shared cache unchanged.
 
-### 12.2 Native OOM Handling Flow
+Velox requests growth as operators allocate. The Native arbitrator charges admitted growth against the
+Worker ledger under the original query identity and releases the corresponding bytes when the pool shrinks.
+A task's configured ceiling and the Worker-wide measured usage are different quantities.
+The Coordinator profile records observed peak memory and spilled bytes from each attempt's operator reports.
 
-When the Native layer still cannot satisfy the memory requirement after Spilling within its quota:
+### 12.2 Memory pressure and task failure
 
-```
-Native Velox MemoryArbitrator:
-  1. Operator requests memory → exceeds the Task Pool limit
-  2. Try to reclaim from other Operators in the same Task → insufficient
-  3. Trigger Spill (OrderBy/HashBuild/HashAgg) → release memory
-  4. Still insufficient after Spill → throw VeloxRuntimeError("Memory allocation exceeds pool limit")
-  5. TaskExecutor catches the exception → sets state = TASK_STATE_FAILED, error_message = OOM details
-
-Java-layer awareness:
-  6. nativeGetNextBatch() returns < 0 (error)
-  7. Java calls nativeGetTaskStatus() → obtains FAILED + OOM error
-  8. The Java MemoryArbitrator decides:
-     a. Global memory has spare capacity → can expand the quota for this Task and retry (RESOURCE-class error, retry once)
-     b. Global memory is also tight → mark the Task FAILED and report to the Coordinator
-  9. The Coordinator decides based on error classification (see §3.3.6 Error Classification and Retry Strategy):
-     a. Reschedule to a Worker with lower memory pressure (double the quota)
-     b. Retry count exceeded → Query FAILED
-```
-
-### 12.3 Dynamic Quota Adjustment
-
-The Java layer monitors Native memory usage by polling `nativeGetTaskStats()` and dynamically adjusts the quota:
-
-```
-┌─────────────────────────────────────────────────────────────────────────────────┐
-│  Dynamic quota adjustment strategy                                               │
-├─────────────────────────────────────────────────────────────────────────────────┤
-│                                                                                  │
-│  Polling interval: 1 second (synchronized with ResourceMonitor §9)              │
-│                                                                                  │
-│  Adjustment rules:                                                               │
-│  ┌─────────────────────────────────────────────────────────────────────────┐   │
-│  │  Actual Native usage < 50% of quota (for 30s)                            │   │
-│  │  → Reclaim excess quota and return it to the global pool (scale down)   │   │
-│  │  → New quota = max(actual usage * 1.5, minimum guaranteed quota)        │   │
-│  │                                                                          │   │
-│  │  Actual Native usage > 80% of quota and Spill volume > 0                │   │
-│  │  → If the global pool has spare capacity, expand the quota (scale up)   │   │
-│  │  → New quota = min(current quota * 1.5, global pool allocatable limit)  │   │
-│  │  → Notify Native via nativeUpdateMemoryLimit(handle, newLimitBytes)     │   │
-│  │                                                                          │   │
-│  │  Global memory pressure >= HIGH (85%)                                    │   │
-│  │  → Shrink every Task's Native quota to actual usage * 1.2               │   │
-│  │  → Trigger Native-layer Spill                                           │   │
-│  └─────────────────────────────────────────────────────────────────────────┘   │
-│                                                                                  │
-│  JNI interface (added to NativeRuntime):                                         │
-│  /**                                                                             │
-│   * Dynamically update a Task's memory upper limit                              │
-│   * After receiving it, the Native layer adjusts the Velox MemoryPool maxBytes  │
-│   * If the new limit < current usage, the Native layer triggers Spill until the new limit is satisfied│
-│   */                                                                             │
-│  public static native void nativeUpdateMemoryLimit(                              │
-│      long executorHandle, long newMaxBytes);                                     │
-│                                                                                  │
-└─────────────────────────────────────────────────────────────────────────────────┘
-```
+The arbitrator can reclaim memory from eligible pools when an allocation cannot be admitted.
+Operators with spill enabled may release data to disk subject to their spill budget.
+An allocation that still cannot be satisfied fails the task. A subsequent attempt receives the grant
+authorized for that new attempt.
 
 ### 12.4 Memory Pool Boundary Definition
 
@@ -968,7 +890,7 @@ memory:
 **Target design, not implemented:** A soft-limit / hard-limit model with a global overflow pool could let tasks temporarily borrow idle memory before spilling. The current `MemoryArbitrator` enforces the existing hard-limit contract; no borrowing/reclaim implementation or percentage improvement has been established.
 
 > **Relationship to §4 (MemoryArbitrator) and §12 (Java-Native Coordination):**
-> The existing MemoryArbitrator (§4) manages hard per-task quotas. The Java-Native coordination protocol (§12) uses `nativeUpdateMemoryLimit()` to set a single hard ceiling. This section extends both by splitting the single limit into a soft limit (guaranteed quota) and a hard limit (maximum borrowable), with an automated reclaim protocol.
+> Each admitted task has the fixed Native ceiling described in §12. The following proposal would introduce guaranteed and borrowable quotas with an explicit reclaim protocol.
 
 ### 13.1 Architecture
 
@@ -1089,11 +1011,10 @@ class MemoryReclaimer:
                     nativeReclaimMemory(task.nativeHandle, borrowed)
 ```
 
-**JNI Interface Changes (extends §12.3):**
+**Proposed JNI interface changes**
 
 ```pseudocode
-// Existing (§12):  nativeUpdateMemoryLimit(taskHandle, newLimitBytes)
-// Enhanced:        nativeUpdateMemoryLimits(taskHandle, softLimitBytes, hardLimitBytes)
+// Proposed:        nativeUpdateMemoryLimits(taskHandle, softLimitBytes, hardLimitBytes)
 // New:             nativeReclaimMemory(taskHandle, bytesToReclaim) -> actualReclaimed
 // New:             nativeGetBorrowedMemory(taskHandle) -> borrowedBytes
 ```
