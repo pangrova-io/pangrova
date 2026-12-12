@@ -71,11 +71,12 @@ final class E2eCurrentAuthority {
         roles.createRole(Role.of(SQL_ROLE));
         roles.grantRoleToUser(UserRoleAssignment.of(principal, SQL_ROLE));
         var grants = new JdbcGrantStore(dataSource);
-        if (grants.listGrantsForRoles(Set.of(SQL_ROLE)).isEmpty()) {
+        var existing = grants.listGrantsForRoles(Set.of(SQL_ROLE));
+        if (existing.stream().noneMatch(grant -> grant.privilege() == Privilege.ALL
+                && grant.coversTable("*", "*", "*"))) {
             grants.addGrant(PrivilegeGrant.of(SQL_ROLE, Privilege.ALL, "TABLE", "*", "*", "*", null));
         }
-        if (grants.listGrantsForRoles(Set.of(SQL_ROLE)).stream()
-                .noneMatch(grant -> grant.privilege() == Privilege.MANAGE_STORAGE_PROFILE
+        if (existing.stream().noneMatch(grant -> grant.privilege() == Privilege.MANAGE_STORAGE_PROFILE
                         && grant.coversStorageProfile("*"))) {
             grants.addGrant(PrivilegeGrant.of(SQL_ROLE, Privilege.MANAGE_STORAGE_PROFILE,
                     "STORAGE_PROFILE", "*", null, null, null));
