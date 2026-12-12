@@ -43,6 +43,11 @@ done < <(find "$stage/lib" -name "$name" -type f -print0)
   sha256sum -- cli/*.jar lib/*.jar lib/coordinator/classpath.list lib/coordinator/*.jar \
     lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar > runtime.sha256
 )
+run_identity=()
+if [[ -n "${GITHUB_ENV:-}" ]]; then
+  printf 'PANGROVA_LINKED_STAGE=%s\n' "$stage" >> "$GITHUB_ENV"
+  run_identity=("-Dpangrova.acceptance.run=$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-linked")
+fi
 # The test itself checks the actual linked native bytes against every staged
 # JNI resource. No image-provenance property is supplied to this local cohort.
 # Select each named acceptance explicitly; an existing green test cannot stand in for a missing second one.
@@ -50,7 +55,7 @@ for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPu
     IndependentOssManagedBlobPublicationE2ETest; do
   mvn -B -Pnative-runtime,full-regression \
     -pl pangrova-testing/pangrova-testing-integration-tests \
-    -Dpangrova.e2e.excludedGroups=none \
+    "${run_identity[@]}" -Dpangrova.e2e.excludedGroups=none \
     -Dtest="$suite" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
     -Dpangrova.e2e.local.lib-dir="$stage/lib" \
     -Dpangrova.e2e.local.native-lib="$linked/libpangrova_native.so" \

@@ -367,6 +367,7 @@ jobs:
         run: |
           mvn -B -Pnative-runtime,full-regression verify -pl '!pangrova-native-bundle' \
             -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
+            -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image" \
             -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
             -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID" \
             -Dpangrova.e2e.local.lib-dir="$PANGROVA_LOCAL_STAGE/lib" \
@@ -374,6 +375,16 @@ jobs:
             -Dpangrova.e2e.local.jar-manifest="$PANGROVA_LOCAL_STAGE/runtime.sha256" \
             -Dpangrova.e2e.local.image-provenance="$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
             -Dpangrova.e2e.local.source-commit="$GITHUB_SHA"
+
+      - name: Record reactor image feature evidence
+        if: always() && env.PANGROVA_LOCAL_STAGE != ''
+        run: |
+          python3 .pangrova/scripts/record-feature-acceptance.py --origin image \
+            --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
+            --manifest "$PANGROVA_LOCAL_STAGE/runtime.sha256" \
+            --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            --provenance "$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            --output "$RUNNER_TEMP/reactor-image-features.json"
 
       - name: Run isolated Native runtime owner E2E
         run: |
@@ -396,6 +407,7 @@ jobs:
               -Dpangrova.e2e.excludedGroups=none -Dtest="$suite" -DfailIfNoTests=true test \
               -Dpangrova.lance.fixture.tool="$PANGROVA_JAVA_NATIVE_TEST_RUNTIME/pangrova_lance_fixture_tool" \
               -Dpangrova.e2e.file.backend="$file_backend" \
+              -Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image" \
               -Dpangrova.e2e.ai.image-id="$PANGROVA_E2E_AI_IMAGE_ID" \
               -Dpangrova.e2e.local.lib-dir="$PANGROVA_LOCAL_STAGE/lib" \
               -Dpangrova.e2e.local.native-lib="$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
@@ -404,6 +416,16 @@ jobs:
               -Dpangrova.e2e.local.source-commit="$GITHUB_SHA" \
             -Dpangrova.e2e.image="$PANGROVA_E2E_IMAGE" -Dpangrova.e2e.image-id="$PANGROVA_E2E_IMAGE_ID"
           done
+
+      - name: Record owner image feature evidence
+        if: always() && env.PANGROVA_LOCAL_STAGE != ''
+        run: |
+          python3 .pangrova/scripts/record-feature-acceptance.py --origin image \
+            --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
+            --manifest "$PANGROVA_LOCAL_STAGE/runtime.sha256" \
+            --native-library "$PANGROVA_LOCAL_STAGE/extracted/META-INF/native/linux/x86_64/libpangrova_native.so" \
+            --provenance "$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            --output "$RUNNER_TEMP/owner-image-features.json"
 
       - name: Download independently linked Native OSS qualification
         uses: actions/download-artifact@v8
@@ -416,6 +438,17 @@ jobs:
         run: |
           bash .pangrova/scripts/run-oss-materialized-qualification.sh \
             "$PANGROVA_LOCAL_STAGE" "$RUNNER_TEMP/native-oss-linked" "$GITHUB_SHA"
+
+      - name: Record linked OSS feature evidence
+        if: always() && env.PANGROVA_LINKED_STAGE != ''
+        run: |
+          python3 .pangrova/scripts/record-feature-acceptance.py --origin linked \
+            --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
+            --manifest "$PANGROVA_LINKED_STAGE/runtime.sha256" \
+            --native-library "$RUNNER_TEMP/native-oss-linked/libpangrova_native.so" \
+            --linked-artifact "$RUNNER_TEMP/native-oss-linked" \
+            --provenance "$PANGROVA_LOCAL_STAGE/image-provenance.properties" \
+            --output "$RUNNER_TEMP/linked-oss-features.json"
 
       - name: Upload full regression reports
         if: always()
@@ -433,6 +466,8 @@ jobs:
           if-no-files-found: warn
           path: |
             ${{ runner.temp }}/pangrova-ai-fixture.json
+            ${{ runner.temp }}/*-features.json
+            ${{ runner.temp }}/pangrova-oss-linked-runtime.*/runtime.sha256
             ${{ runner.temp }}/pangrova-local-runtime.*/runtime.sha256
             ${{ runner.temp }}/pangrova-local-runtime.*/image-provenance.properties
             /tmp/pangrova-local-process-*/*.log

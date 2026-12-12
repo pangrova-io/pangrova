@@ -1,0 +1,116 @@
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "record-feature-acceptance.py"
+spec = importlib.util.spec_from_file_location("feature_acceptance", SCRIPT)
+capture = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(capture)
+
+
+class FeatureAcceptanceTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.manifest = self.root / "runtime.sha256"
+        self.manifest.write_text("0" * 64 + "  lib/iceberg-core-1.10.1.jar\n")
+        self.native = self.root / "libpangrova_native.so"
+        self.native.write_bytes(b"library")
+        self.manifest_sha, self.native_sha = map(capture.digest, [self.manifest, self.native])
+        _, _, self.suite, self.method, _ = capture.FEATURES[0]
+        self.name = capture.PACKAGE + self.suite
+        self.path = self.root / f"TEST-{self.name}.xml"
+        self.args = SimpleNamespace(origin="local", reports=self.root, manifest=self.manifest,
+                                    native_library=self.native, provenance=None, linked_artifact=None)
+        self.roles = sorted(capture.ROLES)
+
+    def write(self, outcome=None, roles=None, attempt="41-1-image", runtime=None, duration="1.25"):
+        root = ET.Element("testsuite", name=self.name, tests="1", failures=str(int(outcome == "failure")),
+                          errors="0", skipped=str(int(outcome == "skipped")))
+        props = ET.SubElement(root, "properties")
+        ET.SubElement(props, "property", name="pangrova.acceptance.run", value=attempt)
+        case = ET.SubElement(root, "testcase", classname=self.name, name=self.method, time=duration)
+        if outcome:
+            ET.SubElement(case, outcome)
+        lines = ["raw-environment-marker"]
+        for pid, role in enumerate(self.roles if roles is None else roles, 1):
+            lines.append("12:00:00.012 [main] INFO  o.p.t.i.e.s.IndependentLocalProcesses -- "
+                         f"event=local_process_spawn role={role} pid={pid} manifest=/private/stage "
+                         f"manifestSha256={runtime or self.manifest_sha} nativeSha256={self.native_sha}")
+        ET.SubElement(case, "system-out").text = "\n".join(lines)
+        ET.ElementTree(root).write(self.path)
+
+    def row(self):
+        return capture.matrix(self.args)["features"][0]
+
+    def test_local_observations_and_omissions(self):
+        self.assertEqual(self.row()["status"], "not-run")
+        self.write()
+        result = capture.matrix(self.args)
+        self.assertEqual(result["features"][0]["status"], "observed-local")
+        self.assertEqual(result["features"][-1]["status"], "no-mapped-client-test")
+        self.assertEqual(result["methods"][0]["testOutcome"], "passed")
+        self.assertNotIn("raw-environment-marker", json.dumps(result))
+        self.assertNotIn("/private/stage", json.dumps(result))
+        self.write(roles=self.roles[:-1])
+        self.assertEqual(self.row()["status"], "unverified-topology")
+        self.write(outcome="skipped", roles=[])
+        self.assertEqual(self.row()["status"], "skipped")
+        self.write(outcome="failure", roles=[])
+        self.assertEqual(self.row()["status"], "failed-before-topology")
+        self.write(outcome="failure", runtime="2" * 64)
+        self.assertEqual(self.row()["status"], "different-runtime")
+
+    def test_reports_must_be_internally_consistent(self):
+        self.write(duration="NaN")
+        with self.assertRaisesRegex(ValueError, "duration"):
+            self.row()
+        self.write()
+        root = ET.parse(self.path).getroot()
+        root.set("tests", "2")
+        ET.ElementTree(root).write(self.path)
+        with self.assertRaisesRegex(ValueError, "counts"):
+            self.row()
+        root.append(root.find("testcase"))
+        ET.ElementTree(root).write(self.path)
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            self.row()
+
+    def test_ci_attempt_image_and_linked_identity(self):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        image = "sha256:" + "3" * 64
+        self.args.origin = "image"
+        self.args.provenance = self.root / "image.properties"
+
+        def provenance(manifest, native):
+            self.args.provenance.write_text(f"image.id={image}\nsource.commit={head}\nclassifier=linux-x86_64\n"
+                                            f"bundle.sha256={'4' * 64}\nmanifest.sha256={manifest}\nnative.sha256={native}\n")
+
+        with patch.dict(os.environ, GITHUB_RUN_ID="41", GITHUB_RUN_ATTEMPT="1", GITHUB_SHA=head,
+                        GITHUB_SERVER_URL="https://github.com", GITHUB_REPOSITORY="example/project",
+                        PANGROVA_E2E_IMAGE_ID=image):
+            provenance(self.manifest_sha, self.native_sha)
+            self.write(attempt="40-1")
+            self.assertEqual(self.row()["status"], "unverified-run")
+            self.write()
+            self.assertEqual(self.row()["status"], "passed-image")
+            self.args.origin = "linked"
+            self.args.linked_artifact = self.root
+            with self.assertRaisesRegex(ValueError, "cohorts"):
+                self.row()
+            provenance("5" * 64, "6" * 64)
+            (self.root / "source.commit").write_text(head)
+            self.write(attempt="41-1-linked")
+            self.assertEqual(self.row()["status"], "observed-linked")
+            (self.root / "source.commit").write_text("7" * 40)
+            with self.assertRaisesRegex(ValueError, "Linked artifact"):
+                self.row()
