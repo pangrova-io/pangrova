@@ -971,6 +971,24 @@ the original fields in order, the allocated root field, the expected schema
 digest, and the original row count and data-object receipts. Public SQL support
 for selecting that allocation on published datasets remains pending.
 
+To verify the Worker JNI boundary, use the schema fixture produced by
+`official_schema_rename_drop_and_historical_reads_via_c_abi`. Keep its MinIO
+container running and invoke the following from the repository root before the
+fixture's preparation deadlines expire. Use the Worker test classpath from the
+same build, including its packaged Native library.
+
+```sh
+dependencies="$(mktemp)"
+mvn -q -pl pangrova-worker dependency:build-classpath -Dmdep.includeScope=test -Dmdep.outputFile="$dependencies"
+worker_test_classpath="pangrova-worker/target/test-classes:pangrova-worker/target/classes:$(cat "$dependencies")"
+java --add-opens=java.base/java.nio=ALL-UNNAMED -cp "$worker_test_classpath" \
+  org.pangrova.worker.dataset.LanceSchemaEvolutionSdkProbe \
+  "$PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT"
+```
+
+The probe compares both candidate digests and the complete independent
+observation with the official writer's receipts at versions 2, 3 and 4.
+
 The official stable-row write oracle
 `LanceStableAppendLifecycleSdkTest` independently prepares two batches
 against one exact base after deletion of the highest allocated row ID and
