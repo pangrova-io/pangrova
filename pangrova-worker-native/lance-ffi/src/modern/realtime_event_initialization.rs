@@ -304,7 +304,11 @@ async fn freeze_candidate(original: &Manifest, original_sha256: [u8; 32], index:
         naming_scheme: ManifestNamingScheme::V2, e_tag: None, identity: Some(grant.intent.clone()),
         last_modified: None };
     let reopened_indices = read_manifest_indexes(&sdk, &location, &reopened).await?;
-    if reopened_indices.as_slice() != [index] || reopened.writer_feature_flags != writer_flags
+    // Lance persists index creation time at millisecond resolution.
+    // Compare all persisted fields using the SDK's protobuf representation.
+    let same_index = matches!(reopened_indices.as_slice(), [only]
+        if pb::IndexMetadata::from(only) == pb::IndexMetadata::from(&index));
+    if !same_index || reopened.writer_feature_flags != writer_flags
         || reopened.tag != candidate.tag || reopened.transaction_file != candidate.transaction_file
         || reopened.timestamp_nanos != candidate.timestamp_nanos {
         return Err(invalid("Official MemWAL metadata reopen differs from its actual initialized index"));

@@ -35,6 +35,13 @@ three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
 
+The MemWAL writer reserves the SDK's primary-key Bloom filter inside the
+admitted memtable budget. Reopening a prepared index verifies its persisted
+metadata, including the SDK's millisecond creation timestamp. BM25 validation
+uses at most a quarter of the admitted decoded-byte budget for its index cache.
+When the SDK combines adjacent reads, each physical request remains pinned to
+the originally observed object revision.
+
 The former owned 0.20 SDK path is retired: its vendored SDK tree, owned
 `object_store` patch, writer-drain patch and the private `lance_modern_*` read ABI
 no longer exist, and the modern qualification crate is the production crate. There

@@ -123,10 +123,13 @@ where
     // Bound SDK buffers independently of the caller's existing Arrow grant.
     // Production admission must additionally account for SDK index and cache
     // memory, not use these knobs as an exact total node memory claim.
+    let row_bytes = memory_bytes.checked_sub(lance::dataset::mem_wal::memtable::pk_bloom_filter_bytes())
+        .filter(|bytes| *bytes > 0)
+        .ok_or_else(|| invalid("MemWAL grant cannot hold its index and active rows"))?;
     let config = ShardWriterConfig::new(shard)
         .with_durable_write(true)
         .with_enable_memtable(true)
-        .with_max_memtable_size(memory_bytes)
+        .with_max_memtable_size(row_bytes)
         .with_max_unflushed_memtable_bytes(memory_bytes)
         .with_max_wal_buffer_size(memory_bytes)
         .with_max_wal_flush_interval(Duration::from_millis(10));

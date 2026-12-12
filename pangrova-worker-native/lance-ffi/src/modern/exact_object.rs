@@ -167,7 +167,26 @@ impl ExactObject {
             };
         }
         let range = expected_range(options.range.as_ref(), self.receipt.size)?;
-        self.read_observed_range(&self.receipt, range, options).await
+        let length = range.end - range.start;
+        if length <= self.bound as u64 || length > JOINED_RANGE_BYTES as u64 || options.range.is_none() {
+            return self.read_observed_range(&self.receipt, range, options).await;
+        }
+
+        // The SDK can coalesce adjacent pages into one bounded logical read.
+        // Every physical request still uses the original receipt and conditions.
+        let first_end = range.start + self.bound as u64;
+        let first = self.read_observed_range(&self.receipt, range.start..first_end, options.clone()).await?;
+        let object = self.clone();
+        let end = range.end;
+        let rest = stream::try_unfold((object, first_end, options), move |(object, start, options)| async move {
+            if start == end { return Ok(None); }
+            let next = start.saturating_add(object.bound as u64).min(end);
+            let part = object.read_observed_range(&object.receipt, start..next, options.clone()).await?;
+            Ok(Some((part.bytes().await?, (object, next, options))))
+        });
+        let mut result = crate::storage_sdk::wrap_get_stream(first, |head| head.chain(rest).boxed());
+        result.range = range;
+        Ok(result)
     }
 
     async fn read_observed_range(
@@ -383,5 +402,32 @@ impl ObjectStore for ExactReadOnlyStore {
     }
     async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> object_store::Result<()> {
         Err(denied("Read-only exact object cannot rename data"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::{memory::InMemory, GetRange, ObjectStoreExt};
+
+    #[test]
+    fn coalesced_read_pins_the_same_revision_across_physical_chunks() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let store = Arc::new(InMemory::new());
+            let path = Path::from("immutable-member");
+            store.put(&path, Bytes::from_static(b"abcdef").into()).await.unwrap();
+            let object = ExactObject::new(store.clone(), store.head(&path).await.unwrap(), 2).unwrap();
+            let options = GetOptions { range: Some(GetRange::Bounded(1..6)), ..Default::default() };
+            let first = object.request(&path, options.clone()).await.unwrap();
+            assert_eq!(first.range, 1..6);
+            assert_eq!(first.bytes().await.unwrap().as_ref(), b"bcdef");
+
+            let mut stream = object.request(&path, options).await.unwrap().into_stream();
+            assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"bc");
+            store.put(&path, Bytes::from_static(b"ABCDEF").into()).await.unwrap();
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(stream.next().await.is_none());
+        });
     }
 }

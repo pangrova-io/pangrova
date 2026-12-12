@@ -284,7 +284,6 @@ impl OfficialSearchKind {
     pub(super) fn require_metadata(self, segment: &IndexMetadata) -> Result<()> {
         use lance_index::pb::{VectorIndexDetails, VectorMetricType, vector_index_details::Compression};
         use lance_index::pbold::InvertedIndexDetails;
-        use prost::Message;
         if segment.results_are_row_addrs() || segment.clustering_id.is_some() {
             return Err(invalid("Official search index must retain its stable row-ID domain"));
         }
@@ -302,12 +301,7 @@ impl OfficialSearchKind {
                 }
             }
             Self::Utf8Bm25SimpleEnglishV15 => {
-                if !matches!(details.type_url.as_str(),
-                    "type.googleapis.com/lance.table.InvertedIndexDetails" |
-                    "type.googleapis.com/lance.index.pb.InvertedIndexDetails") {
-                    return Err(invalid("Official full-text segment is not an inverted index"));
-                }
-                let actual = InvertedIndexDetails::decode(details.value.as_slice())
+                let actual = details.to_msg::<InvertedIndexDetails>()
                     .map_err(|error| invalid(error.to_string()))?;
                 let expected = InvertedIndexDetails::try_from(&Self::bm25_params())?;
                 if actual != expected {
@@ -708,7 +702,13 @@ impl SnapshotReadSession {
         // including index metadata, index payload and any exact data reads.
         let owner = Arc::new(ExactReadOnlyStore::with_inventory(objects, self.metadata_budget)?);
         let sdk = Arc::new(crate::storage_sdk::scoped_lance_store(owner.clone()));
-        let session = Arc::new(Session::new(0, SDK_IO_BYTES as usize, Default::default()));
+        // BM25 verifies every posting against the original rows. Its prewarm
+        // needs a resident cache within the same admitted decoded-byte grant.
+        let index_cache = match cohort {
+            IndexCohort::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) => self.decoded_budget / 4,
+            _ => 0,
+        };
+        let session = Arc::new(Session::new(index_cache, SDK_IO_BYTES as usize, Default::default()));
         let dataset = DatasetBuilder::load_by_uri(
             session,
             Some(self.manifest.clone()),
@@ -1143,7 +1143,7 @@ impl SnapshotReadSession {
         let fragment_ids = scope.fragments.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         // The only predicate inputs are the accepted simple field name and
         // a typed i64 value; the native call never accepts arbitrary SQL.
-        let filter = format!("\"{}\" = {value}", scope.field_name);
+        let filter = format!("`{}` = {value}", scope.field_name);
         let count = scope.dataset.count_indexed_rows(
             &scope.segment_name, &filter, Some(&[scope.segment_uuid]), Some(&fragment_ids),
         ).await?;

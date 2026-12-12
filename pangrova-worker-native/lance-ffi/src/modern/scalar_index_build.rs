@@ -403,10 +403,10 @@ fn require_index(index: &IndexMetadata, grant: &IndexBuildGrant, source_version:
     }
     match kind {
         IndexBuildKind::ScalarI64 => {
-            if index.index_details.as_ref().is_none_or(|details| !matches!(details.type_url.as_str(),
-                "type.googleapis.com/lance.index.pb.BTreeIndexDetails" |
-                "type.googleapis.com/lance.table.BTreeIndexDetails"))
-                || !index.results_are_row_addrs() {
+            let details = index.index_details.as_ref().ok_or_else(|| invalid("Missing BTree metadata"))?;
+            details.to_msg::<lance_index::pbold::BTreeIndexDetails>()
+                .map_err(|error| invalid(error.to_string()))?;
+            if !index.results_are_row_addrs() {
                 return Err(invalid("Scalar SDK metadata differs from its original BTree row domain"));
             }
         }
@@ -471,7 +471,11 @@ async fn freeze_index_candidate(original: &Manifest, original_sha256: [u8; 32], 
         e_tag: None, identity: Some(grant.intent.clone()), last_modified: None,
     };
     let reopened_indices = read_manifest_indexes(&sdk, &location, &reopened).await?;
-    if reopened_indices.as_slice() != [index.clone()] || reopened.version != candidate.version
+    // Lance persists index creation time at millisecond resolution.
+    // Compare all persisted fields using the SDK's protobuf representation.
+    let same_index = matches!(reopened_indices.as_slice(), [only]
+        if pb::IndexMetadata::from(only) == pb::IndexMetadata::from(index));
+    if !same_index || reopened.version != candidate.version
         || reopened.tag != candidate.tag || reopened.transaction_file != candidate.transaction_file
         || reopened.schema.fields != candidate.schema.fields || reopened.schema.metadata != candidate.schema.metadata
         || reopened.fragments != candidate.fragments || reopened.next_row_id != candidate.next_row_id
