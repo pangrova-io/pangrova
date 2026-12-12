@@ -5025,6 +5025,7 @@ artifacts:
     mainPackages:
       - org.pangrova.streaming.format.canal
       - org.pangrova.streaming.format.debezium
+      - org.pangrova.streaming.format.debezium.exception
       - org.pangrova.streaming.format.json
       - org.pangrova.streaming.format.maxwell
     pomDependencies:
