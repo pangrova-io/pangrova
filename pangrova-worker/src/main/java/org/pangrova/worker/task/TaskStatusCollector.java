@@ -60,27 +60,37 @@ final class TaskStatusCollector {
     }
 
     void reportWorkerTerminalStatus(TaskInfo info, String state, ErrorDetail error) {
-        if (reporter == null) {
-            return;
-        }
         if (!"FAILED".equals(state) && !"CANCELLED".equals(state)) {
             throw new IllegalArgumentException("Worker terminal status must be unsuccessful");
         }
-        var taskState = "CANCELLED".equals(state)
-                ? org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED
-                : org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED;
+        var taskState = TaskStateMapper.toProtoState(TaskState.valueOf(state));
         var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(
                 info.request().taskRequest(), taskState, error, releasedReportMessage(info));
-        reportReconciledStatus(info, state, error, canonical);
+        if ("FAILED".equals(state)) {
+            info.retainFailure(canonical.getError());
+            reportClassifiedFailure(info);
+        } else if (reporter != null) {
+            reportReconciledStatus(info, state, error, canonical);
+        }
     }
 
-    void reportWorkerTerminalFailure(TaskInfo info, org.pangrova.protocol.v2.ExecutionError error) {
+    void reportClassifiedFailure(TaskInfo info) {
         if (reporter == null) return;
+        var canonical = failedDrainReport(info, releasedReportMessage(info));
+        reportReconciledStatus(info, "FAILED", terminalError(canonical), canonical);
+    }
+
+    private static org.pangrova.protocol.v2.TaskReport failedDrainReport(
+            TaskInfo info, org.pangrova.protocol.v2.TaskReport actual) {
+        var failure = info.classifiedFailure();
+        if (failure == null && actual != null
+                && actual.getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED && actual.hasError()) {
+            failure = info.retainFailure(actual.getError());
+        }
+        if (failure == null) throw new IllegalStateException("Failed task lacks its classified execution failure");
         var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessfulWithError(
-                info.request().taskRequest(), org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED,
-                error, releasedReportMessage(info));
-        reportReconciledStatus(info, "FAILED", new ErrorDetail(error.getCode(), error.getErrorClass().name(),
-                error.getMessage()), canonical);
+                info.request().taskRequest(), org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED, failure, actual);
+        return attachActualDrain(info, canonical);
     }
 
     private void reportReconciledStatus(TaskInfo info, String state, ErrorDetail error,
@@ -146,7 +156,8 @@ final class TaskStatusCollector {
     java.util.Optional<org.pangrova.protocol.v2.TaskReport> controlDrainReceipt(TaskInfo info) {
         var state = info.getState();
         return switch (state) {
-            case FINISHED, FAILED -> executionDrainReceipt(info);
+            case FINISHED -> executionDrainReceipt(info);
+            case FAILED -> executionDrainReceipt(info).map(actual -> failedDrainReport(info, actual));
             case CANCELLED -> executionDrainReceipt(info).map(actual -> cancelledDrainEvidence(info, actual).report());
             default -> java.util.Optional.empty();
         };
@@ -277,14 +288,8 @@ final class TaskStatusCollector {
             }
             return buildReport(info, state, null, retainedEvidence(info, actual));
         } else if ("FAILED".equals(state)) {
-            if (!actual.hasError()) {
-                throw new IllegalStateException("Failed terminal publication lacks its original classified failure");
-            }
-            ErrorDetail failure = terminalError(actual);
-            var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(
-                    info.request().taskRequest(), TaskStateMapper.toProtoState(TaskState.valueOf(state)),
-                    failure, actual);
-            return buildReport(info, state, failure, withActualDrain(info, canonical));
+            var canonical = failedDrainReport(info, actual);
+            return buildReport(info, state, terminalError(canonical), TaskReportEvidence.encode(canonical));
         } else {
             throw new IllegalStateException("Released task is not terminal: " + state);
         }

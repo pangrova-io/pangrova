@@ -379,10 +379,12 @@ public final class TaskCompletionMonitor {
             TaskLifecycleManager.LifecycleCallback callback,
             Exception cause,
             boolean nativeUnsupported) {
+        // Publish the classification before FAILED is observable by the independent admission-seal path.
+        if (info.request() != null) retainFailure(info, cause, nativeUnsupported);
         if (info.getState() == TaskState.FAILED
                 || callback.transition(taskId, TaskState.FAILED)) {
             callback.clearCoordinatorIndex(info);
-            reportErrorStatus(info, cause, nativeUnsupported);
+            if (statusCollector != null) statusCollector.reportClassifiedFailure(info);
         } else {
             reportCancelledAfterRelease(info, callback);
         }
@@ -569,30 +571,20 @@ public final class TaskCompletionMonitor {
         }
     }
 
-    private void reportErrorStatus(TaskInfo info, Exception cause, boolean nativeUnsupported) {
-        String errorCode =
-                nativeUnsupported
-                        ? PangrovaErrorCode.NATIVE_FALLBACK_REQUIRED.getCode()
-                        : "INTERNAL_ERROR";
-        ErrorDetail error = nativeFailureDetail(info);
-        var admission = admissionFailure(cause);
-        if (error == null && admission != null) {
-            if (statusCollector != null) {
-                statusCollector.reportWorkerTerminalFailure(info, admission.executionError());
-            }
+    private static void retainFailure(TaskInfo info, Exception cause, boolean nativeUnsupported) {
+        var nativeFailure = nativeFailureDetail(info);
+        if (nativeFailure != null) {
+            info.retainFailure(nativeFailure);
             return;
         }
-        if (error == null) {
-            error =
-                    new ErrorDetail(
-                            errorCode, cause.getClass().getSimpleName(), cause.getMessage());
+        var admission = admissionFailure(cause);
+        if (admission != null) {
+            info.retainFailure(admission.executionError());
+            return;
         }
-        if (statusCollector != null) {
-            // A Native report may be absent, malformed, or describe a different
-            // state (for example FINISHED before stats capture failed). The
-            // Worker owns its failure and reports conservative zero coverage.
-            statusCollector.reportWorkerTerminalStatus(info, "FAILED", error);
-        }
+        String code = nativeUnsupported ? PangrovaErrorCode.NATIVE_FALLBACK_REQUIRED.getCode() : "INTERNAL_ERROR";
+        info.retainFailure(org.pangrova.protocol.task.WorkerTerminalTaskReports.classifyWorkerFailure(
+                new ErrorDetail(code, cause.getClass().getSimpleName(), cause.getMessage())));
     }
 
     private static org.pangrova.shuffle.nativewire.exception.ShuffleChannelAdmissionException
@@ -607,7 +599,7 @@ public final class TaskCompletionMonitor {
         return null;
     }
 
-    private static ErrorDetail nativeFailureDetail(TaskInfo info) {
+    private static org.pangrova.protocol.v2.ExecutionError nativeFailureDetail(TaskInfo info) {
         var evidence = info.terminalTaskEvidence();
         if (evidence == null || info.request() == null) return null;
         var status = evidence.report();
@@ -617,8 +609,7 @@ public final class TaskCompletionMonitor {
                 || status.getError().getCode().isBlank()) {
             return null;
         }
-        var nativeError = status.getError();
-        return new ErrorDetail(nativeError.getCode(), nativeError.getErrorClass().name(), nativeError.getMessage());
+        return status.getError();
     }
 
     static boolean isNativeUnsupportedFeature(Exception cause) {

@@ -65,6 +65,16 @@ final class TaskExecutionState {
 
     long preNativeReadBytes() { return preNativeReadBytes.get(); }
 
+    // First logical failure belongs to the attempt, including failures before Native acquired an owner.
+    private final AtomicReference<org.pangrova.protocol.v2.ExecutionError> classifiedFailure = new AtomicReference<>();
+
+    org.pangrova.protocol.v2.ExecutionError retainFailure(org.pangrova.protocol.v2.ExecutionError failure) {
+        var original = classifiedFailure.compareAndExchange(null, failure);
+        return original == null ? failure : original;
+    }
+
+    org.pangrova.protocol.v2.ExecutionError classifiedFailure() { return classifiedFailure.get(); }
+
     // Original writer commit metadata, transferred after actual executor join.
     private final AtomicReference<byte[]> commitMetadata = new AtomicReference<>();
 

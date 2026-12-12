@@ -1072,7 +1072,11 @@ Worker and Coordinator share the same wire model.
 The admission registry increments the count on the first reservation for an
 attempt. It decrements the count after confirmed rollback or physical release.
 A repeated request, a repeated drain receipt, or a retained admission seal
-does not affect it. The heartbeat reads the count directly.
+does not affect it. The heartbeat reads the count directly. When a task fails,
+its terminal report and later seal carry the same failure classification and
+physical release state. A failure before Native acquires an owner records
+closed admission. A failure after Native ownership requires the actual
+executor release receipt.
 
 ### 14.2 Feedback Latency Budget
 

@@ -333,6 +333,12 @@ public final class TaskInfo {
         return execution.terminalTaskEvidence();
     }
 
+    org.pangrova.protocol.v2.ExecutionError retainFailure(org.pangrova.protocol.v2.ExecutionError error) {
+        return execution.retainFailure(error);
+    }
+
+    org.pangrova.protocol.v2.ExecutionError classifiedFailure() { return execution.classifiedFailure(); }
+
     TaskReportEvidence initialTerminalTaskEvidence() {
         return execution.initialTerminalTaskEvidence();
     }

@@ -77,11 +77,17 @@ class TaskWriteReceiptLifecycleTest {
                     info.compareAndSetState(state, org.pangrova.worker.enums.TaskState.CANCELLED);
                 }
                 var reports = new RecordingTaskStatusReporter();
-                new TaskStatusCollector(reports, "worker").reportWorkerTerminalStatus(info,
+                var collector = new TaskStatusCollector(reports, "worker");
+                collector.reportWorkerTerminalStatus(info,
                         info.getState().name(), new ErrorDetail("TASK_CANCELLED", "Cancellation", "Stopped"));
                 assertThat(reports.reports()).singleElement().satisfies(report -> {
                     assertThat(report.writeResult().commitMetadata()).isEmpty();
                     assertThat(report.state()).isEqualTo(info.getState().name());
+                    var published = report.canonicalStatus();
+                    var sealed = collector.controlDrainReceipt(info).orElseThrow();
+                    assertThat(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(sealed))
+                            .isEqualTo(org.pangrova.protocol.task.CanonicalTaskAdmissionSeals
+                                    .compactExecutionDrainReceipt(published));
                 });
             }
         }

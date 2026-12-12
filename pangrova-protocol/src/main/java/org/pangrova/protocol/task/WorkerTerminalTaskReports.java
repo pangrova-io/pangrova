@@ -187,6 +187,11 @@ public final class WorkerTerminalTaskReports {
         }
     }
 
+    /** Classifies a local Worker exception when no native or backend-specific error was reported. */
+    public static ExecutionError classifyWorkerFailure(ErrorDetail error) {
+        return workerError(TaskState.TASK_STATE_FAILED, error).build();
+    }
+
     private static ExecutionError.Builder workerError(
             TaskState state, ErrorDetail error) {
         String message = error.message() != null && !error.message().isBlank()
