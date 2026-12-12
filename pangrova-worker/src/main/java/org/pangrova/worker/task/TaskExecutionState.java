@@ -12,7 +12,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
-import org.pangrova.worker.resource.memory.TaskMemoryPool;
 import org.pangrova.shuffle.api.ShuffleServerHandle;
 import org.pangrova.common.concurrency.ThreadSafe;
 
@@ -65,8 +64,6 @@ final class TaskExecutionState {
     }
 
     long preNativeReadBytes() { return preNativeReadBytes.get(); }
-
-    private final AtomicReference<TaskMemoryPool> taskMemoryPool = new AtomicReference<>();
 
     // Original writer commit metadata, transferred after actual executor join.
     private final AtomicReference<byte[]> commitMetadata = new AtomicReference<>();
@@ -194,12 +191,6 @@ final class TaskExecutionState {
     // --- Report sequencing ---
 
     long nextReportSequence() { return reportSequence.incrementAndGet(); }
-
-    // --- Resource accounting ---
-
-    TaskMemoryPool taskMemoryPool() { return taskMemoryPool.get(); }
-
-    void setTaskMemoryPool(TaskMemoryPool pool) { taskMemoryPool.set(pool); }
 
     // --- Write commit metadata ---
 

@@ -29,14 +29,21 @@ public class MemoryArbitrator {
 
     private static final Logger LOG = LoggerFactory.getLogger(MemoryArbitrator.class);
 
-    private final long totalBudget;
-    private final long systemPoolReserved;
+    private final Budget budget;
     private final long allocatableBudget;
     private volatile long usedMemory;
     private long unkeyedReservations;
     private final Map<String, QueryAllocation> queryAllocations = new HashMap<>();
     private final Map<MemoryPool, Long> poolAllocations = new HashMap<>();
     private final TenantResourceTracker tenantTracker;
+
+    private record Budget(long total, long systemReserved) {
+        Budget {
+            if (systemReserved < 0 || total < systemReserved) {
+                throw new IllegalArgumentException("Reserved system memory must fit the total budget");
+            }
+        }
+    }
 
     private record QueryAllocation(String tenantId, long bytes) {}
 
@@ -57,18 +64,18 @@ public class MemoryArbitrator {
      */
     public MemoryArbitrator(
             long totalBudget, long systemPoolReserved, TenantResourceTracker tenantTracker) {
-        if (systemPoolReserved < 0 || totalBudget < systemPoolReserved) {
-            throw new IllegalArgumentException("Reserved system memory must fit the total budget");
-        }
-        this.totalBudget = totalBudget;
-        this.systemPoolReserved = systemPoolReserved;
-        this.allocatableBudget = totalBudget - systemPoolReserved;
+        this(new Budget(totalBudget, systemPoolReserved), tenantTracker);
+    }
+
+    private MemoryArbitrator(Budget budget, TenantResourceTracker tenantTracker) {
+        this.budget = budget;
+        this.allocatableBudget = budget.total() - budget.systemReserved();
         this.tenantTracker = tenantTracker;
         LOG.info(
                 "MemoryArbitrator initialized: totalBudget={}, reserved={}, allocatable={},"
                     + " tenantAware={}",
-                totalBudget,
-                systemPoolReserved,
+                budget.total(),
+                budget.systemReserved(),
                 allocatableBudget,
                 tenantTracker != null);
     }
@@ -157,6 +164,7 @@ public class MemoryArbitrator {
     // --- Query-based allocation API (existing) ---
 
     public MemoryPressure getPressure() {
+        if (allocatableBudget == 0) return MemoryPressure.CRITICAL;
         double ratio = (double) usedMemory / allocatableBudget;
         return MemoryPressure.fromRatio(ratio);
     }
@@ -210,11 +218,11 @@ public class MemoryArbitrator {
     }
 
     public long getTotalBudget() {
-        return totalBudget;
+        return budget.total();
     }
 
     public long getSystemReserved() {
-        return systemPoolReserved;
+        return budget.systemReserved();
     }
 
     /**

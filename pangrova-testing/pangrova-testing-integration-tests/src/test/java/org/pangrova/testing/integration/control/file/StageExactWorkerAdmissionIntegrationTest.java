@@ -419,7 +419,7 @@ class StageExactWorkerAdmissionIntegrationTest {
             manager = new TaskManager(new TaskManagerContext(nativeReports::add, new NativeTaskExecutor(),
                     new MemoryRefs(resources, node, null),
                     new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
-                    Executors.newSingleThreadExecutor()), workerId, 0.0, incarnation,
+                    Executors.newSingleThreadExecutor()), workerId, incarnation,
                     org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
             manager.setQuotaEnforcer(quota);
             manager.requireControlEpochHandshake();

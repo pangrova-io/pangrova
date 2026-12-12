@@ -88,7 +88,7 @@ class CompactionTerminalPublicationTest {
             reports.add(value);
             if (reports.size() == 1) throw new IllegalStateException("first ACK interrupted");
         };
-        var collector = new TaskStatusCollector(reporter, "worker", null);
+        var collector = new TaskStatusCollector(reporter, "worker");
         assertThatThrownBy(() -> collector.reportStatus(info, "FINISHED", null))
                 .hasMessageContaining("first ACK interrupted");
         assertThat(reports).hasSize(1);
@@ -148,7 +148,7 @@ class CompactionTerminalPublicationTest {
             reports.add(report);
             if (reports.size() == 1) throw new IllegalStateException("stage acknowledgement interrupted");
         };
-        var collector = new TaskStatusCollector(reporter, "worker", null);
+        var collector = new TaskStatusCollector(reporter, "worker");
         var backend = new WorkerCompactionTaskBackend(resources, 1, 1);
         var monitor = Executors.newSingleThreadExecutor();
         // Actual Worker backend and local file I/O. The Native executor owns no stage in this fixture.
@@ -227,7 +227,7 @@ class CompactionTerminalPublicationTest {
         var incarnation = ProcessIncarnationStore.open(root.resolve("queue-incarnation"));
         var deps = new TaskManagerContext(reports::add, executor, new MemoryRefs(resourceManager, node, null),
                 new TransportRefs(null, null, null), Executors.newFixedThreadPool(2));
-        var manager = new TaskManager(deps, "ordinary-queue-worker", 0.0, incarnation,
+        var manager = new TaskManager(deps, "ordinary-queue-worker", incarnation,
                 TaskLifecycleMetrics.disabled());
         manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
         manager.requireControlEpochHandshake();

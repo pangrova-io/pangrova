@@ -46,7 +46,7 @@ class TaskWriteReceiptLifecycleTest {
             var collector = new TaskStatusCollector(report -> {
                 reports.add(report);
                 if (firstFailure.getAndSet(false)) throw new IllegalStateException("delivery unavailable");
-            }, "worker", null);
+            }, "worker");
             assertThatThrownBy(() -> collector.reportStatus(info, "FINISHED", null))
                     .isInstanceOf(IllegalStateException.class).hasMessage("delivery unavailable");
             collector.reportStatus(info, "FINISHED", null);
@@ -77,7 +77,7 @@ class TaskWriteReceiptLifecycleTest {
                     info.compareAndSetState(state, org.pangrova.worker.enums.TaskState.CANCELLED);
                 }
                 var reports = new RecordingTaskStatusReporter();
-                new TaskStatusCollector(reports, "worker", null).reportWorkerTerminalStatus(info,
+                new TaskStatusCollector(reports, "worker").reportWorkerTerminalStatus(info,
                         info.getState().name(), new ErrorDetail("TASK_CANCELLED", "Cancellation", "Stopped"));
                 assertThat(reports.reports()).singleElement().satisfies(report -> {
                     assertThat(report.writeResult().commitMetadata()).isEmpty();
@@ -124,7 +124,7 @@ class TaskWriteReceiptLifecycleTest {
                     org.pangrova.worker.enums.TaskState.CANCELLED);
             assertThat(info.commitMetadata()).isNull();
             var reports = new RecordingTaskStatusReporter();
-            new TaskStatusCollector(reports, "worker", null).reportWorkerTerminalStatus(info,
+            new TaskStatusCollector(reports, "worker").reportWorkerTerminalStatus(info,
                     "CANCELLED", new ErrorDetail("TASK_CANCELLED", "Cancellation", "Stopped"));
             assertThat(reports.reports()).singleElement().satisfies(report ->
                     assertThat(report.writeResult().commitMetadata()).isEmpty());

@@ -10,7 +10,6 @@ import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskKind;
-import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.pangrova.worker.task.memory.TaskMemoryRequestor;
 import org.pangrova.worker.memory.NativeMemoryCoordinator;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -34,21 +33,20 @@ class UnifiedMemoryAccountingTest {
     @Test
     void allocateAndFree_singleCounterTracksCorrectly() {
         MemoryArbitrator arbitrator = new MemoryArbitrator(BUDGET, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
-        TaskMemoryAllocator allocator = new TaskMemoryAllocator(arbitrator);
+        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, null);
 
         TaskInfo info = buildTaskInfo(64 * 1024 * 1024L); // 64MB
 
         var nativeMemory = new NativeMemoryCoordinator(BUDGET, arbitrator);
         requestor.requestMemoryForTask(info.memoryAccount());
-        long limit = allocator.resolveNativeMemoryLimit(info.memoryAccount());
+        long limit = info.memoryAccount().requestedNativeMemoryBytes();
         assertThat(limit).isEqualTo(64 * 1024 * 1024L);
-        assertThat(allocator.resolveCurrentMemoryUsage(info.memoryAccount())).isZero();
+        assertThat(info.memoryAccount().reservedJvmHeap()).isZero();
         assertThat(arbitrator.getUsedMemory()).isZero();
 
         long allocated = nativeMemory.reserve(limit);
         assertThat(allocated).isEqualTo(limit);
-        allocator.assertMemoryConsistency(allocated);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(allocated);
         requestor.releaseTaskMemory(info.memoryAccount());
         assertThat(arbitrator.getUsedMemory()).isEqualTo(allocated);
         nativeMemory.unreserve(allocated);
@@ -59,11 +57,10 @@ class UnifiedMemoryAccountingTest {
     void multipleAllocationsAndReleases_counterRemainsConsistent() {
         var arbitrator = new MemoryArbitrator(BUDGET, 0);
         var nativeMemory = new NativeMemoryCoordinator(BUDGET, arbitrator);
-        var allocator = new TaskMemoryAllocator(arbitrator);
         var first = buildTaskInfo("q1", "t1", 32 * 1024 * 1024L);
         var second = buildTaskInfo("q2", "t2", 48 * 1024 * 1024L);
-        long firstBytes = nativeMemory.reserve(allocator.resolveNativeMemoryLimit(first.memoryAccount()));
-        long secondBytes = nativeMemory.reserve(allocator.resolveNativeMemoryLimit(second.memoryAccount()));
+        long firstBytes = nativeMemory.reserve(first.memoryAccount().requestedNativeMemoryBytes());
+        long secondBytes = nativeMemory.reserve(second.memoryAccount().requestedNativeMemoryBytes());
         assertThat(firstBytes).isEqualTo(32 * 1024 * 1024L);
         assertThat(secondBytes).isEqualTo(48 * 1024 * 1024L);
         assertThat(arbitrator.getUsedMemory()).isEqualTo(firstBytes + secondBytes);
@@ -76,7 +73,7 @@ class UnifiedMemoryAccountingTest {
     @Test
     void bufferMemory_trackedInSameArbitrator() {
         var arbitrator = new MemoryArbitrator(BUDGET, 0);
-        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        var requestor = new TaskMemoryRequestor(arbitrator, null);
         var nativeMemory = new NativeMemoryCoordinator(BUDGET, arbitrator);
         long buffer = 16L * 1024 * 1024;
         var task = buildShuffleTaskInfo(buffer);
@@ -96,7 +93,7 @@ class UnifiedMemoryAccountingTest {
     void shuffleBufferRequiresExactAdmittedGrant() {
         long grant = 16L * 1024 * 1024;
         MemoryArbitrator arbitrator = new MemoryArbitrator(64L * 1024 * 1024, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, null);
         TaskInfo info = buildShuffleTaskInfo(grant);
 
         requestor.requestBufferMemory(info.memoryAccount());
@@ -109,7 +106,7 @@ class UnifiedMemoryAccountingTest {
     @Test
     void partialShuffleBufferAllocationIsRejectedAndRolledBack() {
         MemoryArbitrator arbitrator = new MemoryArbitrator(8L * 1024 * 1024, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, null);
         TaskInfo info = buildShuffleTaskInfo(16L * 1024 * 1024);
 
         assertThatThrownBy(() -> requestor.requestBufferMemory(info.memoryAccount()))
@@ -121,13 +118,13 @@ class UnifiedMemoryAccountingTest {
     @Test
     void canonicalNativeLimitIsNotChargedBeforeActualNativeGrowth() {
         MemoryArbitrator arbitrator = new MemoryArbitrator(8L * 1024 * 1024, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, null);
         TaskInfo info = buildShuffleTaskInfo(16L * 1024 * 1024);
 
         requestor.requestMemoryForTask(info.memoryAccount());
-        assertThat(info.allocatedMemory()).isZero();
+        assertThat(info.memoryAccount().reservedJvmHeap()).isZero();
         assertThat(arbitrator.getUsedMemory()).isZero();
-        assertThat(new TaskMemoryAllocator(arbitrator).resolveNativeMemoryLimit(info.memoryAccount()))
+        assertThat(info.memoryAccount().requestedNativeMemoryBytes())
                 .isEqualTo(32L * 1024 * 1024);
         NativeMemoryCoordinator nativeMemory = new NativeMemoryCoordinator(8L * 1024 * 1024,
                 arbitrator);
@@ -140,11 +137,10 @@ class UnifiedMemoryAccountingTest {
     @Test
     void insufficientNodePoolRejectsShuffleWithoutArbitratorCharge() {
         MemoryArbitrator arbitrator = new MemoryArbitrator(BUDGET, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
         var root = new org.pangrova.worker.resource.memory.RootMemoryPool(
                 "shuffle-root", 8L * 1024 * 1024);
         var node = root.createNodePool("shuffle-node", 8L * 1024 * 1024);
-        requestor.setNodeMemoryPool(node);
+        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, node);
 
         assertThatThrownBy(() -> requestor.requestBufferMemory(
                 buildShuffleTaskInfo(16L * 1024 * 1024).memoryAccount()))
@@ -156,29 +152,19 @@ class UnifiedMemoryAccountingTest {
     @Test
     void missingShuffleBufferGrantIsRejected() {
         MemoryArbitrator arbitrator = new MemoryArbitrator(BUDGET, 0);
-        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        TaskMemoryRequestor requestor = new TaskMemoryRequestor(arbitrator, null);
         assertThatThrownBy(() -> requestor.requestBufferMemory(buildShuffleTaskInfo(0).memoryAccount()))
                 .hasMessageContaining("positive serialized-buffer grant");
         assertThat(arbitrator.getUsedMemory()).isZero();
     }
 
     @Test
-    void allocatorAndRequestor_shareExactlySameArbitrator() {
-        MemoryArbitrator arbitrator = new MemoryArbitrator(BUDGET, 0);
-        TaskMemoryAllocator allocator = new TaskMemoryAllocator(arbitrator);
-
-        // Verify the allocator exposes the same arbitrator instance
-        assertThat(allocator.getArbitrator()).isSameAs(arbitrator);
-    }
-
-    @Test
     void compactionHeapUsesUnifiedBudgetAndRemainsSeparateFromNativeStats() {
         long grant = 8L * 1024 * 1024;
         var arbitrator = new MemoryArbitrator(3 * grant, 0);
-        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
         var node = new org.pangrova.worker.resource.memory.RootMemoryPool("compact-root", 3 * grant)
                 .createNodePool("compact-node", 3 * grant);
-        requestor.setNodeMemoryPool(node);
+        var requestor = new TaskMemoryRequestor(arbitrator, node);
         var first = buildCompactionTaskInfo(grant);
         var second = buildCompactionTaskInfo(grant);
         requestor.requestMemoryForTask(first.memoryAccount());
@@ -187,7 +173,7 @@ class UnifiedMemoryAccountingTest {
         assertThat(second.memoryAccount().reservedJvmHeap()).isEqualTo(grant);
         assertThat(arbitrator.getUsedMemory()).isEqualTo(2 * grant);
         assertThat(node.getUsedBytes()).isEqualTo(2 * grant);
-        assertThat(new TaskMemoryAllocator(arbitrator).resolvePeakMemoryUsage(first.memoryAccount())).isZero();
+        assertThat(first.memoryAccount().requestedNativeMemoryBytes()).isZero();
         requestor.releaseTaskMemory(first.memoryAccount());
         requestor.releaseTaskMemory(first.memoryAccount());
         assertThat(arbitrator.getUsedMemory()).isEqualTo(grant);
@@ -200,10 +186,9 @@ class UnifiedMemoryAccountingTest {
     void compactionWaitsForItsCompleteWorkingSetWithoutPartialReservation() {
         long grant = 8L * 1024 * 1024;
         var arbitrator = new MemoryArbitrator(grant, 0);
-        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
         var node = new org.pangrova.worker.resource.memory.RootMemoryPool("compact-root", 2 * grant)
                 .createNodePool("compact-node", 2 * grant);
-        requestor.setNodeMemoryPool(node);
+        var requestor = new TaskMemoryRequestor(arbitrator, node);
         var fixture = buildCompactionTaskInfo(grant);
         assertThat(arbitrator.requestMemory("foreground", grant / 2)).isEqualTo(grant / 2);
         assertThatThrownBy(() -> requestor.requestMemoryForTask(fixture.memoryAccount()))
@@ -233,8 +218,7 @@ class UnifiedMemoryAccountingTest {
         };
         var node = new org.pangrova.worker.resource.memory.RootMemoryPool("root", 2 * bytes)
                 .createNodePool("node", 2 * bytes);
-        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
-        requestor.setNodeMemoryPool(node);
+        var requestor = new TaskMemoryRequestor(arbitrator, node);
         var account = buildCompactionTaskInfo(bytes).memoryAccount();
         requestor.requestMemoryForTask(account);
         assertThat(node.getUsedBytes()).isEqualTo(bytes);
@@ -266,7 +250,7 @@ class UnifiedMemoryAccountingTest {
                     new org.pangrova.worker.execution.NativeTaskExecutor(),
                     new org.pangrova.worker.task.memory.MemoryRefs(resources),
                     new TransportRefs(null, null, null), monitor);
-            var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+            var requestor = new TaskMemoryRequestor(arbitrator, null);
             var lifecycle = new TaskLifecycleManager(context, requestor, null);
             var quotas = new TenantExecutionQuotaEnforcer(new org.pangrova.worker.resource.tenant.TenantResourceTracker());
             lifecycle.setQuotaEnforcer(quotas);

@@ -10,7 +10,6 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 
-import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.pangrova.worker.task.memory.TaskMemoryRequestor;
 import org.pangrova.worker.enums.TaskState;
 import org.pangrova.worker.task.state.TaskStateTransitions;
@@ -129,10 +128,9 @@ public class TaskManager implements AutoCloseable {
      *
      * @param deps               grouped dependencies (reporter, buffers, executor)
      * @param workerId           identifier of this worker node for status reporting
-     * @param minAllocationRatio minimum allocated/requested ratio (0.0–1.0); task rejected if below
      * @param lifecycleMetrics   owner of the task lifecycle instruments
      */
-    public TaskManager(TaskManagerContext deps, String workerId, double minAllocationRatio,
+    public TaskManager(TaskManagerContext deps, String workerId,
                        org.pangrova.common.lifecycle.ProcessIncarnationStore admissionIncarnation,
                        TaskLifecycleMetrics lifecycleMetrics) {
         this.admissionIncarnation = checkNotNull(admissionIncarnation, "admissionIncarnation");
@@ -143,15 +141,8 @@ public class TaskManager implements AutoCloseable {
         this.tasks = new WorkerTaskRegistry(MAX_TRACKED_TASKS, lifecycleMetrics);
         this.deps = deps;
         TaskMemoryRequestor memoryRequestor = new TaskMemoryRequestor(
-                deps.resourceManager().getMemoryArbitrator(), minAllocationRatio);
-        memoryRequestor.setResourceManager(deps.resourceManager());
-        if (deps.nodeMemoryPool() != null) {
-            memoryRequestor.setNodeMemoryPool(deps.nodeMemoryPool());
-        }
-        TaskMemoryAllocator memoryAllocator = new TaskMemoryAllocator(
                 deps.resourceManager().getMemoryArbitrator(), deps.nodeMemoryPool());
-        this.statusCollector = new TaskStatusCollector(
-                deps.reporter(), workerId, memoryAllocator);
+        this.statusCollector = new TaskStatusCollector(deps.reporter(), workerId);
         this.lifecycleManager = new TaskLifecycleManager(
                 deps, memoryRequestor, statusCollector);
         this.lifecycleCallback = buildLifecycleCallback();

@@ -11,7 +11,6 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.worker.enums.TaskState;
-import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -30,13 +29,10 @@ final class TaskStatusCollector {
 
     private final TaskStatusReporter reporter;
     private final String workerId;
-    private final TaskMemoryAllocator memoryAllocator;
 
-    TaskStatusCollector(TaskStatusReporter reporter, String workerId,
-                        TaskMemoryAllocator memoryAllocator) {
+    TaskStatusCollector(TaskStatusReporter reporter, String workerId) {
         this.reporter = reporter;
         this.workerId = workerId;
-        this.memoryAllocator = memoryAllocator;
     }
 
     void reportStatus(TaskInfo info, String state, ErrorDetail error) {
@@ -402,18 +398,8 @@ final class TaskStatusCollector {
 
     private NativeTaskStats collectInProgressTaskStats(TaskInfo info) {
         long elapsed = java.time.Duration.between(info.startTime(), Instant.now()).toMillis();
-        long memoryBytes = (memoryAllocator != null)
-                ? memoryAllocator.resolveCurrentMemoryUsage(info.memoryAccount()) : 0;
-        long peakMemory = (memoryAllocator != null) ? memoryAllocator.resolvePeakMemoryUsage(info.memoryAccount()) : 0;
-        if (memoryAllocator != null) {
-            memoryAllocator.logMemoryWarningIfNeeded(info.memoryAccount(), memoryBytes);
-        }
-        // A live report carries only what the worker measures itself. Row and byte counts come from the
-        // terminal Velox operator stats, so publishing a local proxy here would report a number the engine
-        // never observed.
-        return NativeTaskStats.newBuilder()
-                .setElapsedTimeMs(elapsed).setMemoryBytes(memoryBytes).setPeakMemoryBytes(peakMemory)
-                .build();
+        // Per-task allocation measurements come from the Native executor's retained report.
+        return NativeTaskStats.newBuilder().setElapsedTimeMs(elapsed).build();
     }
 
     private WriteResultDescriptor collectWriteResult(TaskInfo info, String state) {

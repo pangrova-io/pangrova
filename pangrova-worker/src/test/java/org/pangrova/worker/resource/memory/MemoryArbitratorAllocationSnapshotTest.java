@@ -7,6 +7,16 @@ import org.junit.jupiter.api.Test;
 
 class MemoryArbitratorAllocationSnapshotTest {
     @Test
+    void fullyReservedNodeReportsCriticalPressureAndCannotAdmitBytes() {
+        var arbitrator = new MemoryArbitrator(4096, 4096);
+        assertThat(arbitrator.getAvailableMemory()).isZero();
+        assertThat(arbitrator.requestMemory("query", 1)).isZero();
+        assertThat(arbitrator.getPressure()).isEqualTo(org.pangrova.common.enums.MemoryPressure.CRITICAL);
+        assertThatThrownBy(() -> new MemoryArbitrator(1024, 1025))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void querySnapshotObservesActualReservationsAndRemainsImmutableAfterRelease() {
         var arbitrator = new MemoryArbitrator(4096, 0);
         var pool = new RootMemoryPool("actual-pool", 4096);

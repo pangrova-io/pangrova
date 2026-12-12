@@ -108,7 +108,7 @@ public final class WorkerTaskBootstrap {
                         memoryDeps,
                         transportDeps,
                         retainedOrchestrationExecutor(config, ownership));
-        TaskManager tm = new TaskManager(deps, config.workerId(), 0.0, refs.admissionIncarnation(),
+        TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
                 new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
         if (refs.realtimeHistoryQualification().isPresent()) {
             if (ordinaryFileOwner == null) {

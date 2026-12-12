@@ -16,6 +16,20 @@ import org.junit.jupiter.api.Test;
 class NativeCacheMemoryBudgetTest {
 
     @Test
+    void nativeInitializationRequiresTheWorkerBudgetOwners() {
+        var config = WorkerBootstrapConfig.withDefaults("isolated-budget");
+        var refs = new org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs();
+        org.assertj.core.api.Assertions.assertThatNullPointerException()
+                .isThrownBy(() -> NativeRuntimeBootstrap.initialize(config, refs))
+                .withMessage("Worker memory arbitrator");
+        refs.setMemoryArbitrator(new org.pangrova.worker.resource.memory.MemoryArbitrator(1024, 0));
+        org.assertj.core.api.Assertions.assertThatNullPointerException()
+                .isThrownBy(() -> NativeRuntimeBootstrap.initialize(config, refs))
+                .withMessage("Worker node memory pool");
+        assertThat(refs.nativeAvailable()).isFalse();
+    }
+
+    @Test
     void cacheEnabledFlagIsPropagatedToProto() throws Exception {
         NativeCacheConfig cacheConfig = new NativeCacheConfig(
                 true,

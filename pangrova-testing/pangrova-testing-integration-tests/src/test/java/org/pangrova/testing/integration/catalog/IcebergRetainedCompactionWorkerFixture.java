@@ -213,7 +213,7 @@ final class IcebergRetainedCompactionWorkerFixture {
         var reports = new CopyOnWriteArrayList<TaskStatusReport>();
         var manager = new TaskManager(new TaskManagerContext(reports::add, executor,
                 new MemoryRefs(resources, node, null), transports,
-                Executors.newSingleThreadExecutor()), WORKER, 0.0, incarnation, TaskLifecycleMetrics.disabled());
+                Executors.newSingleThreadExecutor()), WORKER, incarnation, TaskLifecycleMetrics.disabled());
         if (!sorted) manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
         manager.requireControlEpochHandshake();
         manager.observeControlEpoch(1);

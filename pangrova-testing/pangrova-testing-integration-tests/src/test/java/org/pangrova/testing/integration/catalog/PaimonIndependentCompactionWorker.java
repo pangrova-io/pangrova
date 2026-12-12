@@ -326,7 +326,7 @@ final class PaimonIndependentCompactionWorker implements AutoCloseable {
             var manager = new TaskManager(new TaskManagerContext(reporter, executor,
                     new MemoryRefs(resources, node, null),
                     new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
-                    Executors.newSingleThreadExecutor()), WORKER_ID, 0.0, incarnation,
+                    Executors.newSingleThreadExecutor()), WORKER_ID, incarnation,
                     TaskLifecycleMetrics.disabled());
             manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
             manager.requireControlEpochHandshake();

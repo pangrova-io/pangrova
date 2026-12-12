@@ -1347,11 +1347,14 @@ count describes retained payloads, not JVM garbage collection or an arbitrator
 reservation. An implementation charged to an arbitrator must release its actual
 reservation in the same successful spill operation.
 
-The current Worker configures a Java spill manager, but its pressure callback
-serves descriptor-only task admission. Canonical task admission bypasses that
-branch, and there is no production registration of `DiskSpillableBuffer` candidates.
-The Java shuffle classes have a separate optional `ShuffleDiskSpiller` implementation;
-no production construction of those classes is wired to this manager. Native
-operators use their task grant and Velox spill lifecycle. Velox writes and
+The Worker charges the full serialized-buffer and JVM compaction grants to
+the node and global budgets before admission. Actual Native allocation goes
+through the Native memory coordinator, which uses the same two budget owners
+and asks Velox to reclaim operator memory when spill is enabled. The resource
+bootstrap installs both owners before JNI startup. When the system reservation
+consumes the entire budget, the Worker reports critical memory pressure and
+admits zero additional bytes. The Worker has no production registration of `DiskSpillableBuffer`
+candidates. The Java shuffle classes own a separate optional
+`ShuffleDiskSpiller`. Native operators use their task grant and Velox spill lifecycle. Velox writes and
 reopens internal sort runs with its named Presto serializer. Java component IO tests
 do not qualify those production execution paths.

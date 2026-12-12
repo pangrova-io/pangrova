@@ -373,7 +373,7 @@ final class IcebergIndependentCompactionWorker implements AutoCloseable {
                     new NoOpMetricsProvider(), secret);
             var manager = new TaskManager(new TaskManagerContext(reporter, executor,
                     new MemoryRefs(resources, node, null), new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
-                    Executors.newSingleThreadExecutor()), WORKER, 0.0, incarnation, TaskLifecycleMetrics.disabled());
+                    Executors.newSingleThreadExecutor()), WORKER, incarnation, TaskLifecycleMetrics.disabled());
             manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
             manager.requireControlEpochHandshake();
             manager.observeControlEpoch(1);

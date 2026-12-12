@@ -43,21 +43,10 @@ public final class WorkerResourceBootstrap {
      */
     public static void startResources(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
         var rc = config.resourceConfig();
-        // Task 148: reuse the shared MemoryArbitrator and TenantResourceTracker
-        // created by WorkerBootstrap so native and Java memory share a single
-        // unified budget. Fall back to local creation for backward compat
-        // (standalone tests that call startResources directly).
-        TenantResourceTracker tenantTracker = refs.tenantResourceTracker();
-        if (tenantTracker == null) {
-            tenantTracker = new TenantResourceTracker();
-            refs.setTenantResourceTracker(tenantTracker);
-        }
-        MemoryArbitrator arbitrator = refs.memoryArbitrator();
-        if (arbitrator == null) {
-            arbitrator = new MemoryArbitrator(
-                    rc.memoryBudgetBytes(), rc.systemReservedBytes(), tenantTracker);
-            refs.setMemoryArbitrator(arbitrator);
-        }
+        var tenantTracker = new TenantResourceTracker();
+        var arbitrator = new MemoryArbitrator(rc.memoryBudgetBytes(), rc.systemReservedBytes(), tenantTracker);
+        refs.setTenantResourceTracker(tenantTracker);
+        refs.setMemoryArbitrator(arbitrator);
         ThreadBudgetTracker threadPool = new ThreadBudgetTracker(rc.queryThreads(), rc.ioThreads(),
                 rc.schedulerThreads());
         SpillManager spillManager = rc.spillDirectory() != null
@@ -73,9 +62,6 @@ public final class WorkerResourceBootstrap {
                 pool -> LOG.warn("event=oom_kill_query pool={} usedBytes={}", pool.getName(), pool.getUsedBytes()));
         refs.setResourceManager(new ResourceManager(arbitrator, threadPool, spillManager, pressureHandler));
         refs.setNodeMemoryPool(nodePool);
-        if (refs.nativeAvailable()) {
-            startShuffleServiceLease(config, refs);
-        }
         LOG.info("event=phase_started phase=resources memoryMB={} nodePoolMB={} queryThreads={} "
                         + "ioThreads={} schedulerThreads={} tenantQuotaEnabled=true",
                 rc.memoryBudgetBytes() / (1024 * 1024),

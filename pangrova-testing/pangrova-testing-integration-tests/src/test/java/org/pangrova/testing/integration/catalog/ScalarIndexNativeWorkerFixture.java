@@ -167,7 +167,7 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
                         new SpillManager());
                 try (var manager = new TaskManager(new TaskManagerContext(reporter, nativeWorker.executor(),
                         new MemoryRefs(resources, nativeWorker.nodePool(), null), nativeWorker.transports(),
-                        Executors.newSingleThreadExecutor()), workerId, 0.0,
+                        Executors.newSingleThreadExecutor()), workerId,
                         nativeWorker.admissionIncarnation(), TaskLifecycleMetrics.disabled())) {
                     manager.requireControlEpochHandshake();
                     manager.observeControlEpoch(1);

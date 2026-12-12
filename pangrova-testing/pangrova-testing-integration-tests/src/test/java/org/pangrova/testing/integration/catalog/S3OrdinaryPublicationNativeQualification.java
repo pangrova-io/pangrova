@@ -123,7 +123,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                     new ThreadBudgetTracker(4, 2, 1), new SpillManager());
             try (var manager = new TaskManager(new TaskManagerContext(control.reporter(), nativeWorker.executor(),
                     new MemoryRefs(resources, nativeWorker.nodePool(), null), nativeWorker.transports(),
-                    Executors.newSingleThreadExecutor()), worker.id(), 0.0, nativeWorker.admissionIncarnation(),
+                    Executors.newSingleThreadExecutor()), worker.id(), nativeWorker.admissionIncarnation(),
                     TaskLifecycleMetrics.disabled())) {
                 manager.requireControlEpochHandshake();
                 var cohort = new Cohort(db, wire, nativeWorker, deployment, manager, scalar);
@@ -180,7 +180,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                     new ThreadBudgetTracker(4, 2, 1), new SpillManager());
             try (var manager = new TaskManager(new TaskManagerContext(control.reporter(), nativeWorker.executor(),
                     new MemoryRefs(resources, nativeWorker.nodePool(), null), nativeWorker.transports(),
-                    Executors.newSingleThreadExecutor()), worker.id(), 0.0, nativeWorker.admissionIncarnation(),
+                    Executors.newSingleThreadExecutor()), worker.id(), nativeWorker.admissionIncarnation(),
                     TaskLifecycleMetrics.disabled())) {
                 manager.requireControlEpochHandshake();
                 var cohort = new Cohort(db, wire, nativeWorker, deployment, manager, true);

@@ -169,16 +169,6 @@ public final class WorkerBootstrap {
         refs.setAdmissionIncarnation(org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
                 java.nio.file.Path.of(config.admissionStateDirectory())));
         observability.initialize(config);
-        // Task 148: create the shared MemoryArbitrator BEFORE native init
-        // so NativeMemoryCoordinator and WorkerResourceBootstrap share a
-        // single unified memory budget (fixes dual-arbitrator split).
-        var rc = config.resourceConfig();
-        var tenantTracker = new org.pangrova.worker.resource.tenant.TenantResourceTracker();
-        var sharedArbitrator =
-                new org.pangrova.worker.resource.memory.MemoryArbitrator(
-                        rc.memoryBudgetBytes(), rc.systemReservedBytes(), tenantTracker);
-        refs.setMemoryArbitrator(sharedArbitrator);
-        refs.setTenantResourceTracker(tenantTracker);
         NativeCacheConfig nativeCacheConfig = buildNativeCacheConfig(config.cacheConfig());
         // Create the node pool before installing the Native callback, so every
         // subsequent Native allocation is charged to the same node cap as

@@ -135,10 +135,8 @@ class TaskMemoryRequestorFailureTest {
                     .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                             .setGrantId("failing-task:grant").setNativeMemoryBytes(80).setShuffleBufferBytes(80).setCpuSlots(1))
                     .build();
-            account = new TaskMemoryAccount("failing-task", "request-query",
-                    SubmitTaskRequest.from(request), "COMPUTE");
-            requestor = new TaskMemoryRequestor(arbitrator, 0.5);
-            requestor.setNodeMemoryPool(node);
+            account = new TaskMemoryAccount("failing-task", SubmitTaskRequest.from(request));
+            requestor = new TaskMemoryRequestor(arbitrator, node);
         }
 
         private void configure(SpillManager spillManager, CriticalPressureHandler handler) {
@@ -159,7 +157,7 @@ class TaskMemoryRequestorFailureTest {
             assertThat(arbitrator.queryAllocationsSnapshot())
                     .containsExactlyInAnyOrderEntriesOf(Map.of("other-query", 48L, "request-query", 8L));
             assertThat(node.getUsedBytes()).isEqualTo(100);
-            assertThat(account.allocatedMemory()).isZero();
+            assertThat(account.reservedJvmHeap()).isZero();
             assertThat(account.allocatedBufferMemory()).isZero();
         }
 
@@ -182,7 +180,7 @@ class TaskMemoryRequestorFailureTest {
             assertThat(arbitrator.queryAllocationsSnapshot())
                     .containsExactlyInAnyOrderEntriesOf(Map.of("other-query", 48L, "request-query", 8L));
             assertThat(root.getUsedBytes()).isEqualTo(256);
-            assertThat(account.allocatedMemory()).isZero();
+            assertThat(account.reservedJvmHeap()).isZero();
             assertThat(account.allocatedBufferMemory()).isZero();
         }
     }

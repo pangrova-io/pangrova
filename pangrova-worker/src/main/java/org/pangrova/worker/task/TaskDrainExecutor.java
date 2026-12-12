@@ -206,9 +206,7 @@ final class TaskDrainExecutor {
             lifecycleManager.releaseFinishedTaskExecutor(info);
         } else if (info.executorHandle() != 0
                 || info.memoryAccount().reservedJvmHeap() != 0
-                || info.allocatedMemory() != 0
-                || info.allocatedBufferMemory() != 0
-                || info.taskMemoryPool() != null) {
+                || info.allocatedBufferMemory() != 0) {
             throw new IllegalStateException(
                     "Terminal task owns resources without a release authority");
         }

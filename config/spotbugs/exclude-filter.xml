@@ -2163,34 +2163,11 @@
         <Field name="nodeMemoryPool" type="org.pangrova.worker.resource.memory.NodeMemoryPool" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
+    <!-- Admission and JNI intentionally charge the same mutable node pool. -->
     <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryAllocator" />
-        <Method name="getArbitrator" params="" returns="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Field name="arbitrator" type="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Bug pattern="EI_EXPOSE_REP" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryAllocator" />
-        <Method name="&lt;init&gt;" params="org.pangrova.worker.resource.memory.MemoryArbitrator,org.pangrova.worker.resource.memory.NodeMemoryPool" returns="void" />
-        <Field name="arbitrator" type="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryAllocator" />
+        <Class name="org.pangrova.worker.task.memory.TaskMemoryRequestor" />
         <Method name="&lt;init&gt;" params="org.pangrova.worker.resource.memory.MemoryArbitrator,org.pangrova.worker.resource.memory.NodeMemoryPool" returns="void" />
         <Field name="nodePool" type="org.pangrova.worker.resource.memory.NodeMemoryPool" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryRequestor" />
-        <Method name="&lt;init&gt;" params="org.pangrova.worker.resource.memory.MemoryArbitrator,double" returns="void" />
-        <Field name="arbitrator" type="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryRequestor" />
-        <Method name="setNodeMemoryPool" params="org.pangrova.worker.resource.memory.NodeMemoryPool" returns="void" />
-        <Field name="nodeMemoryPool" type="org.pangrova.worker.resource.memory.NodeMemoryPool" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
     <Match>

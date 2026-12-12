@@ -17,31 +17,19 @@ import java.util.concurrent.atomic.AtomicLong;
 @ThreadSafe
 public final class TaskMemoryAccount {
     private final String taskId;
-    private final String queryId;
     private final SubmitTaskRequest request;
-    private final String taskType;
-    private final AtomicLong allocatedMemory = new AtomicLong(0);
     private final AtomicLong reservedJvmHeap = new AtomicLong();
-    private final AtomicLong allocatedBufferMemory = new AtomicLong(0);
+    private final AtomicLong allocatedBufferMemory = new AtomicLong();
 
-    /** Creates one task's reservation ledger; memory demand is resolved when allocation is requested. */
-    public TaskMemoryAccount(String taskId, String queryId,
-                             SubmitTaskRequest request, String taskType) {
-        this.taskId = taskId;
-        this.queryId = queryId;
-        this.request = request;
-        this.taskType = taskType;
+    public TaskMemoryAccount(String taskId, SubmitTaskRequest request) {
+        this.taskId = java.util.Objects.requireNonNull(taskId, "taskId");
+        this.request = java.util.Objects.requireNonNull(request, "request");
     }
 
     String taskId() { return taskId; }
 
-    String queryId() { return queryId; }
-
-    boolean isCanonical() { return request != null; }
-
     boolean requiresShuffleBuffer() {
-        return request != null
-                && request.taskRequest().hasExecutionOptions()
+        return request.taskRequest().hasExecutionOptions()
                 && request.taskRequest().getExecutionOptions().hasShuffle();
     }
 
@@ -49,25 +37,14 @@ public final class TaskMemoryAccount {
         return request.taskRequest().getResourceGrant().getShuffleBufferBytes();
     }
 
-    int stageId() {
-        return request.taskRequest().getAttempt().getStageId();
-    }
-
-    String taskType() {
-        return taskType;
-    }
-
-    /** Resolves the canonical grant from the canonical SubmitTaskRequest. */
+    /** Returns the limit enforced when Native admits this task. */
     public long requestedNativeMemoryBytes() {
-        if (request == null) {
-            throw new IllegalStateException("task memory account requires a canonical SubmitTaskRequest");
-        }
         return request.taskRequest().getResourceGrant().getNativeMemoryBytes();
     }
 
     /** Qualified JVM compaction uses a complete up-front working-set reservation, not Native growth. */
     public long requestedJvmHeapReservationBytes() {
-        if (request != null && request.taskRequest().getTaskKind()
+        if (request.taskRequest().getTaskKind()
                 == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE) {
             return request.taskRequest().getResourceGrant().getJvmHeapBytes();
         }
@@ -82,13 +59,11 @@ public final class TaskMemoryAccount {
 
     String jvmReservationKey() { return "compact-heap:" + taskId; }
 
-    public long allocatedMemory() { return allocatedMemory.get(); }
-
-    public void setAllocatedMemory(long bytes) { allocatedMemory.set(bytes); }
+    String bufferReservationKey() { return "buffer:" + taskId; }
 
     long takeAllocatedBufferMemory() { return allocatedBufferMemory.getAndSet(0); }
 
     public long allocatedBufferMemory() { return allocatedBufferMemory.get(); }
 
-    public void setAllocatedBufferMemory(long bytes) { allocatedBufferMemory.set(bytes); }
+    void setAllocatedBufferMemory(long bytes) { allocatedBufferMemory.set(bytes); }
 }

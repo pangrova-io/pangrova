@@ -10,7 +10,6 @@ import java.time.Instant;
 import org.pangrova.worker.task.memory.TaskMemoryAccount;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.worker.resource.memory.TaskMemoryPool;
 
 /**
  * Task tracking record: immutable metadata + delegated mutable execution state.
@@ -54,7 +53,7 @@ public final class TaskInfo {
         this.request = request;
         this.taskType = taskType;
         this.startTime = startTime;
-        this.memoryAccount = new TaskMemoryAccount(taskId, queryId, request, taskType);
+        this.memoryAccount = new TaskMemoryAccount(taskId, request);
     }
 
     // --- Immutable accessors ---
@@ -301,28 +300,8 @@ public final class TaskInfo {
         return memoryAccount;
     }
 
-    public long allocatedMemory() {
-        return memoryAccount.allocatedMemory();
-    }
-
-    public void setAllocatedMemory(long bytes) {
-        memoryAccount.setAllocatedMemory(bytes);
-    }
-
     public long allocatedBufferMemory() {
         return memoryAccount.allocatedBufferMemory();
-    }
-
-    public void setAllocatedBufferMemory(long bytes) {
-        memoryAccount.setAllocatedBufferMemory(bytes);
-    }
-
-    public TaskMemoryPool taskMemoryPool() {
-        return execution.taskMemoryPool();
-    }
-
-    public void setTaskMemoryPool(TaskMemoryPool pool) {
-        execution.setTaskMemoryPool(pool);
     }
 
     // --- Derived queries ---

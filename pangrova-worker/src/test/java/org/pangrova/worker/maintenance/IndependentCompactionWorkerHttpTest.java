@@ -230,7 +230,7 @@ class IndependentCompactionWorkerHttpTest {
             var reporter = new RemoteTaskStatusReporter(coordinator, new NoOpTracingProvider(), new org.pangrova.observability.noop.NoOpMetricsProvider(), secret);
             var manager = new TaskManager(new TaskManagerContext(reporter, executor,
                     new MemoryRefs(resources, node, null), new TransportRefs(null, null, TestExchangeTransport.INSTANCE),
-                    Executors.newSingleThreadExecutor()), "compaction-worker", 0.0, incarnation,
+                    Executors.newSingleThreadExecutor()), "compaction-worker", incarnation,
                     TaskLifecycleMetrics.disabled());
             manager.setQuotaEnforcer(new TenantExecutionQuotaEnforcer(tenants));
             manager.requireControlEpochHandshake();
