@@ -21,6 +21,12 @@ import static org.pangrova.common.validation.Preconditions.checkNotNull;
  */
 public final class TaskCancelRetrier {
 
+    /** Submit an exact cancellation without exposing the shared retry queue. */
+    @FunctionalInterface
+    public interface CancelTask {
+        void cancelWithRetry(String queryId, String taskId, String workerHost, int httpPort);
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(TaskCancelRetrier.class);
 
     private final TaskDispatcher dispatcher;

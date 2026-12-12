@@ -90,7 +90,7 @@ public final class TrainingDatasetReadService {
     private final BiConsumer<SubmitTaskRequest, WorkerInfo> releaseDirectReadResult;
     private final Supplier<WorkerSelector> workerPlacement;
     private final Supplier<TaskDispatcher> taskDispatch;
-    private final Function<TaskDispatcher, DispatchCanceller> dispatchCanceller;
+    private final DispatchCanceller dispatchCanceller;
     private final Consumer<List<TaskStateEvent>> journal;
     private final Duration timeout;
     private final Clock clock;
@@ -218,11 +218,10 @@ public final class TrainingDatasetReadService {
         enteredHistoryReadTarget = taskOwner::enteredHistoryReadTarget;
         retainsDirectReadResult = taskOwner::retainsDirectReadResult;
         finishedRead = id -> queryOwner.getQueryState(id).filter(QueryState.FINISHED::equals).isPresent();
-        releaseDirectReadResult = (request, worker) ->
-                executionOwner.cancelRetrier().requestDirectReadRelease(request, worker);
+        releaseDirectReadResult = executionOwner::requestDirectReadRelease;
         workerPlacement = executionOwner::workerSelector;
         taskDispatch = executionOwner::taskDispatcher;
-        dispatchCanceller = dispatcher -> new DispatchCanceller(dispatcher, taskOwner, executionOwner.cancelRetrier());
+        dispatchCanceller = new DispatchCanceller(taskOwner, executionOwner::cancelExactTask);
         this.journal = Objects.requireNonNull(journal);
         this.timeout = Objects.requireNonNull(timeout);
         this.clock = Objects.requireNonNull(clock);
@@ -1038,7 +1037,7 @@ public final class TrainingDatasetReadService {
         state.markReadOnlyTaskExecution();
         state.requireDatasetFlightResultBeforeFinish();
         var dispatcher = taskDispatch.get();
-        var partitions = new StagePartitionDispatcher(dispatcher, dispatchCanceller.apply(dispatcher), bound -> {
+        var partitions = new StagePartitionDispatcher(dispatcher, dispatchCanceller, bound -> {
             CanonicalTaskRequests.validateForAdmission(bound.taskRequest());
             return bound;
         }, journal);
@@ -1158,7 +1157,7 @@ public final class TrainingDatasetReadService {
         state.requireDatasetFlightResultBeforeFinish();
         var dispatcher = taskDispatch.get();
         var partitions = new StagePartitionDispatcher(dispatcher,
-                dispatchCanceller.apply(dispatcher), bound -> {
+                dispatchCanceller, bound -> {
                     CanonicalTaskRequests.validateForAdmission(bound.taskRequest());
                     return bound;
                 }, facts -> {

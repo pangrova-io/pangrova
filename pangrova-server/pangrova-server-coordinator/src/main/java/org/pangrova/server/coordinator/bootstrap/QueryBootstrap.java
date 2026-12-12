@@ -569,8 +569,7 @@ final class QueryBootstrap {
                     new CoordinatorSpeculativeWorkerInventory(workerManager),
                     speculativeTaskRegistry);
             speculativeTaskLauncher.setCancelRetrier(
-                    new CoordinatorSpeculativeAttemptCanceller(
-                            queryDispatcher.cancelRetrier()));
+                    new CoordinatorSpeculativeAttemptCanceller(queryDispatcher::cancelExactTask));
             taskTracker.addExecutionDrainListener(speculativeTaskLauncher::executionDrained);
         }
     }

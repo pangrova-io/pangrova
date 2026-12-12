@@ -49,6 +49,7 @@ import org.pangrova.coordinator.query.stage.StageDAG;
 import org.pangrova.coordinator.query.stage.StageNode;
 import org.pangrova.coordinator.query.task.QueryOperatorStatsRegistry;
 import org.pangrova.coordinator.query.task.QueryStageObservations;
+import org.pangrova.coordinator.task.TaskCancelRetrier;
 import org.pangrova.query.profiling.enums.DispatchPhase;
 import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.coordinator.query.execution.SynchronousInsertObservation;
@@ -62,7 +63,6 @@ import org.slf4j.LoggerFactory;
 public final class DAGDispatchEngine implements StageCompletionCallback, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(DAGDispatchEngine.class);
 
-    private final org.pangrova.coordinator.task.TaskCancelRetrier cancelRetrier;
     private final PipelineConfig pipelineConfig;
     private final boolean remoteShuffle;
     private final LeafStageDispatcher leafStageDispatcher;
@@ -86,9 +86,19 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
             org.pangrova.coordinator.query.execution.split.StageSplitSource splitFetcher,
             PublishedGenerationBindingResolver artifactResolver,
             org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReads) {
-        DispatchCanceller canceller = new DispatchCanceller(
-                dependencies.dispatcher(), dependencies.taskTracker());
-        this.cancelRetrier = canceller.cancelRetrier();
+        this(dependencies, handlers, splitFetcher, artifactResolver, generatedValueReads,
+                new TaskCancelRetrier(dependencies.dispatcher(), dependencies.taskTracker())::cancelWithRetry);
+    }
+
+    /** Shares the query owner's exact-attempt cancellation without borrowing its retry state. */
+    public DAGDispatchEngine(
+            DAGDispatchContext dependencies,
+            List<StageLifecycleHandler> handlers,
+            org.pangrova.coordinator.query.execution.split.StageSplitSource splitFetcher,
+            PublishedGenerationBindingResolver artifactResolver,
+            org.pangrova.coordinator.generation.read.GeneratedValueReadResolver generatedValueReads,
+            TaskCancelRetrier.CancelTask cancelTask) {
+        DispatchCanceller canceller = new DispatchCanceller(dependencies.taskTracker(), cancelTask);
         this.pipelineConfig = dependencies.pipelineConfig();
         remoteShuffle = dependencies.shuffleLifecycleManager() instanceof ShuffleTaskAccess;
         var externalShuffle = dependencies.shuffleLifecycleManager()
@@ -133,11 +143,6 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
     /** Attaches the bounded diagnostics used by the query profile. */
     public void setOperatorStatsRegistry(QueryOperatorStatsRegistry registry) {
         operatorStats = registry;
-    }
-
-    /** The same exact-attempt cancellation queue is used by stage, query and speculative cleanup. */
-    public org.pangrova.coordinator.task.TaskCancelRetrier cancelRetrier() {
-        return cancelRetrier;
     }
 
     /**

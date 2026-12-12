@@ -32,6 +32,8 @@ import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.task.TaskCancelRetrier;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.observability.tracing.QueryTracer;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.shuffle.api.ShuffleCleanupRecovery;
@@ -69,6 +71,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     private final QueryLineageCapture lineageCapture;
     private final CoordinatorTaskTracker taskTracker;
     private final TaskDispatcher dispatcher;
+    private final TaskCancelRetrier cancelRetrier;
     private final DefaultWorkerSelector workerSelector;
     private final WriteAuthorityResolver writeAuthorityResolver;
     private final ShuffleLifecycleManager shuffleLifecycleManager;
@@ -114,7 +117,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 ? new QueryTracer(tracingProvider) : null;
         this.workerSelector = createWorkerSelector(deps);
         this.writeAuthorityResolver = writeAuthorityResolver;
-        var dagEngine = createDagEngine(deps, lineageCapture);
+        this.cancelRetrier = new TaskCancelRetrier(dispatcher, taskTracker);
+        var dagEngine = createDagEngine(deps, lineageCapture, cancelRetrier::cancelWithRetry);
         long dagDispatchTimeoutMs = deps.taskTimeoutSeconds() > 0
                 ? deps.taskTimeoutSeconds() * 1000L : DEFAULT_DAG_DISPATCH_TIMEOUT_MS;
 
@@ -133,7 +137,7 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
 
         this.ownershipTracker = new QueryOwnershipTracker(
                 deps.taskTracker(), deps.workerManager(),
-                deps.catalogRegistry(), dagEngine.cancelRetrier());
+                deps.catalogRegistry(), cancelRetrier::cancelWithRetry);
         this.ownershipTracker.initFromContext(
                 deps.haService(), deps.coordinatorId());
     }
@@ -403,11 +407,17 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
 
     @Override
     public void retryPendingCancels() {
-        cancelRetrier().retryPendingCancels();
+        cancelRetrier.retryPendingCancels();
     }
 
-    public TaskCancelRetrier cancelRetrier() {
-        return ownershipTracker.cancelRetrier();
+    /** Issue an exact task cancellation through the single query-owned retry queue. */
+    public void cancelExactTask(String queryId, String taskId, String workerHost, int httpPort) {
+        cancelRetrier.cancelWithRetry(queryId, taskId, workerHost, httpPort);
+    }
+
+    /** Enqueue release of the original acknowledged direct read; the regular scheduler drains it. */
+    public void requestDirectReadRelease(SubmitTaskRequest request, WorkerInfo worker) {
+        cancelRetrier.requestDirectReadRelease(request, worker);
     }
 
     // ── Construction factory methods ──
@@ -452,7 +462,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     }
 
     private static DAGDispatchEngine createDagEngine(
-            QueryDispatcherContext deps, QueryLineageCapture lineageCapture) {
+            QueryDispatcherContext deps, QueryLineageCapture lineageCapture,
+            TaskCancelRetrier.CancelTask cancelTask) {
         return new DAGDispatchEngine(new DAGDispatchContext(
                 deps.dispatcher(), deps.taskTracker(),
                 deps.lineageEmitter(), deps.catalogRegistry(),
@@ -465,7 +476,8 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.nativeReadReceiptPorts(),
                 lineageCapture),
                 buildStageHandlers(deps),
-                deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(), deps.generatedValueReadResolver());
+                deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(),
+                deps.generatedValueReadResolver(), cancelTask);
     }
 
     private static List<org.pangrova.coordinator.query.execution.dispatch
