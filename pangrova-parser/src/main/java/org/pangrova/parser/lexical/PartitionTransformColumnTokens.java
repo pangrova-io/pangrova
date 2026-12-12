@@ -64,9 +64,9 @@ public final class PartitionTransformColumnTokens {
             case PangrovaSqlLexer.BACKTICK_IDENTIFIER -> Optional.of(
                     text.substring(1, text.length() - 1).replace("``", "`"));
             case PangrovaSqlLexer.IDENTIFIER, PangrovaSqlLexer.DOLLAR_IDENTIFIER ->
-                    ReservedWordPolicy.INSTANCE.isReserved(text) ? Optional.empty() : Optional.of(text);
+                ReservedWordPolicy.INSTANCE.isReserved(text) ? Optional.empty() : Optional.of(text);
             default -> ReservedWordPolicy.INSTANCE.classify(text) == KeywordCategory.NON_RESERVED
-                ? Optional.of(text) : Optional.empty();
+                    ? Optional.of(text) : Optional.empty();
         };
     }
 
