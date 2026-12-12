@@ -153,8 +153,8 @@ inline SelectedCorpus componentFixture() {
 
 struct HnswPolicy {
   using Index = hnsw::HnswIndex;
-  static Index create(size_t dimension, size_t) {
-    return Index({static_cast<int64_t>(dimension), 8, 64, DistanceMetric::L2});
+  static hnsw::HnswConfig config(size_t dimension, size_t) {
+    return {static_cast<int64_t>(dimension), 8, 64, DistanceMetric::L2};
   }
   static void build(Index& index, const SourceObject& object, size_t dimension) {
     index.build(object.values.data(), object.positions.size(), dimension);
@@ -171,9 +171,8 @@ struct HnswPolicy {
 
 struct IvfPqPolicy {
   using Index = ivfpq::IvfPqIndex;
-  static Index create(size_t dimension, size_t n) {
-    return Index({static_cast<int64_t>(dimension), 8, 4, 4, 8,
-                  static_cast<int64_t>(n), DistanceMetric::L2});
+  static ivfpq::IvfPqConfig config(size_t dimension, size_t n) {
+    return {static_cast<int64_t>(dimension), 8, 4, 4, 8, static_cast<int64_t>(n), DistanceMetric::L2};
   }
   static void build(Index& index, const SourceObject& object, size_t dimension) {
     ivfpq::IvfPqBuildContext context;
@@ -210,11 +209,11 @@ std::vector<Measurement> measure(const SelectedCorpus& selected, const std::file
     ann::writeRawVectorSidecar(raw, object.values);
     artifact::RowLocatorSidecar::writePhysicalRowPositions(locators, object.positions);
     { // Actual algorithm builds and writes its own immutable artifact representation.
-      auto index = Policy::create(selected.dimension, object.positions.size());
+      Index index(Policy::config(selected.dimension, object.positions.size()));
       Policy::build(index, object, selected.dimension);
       require(index.save(graph), "failed to persist actual ANN artifact");
     }
-    auto reopened = std::make_unique<Index>(Policy::create(selected.dimension, object.positions.size()));
+    auto reopened = std::make_unique<Index>(Policy::config(selected.dimension, object.positions.size()));
     require(reopened->load(graph, std::numeric_limits<uint64_t>::max()), "failed to reopen actual ANN artifact");
     require(reopened->size() == static_cast<int64_t>(object.positions.size()), "artifact coverage differs from source");
     physical_rows += object.physical_rows;
