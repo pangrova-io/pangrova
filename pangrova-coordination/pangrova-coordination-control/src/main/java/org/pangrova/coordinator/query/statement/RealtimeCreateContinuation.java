@@ -14,6 +14,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
+import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
@@ -22,8 +23,8 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 final class RealtimeCreateContinuation {
     private RealtimeCreateContinuation() {}
 
-    static Runnable prepare(CatalogRegistry catalogRegistry, DdlExecutor.CreatedTable created, QuerySession owner,
-            Runnable invalidateSchemaCache) {
+    static OriginalRealtimeEventCreate prepare(CatalogRegistry catalogRegistry, DdlExecutor.CreatedTable created,
+            QuerySession owner, CreateTableStatement statement, Runnable invalidateSchemaCache) {
         var output = created.output();
         if (output == null || output.nativeDatasetSchemaProfile() != NativeDatasetSchemaProfile.REALTIME_EVENT
                 || output.nativeWriteAllocation().filter(allocation -> allocation.operation()
@@ -43,7 +44,7 @@ final class RealtimeCreateContinuation {
             // Bind the true unopened source before starting the existing empty write.
             boundRealtimeEvent(catalogRegistry, created, owner, opened, 0);
         }
-        return () -> {
+        return new OriginalRealtimeEventCreate(owner, created, opened, statement, () -> {
             try (var ignored = grant.enterOperation()) {
                 var bound = boundRealtimeEvent(catalogRegistry, created, owner, opened, 1);
                 var scope = DeferredAuthorizationScope.raw(
@@ -52,7 +53,7 @@ final class RealtimeCreateContinuation {
                         DeferredAuthorizationScopeCodec.encode(scope));
                 invalidateSchemaCache.run();
             }
-        };
+        });
     }
 
     private record BoundRealtimeEvent(RealtimeCdcTableInitialization initializer, ConnectorSession session,

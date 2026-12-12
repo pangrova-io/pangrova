@@ -199,7 +199,7 @@ public final class DdlExecutor {
 
     /** Captures the real newly-created definition. An IF NOT EXISTS no-op has no continuation. */
     @Internal
-    public Optional<Runnable> executeRealtimeEventCreate(CreateTableStatement statement,
+    public Optional<OriginalRealtimeEventCreate> executeRealtimeEventCreate(CreateTableStatement statement,
             org.pangrova.query.dispatch.StatementExecutionContext context,
             Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         if (CdcTargetKind.fromProperties(statement.properties()) != CdcTargetKind.EVENT_TABLE) {
@@ -210,7 +210,7 @@ public final class DdlExecutor {
             throw new IllegalArgumentException("Realtime event CREATE requires its original admitted query");
         }
         return createTable(statement, original, context, originalSdkWrites)
-                .map(result -> RealtimeCreateContinuation.prepare(catalogRegistry, result, original,
+                .map(result -> RealtimeCreateContinuation.prepare(catalogRegistry, result, original, statement,
                         this::invalidateSchemaCache));
     }
 

@@ -386,6 +386,19 @@ final class QueryPipelineExecutor {
                 materialization.map(admission -> admission.prepare(session, prepared.plan(), compiler)));
     }
 
+    CompletionStage<DispatchResult> startRealtimeCreate(QueryStateMachine state, QuerySession session,
+            org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission) {
+        admission.requireOwner(session);
+        var compiler = securityPolicyApplier.getCompiler().forSession(
+                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
+                session.publicationRevision());
+        var statement = admission.emptyWrite();
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, statement, session);
+        var context = prepared.context().withDmlWriteContext(prepared.context().dmlWriteContext().orElseThrow()
+                .withRealtimeCreate(admission));
+        return schedulingEngine.startQuery(state, session, prepared.plan(), context, statement);
+    }
+
     CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
             QuerySession session, OriginalInputInsertAdmission admission) {
         if (!(stmt instanceof org.pangrova.parser.api.ast.InsertStatement)

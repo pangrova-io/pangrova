@@ -696,6 +696,28 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public ConnectorOutputTableHandle beginOriginalRealtimeEventInsert(ConnectorSession session,
+            ConnectorTableHandle table, ConnectorOutputTableHandle originalCreate) {
+        if (!nativeControl().supportsRealtimeEventTableCreate()
+                || !(originalCreate instanceof LanceOutputHandle original)
+                || original.nativeDatasetSchemaProfile()
+                    != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
+                || original.allocation().operation() != NativeWriteOperation.CREATE
+                || original.nativeDatasetFileLimits().isEmpty()) {
+            throw new UnsupportedOperationException("Original realtime event empty write is not qualified");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var pinned = requireTable(session, table);
+            var originalTable = requireTable(session, original.table());
+            LanceSnapshotResolver.requireExactEmptyDefinition(pinned, originalTable);
+            return pinned.datasetUri().startsWith("s3://")
+                    ? allocateQualifiedS3Ordinary(session, pinned)
+                    : beginInsert(session, pinned);
+        }
+    }
+
+    @Override
     public void initializeRealtimeEventTable(ConnectorSession session, ConnectorTableHandle table,
             byte[] originalAuthorizationScope) {
         var pinned = requireTable(session, table);

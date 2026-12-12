@@ -371,13 +371,16 @@ final class QueryExecutionBootstrap {
 
     private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction nativeDmlDispatch(
             AtomicReference<QueryDispatcher> dispatcherRef) {
-        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withMaterialization(
+        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withInternalRoutes(
                 (state, session, statement) -> Objects.requireNonNull(dispatcherRef.get(),
                                 "QueryDispatcher not initialized")
                         .startDmlStatement(state, statement, session),
                 (state, session, statement, admission) -> Objects.requireNonNull(dispatcherRef.get(),
                                 "QueryDispatcher not initialized")
-                        .startMaterializationInsert(state, statement, session, admission));
+                        .startMaterializationInsert(state, statement, session, admission),
+                (state, session, admission) -> Objects.requireNonNull(dispatcherRef.get(),
+                                "QueryDispatcher not initialized")
+                        .startRealtimeCreate(state, session, admission));
     }
 
     /** Registers metadata tasks whose wiring depends on optional modules. */

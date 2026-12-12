@@ -188,6 +188,9 @@ final class QuerySchedulingEngine {
             if (originalInput.isPresent()) {
                 throw new IllegalStateException("Original input requires ordinary relational execution");
             }
+            if (ctx.dmlWriteContext().orElseThrow().realtimeCreate().isPresent()) {
+                throw new IllegalStateException("Realtime empty write requires ordinary relational execution");
+            }
         }
         var admitted = ensureWriteContextRegistered(
                 session, ctx.dmlWriteContext().orElseThrow(), materialization, originalInput);
@@ -252,6 +255,8 @@ final class QuerySchedulingEngine {
                 throw new IllegalStateException(
                         "Distributed write catalog not found: " + catalog);
             }
+            dmlCtx.realtimeCreate().ifPresent(admission -> admission.requireTarget(session, targetTable,
+                    dmlCtx.writeMode(), dmlCtx.partitionSpec(), catalogHandle.getDescriptor().identity()));
             var connectorSession = org.pangrova.coordinator.query.session.SessionContextConverter
                     .toConnectorSession(session, catalog, schema);
             var metadata = catalogHandle.getMetadata(connectorSession);
@@ -267,6 +272,10 @@ final class QuerySchedulingEngine {
                     metadata, connectorSession, tableHandle));
             boolean sdkWrite = materialization.isEmpty() && originalInput.isEmpty()
                     && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
+            if (dmlCtx.realtimeCreate().isPresent()
+                    && (sdkWrite || materialization.isPresent() || originalInput.isPresent())) {
+                throw new IllegalStateException("Original realtime CREATE requires its ordinary Native sink");
+            }
             requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx, qualifiedName,
                     sdkWrite);
             var deferredAuthority = resolveGeneratedWriteAuthority(
@@ -281,6 +290,9 @@ final class QuerySchedulingEngine {
                 if (originalInput.isPresent()) {
                     throw new IllegalStateException(
                             "Existing write context cannot grant another original input dispatch");
+                }
+                if (dmlCtx.realtimeCreate().isPresent()) {
+                    throw new IllegalStateException("Existing write context cannot grant another realtime CREATE");
                 }
                 var existing = reservation.awaitResult();
                 requireSameAdmittedWrite(existing, connectorSession, deferredAuthority, allocationIntent);
@@ -341,11 +353,22 @@ final class QuerySchedulingEngine {
         ConnectorOutputTableHandle outputHandle = null;
         try {
             reservation.beginAllocation();
-            outputHandle = admission.originalInput().isPresent()
-                    ? admission.metadata().beginOriginalInputInsert(admission.session(), admission.table(),
-                            admission.originalInput().orElseThrow().limits())
-                    : beginWrite(admission.metadata(), admission.session(), admission.table(), admission.context());
+            var originalCreate = admission.context().realtimeCreate();
+            if (originalCreate.isPresent()) {
+                outputHandle = originalCreate.orElseThrow().beginInsert(
+                        admission.metadata(), admission.session(), admission.table());
+            } else {
+                outputHandle = admission.originalInput().isPresent()
+                        ? admission.metadata().beginOriginalInputInsert(admission.session(), admission.table(),
+                                admission.originalInput().orElseThrow().limits())
+                        : beginWrite(admission.metadata(), admission.session(), admission.table(), admission.context());
+            }
             var allocated = outputHandle;
+            admission.context().realtimeCreate().ifPresent(exact -> {
+                exact.requireAllocation(admission.session(), allocated);
+                exact.requireLiveDeployment(
+                        deps.catalogRegistry().requireCurrentCatalogIdentity(admission.catalogName()));
+            });
             if (allocated.requiresOriginalSdkPublication() != admission.sdkWrite()) {
                 throw new IllegalStateException("Original SDK output differs from its explicit host qualification");
             }

@@ -208,6 +208,16 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return trackExecution(session.queryId(), () -> pipelineExecutor.startDmlStatement(sm, stmt, authorizedSession));
     }
 
+    /** Actual original CREATE provenance is not accepted on the ordinary DML route. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<DispatchResult> startRealtimeCreate(QueryStateMachine state, QuerySession session,
+            org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission) {
+        var authorized = bindConnectorAuthority(state, session);
+        admission.requireOwner(authorized);
+        return trackExecution(session.queryId(),
+                () -> pipelineExecutor.startRealtimeCreate(state, authorized, admission));
+    }
+
     /** Internal CTAS entry only; the ordinary client DML route has no admission argument. */
     public CompletionStage<DispatchResult> startMaterializationInsert(QueryStateMachine sm,
             org.pangrova.parser.api.ast.Statement stmt, QuerySession session,
