@@ -4,10 +4,12 @@ import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.function.Supplier;
 
 import org.pangrova.common.enums.CdcTargetKind;
 import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
+import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.Query;
@@ -20,6 +22,7 @@ import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.query.api.enums.StatementCategory;
 import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.dispatch.StatementResult;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.statement.StatementTableTargets;
 import org.pangrova.coordinator.query.statement.DdlExecutor;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
@@ -70,17 +73,25 @@ public final class CreateTableTask implements MetadataTask<CreateTableStatement>
         if (!events) return CompletableFuture.completedFuture(complete);
         long version = executor.realtimeEventBaseVersion(statement, context.session());
         if (version == 0) {
-            return nativeWrites.apply(context.stateMachine(), context.session(), emptyEventInsert(statement))
-                    .thenApply(result -> {
-                        if (result == null) {
-                            throw new IllegalStateException("Realtime event CREATE has no original Native result");
-                        }
-                        executor.initializeRealtimeEventTable(statement, context.session());
-                        return complete;
-                    });
+            return initializeAfterEmptyWrite(context.stateMachine(),
+                    () -> nativeWrites.apply(context.stateMachine(), context.session(), emptyEventInsert(statement)),
+                    () -> executor.initializeRealtimeEventTable(statement, context.session()), complete);
         }
         executor.initializeRealtimeEventTable(statement, context.session());
         return CompletableFuture.completedFuture(complete);
+    }
+
+    /** The Native v1 signal releases the write future, not the parent CREATE result. */
+    static CompletionStage<StatementResult> initializeAfterEmptyWrite(QueryStateMachine parent,
+            Supplier<CompletionStage<DispatchResult>> emptyWrite, Runnable initialize, StatementResult complete) {
+        parent.deferTerminalUntilControlPlaneResult();
+        return emptyWrite.get().thenApply(result -> {
+            if (result == null) {
+                throw new IllegalStateException("Realtime event CREATE has no original Native result");
+            }
+            initialize.run();
+            return complete;
+        });
     }
 
     /** The original empty typed INSERT remains a real Native write plan, never a fabricated empty receipt. */
