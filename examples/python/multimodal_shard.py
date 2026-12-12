@@ -1,8 +1,8 @@
 """Export one immutable materialized Dataset interval as an external multimodal TAR shard.
 
 The application defines COLUMNS in its published ordered Dataset. Each sample
-has an inline UTF-8 caption and an exact conditional FILE version (an image or
-document), with its original content digest. This is an application-owned
+has an inline UTF-8 caption and an exact conditional FILE version of its
+image, document, audio or video, with the original content digest. This is an application-owned
 WebDataset-style shard layout, not a server-side export format or trainer.
 Only the application owns shard publication and its consumption checkpoint.
 """
@@ -33,7 +33,7 @@ MAX_CAPTION_BYTES = 1024 * 1024
 MAX_SHARD_BYTES = 512 * 1024 * 1024
 MAX_SHARD_SAMPLES = 4096
 MEDIA_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "text/plain": "document.txt",
-                    "application/pdf": "pdf"}
+                    "application/pdf": "pdf", "video/mp4": "mp4", "audio/wav": "wav"}
 
 
 @dataclass(frozen=True)

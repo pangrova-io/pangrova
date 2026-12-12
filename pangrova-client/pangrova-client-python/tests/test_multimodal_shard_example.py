@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 from threading import Thread
+from types import SimpleNamespace
 import tracemalloc
 import unittest
 
@@ -24,7 +25,7 @@ from test_seekable_file import SparseRangeFixture, media_corpus
 EXAMPLES = Path(__file__).resolve().parents[3] / "examples/python"
 sys.path.insert(0, str(EXAMPLES))
 try:
-    from multimodal_shard import COLUMNS, COPY_WINDOW, LAYOUT, export_shard, local_shard_publisher
+    from multimodal_shard import COLUMNS, COPY_WINDOW, LAYOUT, _sample, export_shard, local_shard_publisher
 finally:
     sys.path.remove(str(EXAMPLES))
 
@@ -39,6 +40,20 @@ def digest_reader(source):
 
 
 class MultimodalShardTest(unittest.TestCase):
+    def test_audio_and_video_members_preserve_declared_type_and_original_file_identity(self):
+        space = FileSpace("volumes", "lake", "training", "media")
+        manifest = SimpleNamespace(catalog="lake", schema="training", name="clips", version=1,
+                                   manifest_sha256="f" * 64)
+        for mime, suffix in (("video/mp4", "mp4"), ("audio/wav", "wav")):
+            with self.subTest(mime=mime):
+                row = ("clip", "frame", "original", "version-a", 1024, None, "a" * 64, mime)
+                _, source, digest, extension, description = _sample(space, manifest, 3, row)
+                self.assertEqual(extension, suffix)
+                media = json.loads(description)["media"]
+                self.assertEqual((source.version, media["version"], media["path"]),
+                                 ("version-a", "version-a", "original"))
+                self.assertEqual((media["mime_type"], media["size"], media["sha256"]), (mime, 1024, digest))
+
     def test_real_document_and_image_shards_resume_exact_confirmed_interval_in_bounded_memory(self):
         space = FileSpace("volumes", "lake", "training", "media")
         with tempfile.TemporaryDirectory() as directory:

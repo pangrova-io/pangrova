@@ -644,11 +644,11 @@ space. Publish the following columns in its descriptor Dataset:
 | `sample_id` | Stable application sample ID (string) |
 | `caption` | UTF-8 text or annotation (string, at most 1 MiB) |
 | `media_path`, `media_version`, `media_size`, `media_etag` | Exact relative FILE location and original conditional read identity; size is BIGINT, ETag may be null |
-| `media_sha256`, `media_type` | Original content SHA-256 and declared MIME (PNG, JPEG, plain text or PDF) |
+| `media_sha256`, `media_type` | Original content SHA-256 and declared MIME (PNG, JPEG, plain text, PDF, MP4 or WAV) |
 
 The immutable ordinal is the archive member stem. Each sample comprises
-`<ordinal>.txt` (caption), `<ordinal>.png`, `.jpg`, `.document.txt` or
-`.pdf` (original media), and `<ordinal>.json` (Dataset/FILE identity and
+`<ordinal>.txt` (caption), `<ordinal>.png`, `.jpg`, `.document.txt`,
+`.pdf`, `.mp4` or `.wav` (original media), and `<ordinal>.json` (Dataset/FILE identity and
 checksums). WebDataset 1.0.2 and a PyTorch 2.5.1 DataLoader reopened two
 such shards in local qualification. An Iceberg and a Lance source supplied
 four text and PNG samples. A historical CTAS selected the original rows
@@ -657,6 +657,12 @@ from the resulting Iceberg snapshot and exported its two ranges. A local
 Transformers 4.57.3 tokenizer reproduced the expected token IDs, and its
 ViT image processor reproduced every channel of both 8 × 6 images. The
 application retained each original FILE version and checked its SHA-256.
+
+A second four-sample run included MP4 and PCM WAV alongside text and PNG.
+The client reopened the two TAR shards through WebDataset. PyAV decoded all
+three 16 × 16 RGB frames and their presentation times (0, 0.25 and 0.5
+seconds). Python's WAV reader verified all 1,024 mono samples at 8 kHz.
+The media bytes came from the original FILE versions.
 
 ### Publish a revision with caption embeddings
 
