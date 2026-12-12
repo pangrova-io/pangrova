@@ -667,6 +667,25 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         }
     }
 
+    /** Marks publication inside the transaction that enrolls the exact ordinary source reservation. */
+    public static void markOrdinarySourcePublication(Connection connection, WriteCommitEntry intent,
+            long currentToken) throws SQLException {
+        if (connection.getAutoCommit()) throw new IllegalStateException("Expected a source reservation transaction");
+        try (var claim = connection.prepareStatement(LOCK_OWNED_INTENT + """
+                UPDATE write_commit_journal j SET publication_started=true
+                FROM target JOIN authority ON authority.execution_id=target.query_id
+                WHERE j.query_id=target.query_id AND target.state='PENDING' AND j.write_mode='INSERT'
+                  AND j.published_version IS NULL AND j.manifest_sha256 IS NULL
+                """)) {
+            claim.setString(1, intent.queryId());
+            claim.setLong(2, currentToken);
+            claim.setString(3, intent.commitFingerprint());
+            if (claim.executeUpdate() != 1) {
+                throw new IllegalStateException("Ordinary source reservation lost its original pending write intent");
+            }
+        }
+    }
+
     /** Accepts the exact immutable source publication in the same transaction as the actual catalog head. */
     public static void commitPublication(Connection connection, WriteCommitEntry intent,
             NativeWriteFinalization publication) throws SQLException {

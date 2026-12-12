@@ -567,10 +567,12 @@ public class LanceOrdinaryFileOwnerIntegrationTest {
                 null, null, null);
         var commitJournal = new JdbcWriteCommitJournal(db);
         assertThat(commitJournal.recordIntent(intent)).isEqualTo(WriteCommitState.PENDING);
-        assertThat(commitJournal.tryBeginPublication(intent, owner.getFencingToken())).isTrue();
         var context = new DistributedWriteCommitContext(execution, "tenant", baseVersion, output, fingerprint,
                 "alice", auth, null, null);
         var reservation = original.catalog().reserve(original.task().source(), winners, context);
+        assertThat(commitJournal.tryBeginPublication(intent, owner.getFencingToken())).isFalse();
+        var replay = original.catalog().reserve(original.task().source(), winners, context);
+        assertThat(replay.fingerprint()).isEqualTo(reservation.fingerprint());
         var elected = original.catalog().reopenOrdinaryPublication(reservation);
         assertThat(elected.reservation().exactRevisionScopeSha256())
                 .isEqualTo(original.location().revisionScopeSha256());

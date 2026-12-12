@@ -3181,6 +3181,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireScopedReservation(connection, original);
             if (ordinary != null) {
                 JdbcSourceExactClosures.enroll(connection, deployment, original);
+                JdbcWriteCommitJournal.markOrdinarySourcePublication(connection, intent, expected.fencingToken());
                 JdbcLanceOrdinaryWinners.enrollPublication(connection, ordinary);
             }
             requireExecutionOwner(connection, expected);
