@@ -3,6 +3,7 @@ package org.pangrova.coordinator.feature;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.governance.api.lineage.SourceSnapshot;
+import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
 import org.pangrova.query.lifecycle.QueryStateMachine;
@@ -15,11 +16,26 @@ final class DatasetReadLineage {
 
     /** A bounded physical page reads only its original selected source, not every retained member. */
     static void bindPhysical(QueryStateMachine state, TaskRequest exactRequest) {
+        var split = singleSplit(exactRequest);
+        bind(state, split.getSourceId(), new SourceSnapshot(split.getConnectorId(), split.getSourceSnapshot()));
+    }
+
+    /** History reads one verified immutable stage. The split's base version is only its read anchor. */
+    static void bindRetainedHistory(QueryStateMachine state, TaskRequest exactRequest,
+            DatasetRealtimeHistoryManifest.Stage stage) {
+        var split = singleSplit(exactRequest);
+        if (!stage.split().equals(split)) {
+            throw new IllegalArgumentException("Retained history lineage differs from its original selected split");
+        }
+        bind(state, split.getSourceId(), new SourceSnapshot(split.getConnectorId(),
+                "realtime-history-stage-v1:" + stage.locator().revisionSha256()));
+    }
+
+    private static DataSplit singleSplit(TaskRequest exactRequest) {
         if (exactRequest.getSplitsCount() != 1) {
             throw new IllegalArgumentException("Physical Dataset page requires its single original selected split");
         }
-        var split = exactRequest.getSplits(0);
-        bind(state, split.getSourceId(), new SourceSnapshot(split.getConnectorId(), split.getSourceSnapshot()));
+        return exactRequest.getSplits(0);
     }
 
     /** A materialized range reads the published Dataset itself, not its historical base sources. */

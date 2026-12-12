@@ -33,6 +33,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -56,7 +57,9 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.LanceRealtimeHistoryReadSelection;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.query.api.lineage.QueryLineageMetadata;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.identity.UserIdentity;
 
@@ -73,6 +76,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 /** Original immutable history task construction, not an assertion of deployed provider qualification. */
@@ -147,11 +151,73 @@ class RealtimeHistoryTaskShapeTest {
         var reopened = DatasetRealtimeHistoryManifest.reopen(prior, lifecycle, clock, old.planSha256());
         assertEquals(old, reopened.manifest().begin().orElseThrow());
         var member = reopened.requireMember(Optional.of(old));
-        assertEquals(stage.split(), member.descriptor());
+        assertEquals(stage.split(), member.descriptor().split());
         assertEquals(old.memberId(), member.id());
         assertEquals(1, recorded.memberReads.get());
         // The failed header lookup revalidated the new hold; successful reopen validates its original hold twice.
         assertEquals(3, holds.get());
+    }
+
+    @Test
+    void bindsOwnImmutableStageRevisionAcrossReopenAndProtectedProjections() {
+        var now = Instant.parse("2028-01-01T00:00:00Z");
+        var horizon = now.plusSeconds(120);
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setCatalogIncarnationId("instance")
+                .setCatalogRevision(1).setConnectorProvider("lance")
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])).build();
+        var first = stage(catalog, horizon.toEpochMilli(), 0, List.of("id"));
+        var second = stage(catalog, horizon.toEpochMilli(), 1, List.of("id"));
+        var projected = stage(catalog, horizon.toEpochMilli(), 0, List.of("id", "sequence"));
+        assertEquals(first.authority().commitFingerprint(), second.authority().commitFingerprint());
+        var base = SourceSnapshotCodec.encode(first.authority().base(), catalog);
+        assertEquals(base, SourceSnapshotCodec.encode(second.authority().base(), catalog));
+        assertEquals(base, SourceSnapshotCodec.encode(projected.authority().base(), catalog));
+        assertEquals("2", first.split().getSourceSnapshot());
+        assertEquals("2", second.split().getSourceSnapshot());
+        assertEquals("2", projected.split().getSourceSnapshot());
+        assertNotEquals(first.split(), projected.split());
+
+        var original = boundLineage(catalog, first, now, horizon, 1);
+        var next = boundLineage(catalog, second, now, horizon, 2);
+        var otherProjection = boundLineage(catalog, projected, now, horizon, 3);
+        assertNotEquals(original.sourceSnapshot(), next.sourceSnapshot());
+        assertEquals(original, otherProjection);
+    }
+
+    private static QueryLineageMetadata.Dataset boundLineage(CatalogExecutionBinding catalog,
+            HistoryStage fixture, Instant now, Instant horizon, long datasetVersion) {
+        var read = historyRead(catalog, fixture, now, horizon, datasetVersion, new AtomicInteger());
+        var sealed = new SealedStage(read, fixture.split());
+        var lifecycle = (TrainingDatasetLifecycleStore) Proxy.newProxyInstance(
+                TrainingDatasetLifecycleStore.class.getClassLoader(),
+                new Class<?>[] {TrainingDatasetLifecycleStore.class}, (ignored, method, arguments) -> {
+                    if (!method.getName().equals("physicalManifests")) throw new AssertionError(method.getName());
+                    return sealed;
+                });
+        var checkpoint = sealed.checkpoint();
+        var reopened = DatasetRealtimeHistoryManifest.reopen(read, lifecycle, Clock.fixed(now, ZoneOffset.UTC),
+                checkpoint.planSha256());
+        var stage = reopened.requireMember(Optional.of(checkpoint)).descriptor();
+        var original = read.read();
+        var session = original.session();
+        var lease = ReadRequest.snapshot(original.version().definition().key(),
+                original.version().readManifestSha256().orElseThrow(), "owner", session.queryId(),
+                original.version().definition().columns(), "coordinator", "original", 1, now.plusSeconds(60));
+        var grant = StageResourceGrant.newBuilder().setGrantId("original-stage").setCpuSlots(1)
+                .setNativeMemoryBytes(256 * MIB).setShuffleBufferBytes(16 * MIB)
+                .setObjectStoreReadBytes(128 * MIB).build();
+        var prepared = DatasetReadPageTasks.realtimeHistory(session, original.relation().planBytes(), stage.split(),
+                reopened.manifest().sha256(), DatasetRealtimeHistoryManifest.readBytes(stage.split()), grant, lease,
+                List.of(), now);
+        var task = org.pangrova.execution.context.TaskDispatchAuthority.bind(prepared, () -> 7, null).taskRequest();
+        CanonicalTaskRequests.validateForAdmission(task);
+        assertEquals(fixture.split(), task.getSplits(0));
+        var state = new QueryStateMachine();
+        DatasetReadLineage.bindRetainedHistory(state, task, stage);
+        var expected = new QueryLineageMetadata.Dataset("pangrova", "lake.raw.source", List.of(),
+                new SourceSnapshot("lance", "realtime-history-stage-v1:" + stage.locator().revisionSha256()));
+        assertEquals(new QueryLineageMetadata(List.of(expected), List.of()), state.lineageMetadata());
+        return state.lineageMetadata().inputs().get(0);
     }
 
     private static TrainingDatasetStatementService.RetainedHistoryRead historyRead(
@@ -164,13 +230,14 @@ class RealtimeHistoryTaskShapeTest {
         var selector = new DatasetRealtimeHistorySelector(sourceName.toString(), base.identity(), SCOPE,
                 authority.commitFingerprint(), authority.stream(), authority.checkpoint(), authority.source());
         var id = new TrainingDatasetId("tenant-a", "lake", "ml", "history");
+        var columns = stage.split().getFileDetail().getLanceRealtimeHistory().getPhysicalProjectionList();
         var intent = new Intent("owner", DeferredAuthorizationScope.raw(
-                sourceName, Set.of("id"), new QualifiedTableName("lake", "ml", "history")));
+                sourceName, Set.copyOf(columns), new QualifiedTableName("lake", "ml", "history")));
         String catalogSha = Sha256Digests.sha256Hex(catalog.toByteArray());
         var schema = new byte[] {1};
         var source = new TrainingDatasetLifecycleStore.Source(selector.sourceId(), "2", "LANCE", base.tableId(),
                 ROOT, base.identity().schemaSha256());
-        var definition = new Definition(new Key(id, datasetVersion), source, List.of("id"),
+        var definition = new Definition(new Key(id, datasetVersion), source, columns,
                 Base64.getEncoder().encodeToString(schema), Sha256Digests.sha256Hex(schema), horizon,
                 "original-pin-" + datasetVersion, TrainingDatasetReadStrategy.SNAPSHOT, catalogSha);
         String readIdentity = "lance-v1:" + base.identity().membershipId() + ":" + base.identity().manifestSha256();
@@ -183,14 +250,15 @@ class RealtimeHistoryTaskShapeTest {
         var session = new QuerySession("history-read", Map.of(),
                 new UserIdentity("owner", Set.of(), Map.of(), now), "tenant-a", Optional.empty(),
                 new OtelExecutionTraceContextFactory().capture());
-        byte[] plan = plan().toByteArray();
+        byte[] plan = plan(columns).toByteArray();
         var graph = new AuthorizedStageGraph(StageTerminalPurpose.QUERY_RESULT,
                 List.of(new AuthorizedStageGraph.SerializedStage(0, 1, "OUTPUT",
-                        new SerializedPlanFragment(plan, List.of()), List.of(), List.of("id"),
+                        new SerializedPlanFragment(plan, List.of()), List.of(), columns,
                         List.of(), List.of(), 0, 0)), List.of());
-        var relation = new AuthorizedRelation(plan, List.of(), List.of("id"), List.of("BIGINT"),
+        var relation = new AuthorizedRelation(plan, List.of(), columns, columns.stream().map(c -> "BIGINT").toList(),
                 Sha256Digests.sha256Hex(plan), true, Map.of(), Map.of(), graph);
-        var read = new TrainingDatasetStatementService.SnapshotRead(version, session, "SELECT id FROM lake.raw.source",
+        var read = new TrainingDatasetStatementService.SnapshotRead(version, session,
+                "SELECT " + String.join(", ", columns) + " FROM lake.raw.source",
                 intent, relation, List.of(new TrainingDatasetLifecycleStore.SourceHoldStatus(
                         hold, TrainingDatasetPinState.PINNED)), candidate -> {
                             assertEquals(hold, candidate);
@@ -266,11 +334,17 @@ class RealtimeHistoryTaskShapeTest {
     }
 
     private static Plan plan() {
-        var id = Type.newBuilder().setI64(Type.I64.newBuilder()
+        return plan(List.of("id"));
+    }
+
+    private static Plan plan(List<String> columns) {
+        var value = Type.newBuilder().setI64(Type.I64.newBuilder()
                 .setNullability(Type.Nullability.NULLABILITY_REQUIRED)).build();
-        var schema = NamedStruct.newBuilder().addNames("id").setStruct(Type.Struct.newBuilder().addTypes(id));
+        var fields = Type.Struct.newBuilder();
+        columns.forEach(ignored -> fields.addTypes(value));
+        var schema = NamedStruct.newBuilder().addAllNames(columns).setStruct(fields);
         return Plan.newBuilder().setVersion(SubstraitProtocolVersion.build())
-                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder().addNames("id")
+                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder().addAllNames(columns)
                         .setInput(Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
                                 .setNamedTable(ReadRel.NamedTable.newBuilder()
                                         .addAllNames(List.of("lake", "raw", "source"))))))).build();
@@ -279,6 +353,11 @@ class RealtimeHistoryTaskShapeTest {
     private record HistoryStage(DataSplit split, RealtimeEventHistoryAuthority.Selection authority) { }
 
     private static HistoryStage stage(CatalogExecutionBinding catalog, long retainedThrough) {
+        return stage(catalog, retainedThrough, 0, List.of("id"));
+    }
+
+    private static HistoryStage stage(CatalogExecutionBinding catalog, long retainedThrough, int ordinal,
+            List<String> projection) {
         var base = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "instance", 1),
                 "tenant-a", "uuid", 1, ROOT, 2, "_pangrova/prepared/" + MEMBERSHIP + ".manifest",
                 HexFormat.of().parseHex(MANIFEST), HexFormat.of().parseHex(SCHEMA), 1024, "V2", MEMBERSHIP, 1, SCOPE);
@@ -287,16 +366,16 @@ class RealtimeHistoryTaskShapeTest {
                 new SourceTableKey("tenant-a", new SchemaTableName("raw", "source")), base,
                 SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("history-owner")),
                 Sha256Digests.sha256Hex("commit-fixture"), "training-events", "checkpoint-fixture", source);
-        String fragment = Sha256Digests.sha256Hex("fragment");
+        String fragment = Sha256Digests.sha256Hex("fragment-" + ordinal);
         String path = "_pangrova/realtime-staging/fixture/fragment-" + fragment + ".arrow";
         String shard = CdcEventIdentity.shardId(selection.source(), "training-events", 0).toString().replace("-", "");
-        var stage = new RealtimeEventHistoryAuthority.Stage(Sha256Digests.sha256Hex("stage"), fragment,
-                "original-store", shard, 1, 1, "training-events", 0, 0, 2, 2,
+        var stage = new RealtimeEventHistoryAuthority.Stage(Sha256Digests.sha256Hex("stage-" + ordinal), fragment,
+                "original-store", shard, ordinal + 1, 1, "training-events", 0, ordinal * 2L, (ordinal + 1) * 2L, 2,
                 new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + path, "stage-version", 64), 4096);
         var manifest = new CatalogObjectMembership.ExactReceipt(ROOT + "/" + base.manifestRelativePath(),
                 new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + base.manifestRelativePath(),
                         "base-version", 1024), MANIFEST);
-        String memberPath = "_versions/history";
+        String memberPath = "_versions/history-" + ordinal;
         var physical = new CatalogObjectMembership.ExactReceipt(ROOT + "/" + memberPath,
                 new ExactObjectRevision(StorageType.S3, SCOPE, "table/" + memberPath, "member", 128),
                 Sha256Digests.sha256Hex(memberPath));
@@ -309,7 +388,7 @@ class RealtimeHistoryTaskShapeTest {
                 .addMembers(NativeRealtimeHistoryReadCodec.member(base, physical, true))
                 .setPhysicalCohortSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(HexFormat.of().parseHex(digest))))
-                .addPhysicalProjection("id").setImmutableRetentionUntilEpochMs(retainedThrough).build();
+                .addAllPhysicalProjection(projection).setImmutableRetentionUntilEpochMs(retainedThrough).build();
         return new HistoryStage(NativeRealtimeHistoryReadCodec.split("lake.raw.source", wire, catalog), selection);
     }
 }

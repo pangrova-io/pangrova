@@ -858,7 +858,8 @@ public final class TrainingDatasetReadService {
                 DatasetRealtimeHistoryManifest.prepare(history, lifecycle, lease, planner, grant, target, clock));
         var member = plan.requireMember(from);
         if (resumed.isPresent()) DatasetRealtimeHistoryManifest.requirePreparing(lifecycle, lease, clock);
-        var split = member.descriptor();
+        var stage = member.descriptor();
+        var split = stage.split();
         long bytes = DatasetRealtimeHistoryManifest.readBytes(split);
         if (bytes > grant.physicalReadBytes()) {
             throw new IllegalStateException("Original retained event stage exceeds its explicit read budget");
@@ -874,7 +875,7 @@ public final class TrainingDatasetReadService {
                 plan.manifest().sha256(), bytes,
                 currentGrant.toBuilder().setObjectStoreReadBytes(grant.physicalReadBytes()).build(), lease,
                 read.relation().stageGraph().stages().get(0).resultColumnTypes(), clock.instant());
-        return issuePhysicalPage(state, lease, worker, exact);
+        return issuePhysicalPage(state, lease, worker, exact, Optional.of(stage));
     }
 
     private <T> CompletionStage<T> openRetainedSnapshot(Key key, String manifestSha256,
@@ -1032,8 +1033,18 @@ public final class TrainingDatasetReadService {
 
     private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
             ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact) {
+        return issuePhysicalPage(state, lease, worker, exact, Optional.empty());
+    }
+
+    private CompletionStage<QueryDispatchOutcome> issuePhysicalPage(QueryStateMachine state,
+            ReadRequest lease, WorkerInfo worker, SubmitTaskRequest exact,
+            Optional<DatasetRealtimeHistoryManifest.Stage> historyStage) {
         if (!state.tryTransition(QueryState.SCHEDULING)) return cancelled();
-        DatasetReadLineage.bindPhysical(state, exact.taskRequest());
+        if (historyStage.isPresent()) {
+            DatasetReadLineage.bindRetainedHistory(state, exact.taskRequest(), historyStage.orElseThrow());
+        } else {
+            DatasetReadLineage.bindPhysical(state, exact.taskRequest());
+        }
         state.markReadOnlyTaskExecution();
         state.requireDatasetFlightResultBeforeFinish();
         var dispatcher = taskDispatch.get();

@@ -97,7 +97,7 @@ final class DatasetRealtimeHistoryManifest {
         }
     }
 
-    private static DatasetStoredManifest.Decoded<DataSplit> decode(DatasetPhysicalManifest.MemberVerifier verifier,
+    private static DatasetStoredManifest.Decoded<Stage> decode(DatasetPhysicalManifest.MemberVerifier verifier,
             DatasetPhysicalManifest.Member member, long horizon) {
         var verified = verifier.verify(member);
         if (!(verified.locator() instanceof DatasetPhysicalLocator.RealtimeHistoryStage stage)) {
@@ -105,7 +105,8 @@ final class DatasetRealtimeHistoryManifest {
         }
         NativeRealtimeHistoryReadCodec.requireImmutableRetention(
                 verified.descriptor().getFileDetail().getLanceRealtimeHistory(), horizon);
-        return new DatasetStoredManifest.Decoded<>(verified.descriptor(), stage.retainedBytes(member.split()));
+        return new DatasetStoredManifest.Decoded<>(new Stage(verified.descriptor(), stage),
+                stage.retainedBytes(member.split()));
     }
 
     static ReadPlanningLimits limits(ReadRequest lease) {
@@ -113,12 +114,15 @@ final class DatasetRealtimeHistoryManifest {
                 NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES);
     }
 
-    record Stored(DatasetStoredManifest<DataSplit> manifest, List<String> physicalProjection) {
+    /** The descriptor and revision came from the same verified immutable manifest member. */
+    record Stage(DataSplit split, DatasetPhysicalLocator.RealtimeHistoryStage locator) {}
+
+    record Stored(DatasetStoredManifest<Stage> manifest, List<String> physicalProjection) {
         Stored {
             physicalProjection = List.copyOf(physicalProjection);
         }
 
-        DatasetStoredManifest.Member<DataSplit> requireMember(Optional<DatasetPhysicalSplitPlan.Checkpoint> from) {
+        DatasetStoredManifest.Member<Stage> requireMember(Optional<DatasetPhysicalSplitPlan.Checkpoint> from) {
             var cursor = from.filter(DatasetPhysicalSplitPlan.Checkpoint::exhausted)
                     .map(value -> {
                         if (value.confirmedPosition() != -1) {
@@ -131,7 +135,7 @@ final class DatasetRealtimeHistoryManifest {
                 throw new IllegalArgumentException("History stage replay requires its whole unconfirmed stage");
             }
             var member = manifest.requireCheckpoint(cursor);
-            if (!member.descriptor().getFileDetail().getLanceRealtimeHistory().getPhysicalProjectionList()
+            if (!member.descriptor().split().getFileDetail().getLanceRealtimeHistory().getPhysicalProjectionList()
                     .equals(physicalProjection)) {
                 throw new IllegalStateException(
                         "Retained event history differs from the original protected projection");
