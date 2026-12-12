@@ -88,6 +88,7 @@ import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 /** Real PostgreSQL migration, ownership and issuance; receipt/SDK bytes are ordinary wire fixtures. */
@@ -566,7 +567,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(replay.target().schemaSha256()).containsExactly(target.schemaSha256());
         assertThat(replay.fieldAllocationId()).isEqualTo(allocation);
         reopened.recordSchemaEvolutionIntent(replay);
-        // Bind the exact recorded allocation to canonical wire metadata without entering SDK dispatch.
+        // Bind the recorded allocation and probe the durable first-dispatch boundary.
         var selected = source(fixture, base.reference());
         var request = NativeDatasetMutationCodec.bindSchemaChange(PrepareSchemaEvolutionRequest.newBuilder()
                 .setCatalog(CATALOG).setSecurity(SECURITY).setDatasetUri(ROOT).setVersion(base.reference().version())
@@ -606,6 +607,22 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                     assertThat(row.getLong(1)).isZero();
                 }
             }
+        }
+        byte[] scope = DeferredAuthorizationScopeCodec.encode(DeferredAuthorizationScope.raw(
+                TABLE, Set.of("quality"), TABLE));
+        var substituted = decoded.toBuilder().setAddNullableField(decoded.getAddNullableField().toBuilder()
+                .setFieldAllocationId(Sha256Digests.sha256Hex("another allocation"))).build();
+        assertThatThrownBy(() -> reopened.issueSchemaMutation(replay, substituted, "https://worker.fixture", scope))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original intent");
+        var issued = reopened.issueSchemaMutation(replay, decoded, "https://worker.fixture", scope);
+        assertThat(issued.firstDispatch()).isTrue();
+        assertThat(reopened.reopenSchemaMutation(replay).orElseThrow().request()).isEqualTo(decoded);
+        try (var connection = source.getConnection(); var update = connection.prepareStatement("""
+                UPDATE managed_source_mutation_preparations SET field_allocation_id=NULL WHERE execution_id=?
+                """)) {
+            update.setString(1, intent.executionId());
+            assertThatThrownBy(update::executeUpdate).isInstanceOf(java.sql.SQLException.class)
+                    .hasMessageContaining("original field allocation");
         }
         var unchanged = reopened.snapshot(reopened.load(KEY).orElseThrow());
         assertThat(unchanged.reference().membershipId()).isEqualTo(base.reference().membershipId());

@@ -122,6 +122,13 @@ public final class NativeSchemaMutationObservationCodec {
             LanceSchemaEvolutionCandidateProof.requireDropLineage(change, base.fields(), candidate.fields());
             return change;
         }
+        if (original.hasAddNullableField() && result.hasAddNullableField()
+                && original.getAddNullableField().equals(result.getAddNullableField())) {
+            var change = NativeDatasetMutationCodec.nullableChange(original);
+            LanceSchemaEvolutionCandidateProof.requireNullableAdditionLineage(
+                    change, base.fields(), candidate.fields());
+            return change;
+        }
         throw new IllegalArgumentException("Native transaction differs from original typed mutation");
     }
 

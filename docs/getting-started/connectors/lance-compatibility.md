@@ -962,6 +962,15 @@ the format writer, never a caller-supplied ID or a scan of current field IDs.
 There is no alternate legacy allocator, hidden-field workaround, or
 unqualified public ADD COLUMN path.
 
+For a published dataset with an existing, authorized nullable-field proposal,
+the catalog persists the field allocation ID and Arrow declaration across owner
+changes. The Worker passes both through JNI to the Lance writer. The writer
+checks the proposal against the allocator in the exact accepted manifest.
+Adoption requires an independent read of the candidate manifest and transaction,
+the original fields in order, the allocated root field, the expected schema
+digest, and the original row count and data-object receipts. Public SQL support
+for selecting that allocation on published datasets remains pending.
+
 The official stable-row write oracle
 `LanceStableAppendLifecycleSdkTest` independently prepares two batches
 against one exact base after deletion of the highest allocated row ID and

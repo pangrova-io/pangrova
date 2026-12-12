@@ -842,8 +842,11 @@ proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
 proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolution(
     const proto::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding) {
   validateMutationSource(request);
-  require(request.has_rename_field() || request.has_drop_field(),
-      "Schema mutation requires a qualified typed rename or drop");
+  require(request.has_rename_field() || request.has_drop_field() ||
+      (request.has_add_nullable_field() &&
+       request.operation() == proto::SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN &&
+       request.column_names_size() == 1 && request.new_field_schema().empty()),
+      "Schema mutation requires a qualified typed field change");
   ensureRuntime();
   LanceStorageContext storage(storageBinding);
   const auto bytes = canonical(request);
@@ -932,7 +935,9 @@ proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutatio
       ((original.has_rename_field() && result.has_rename_field() &&
           canonical(result.rename_field()) == canonical(original.rename_field())) ||
        (original.has_drop_field() && result.has_drop_field() &&
-          canonical(result.drop_field()) == canonical(original.drop_field()))),
+          canonical(result.drop_field()) == canonical(original.drop_field())) ||
+       (original.has_add_nullable_field() && result.has_add_nullable_field() &&
+          canonical(result.add_nullable_field()) == canonical(original.add_nullable_field()))),
       "Schema observation differs from its original metadata-only operation");
   return result;
 }

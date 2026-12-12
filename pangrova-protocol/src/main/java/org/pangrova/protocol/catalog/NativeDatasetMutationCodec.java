@@ -216,13 +216,26 @@ public final class NativeDatasetMutationCodec {
                     throw new IllegalArgumentException("Expected exactly the selected field removal");
                 }
             }
-            case ADD_NULLABLE_FIELD -> {
-                // A typed reservation exists, but production dispatch and independent adoption remain unqualified.
-                throw new UnsupportedOperationException("Nullable field allocation is not qualified");
-            }
+            case ADD_NULLABLE_FIELD -> nullableChange(request);
             default -> throw new IllegalArgumentException("Schema evolution needs a typed field operation");
         }
         return source;
+    }
+
+    static SourceSchemaEvolutionIntent.AddNullableColumn nullableChange(PrepareSchemaEvolutionRequest request) {
+        var field = request.getAddNullableField();
+        if (!request.hasAddNullableField() || !field.getUnknownFields().asMap().isEmpty()
+                || request.getOperation() != SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN
+                || request.getColumnNamesCount() != 1 || !request.getNewFieldSchema().isEmpty()
+                || !Sha256Digests.isSha256Hex(field.getFieldAllocationId())
+                || field.getArrowFieldSchema().size() > 64 * 1024) {
+            throw new IllegalArgumentException("Expected exactly one bounded nullable field allocation");
+        }
+        byte[] declaration = field.getArrowFieldSchema().toByteArray();
+        var change = new SourceSchemaEvolutionIntent.AddNullableColumn(
+                field.getAllocatedFieldId(), request.getColumnNames(0), declaration);
+        requireNullableField(change, declaration);
+        return change;
     }
 
     private static void requireField(int id, String name) {

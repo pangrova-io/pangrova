@@ -1,7 +1,11 @@
 package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
+import org.pangrova.protocol.v2.LanceAddNullableField;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -42,6 +46,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
 
 class NativeDatasetMutationCodecTest {
@@ -102,6 +107,29 @@ class NativeDatasetMutationCodecTest {
         assertThat(NativeDatasetMutationCodec.requireCandidate(reopened,
                 PrepareSchemaEvolutionResult.parseFrom(result.toByteArray())).getIntent().getTransactionUuid())
                 .isEqualTo(TRANSACTION);
+    }
+
+    @Test
+    void nullableAllocationRequiresOneBoundedArrowDeclarationWithTheOriginalNameAndOperation() {
+        var source = source();
+        var field = Field.nullable("quality", new ArrowType.Int(64, true));
+        var wire = LanceAddNullableField.newBuilder().setAllocatedFieldId(8).setFieldAllocationId(CANDIDATE_INTENT)
+                .setArrowFieldSchema(ByteString.copyFrom(new Schema(List.of(field)).serializeAsMessage())).build();
+        var bound = PrepareSchemaEvolutionRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)
+                .setDatasetUri(ROOT).setVersion(3).setManifestSha256(source.getAcceptedSnapshot().getManifestSha256())
+                .setSource(source).setOperation(SchemaEvolutionOperation.SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN)
+                .addColumnNames("quality").setAddNullableField(wire).build();
+        assertThat(NativeDatasetMutationCodec.requireRequest(bound).version()).isEqualTo(3);
+        for (var changed : List.of(bound.toBuilder().addColumnNames("other"),
+                bound.toBuilder().setColumnNames(0, "other"),
+                bound.toBuilder().setNewFieldSchema(ByteString.copyFromUtf8("opaque")),
+                bound.toBuilder().setAddNullableField(wire.toBuilder().setFieldAllocationId("invalid")),
+                bound.toBuilder().setAddNullableField(wire.toBuilder().setAllocatedFieldId(-1)),
+                bound.toBuilder().setAddNullableField(wire.toBuilder().setArrowFieldSchema(
+                        ByteString.copyFrom(new byte[65537]))))) {
+            assertThatThrownBy(() -> NativeDatasetMutationCodec.requireRequest(changed.build()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
     }
 
     @Test

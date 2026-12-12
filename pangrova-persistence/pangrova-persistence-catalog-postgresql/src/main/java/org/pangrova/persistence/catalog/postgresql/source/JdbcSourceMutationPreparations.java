@@ -48,29 +48,29 @@ final class JdbcSourceMutationPreparations {
     static void insert(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, Request request, byte[] scope) throws SQLException {
         insert(connection, reservation, invocation, request.principal(), scope, request.bytes(),
-                request.transactionUuid(), request.timestampEpochNanos());
+                request.transactionUuid(), request.timestampEpochNanos(), request.fieldAllocationId());
     }
 
     static void insertIndex(Connection connection, LanceScalarIndexEvidence.Request request,
             SourcePrepareInvocation invocation, byte[] scope) throws SQLException {
         insert(connection, request.reservation(), invocation, request.proposal().principal(), scope, request.bytes(),
-                request.proposal().transactionId().toString(), request.timestampNanos());
+                request.proposal().transactionId().toString(), request.timestampNanos(), Optional.empty());
     }
 
     static void insertIndex(Connection connection, LanceOfficialIndexEvidence.Request request,
             SourcePrepareInvocation invocation, byte[] scope) throws SQLException {
         insert(connection, request.reservation(), invocation, request.proposal().principal(), scope, request.bytes(),
-                request.proposal().transactionId().toString(), request.timestampNanos());
+                request.proposal().transactionId().toString(), request.timestampNanos(), Optional.empty());
     }
 
     private static void insert(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, String principal, byte[] scope, byte[] request,
-            String transactionUuid, long timestamp) throws SQLException {
+            String transactionUuid, long timestamp, Optional<String> fieldAllocationId) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 INSERT INTO managed_source_mutation_preparations(
                     execution_id,fingerprint,invocation_id,principal,authorization_scope,request_bytes,request_sha256,
-                    transaction_uuid,timestamp_epoch_nanos)
-                VALUES(?,?,?,?,?,?,?,?::uuid,?)
+                    transaction_uuid,timestamp_epoch_nanos,field_allocation_id)
+                VALUES(?,?,?,?,?,?,?,?::uuid,?,?)
                 """)) {
             statement.setString(1, reservation.executionId());
             statement.setString(2, reservation.fingerprint());
@@ -81,6 +81,7 @@ final class JdbcSourceMutationPreparations {
             statement.setBytes(7, invocation.requestSha256());
             statement.setString(8, transactionUuid);
             statement.setLong(9, timestamp);
+            statement.setString(10, fieldAllocationId.orElse(null));
             statement.executeUpdate();
         }
     }

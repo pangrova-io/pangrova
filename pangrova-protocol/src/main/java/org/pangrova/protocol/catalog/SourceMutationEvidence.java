@@ -51,18 +51,7 @@ public final class SourceMutationEvidence {
                         SourceSnapshotCodec.encode(intent.base().reference(), request.getCatalog()))) {
                 throw new IllegalArgumentException("Schema mutation source differs from the original intent");
             }
-            boolean same = false;
-            if (intent.change() instanceof SourceSchemaEvolutionIntent.RenameColumn rename
-                    && request.hasRenameField()) {
-                var field = request.getRenameField();
-                same = field.getFieldId() == rename.fieldId() && field.getSourceName().equals(rename.sourceName())
-                        && field.getTargetName().equals(rename.targetName());
-            } else if (intent.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop
-                    && request.hasDropField()) {
-                var field = request.getDropField();
-                same = field.getFieldId() == drop.fieldId() && field.getSourceName().equals(drop.sourceName());
-            }
-            if (!same) {
+            if (!NativeDatasetMutationCodec.bindSchemaChange(request.toBuilder(), intent).build().equals(request)) {
                 throw new IllegalArgumentException("Schema mutation field operation differs from the original intent");
             }
             return new Request(request, null, null);
@@ -179,6 +168,10 @@ public final class SourceMutationEvidence {
             return row != null ? row.getDeadlineEpochMs() : event.getDeadlineEpochMs();
         }
         public String fingerprint() { return source().getIntent().getPublicationIntentId(); }
+        public Optional<String> fieldAllocationId() {
+            return schema != null && schema.hasAddNullableField()
+                    ? Optional.of(schema.getAddNullableField().getFieldAllocationId()) : Optional.empty();
+        }
         public String transactionUuid() { return source().getIntent().getTransactionUuid(); }
         public long timestampEpochNanos() { return source().getIntent().getTimestampEpochNanos(); }
         public boolean same(Request other) {
