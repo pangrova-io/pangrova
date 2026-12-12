@@ -4,6 +4,7 @@ import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAd
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.pangrova.execution.task.DispatchResult;
@@ -86,7 +87,9 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
         CreateTableStatement createStmt = new CreateTableStatement(
                 statement.tableName(), columns, statement.ifNotExists(),
                 List.of(), List.of(), Optional.empty(), Map.of());
-        ddlExecutor.executeCreateTable(createStmt, context.session());
+        if (!ddlExecutor.executeCreateTable(createStmt, context.session())) {
+            return CompletableFuture.completedFuture(StatementResult.fromRows(List.of(), null, StatementCategory.DDL));
+        }
         LOG.info("event=ctas_table_created table={}", String.join(".", statement.tableName().parts()));
 
         // 4. Route data insertion through native DML pipeline (workers write directly)

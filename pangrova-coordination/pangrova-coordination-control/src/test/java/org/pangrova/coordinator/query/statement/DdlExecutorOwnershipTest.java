@@ -269,9 +269,10 @@ class DdlExecutorOwnershipTest {
     @Test
     void createTableRegistersManagedOwnership() {
         CreateTableStatement stmt = (CreateTableStatement) parser.parse(
-                "CREATE TABLE test_cat.default.orders (id BIGINT)");
+                "CREATE TABLE IF NOT EXISTS test_cat.default.orders (id BIGINT)");
 
-        ddlExecutor.executeCreateTable(stmt, context());
+        assertThat(ddlExecutor.executeCreateTable(stmt, context())).isTrue();
+        assertThat(ddlExecutor.executeCreateTable(stmt, context())).isFalse();
 
         assertThat(registry.tableControl().find("test_cat", "default", "orders")).get()
                 .satisfies(record -> {

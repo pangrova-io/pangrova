@@ -129,19 +129,19 @@ public final class DdlExecutor {
         }
     }
 
-    /** Creates a table using the resolved catalog and session. */
-    public List<TypedRow> executeCreateTable(
+    /** Returns true when this statement created the table. */
+    public boolean executeCreateTable(
             CreateTableStatement stmt, QuerySession context) {
         return executeCreateTable(stmt, context, null, java.util.Optional.empty());
     }
 
-    public List<TypedRow> executeCreateTable(CreateTableStatement stmt,
+    public boolean executeCreateTable(CreateTableStatement stmt,
             org.pangrova.query.dispatch.StatementExecutionContext statement,
             java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         return executeCreateTable(stmt, statement.session(), statement, originalSdkWrites);
     }
 
-    private List<TypedRow> executeCreateTable(CreateTableStatement stmt, QuerySession context,
+    private boolean executeCreateTable(CreateTableStatement stmt, QuerySession context,
             org.pangrova.query.dispatch.StatementExecutionContext statement,
             java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         QualifiedTableName ref = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
@@ -155,7 +155,7 @@ public final class DdlExecutor {
         catalogRegistry.tableControl().registrations().requireCreatableName(ref.catalog(), ref.schema(), ref.table());
         if (stmt.ifNotExists() && ConnectorTableLookup.tableExists(metadata, session, ref)) {
             LOG.info("event=table_exists_skip table={}", ref);
-            return List.of();
+            return false;
         }
         var descriptor = catalogHandle.getDescriptor();
         var name = new SchemaTableName(ref.schema(), ref.table());
@@ -186,7 +186,7 @@ public final class DdlExecutor {
         }
         invalidateSchemaCache();
         LOG.info("event=table_created table={}", ref);
-        return List.of();
+        return true;
     }
 
     /** Reopens the actual declared connector definition, never a newly constructed physical table handle. */

@@ -109,7 +109,9 @@ class WriteDmlTransactionE2ETest extends PangrovaE2ETestBase {
             executeDml("INSERT INTO " + src + " VALUES (1, 'x'), (2, 'y')");
             String dst = FQN_PREFIX + tableName + "_ctas";
             String sql = "CREATE TABLE IF NOT EXISTS " + dst + " AS SELECT id, val FROM " + src;
-            executeDdl(new AstPrinter().print(new AntlrSqlParser().parse(sql)));
+            String canonical = new AstPrinter().print(new AntlrSqlParser().parse(sql));
+            executeDdl(canonical);
+            executeDdl(canonical);
             List<TypedRow> rows = executeQuery("SELECT id, val FROM " + dst + " ORDER BY id");
             assertThat(rows.stream().map(row -> List.of(row.getLong("id"), row.getString("val"))))
                     .containsExactly(List.of(1L, "x"), List.of(2L, "y"));

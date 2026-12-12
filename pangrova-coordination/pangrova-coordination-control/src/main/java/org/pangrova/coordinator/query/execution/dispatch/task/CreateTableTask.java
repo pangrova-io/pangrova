@@ -23,7 +23,6 @@ import org.pangrova.query.dispatch.StatementResult;
 import org.pangrova.query.statement.StatementTableTargets;
 import org.pangrova.coordinator.query.statement.DdlExecutor;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
-import org.pangrova.types.value.TypedRow;
 
 /**
  * Executes CREATE TABLE by delegating to {@link DdlExecutor#executeCreateTable}.
@@ -63,9 +62,11 @@ public final class CreateTableTask implements MetadataTask<CreateTableStatement>
         if (events && nativeWrites == null) {
             throw new UnsupportedOperationException("Realtime event CREATE requires its original Native task host");
         }
-        List<TypedRow> rows = executor.executeCreateTable(statement, context, original);
+        if (!executor.executeCreateTable(statement, context, original)) {
+            return CompletableFuture.completedFuture(StatementResult.fromRows(List.of(), null, StatementCategory.DDL));
+        }
         String mutatedTable = StatementTableTargets.resolve(statement, context.session()).toString();
-        var complete = StatementResult.fromRows(rows, mutatedTable, StatementCategory.DDL);
+        var complete = StatementResult.fromRows(List.of(), mutatedTable, StatementCategory.DDL);
         if (!events) return CompletableFuture.completedFuture(complete);
         long version = executor.realtimeEventBaseVersion(statement, context.session());
         if (version == 0) {

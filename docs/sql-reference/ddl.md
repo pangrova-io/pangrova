@@ -628,6 +628,8 @@ DESCRIBE STAGE name;
 
 ## CREATE TABLE AS SELECT (CTAS)
 
+With `IF NOT EXISTS`, an existing destination keeps its rows. Only a newly created table receives the query output.
+
 ```sql
 CREATE TABLE [IF NOT EXISTS] table_name AS
 SELECT ...;
