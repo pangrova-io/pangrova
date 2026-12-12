@@ -88,29 +88,15 @@ cp "${shuffle_exec[0]}" "$stage/shuffle/"
 bundle_name="$(basename "$root"/pangrova-native-bundle/target/pangrova-native-bundle-*-"$classifier".jar)"
 [[ -f "$stage/lib/$bundle_name" && -f "$stage/lib/worker/$bundle_name" ]] \
     || die "The ${classifier} classifier is absent from the staged role classpaths"
-native_sha="$(python3 - "$stage/lib/$bundle_name" "$native_entry" <<'PY'
-import hashlib, sys, zipfile
-with zipfile.ZipFile(sys.argv[1]) as bundle:
-    with bundle.open(sys.argv[2]) as library:
-        print(hashlib.file_digest(library, "sha256").hexdigest())
-PY
-)"
-expected_sha="$(python3 - "$native_library" <<'PY'
-import hashlib, sys
-with open(sys.argv[1], "rb") as library:
-    print(hashlib.file_digest(library, "sha256").hexdigest())
-PY
-)"
-[[ "$native_sha" == "$expected_sha" ]] \
-    || die "Staged classifier JNI differs from the Release Native library"
-
-python3 - "$stage" "$isolated_candidate" <<'PY'
+expected_sha="$(python3 - "$stage" "$isolated_candidate" "$bundle_name" "$native_entry" "$native_library" <<'PY'
 import hashlib
 import sys
+import zipfile
 from pathlib import Path
 
 stage = Path(sys.argv[1]).resolve()
 isolated_candidate = sys.argv[2] == "true"
+bundle_name, native_entry, native_library = sys.argv[3:]
 inventory = []
 
 
@@ -118,9 +104,24 @@ def frozen(directory):
     return sorted(directory.glob("*.jar")) if directory.is_dir() else []
 
 
-def digest(path):
+def digest(stream):
+    sha256 = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        sha256.update(chunk)
+    return sha256.hexdigest()
+
+
+def file_digest(path):
     with path.open("rb") as artifact:
-        return hashlib.file_digest(artifact, "sha256").hexdigest()
+        return digest(artifact)
+
+
+with zipfile.ZipFile(stage / "lib" / bundle_name) as bundle:
+    with bundle.open(native_entry) as library:
+        native_sha = digest(library)
+expected_sha = file_digest(Path(native_library))
+if native_sha != expected_sha:
+    raise SystemExit("ERROR: Staged classifier JNI differs from the Release Native library")
 
 
 cli = frozen(stage / "cli")
@@ -142,8 +143,10 @@ for role in roles:
             inventory.extend(frozen(plugin))
 inventory.extend(frozen(stage / "shuffle"))
 manifest = stage / "runtime.sha256"
-manifest.write_text("".join(f"{digest(path)}  {path.relative_to(stage)}\n" for path in inventory))
+manifest.write_text("".join(f"{file_digest(path)}  {path.relative_to(stage)}\n" for path in inventory))
+print(expected_sha)
 PY
+)"
 
 cat <<EOF
 Frozen local runtime staged in: $stage
