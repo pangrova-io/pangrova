@@ -45,7 +45,7 @@ public final class ReservedWordPolicy {
     /** Singleton instance — the keyword classification is derived from the grammar. */
     public static final ReservedWordPolicy INSTANCE = new ReservedWordPolicy();
 
-    private static final Map<String, KeywordCategory> KEYWORD_MAP = buildKeywordMap();
+    private static final Map<String, KeywordCategory> KEYWORD_MAP = Collections.unmodifiableMap(buildKeywordMap());
 
     private static Map<String, KeywordCategory> buildKeywordMap() {
         var grammar = PangrovaSqlParser._ATN;
@@ -61,7 +61,7 @@ public final class ReservedWordPolicy {
             };
             keywords.put(word, identifiers.contains(token) ? KeywordCategory.NON_RESERVED : KeywordCategory.RESERVED);
         }
-        return Collections.unmodifiableMap(keywords);
+        return keywords;
     }
 
     private ReservedWordPolicy() {
