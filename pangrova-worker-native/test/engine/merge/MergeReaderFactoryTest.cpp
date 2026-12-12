@@ -77,8 +77,8 @@ void checkSdkFloatingKeyOrder(const std::string& engine, facebook::velox::memory
     auto seq = BaseVector::create(BIGINT(), keys.size(), pool);
     auto value = BaseVector::create(INTEGER(), keys.size(), pool);
     auto* keyFlat = key->template asFlatVector<T>();
-    auto* seqFlat = seq->asFlatVector<int64_t>();
-    auto* valueFlat = value->asFlatVector<int32_t>();
+    auto* seqFlat = seq->template asFlatVector<int64_t>();
+    auto* valueFlat = value->template asFlatVector<int32_t>();
     for (vector_size_t row = 0; row < static_cast<vector_size_t>(keys.size()); ++row) {
       keyFlat->set(dictionary ? keys.size() - 1 - row : row, keys[row]);
       seqFlat->set(row, version * 100 + row);
@@ -87,7 +87,7 @@ void checkSdkFloatingKeyOrder(const std::string& engine, facebook::velox::memory
     if (dictionary) {
       auto indices = AlignedBuffer::allocate<vector_size_t>(keys.size(), pool);
       for (vector_size_t row = 0; row < static_cast<vector_size_t>(keys.size()); ++row) {
-        indices->asMutable<vector_size_t>()[row] = keys.size() - 1 - row;
+        indices->template asMutable<vector_size_t>()[row] = keys.size() - 1 - row;
       }
       key = BaseVector::wrapInDictionary(nullptr, indices, keys.size(), key);
     }

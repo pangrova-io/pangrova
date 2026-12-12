@@ -1184,7 +1184,7 @@ TEST_F(AggregationMergeReaderTest, CollectAndMergeMapPreserveSignedZeroLikeTheSd
       auto flat = makeFlatVector<T>(data);
       auto indices = AlignedBuffer::allocate<vector_size_t>(data.size(), pool_.get());
       for (vector_size_t row = 0; row < flat->size(); ++row) {
-        indices->asMutable<vector_size_t>()[row] = row;
+        indices->template asMutable<vector_size_t>()[row] = row;
       }
       return BaseVector::wrapInDictionary(nullptr, indices, flat->size(), flat);
     };

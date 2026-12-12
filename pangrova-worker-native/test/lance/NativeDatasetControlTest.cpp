@@ -13,6 +13,7 @@
 #include <vector>
 #include <unordered_set>
 
+#include <arrow/array/builder_nested.h>
 #include <arrow/buffer.h>
 #include <arrow/memory_pool.h>
 #include <arrow/type.h>

@@ -169,7 +169,7 @@ TEST_F(LancePhysicalWriteFixture, OrdinarySnapshotReadPreservesVisibleRowsAcross
     split.data_object_id = "ordinary-physical-file";
     split.storage_binding = allocation.storageBinding;
     split.lance_read_unit = detail.SerializeAsString();
-    split.deletion_vector = *deletion;
+    split.deletion_vector = std::make_shared<const proto::DeletionVectorReference>(*deletion);
     pangrova::velox::PangrovaVeloxDataSource source(pool_.get(), logical, logical);
     source.addSplit(std::make_shared<pangrova::velox::PangrovaConnectorSplit>(
         pangrova::velox::PangrovaVeloxConnector::kConnectorId, split));
@@ -193,7 +193,7 @@ TEST_F(LancePhysicalWriteFixture, OrdinaryPhysicalTimeMillisReachCanonicalQueryA
   const auto uri = allocation.binding.files(0).opaque_location();
   auto original = batch();
   auto schemaInput = arrow::io::BufferReader::FromString(allocation.binding.physical_schema());
-  auto existing = arrow::ipc::RecordBatchStreamReader::Open(schemaInput).ValueOrDie();
+  auto existing = arrow::ipc::RecordBatchStreamReader::Open(std::move(schemaInput)).ValueOrDie();
   auto fields = existing->schema()->fields();
   const auto fieldId = static_cast<int32_t>(fields.size());
   fields.push_back(arrow::field("capture_time", arrow::time32(arrow::TimeUnit::MILLI), true,
@@ -286,7 +286,7 @@ TEST_F(LancePhysicalWriteFixture, AllocatedTemporalColumnsUseTheirOwnExactPhysic
   const auto uri = allocation.binding.files(0).opaque_location();
   auto source = batch();
   auto schemaInput = arrow::io::BufferReader::FromString(allocation.binding.physical_schema());
-  auto existing = arrow::ipc::RecordBatchStreamReader::Open(schemaInput).ValueOrDie();
+  auto existing = arrow::ipc::RecordBatchStreamReader::Open(std::move(schemaInput)).ValueOrDie();
   auto fields = existing->schema()->fields();
   auto types = output_type_->children();
   auto names = output_type_->names();
@@ -379,7 +379,7 @@ TEST_F(LancePhysicalWriteFixture, AllocatedNestedTemporalRowsAndArraysPreserveVi
   const auto uri = allocation.binding.files(0).opaque_location();
   auto source = batch();
   auto schemaInput = arrow::io::BufferReader::FromString(allocation.binding.physical_schema());
-  auto existing = arrow::ipc::RecordBatchStreamReader::Open(schemaInput).ValueOrDie();
+  auto existing = arrow::ipc::RecordBatchStreamReader::Open(std::move(schemaInput)).ValueOrDie();
   auto fields = existing->schema()->fields();
   const auto wallType = arrow::timestamp(arrow::TimeUnit::MILLI);
   const auto instantType = arrow::timestamp(arrow::TimeUnit::MICRO, "UTC");

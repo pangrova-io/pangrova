@@ -95,7 +95,7 @@ void verifyHistory(int64_t expected) {
   auto output = reader.next(4, pool.get());
   ASSERT_NE(output, nullptr);
   ASSERT_EQ(output->size(), 1);
-  EXPECT_EQ(output->childAt(2)->asFlatVector<int64_t>()->valueAt(0), expected);
+  EXPECT_EQ(output->childAt(2)->template asFlatVector<int64_t>()->valueAt(0), expected);
   EXPECT_FALSE(reader.hasNext());
   auto stats = reader.getStats();
   EXPECT_EQ(stats.input_rows, 2 * kVersions);
