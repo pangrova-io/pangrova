@@ -61,6 +61,11 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.capture.write_text(json.dumps(PROVENANCE.inputs(self.root)))
         self.tools = Path(self.directory.name) / "tools"
         self.tools.mkdir()
+        self.compiler = self.tools / "rust host"
+        (self.compiler / "bin").mkdir(parents=True)
+        rustc = self.tools / "rustc"
+        rustc.write_text(f"#!/bin/sh\necho '{self.compiler}/lib'\n")
+        rustc.chmod(0o755)
         self.original_path = os.environ["PATH"]
         self.addCleanup(lambda: os.environ.__setitem__("PATH", self.original_path))
 
@@ -70,6 +75,7 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         path.write_text(value)
 
     def use_symbols(self, symbols):
+        nm_stub(self.compiler / "bin", [*symbols, "pangrova_fs_abi_version"])
         nm_stub(self.tools, [*symbols, "pangrova_fs_abi_version"])
         os.environ["PATH"] = f"{self.tools}{os.pathsep}{self.original_path}"
 
@@ -104,6 +110,33 @@ class LanceArchiveProvenanceTest(unittest.TestCase):
         self.filesystem_header.write_text(FILESYSTEM_HEADER + "int32_t pangrova_fs_more(void);\n")
         with self.assertRaisesRegex(ValueError, "provenance differs"):
             self.verify()
+
+    def test_partial_inspection_rejects_even_a_complete_looking_listing(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        self.seal()
+        with (self.compiler / "bin/llvm-nm").open("a") as stub:
+            stub.write("exit 1\n")
+        with self.assertRaisesRegex(ValueError, "Symbol inspection.*exit 1"):
+            self.verify()
+        receipt = Path(str(self.archive) + ".provenance.json")
+        receipt.unlink()
+        with self.assertRaisesRegex(ValueError, "Symbol inspection.*exit 1"):
+            self.seal()
+        self.assertFalse(receipt.exists())
+
+    def test_compiler_inspector_precedes_an_incompatible_path_inspector(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        nm_stub(self.tools, [])
+        self.seal()
+        self.verify()
+
+    def test_prebuilt_host_can_verify_but_cannot_seal(self):
+        self.use_symbols(["lance_ffi_abi_version", "lance_ffi_last_error"])
+        self.seal()
+        (self.compiler / "bin/llvm-nm").unlink()
+        self.verify()
+        with self.assertRaisesRegex(ValueError, "llvm-tools-preview"):
+            self.seal()
 
     def test_incomplete_abi_surface_is_rejected(self):
         self.use_symbols(["lance_ffi_abi_version"])

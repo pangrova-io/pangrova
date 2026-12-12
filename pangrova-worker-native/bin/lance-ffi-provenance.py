@@ -4,6 +4,7 @@
 import argparse
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -39,7 +40,25 @@ def inputs(root):
     return {str(path.relative_to(root)): digest(path) for path in sorted(files)}
 
 
-def official_abi_surface(header, archive):
+def archive_inspector(crate, require_compiler):
+    # A release archive can contain LLVM bitcode. Use the compiler's own reader
+    # when installed, including when another LLVM release comes first on PATH.
+    rustc = shutil.which("rustc")
+    if rustc:
+        location = subprocess.run([rustc, "--print", "target-libdir"], cwd=crate,
+                                  env={**os.environ, "RUSTUP_AUTO_INSTALL": "0"},
+                                  capture_output=True, text=True)
+        if location.returncode == 0:
+            inspector = Path(location.stdout.strip()).parent / "bin" / "llvm-nm"
+            if inspector.is_file():
+                return str(inspector)
+    if require_compiler:
+        raise ValueError("Sealing requires llvm-tools-preview from the pinned Rust toolchain")
+    # A packaged archive can also be verified on a machine without Rust.
+    return shutil.which("llvm-nm") or "nm"
+
+
+def official_abi_surface(header, archive, crate, *, require_compiler):
     headers = {
         "lance_ffi_": header,
         "pangrova_fs_": header.with_name("pangrova_fs_ffi.h"),
@@ -53,9 +72,7 @@ def official_abi_surface(header, archive):
         declared.update(symbols)
     defined = set()
     pattern = re.compile(r"^\s*[0-9a-fA-F]+\s+[A-Za-z]\s+_?((?:lance_ffi_|pangrova_fs_)[a-z0-9_]+)$")
-    # Prefer llvm-nm: the platform nm can reject individual LLVM members while
-    # still printing the global symbol table this invariant needs.
-    inspector = "llvm-nm" if shutil.which("llvm-nm") else "nm"
+    inspector = archive_inspector(crate, require_compiler)
     with subprocess.Popen([inspector, "-g", "--defined-only", str(archive)],
                           stdout=subprocess.PIPE, text=True) as process:
         for line in process.stdout:
@@ -66,7 +83,8 @@ def official_abi_surface(header, archive):
             if name in defined:
                 raise ValueError(f"Duplicate official Lance C symbol: {name}")
             defined.add(name)
-        process.wait()
+        if process.wait() != 0:
+            raise ValueError(f"Symbol inspection of {archive} failed with exit {process.returncode}: {inspector}")
     if not defined:
         raise ValueError(f"Cannot inspect actual official Lance archive: {archive}")
     if defined - declared:
@@ -86,7 +104,7 @@ def seal(root, archive, header, target, captured):
         raise ValueError("Native filesystem installed header differs from its source")
     if digest(header) != digest(expected_header):
         raise ValueError("Lance installed header differs from its source")
-    official_abi_surface(header, archive)
+    official_abi_surface(header, archive, root / "pangrova-worker-native/lance-ffi", require_compiler=True)
     receipt = {"version": 1, "target": target, "inputs": before,
                "archive_sha256": digest(archive), "header_sha256": digest(header),
                "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
@@ -104,7 +122,7 @@ def verify(root, archive, header, target):
                "filesystem_header_sha256": digest(header.with_name("pangrova_fs_ffi.h"))}
     if receipt != expected:
         raise ValueError("Lance archive/header/source provenance differs; rebuild with build-lance-ffi.sh")
-    official_abi_surface(header, archive)
+    official_abi_surface(header, archive, root / "pangrova-worker-native/lance-ffi", require_compiler=False)
 
 
 def verify_official_resolution(root, metadata):
