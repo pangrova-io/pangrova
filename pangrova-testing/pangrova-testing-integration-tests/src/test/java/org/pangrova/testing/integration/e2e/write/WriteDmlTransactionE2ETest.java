@@ -118,6 +118,26 @@ class WriteDmlTransactionE2ETest extends PangrovaE2ETestBase {
         }
 
         @Test
+        void sourceVersionSurvivesCtasAndInsertSelect() {
+            String src = fqn();
+            String dst = src + "_copy";
+            executeDdl("CREATE TABLE " + src + " (id BIGINT)");
+            executeDml("INSERT INTO " + src + " VALUES (7)");
+            long snapshot = executeQuery("SELECT snapshot_id FROM " + src + "$snapshots").get(0)
+                    .getLong("snapshot_id");
+            executeDdl("ALTER TABLE " + src + " CREATE TAG frozen");
+            executeDml("INSERT INTO " + src + " VALUES (99)");
+
+            String historical = "SELECT id FROM " + src + " FOR VERSION AS OF " + snapshot;
+            assertThat(executeExpectingError("CREATE TABLE " + dst + " AS " + historical
+                    + " UNION ALL SELECT id FROM " + src)).contains("Multiple source snapshots");
+            executeDdl("CREATE TABLE " + dst + " AS " + historical);
+            executeDml("INSERT INTO " + dst + " (id) SELECT id FROM " + src + " VERSION AS OF TAG 'frozen'");
+            assertThat(executeQuery("SELECT id FROM " + dst)).extracting(row -> row.getLong("id"))
+                    .containsExactly(7L, 7L);
+        }
+
+        @Test
         @DisplayName("Multi-batch INSERT accumulates correctly")
         void multiBatchInsert() {
             executeDdl("CREATE TABLE " + fqn() + " (id BIGINT, val INT)");

@@ -49,6 +49,19 @@ FROM prod.analytics.products
 FOR VERSION AS OF 7293810245;
 ```
 
+A historical source can also supply the rows for `CREATE TABLE ... AS SELECT`
+and `INSERT INTO ... SELECT`. Each source uses its selected snapshot for schema
+binding and the Worker scan. Use a single version for all occurrences of the
+same source in one statement.
+
+```sql
+CREATE TABLE prod.analytics.release_orders AS
+SELECT order_id, amount FROM prod.analytics.orders FOR VERSION AS OF 4827391056;
+
+INSERT INTO prod.analytics.release_orders (order_id, amount)
+SELECT order_id, amount FROM prod.analytics.orders VERSION AS OF TAG 'release_v1';
+```
+
 ---
 
 ## Branch & Tag (Data Versioning)

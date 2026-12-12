@@ -2699,7 +2699,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
-                        ddlExecutor, dmlDispatch, SqlE2ETestBase::buildSqlCompiler));
+                        ddlExecutor, dmlDispatch, (sql, session) -> queryDispatcherRef.get().compileCtasSource(sql, session)));
         // Views
         tasks.put(org.pangrova.parser.api.ast.statement.CreateViewStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CreateViewTask(catalog));
@@ -2825,9 +2825,10 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         org.pangrova.server.coordinator.assembly.materialization.MaterializationDdlRegistrar.register(
                 factory, repository, catalog,
                 metadataBootstrap.catalogRegistry(), e2eCoordinationService,
-                java.util.Objects.requireNonNull(sharedDdlExecutor),
-                (sm, session, stmt) -> java.util.Objects.requireNonNull(sharedQueryDispatcher)
-                        .startDmlStatement(sm, stmt, session),
+                new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
+                        java.util.Objects.requireNonNull(sharedDdlExecutor),
+                        (sm, session, stmt) -> sharedQueryDispatcher.startDmlStatement(sm, stmt, session),
+                        (sql, session) -> sharedQueryDispatcher.compileCtasSource(sql, session)),
                 SqlE2ETestBase::buildSqlCompiler,
                 stateStoreDataSource, currentAccessControl);
         dispatcher.registerFactory(factory);

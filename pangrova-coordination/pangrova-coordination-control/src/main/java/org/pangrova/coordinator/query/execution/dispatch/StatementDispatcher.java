@@ -11,6 +11,7 @@ import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 
@@ -59,6 +60,9 @@ public final class StatementDispatcher {
         deps.factories().forEach(this::registerAll);
     }
 
+    /** Statement and scoped session passed to its registered execution factory. */
+    public record StatementInput(Statement statement, QuerySession session) {}
+
     /**
      * Attempts to dispatch the AST selected by the query phase.
      * Returns null if the statement belongs to relational planning.
@@ -66,6 +70,13 @@ public final class StatementDispatcher {
     public CompletionStage<DispatchResult> tryDispatch(
             QueryStateMachine sm, Statement ast,
             String queryId, QuerySession session) {
+        return tryDispatch(sm, new StatementInput(ast, session), queryId, UnaryOperator.identity());
+    }
+
+    /** Resolves read sources only after the original target passes leadership and permission checks. */
+    public CompletionStage<DispatchResult> tryDispatch(QueryStateMachine sm, StatementInput input,
+            String queryId, UnaryOperator<StatementInput> prepare) {
+        Statement ast = input.statement();
         if (ast == null || !isRoutable(ast)) {
             return null;
         }
@@ -79,9 +90,10 @@ public final class StatementDispatcher {
             throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "No factory registered for: " + ast.getClass().getSimpleName());
         }
-        checkPermission(ast, session);
-        var context = new StatementExecutionContext(sm, queryId, session);
-        return startUnchecked(factory, ast, context);
+        checkPermission(ast, input.session());
+        var prepared = prepare.apply(input);
+        var context = new StatementExecutionContext(sm, queryId, prepared.session());
+        return startUnchecked(factory, prepared.statement(), context);
     }
 
     private DispatchResult complete(Statement statement, StatementExecutionContext context, StatementResult result,

@@ -173,6 +173,11 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         }
     }
 
+    /** Authorizes the selected source and derives the CTAS schema before any target is created. */
+    public org.pangrova.planner.analysis.PlannedQuery compileCtasSource(String sql, QuerySession session) {
+        return pipelineExecutor.compileCtasSource(sql, session);
+    }
+
     /** Compiles a protected read relation using this dispatcher's current query authority. */
     public AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session) {
         checkNotNull(sql, "sql must not be null");

@@ -8,6 +8,8 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.query.api.session.QuerySession;
+import java.util.function.BiFunction;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
@@ -44,13 +46,13 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
 
     private final DdlExecutor ddlExecutor;
     private final NativeDmlCompileFunction dmlDispatch;
-    private final java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler;
+    private final BiFunction<String, QuerySession, PlannedQuery> compileSource;
 
     public CtasTask(DdlExecutor ddlExecutor, NativeDmlCompileFunction dmlDispatch,
-            java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler) {
+            BiFunction<String, QuerySession, PlannedQuery> compileSource) {
         this.ddlExecutor = ddlExecutor;
         this.dmlDispatch = dmlDispatch;
-        this.compiler = compiler;
+        this.compileSource = compileSource;
     }
 
     @Override
@@ -75,10 +77,7 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
             StatementExecutionContext context, Optional<MaterializationInsertAdmission> materialization) {
         // 1. Compile the inner SELECT to derive output schema
         String innerSql = new AstPrinter().print(statement.query());
-        PlannedQuery plannedQuery = compiler.get().forSession(
-                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(context.session()),
-                context.session().publicationRevision())
-                .compileToPlannedQuery(innerSql);
+        PlannedQuery plannedQuery = compileSource.apply(innerSql, context.session());
 
         // 2. Build column definitions from derived schema
         List<CreateTableStatement.ColumnDefinition> columns = deriveColumnDefinitions(plannedQuery);

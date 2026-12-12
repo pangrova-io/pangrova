@@ -649,9 +649,14 @@ space. Publish the following columns in its descriptor Dataset:
 The immutable ordinal is the archive member stem. Each sample comprises
 `<ordinal>.txt` (caption), `<ordinal>.png`, `.jpg`, `.document.txt` or
 `.pdf` (original media), and `<ordinal>.json` (Dataset/FILE identity and
-checksums). This is an application-owned WebDataset-style layout; decoding,
-tokenization, transformations and model training remain external. No
-WebDataset runtime is required or qualified by the standard TAR example.
+checksums). WebDataset 1.0.2 and a PyTorch 2.5.1 DataLoader reopened two
+such shards in local qualification. An Iceberg and a Lance source supplied
+four text and PNG samples. A historical CTAS selected the original rows
+after both sources advanced. The client then published a materialized Dataset
+from the resulting Iceberg snapshot and exported its two ranges. A local
+Transformers 4.57.3 tokenizer reproduced the expected token IDs, and its
+ViT image processor reproduced every channel of both 8 × 6 images. The
+application retained each original FILE version and checked its SHA-256.
 
 Choose fixed partitions, a maximum sample count and a bounded local shard
 size. One invocation exports one shard and prints its resulting application

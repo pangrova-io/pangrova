@@ -180,6 +180,12 @@ final class QueryPipelineExecutor {
 
     // ── DML compilation and dispatch ──
 
+    PlannedQuery compileCtasSource(String sql, QuerySession session) {
+        var compiler = securityPolicyApplier.getCompiler().forSession(
+                SessionContextConverter.toConnectorSession(session), session.publicationRevision());
+        return securityPolicyApplier.applyPolicies(compiler.compileForPolicyApplication(sql).toPlannedQuery(), session);
+    }
+
     /** Compiles reusable read intent through the current authenticated query authority. */
     AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session) {
         requireAuthorizedSession(session);
@@ -527,7 +533,7 @@ final class QueryPipelineExecutor {
             observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());
         }
         String sqlForRetry = new org.pangrova.parser.format.AstPrinter().print(stmt);
-        DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sqlForRetry, compiler);
+        DispatchQueryContext ctx = new DispatchQueryContext(session.sourceSnapshots(), sqlForRetry, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, stmt));
         ctx = adjustNativeDmlWriteMode(stmt, ctx, plan);
@@ -766,7 +772,8 @@ final class QueryPipelineExecutor {
 
     private List<QueryExecutionPhase> buildPipeline() {
         var phases = new ArrayList<QueryExecutionPhase>();
-        phases.add(new StatementDispatchPhase(statementDispatcher, this::resolveMetadataListing));
+        phases.add(new StatementDispatchPhase(statementDispatcher, this::resolveMetadataListing,
+                this::extractTimeTravelFromSql));
         phases.add(new CompilationPhase(
                 (plan, sess) -> {
                     var observed = securityPolicyApplier.applyPoliciesObserved(plan, sess);

@@ -3,7 +3,13 @@ package org.pangrova.coordinator.query.execution.phase;
 import org.pangrova.query.api.enums.QueryState;
 
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher.StatementInput;
 import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement;
+import org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement;
+import org.pangrova.parser.syntax.TimeTravelSqlClauses;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.session.BranchRoutingContext;
 
 /**
  * Phase 1: DDL/DML statement dispatch.
@@ -25,11 +31,11 @@ public final class StatementDispatchPhase implements QueryExecutionPhase {
     private final StatementDispatcher statementDispatcher;
     private final MetadataListingResolver listingResolver;
 
-    public StatementDispatchPhase(StatementDispatcher statementDispatcher) {
-        this(statementDispatcher, null);
-    }
+    private final CompilationPhase.TimeTravelExtractor sourceResolver;
 
-    public StatementDispatchPhase(StatementDispatcher statementDispatcher, MetadataListingResolver listingResolver) {
+    public StatementDispatchPhase(StatementDispatcher statementDispatcher, MetadataListingResolver listingResolver,
+            CompilationPhase.TimeTravelExtractor sourceResolver) {
+        this.sourceResolver = sourceResolver;
         this.statementDispatcher = statementDispatcher;
         this.listingResolver = listingResolver;
     }
@@ -52,11 +58,9 @@ public final class StatementDispatchPhase implements QueryExecutionPhase {
             LOG.debug("event=show_metadata_expanded queryId={}", context.session().queryId());
             return new PhaseResult.Continue(context.withMetadataQuery(metadataQuery));
         }
-        var completion = statementDispatcher.tryDispatch(
-                context.stateMachine(),
-                parsed,
-                context.session().queryId(),
-                context.session());
+        var completion = statementDispatcher.tryDispatch(context.stateMachine(),
+                new StatementInput(parsed, context.session()), context.session().queryId(),
+                input -> prepareWrite(input, context.parsedSql()));
         if (completion != null) {
             return new PhaseResult.Terminal(completion);
         }
@@ -66,6 +70,24 @@ public final class StatementDispatchPhase implements QueryExecutionPhase {
             return PhaseResult.Terminal.completed(null);
         }
         return new PhaseResult.Continue(context);
+    }
+
+    private StatementInput prepareWrite(StatementInput input, TimeTravelSqlClauses.Analysis sql) {
+        if (!(input.statement() instanceof CreateTableAsSelectStatement)
+                && !(input.statement() instanceof InsertSelectStatement)) {
+            return input;
+        }
+        var session = input.session();
+        if (sql.sql().equals(sql.strippedSql())
+                && !BranchRoutingContext.fromSessionProperties(session.sessionProperties()).hasRouting()) {
+            return input;
+        }
+        var resolved = sourceResolver.extract(sql, session);
+        var snapshots = CompilationPhase.mergeSnapshotOverrides(session.sourceSnapshots(),
+                resolved.snapshotOverrides());
+        var selection = new QuerySession.SourceSelection(snapshots, resolved.discoveries());
+        return new StatementInput(TimeTravelSqlClauses.extract(resolved.strippedSql()).statement(),
+                session.withSourceSelection(selection));
     }
 
     @Override

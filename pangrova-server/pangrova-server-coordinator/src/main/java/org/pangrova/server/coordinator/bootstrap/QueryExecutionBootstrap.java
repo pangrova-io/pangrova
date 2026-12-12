@@ -17,6 +17,7 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.CopySourceTaskBinder;
@@ -322,9 +323,13 @@ final class QueryExecutionBootstrap {
 
         // 2-Factory architecture: MetadataExecutionFactory (direct metadata ops)
         // + PlanExecutionFactory (compilation + DAG dispatch).
+        var ctas = new CtasTask(ddlExecutor, dmlDispatch, (sql, session) ->
+                Objects.requireNonNull(queryDispatcherRef.get(), "QueryDispatcher not initialized")
+                        .compileCtasSource(sql, session));
         this.metadataFactory = buildMetadataFactory(
-                ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance, catalog, dmlDispatch);
-        registerOptionalMetadataTasks(indexing, dmlDispatch, ddlExecutor, queryDispatcherRef);
+                ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance,
+                catalog, dmlDispatch, ctas);
+        registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
         SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
         registerStorageProfileTasks(metadataFactory, accessControl, metadataDataSource);
@@ -384,9 +389,7 @@ final class QueryExecutionBootstrap {
     }
 
     /** Registers metadata tasks whose wiring depends on optional modules. */
-    private void registerOptionalMetadataTasks(IndexingBootstrap indexing,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch,
-            org.pangrova.coordinator.query.statement.DdlExecutor ddlExecutor,
+    private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
             AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (semanticViewStore != null) {
             registerSemanticViewTasks(metadataFactory, semanticViewStore);
@@ -425,7 +428,7 @@ final class QueryExecutionBootstrap {
         }
         if (metadataBootstrap.materializationRepository() != null && accessControl != null
                 && coordinationService != null && metadataDataSource != null) {
-            registerDynamicTableTasks(metadataFactory, ddlExecutor, dmlDispatch);
+            registerDynamicTableTasks(metadataFactory, ctas);
         }
     }
 
@@ -440,7 +443,7 @@ final class QueryExecutionBootstrap {
             org.pangrova.coordinator.query.statement.MaintenanceExecutor maintenanceExecutor,
             org.pangrova.coordinator.query.statement.ControlledTableMaintenance controlledMaintenance,
             CatalogRegistry catalogRegistry,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch) {
+            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch, CtasTask ctas) {
         var tasks = new java.util.HashMap<Class<? extends org.pangrova.parser.api.ast.Statement>,
                 MetadataTask<?>>();
         // DDL
@@ -473,9 +476,7 @@ final class QueryExecutionBootstrap {
         tasks.put(SetSessionStatement.class,
                 sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
-        tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
-                        ddlExecutor, dmlDispatch, this::compiler));
+        tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class, ctas);
         // SHOW / DESCRIBE
         tasks.put(org.pangrova.parser.api.ast.ShowSchemasStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowSchemasTask(
@@ -550,9 +551,7 @@ final class QueryExecutionBootstrap {
     }
 
     private void registerDynamicTableTasks(
-            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            org.pangrova.coordinator.query.statement.DdlExecutor ddlExecutor,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch) {
+            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory, CtasTask ctas) {
         org.pangrova.coordinator.materialization.MaterializationKernelFactory kernels =
                 org.pangrova.server.coordinator.assembly.materialization.MaterializationDdlRegistrar.register(
                         factory,
@@ -561,8 +560,7 @@ final class QueryExecutionBootstrap {
                         metadataBootstrap.catalogRegistry(),
                         Objects.requireNonNull(coordinationService,
                                 "Materialization execution authority"),
-                        ddlExecutor,
-                        dmlDispatch,
+                        ctas,
                         this::compiler,
                         metadataDataSource,
                         accessControl);

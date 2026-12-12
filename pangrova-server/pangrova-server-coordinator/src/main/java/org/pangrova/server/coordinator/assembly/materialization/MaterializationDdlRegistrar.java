@@ -10,9 +10,7 @@ import javax.sql.DataSource;
 import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
-import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
-import org.pangrova.coordinator.query.statement.DdlExecutor;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.materialization.api.publication.MaterializationCatalog;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
@@ -48,8 +46,7 @@ public final class MaterializationDdlRegistrar {
      * @param catalog published-materialization read model
      * @param catalogs connector catalog registry
      * @param coordination leader election
-     * @param tableDdl shared table DDL executor
-     * @param dmlDispatch native DML compile function
+     * @param ctas shared protected CTAS task
      * @param compiler current coordinator SQL compiler
      * @param metadataDataSource metadata data source
      * @param accessControl authorization policy
@@ -60,8 +57,7 @@ public final class MaterializationDdlRegistrar {
             MaterializationCatalog catalog,
             CatalogRegistry catalogs,
             HighAvailabilityCoordinationService coordination,
-            DdlExecutor tableDdl,
-            NativeDmlCompileFunction dmlDispatch,
+            CtasTask ctas,
             java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler,
             DataSource metadataDataSource,
             AccessControl accessControl) {
@@ -71,7 +67,7 @@ public final class MaterializationDdlRegistrar {
                 Objects.requireNonNull(catalog, "catalog"),
                 Objects.requireNonNull(catalogs, "catalogs"),
                 Objects.requireNonNull(coordination, "coordination"),
-                new CtasTask(tableDdl, dmlDispatch, compiler),
+                Objects.requireNonNull(ctas, "ctas"),
                 new JdbcNativeMaterializationCommits(metadataDataSource),
                 accessControl,
                 compiler,

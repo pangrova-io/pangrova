@@ -71,14 +71,13 @@ public final class SessionContextConverter {
         }
         ConnectorSession session = new QueryConnectorSession(user, catalog, schema, props,
                 ctx.queryAuthority());
-        ConnectorSession pinned = ctx.sourceSnapshots().isEmpty()
-                ? session
+        if (!ctx.sourceIncrementalRanges().isEmpty()) {
+            session = org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors.bind(
+                    session, ctx.sourceIncrementalRanges());
+        }
+        return ctx.sourceSnapshots().isEmpty() ? session
                 : org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.bind(
-                        session, ctx.sourceSnapshots());
-        return ctx.sourceIncrementalRanges().isEmpty()
-                ? pinned
-                : org.pangrova.planner.metadata.catalog.PlanningIncrementalSelectors.bind(
-                        pinned, ctx.sourceIncrementalRanges());
+                        session, ctx.sourceSnapshots(), ctx.sourceSelection().discoveries());
     }
 
     /**
