@@ -613,17 +613,23 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
 
     private static void verifyLocalStagingPointReads(IndependentLocalProcesses processes,
             KafkaProducer<String, String> producer, ProducerRecord<String, String> insert) throws Exception {
+        await("original Kafka checkpoint is durably initialized").atMost(Duration.ofSeconds(45))
+                .until(() -> atOriginalPosition(processes, insert.topic()));
+        verifyIdleCheckpointReads(processes);
         long ownerReads = processes.metadataStatementCalls(EXECUTION_OWNER_LOOKUP);
         long revisionReads = processes.metadataStatementCalls(STREAM_REVISION_LOOKUP);
         long acknowledgements = processes.metadataStatementCalls(ACKNOWLEDGE_OFFSETS);
         long separateLocks = processes.metadataStatementCalls(STANDALONE_OFFSET_LOCK);
         producer.send(insert).get(30, TimeUnit.SECONDS);
         awaitPublication(processes, 1);
+        verifyIdleCheckpointReads(processes);
+        // Admission, both sides of the external inventory read, and publication check both owners.
+        // Acknowledgement checks execution ownership. The active and following idle pass each freeze the stream.
         assertThat(List.of(
                 processes.metadataStatementCalls(EXECUTION_OWNER_LOOKUP) - ownerReads,
                 processes.metadataStatementCalls(STREAM_REVISION_LOOKUP) - revisionReads))
                 .as("point reads for execution ownership and stream revision through one complete local batch")
-                .containsExactly(4L, 3L);
+                .containsExactly(5L, 6L);
         assertThat(processes.metadataStatementCalls(ACKNOWLEDGE_OFFSETS) - acknowledgements)
                 .as("offset acknowledgements include the exact revision lock")
                 .isOne();

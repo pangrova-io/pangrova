@@ -292,9 +292,10 @@ Both roles bind the persisted stream creator and durable execution owner before 
 MAINTENANCE claims a new execution identity directly through the durable lease acquisition
 transaction. Recovery can reuse the exact live lease held by the same process.
 During MAINTENANCE staging, each poll and private-file batch checks interruption, the task
-deadline, and the locally observed maintenance term. The runtime rechecks PostgreSQL ownership
-and stream revision before accepting the staged fragments into the journal, again before catalog
-publication, and before acknowledging offsets.
+deadline, and the locally observed maintenance term. After staging, the runtime checks the
+durable execution owner and stream revision on both sides of the broker inventory read.
+It checks them again before catalog publication. Offset acknowledgement checks the execution
+owner and locks the running stream revision in PostgreSQL.
 COMBINED also binds the selected Worker incarnation before dispatch. A local
 terminal-report waiter is registered before dispatch and detached when the
 batch stops waiting, including on timeout or interruption. A later validated
