@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.protocol.catalog.enums.RealtimeInitializationOperation;
 import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
@@ -3190,7 +3191,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
-    public LanceOrdinaryFileAuthority.AppendBase reopenOrdinaryAppendBase(SourceTableState original) {
+    public LanceSourceDefinitions.AppendBase reopenOrdinaryAppendBase(SourceTableState original) {
         if (org.pangrova.common.file.StorageObjectScope.remoteProvider(original.datasetUri()).isEmpty()
                 || original.version() <= 0) {
             throw new IllegalArgumentException("Ordinary APPEND requires its original accepted remote head");
@@ -3200,7 +3201,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireBase(head(connection, original.key(), false), original);
             var accepted = exactSnapshot(connection, original, true);
             var closure = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
-            return new LanceOrdinaryFileAuthority.AppendBase(accepted, closure.manifest());
+            return new LanceSourceDefinitions.AppendBase(accepted, closure.manifest());
         });
     }
 

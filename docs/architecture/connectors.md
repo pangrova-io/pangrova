@@ -85,6 +85,11 @@ The host and isolated connectors share the `CanonicalConnectorSplit` interface
 and the generated `DataSplit` message. For each staged Iceberg data split the
 qualification probe calls the host conversion used by Coordinator scheduling
 and checks the data file against the plugin's split before reading its rows.
+For Lance, the host supplies separate source-definition interfaces for ordinary
+append, managed Blob definitions and realtime initialization. The connector can
+reopen the accepted append snapshot and exact manifest receipt. The host retains
+physical slot allocation, worker issuance and publication finalization.
+
 The combined `--qualify-isolated-catalogs` option stages both independent
 closures within the same role inventory. Both catalogs are active together;
 the probe checks the shared typed declaration and distinct private Hadoop

@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -94,7 +95,7 @@ final class LanceCatalogStore {
             org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation input,
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         requireCatalog(table.catalog());
-        if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
             throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
         }
         original.createInitialOssBlobDefinition(scope, state(table), input);
@@ -103,7 +104,7 @@ final class LanceCatalogStore {
     LanceTableHandle loadOriginalOssBlobDefinition(
             org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
         requireCatalog(scope.table().catalog());
-        if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
             throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
         }
         var append = original.loadOriginalOssBlobAppendDefinition(scope);
@@ -118,7 +119,7 @@ final class LanceCatalogStore {
     Snapshot originalOssBlobAppendDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
             LanceTableHandle table) {
         requireCatalog(scope.table().catalog());
-        if (!(authority instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority original)) {
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
             throw new IllegalStateException("Private original OSS Blob APPEND definition owner is unavailable");
         }
         var accepted = original.loadOriginalOssBlobAppendDefinition(scope).orElseThrow();
@@ -162,7 +163,7 @@ final class LanceCatalogStore {
     Snapshot loadRealtimeInitializationSource(LanceTableHandle selector, String executionId, String principal,
             byte[] authorizationScope) {
         requireCatalog(selector.catalog());
-        if (!(authority instanceof org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority event)) {
+        if (!(authority instanceof LanceSourceDefinitions.RealtimeInitialization event)) {
             throw new UnsupportedOperationException("Original realtime initialization owner is not installed");
         }
         var snapshot = event.reopenRealtimeInitializationSource(state(selector), executionId, principal,
@@ -170,9 +171,9 @@ final class LanceCatalogStore {
         return new Snapshot(decode(snapshot.table()), snapshot.reference());
     }
 
-    org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.AppendBase ordinaryAppendBase(LanceTableHandle base) {
+    LanceSourceDefinitions.AppendBase ordinaryAppendBase(LanceTableHandle base) {
         requireCatalog(base.catalog());
-        if (!(authority instanceof org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority ordinary)) {
+        if (!(authority instanceof LanceSourceDefinitions.OrdinaryAppend ordinary)) {
             throw new UnsupportedOperationException("Original ordinary APPEND requires its catalog authority");
         }
         return ordinary.reopenOrdinaryAppendBase(state(base));

@@ -6,6 +6,8 @@ import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
 import org.pangrova.protocol.catalog.PaimonCompactionStageRequest;
 import org.pangrova.protocol.catalog.PaimonHostCompactionAuthority;
 
@@ -42,7 +44,8 @@ class CatalogSignatureIdentityTest {
                 "IcebergCompactionTerminalEvidence", "IcebergInitialSeed", "IcebergIssuedWrite",
                 "IcebergOriginalSdkWriteFormat", "IcebergOriginalWriteIntent",
                 "IcebergOriginalWriteParent", "IcebergTaskReadAccess",
-                "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "MaintenanceStageObjectAuthority",
+                "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "LanceSourceDefinitions",
+                "MaintenanceStageObjectAuthority",
                 "NativeLanceRewriteLease", "OriginalSdkWriteAdmission", "OriginalSdkWriteIssuance",
                 "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",
                 "PaimonCatalogFormat", "PaimonCatalogProposal", "PaimonCompactionAuthority",
@@ -59,6 +62,8 @@ class CatalogSignatureIdentityTest {
             writeClass(output, PaimonCompactionStageRequest.class);
             writeClass(output, LanceBlobCandidateCodec.class);
             writeClass(output, LanceBlobStageAuthority.class);
+            writeClass(output, LanceOrdinaryFileAuthority.class);
+            writeClass(output, SourceRealtimeEventInitializationAuthority.class);
         }
         try (var loader = new PluginClassLoader("catalog-signatures", new URL[] {jar.toUri().toURL()},
                 parent, SharedPackagePolicy.NARROW.resolveSharedPackages(null))) {
@@ -69,6 +74,7 @@ class CatalogSignatureIdentityTest {
             for (var hostOnly : List.of(CatalogStorageRoutingContract.class, PaimonHostCompactionAuthority.class,
                     PaimonHostCompactionAuthority.PublicationRecoveryGrant.class,
                     PaimonCompactionStageRequest.class, LanceBlobCandidateCodec.class, LanceBlobStageAuthority.class,
+                    LanceOrdinaryFileAuthority.class, SourceRealtimeEventInitializationAuthority.class,
                     LanceBlobCandidateCodec.OriginalSelection.class)) {
                 assertThat(loader.loadClass(hostOnly.getName()).getClassLoader()).isSameAs(loader);
             }

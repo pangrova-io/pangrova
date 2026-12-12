@@ -16,7 +16,7 @@ import java.util.Optional;
  * inventory and provider versions survive Coordinator recovery. This is not a public
  * write capability, an accepted snapshot or permission to retire the live SDK stage.
  */
-public interface LanceBlobStageAuthority {
+public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
     /** Private CREATE metadata only, with its original actual Connector allocation. */
     default void createInitialOssBlobDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
             org.pangrova.connector.api.metadata.SourceTableState table,

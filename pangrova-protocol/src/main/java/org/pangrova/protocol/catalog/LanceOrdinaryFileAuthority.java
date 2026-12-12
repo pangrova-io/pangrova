@@ -4,13 +4,11 @@ import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.connector.api.metadata.SourceTableState;
-import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
@@ -29,29 +27,9 @@ import java.util.UUID;
 
 /** Existing Catalog-owner physical data slot; neither a provider grant nor an accepted publication. */
 @Internal
-public interface LanceOrdinaryFileAuthority {
+public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.OrdinaryAppend {
     /** Only the original host supplies its retained connector output and authority, before its Worker submits. */
     Session openOrdinaryFile(Original original);
-
-    /** Reopen the original accepted ordinary base before allocating a private APPEND. */
-    AppendBase reopenOrdinaryAppendBase(SourceTableState original);
-
-    record AppendBase(SourceSnapshot snapshot, CatalogObjectMembership.ExactReceipt manifest) {
-        public AppendBase {
-            Objects.requireNonNull(snapshot);
-            Objects.requireNonNull(manifest);
-            var ref = snapshot.reference();
-            if (ref.version() <= 0 || manifest.revision().provider()
-                    != StorageObjectScope.requireRemoteProvider(ref.datasetUri())
-                    || !manifest.uri().equals(ref.datasetUri() + "/" + ref.manifestRelativePath())
-                    || manifest.revision().sizeBytes() != ref.manifestSize()
-                    || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(ref.manifestSha256()))) {
-                throw new IllegalArgumentException("Ordinary APPEND differs from the original accepted base");
-            }
-            manifest.toMembershipReceipt(new CatalogObjectMembership.Scope(
-                    ref.exactRevisionScopeSha256(), ref.datasetUri()));
-        }
-    }
 
     /** Reopen the original elected terminal cohort; this neither creates slots nor publishes the source. */
     LanceOrdinaryPublication reopenOrdinaryPublication(
