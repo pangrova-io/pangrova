@@ -658,6 +658,37 @@ Transformers 4.57.3 tokenizer reproduced the expected token IDs, and its
 ViT image processor reproduced every channel of both 8 × 6 images. The
 application retained each original FILE version and checked its SHA-256.
 
+### Publish a revision with caption embeddings
+
+Keep the descriptor Dataset version and the external model digest alongside
+the feature backfill. In the local text/image example, Ollama returned 384
+coordinates per caption for `all-minilm`. The application wrote the sample ID,
+event time, quality flag, model digest and JSON-encoded vector to Lance, then
+ran `MATERIALIZE FEATURE VIEW … VERSION 1 SNAPSHOT '…'` against the selected
+Lance version. A later append was excluded and the quality filter retained
+five feature rows, including a repeated input.
+
+To construct the revised training input, bind the **same** Lance version and the
+descriptor Iceberg snapshot when joining. For example, substitute the captured
+numeric source versions for the placeholders below.
+
+```sql
+CREATE TABLE lake.training.caption_training_v2 AS
+SELECT DISTINCT d.sample_id, d.caption, d.media_path, d.media_version,
+       d.media_size, d.media_etag, d.media_sha256, d.media_type,
+       f.embedding_dim, f.model_digest, f.vector_json
+FROM lake.training.descriptors FOR VERSION AS OF <descriptor_snapshot> AS d
+JOIN features.training.captions FOR VERSION AS OF <feature_version> AS f
+  ON d.sample_id = f.sample_id
+WHERE f.quality = 1
+```
+
+Publish training Dataset version 2 with its `source_snapshots` bound to the
+resulting Iceberg snapshot. The Python range client reopened both published
+versions. Version 1 returned the original four captions and the original
+manifest hash. Version 2 returned four unique rows with each model digest
+and all 384 coordinates matching the external model response.
+
 Choose fixed partitions, a maximum sample count and a bounded local shard
 size. One invocation exports one shard and prints its resulting application
 cursor and artifact receipt:
