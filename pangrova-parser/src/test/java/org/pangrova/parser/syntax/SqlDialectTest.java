@@ -5,7 +5,9 @@ import org.pangrova.parser.api.syntax.enums.IdentifierQuotingStyle;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.format.AstPrinter;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -187,6 +189,35 @@ class SqlDialectTest {
                 .isInstanceOf(ParseException.class).hasMessageContaining("Double-quoted identifiers");
         assertThatThrownBy(() -> spark.parse("CREATE CATALOG Lake WITH (\"connector\" = 'paimon')"))
                 .isInstanceOf(ParseException.class).hasMessageContaining("Double-quoted identifiers");
+    }
+
+    @ParameterizedTest
+    @EnumSource(SqlDialect.class)
+    void namedPartitionTransformsKeepColumnTokensRoundTrippable(SqlDialect dialect) {
+        var parser = new AntlrSqlParser(dialect);
+        String quote = dialect.allowsBackticks() ? "`" : "\"";
+        String quoted = quote + "MiX" + quote + quote + "Field" + quote;
+        String numericName = quote + "16" + quote;
+        var spec = (AlterTableStatement.SetPartitionSpec) parser.parse(
+                "ALTER TABLE Events SET PARTITION SPEC (Region, day(EventTime), "
+                        + "bucket(UserId, " + quoted + ", 16), truncate(Label, 5), bucket(" + numericName + ", 8))");
+        var transforms = spec.transforms().stream().map(AlterTableStatement.PartitionTransform::arguments).toList();
+        assertThat(transforms).containsExactly(
+                List.of(dialect.foldIdentifier("Region")), List.of(dialect.foldIdentifier("EventTime")),
+                List.of(dialect.foldIdentifier("UserId"), quoted, "16"),
+                List.of(dialect.foldIdentifier("Label"), "5"), List.of(numericName, "8"));
+        assertThat(parser.parse(new AstPrinter().print(spec))).isEqualTo(spec);
+    }
+
+    @Test
+    void namedPartitionTransformsLeaveOtherShapesUnchanged() {
+        var parser = new AntlrSqlParser(SqlDialect.ANSI);
+        var spec = (AlterTableStatement.SetPartitionSpec) parser.parse(
+                "ALTER TABLE Events SET PARTITION SPEC (day(Source.EventTime), day(EventTime+1), "
+                        + "bucket(UserId, \"16\"), custom(OtherColumn))");
+        assertThat(spec.transforms().stream().map(AlterTableStatement.PartitionTransform::arguments))
+                .containsExactly(List.of("Source.EventTime"), List.of("EventTime+1"),
+                        List.of("UserId", "\"16\""), List.of("OtherColumn"));
     }
 
     // ── ANSI dialect ──

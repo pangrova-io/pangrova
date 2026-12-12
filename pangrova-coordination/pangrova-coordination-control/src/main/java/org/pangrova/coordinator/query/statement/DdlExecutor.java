@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
+import org.pangrova.parser.lexical.PartitionTransformColumnTokens;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
@@ -541,8 +542,8 @@ public final class DdlExecutor {
             ConnectorMetadata metadata, ConnectorSession session,
             ConnectorTableHandle handle, AlterTableStatement.SetPartitionSpec spec) {
         List<ConnectorMetadata.PartitionTransform> transforms = spec.transforms().stream()
-                .map(t -> new ConnectorMetadata.PartitionTransform(
-                        t.functionName(), t.arguments()))
+                .map(t -> new ConnectorMetadata.PartitionTransform(t.functionName(),
+                        PartitionTransformColumnTokens.connectorArguments(t.functionName(), t.arguments())))
                 .toList();
         metadata.setPartitionSpec(session, handle, transforms);
     }

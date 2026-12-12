@@ -165,8 +165,8 @@ ALTER TABLE prod.analytics.orders ALTER COLUMN amount TYPE DECIMAL(12, 4);
 ALTER TABLE prod.analytics.events SET PARTITION SPEC (
   year(event_time),
   month(event_time),
-  bucket(16, user_id),
-  truncate(10, event_type)
+  bucket(user_id, 16),
+  truncate(event_type, 10)
 );
 ```
 

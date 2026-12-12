@@ -5,6 +5,7 @@ import org.pangrova.parser.api.enums.FileStorageMode;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.build.antlr.PangrovaSqlBaseVisitor;
 import org.pangrova.parser.build.antlr.PangrovaSqlParser;
+import org.pangrova.parser.lexical.PartitionTransformColumnTokens;
 import org.pangrova.parser.api.ast.CreateCatalogStatement;
 import org.pangrova.parser.api.ast.Expression;
 import org.pangrova.parser.api.ast.Identifier;
@@ -356,16 +357,42 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.PartitionTransformContext ctx) {
         if (ctx instanceof PangrovaSqlParser.FunctionTransformContext ft) {
             String funcName = parent.extractIdentifierText(ft.identifier());
-            List<String> args = ft.expressionList().expression().stream()
-                    .map(e -> e.getText())
-                    .toList();
-            return AlterTableStatement.PartitionTransform.function(funcName, args);
+            return AlterTableStatement.PartitionTransform.function(
+                    funcName, partitionTransformArguments(funcName, ft.expressionList().expression()));
         }
         if (ctx instanceof PangrovaSqlParser.IdentityTransformContext it) {
             String colName = parent.extractIdentifierText(it.identifier());
             return AlterTableStatement.PartitionTransform.identity(colName);
         }
         throw new IllegalArgumentException("Unknown partition transform: " + ctx.getText());
+    }
+
+    private List<String> partitionTransformArguments(
+            String functionName, List<PangrovaSqlParser.ExpressionContext> expressions) {
+        List<String> arguments = expressions.stream().map(e -> e.getText()).toList();
+        int columns = PartitionTransformColumnTokens.columnTokenCount(functionName, arguments);
+        if (columns == 0) {
+            return arguments;
+        }
+        List<PangrovaSqlParser.IdentifierContext> identifiers = new java.util.ArrayList<>(columns);
+        for (int i = 0; i < columns; i++) {
+            if (!(expressions.get(i) instanceof PangrovaSqlParser.PrimaryExprContext primary)
+                    || !(primary.primaryExpression() instanceof PangrovaSqlParser.IdentifierExprContext field)
+                    || field.qualifiedName().identifier().size() != 1) {
+                return arguments;
+            }
+            identifiers.add(field.qualifiedName().identifier(0));
+        }
+        List<String> normalized = new java.util.ArrayList<>(arguments);
+        for (int i = 0; i < columns; i++) {
+            var identifier = identifiers.get(i);
+            String column = parent.extractIdentifierText(identifier);
+            // Keep the exact quoted token printable in the same dialect.
+            if (identifier.QUOTED_IDENTIFIER() == null && identifier.BACKTICK_IDENTIFIER() == null) {
+                normalized.set(i, column);
+            }
+        }
+        return List.copyOf(normalized);
     }
 
     private CreateTableStatement.ColumnDefinition buildColumnDef(
