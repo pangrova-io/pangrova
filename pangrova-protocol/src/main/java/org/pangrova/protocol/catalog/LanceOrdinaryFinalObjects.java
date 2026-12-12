@@ -6,7 +6,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.http.OrdinaryInitialCandidate;
-import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import java.io.InputStream;
 import java.util.HexFormat;
@@ -18,12 +18,14 @@ import java.util.UUID;
 /** Exact final metadata of the original publication, distinct from its terminal Worker slots. */
 @Internal
 public final class LanceOrdinaryFinalObjects {
+    public static final int MAX_CANDIDATE_BYTES = 8 * 1024 * 1024;
+
     private LanceOrdinaryFinalObjects() {}
 
     public record Output(String relativePath, long bytes, String sha256) {
         public Output {
             if (relativePath == null || relativePath.isBlank() || bytes <= 0
-                    || bytes > OrdinaryPublicationWire.MAX_CANDIDATE_BYTES
+                    || bytes > MAX_CANDIDATE_BYTES
                     || !Sha256Digests.isSha256Hex(sha256)) {
                 throw new IllegalArgumentException("Invalid original ordinary final metadata extent");
             }
@@ -62,8 +64,20 @@ public final class LanceOrdinaryFinalObjects {
         private final OrdinaryInitialCandidate value;
 
         private Candidate(OrdinaryInitialCandidate value) {
-            OrdinaryPublicationWire.requireCandidate(value);
-            this.value = value;
+            this.value = requireValue(value);
+        }
+
+        /** Checks both closed buffers against their declared SHA-256 and combined byte budget. */
+        public static OrdinaryInitialCandidate requireValue(OrdinaryInitialCandidate value) {
+            if (!value.getUnknownFields().asMap().isEmpty() || value.getManifest().isEmpty()
+                    || value.getTransaction().isEmpty() || value.getRows() < 0
+                    || (long) value.getManifest().size() + value.getTransaction().size() > MAX_CANDIDATE_BYTES
+                    || !ProtocolChecksums.sha256(value.getManifest()).getDigest().equals(value.getManifestSha256())
+                    || !ProtocolChecksums.sha256(value.getTransaction()).getDigest()
+                            .equals(value.getTransactionSha256())) {
+                throw new IllegalArgumentException("Ordinary SDK candidate has no complete bounded byte identity");
+            }
+            return value;
         }
 
         public static Candidate from(OrdinaryInitialCandidate value) { return new Candidate(value); }
@@ -108,7 +122,7 @@ public final class LanceOrdinaryFinalObjects {
                             publication.reservation().manifestRelativePath())
                     || objects.stream().anyMatch(value -> value.revision().isEmpty())
                     || Math.addExact(objects.get(0).slot().output().bytes(), objects.get(1).slot().output().bytes())
-                            > OrdinaryPublicationWire.MAX_CANDIDATE_BYTES) {
+                            > MAX_CANDIDATE_BYTES) {
                 throw new IllegalArgumentException("Original recovery requires both exact metadata acknowledgements");
             }
         }

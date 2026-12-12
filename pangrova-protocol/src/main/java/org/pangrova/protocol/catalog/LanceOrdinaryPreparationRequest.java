@@ -1,17 +1,21 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceWriteFragment;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.security.DigestOutputStream;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
@@ -20,6 +24,7 @@ import java.util.Objects;
 /** Private original preparation request facts projected into the canonical Catalog domain. */
 @Internal
 public final class LanceOrdinaryPreparationRequest {
+    public static final int MAX_REQUEST_BYTES = 2 * 1024 * 1024;
     private final PrepareDistributedWriteRequest request;
 
     private LanceOrdinaryPreparationRequest(PrepareDistributedWriteRequest request) {
@@ -55,7 +60,16 @@ public final class LanceOrdinaryPreparationRequest {
     public String workerIncarnation() {
         return WorkerExecutionIdentity.from(request.getOrdinaryTargetWorker()).incarnationId();
     }
-    public byte[] digest() { return OrdinaryPublicationWire.requestDigest(request); }
+    /** Digests the original request before the catalog assigns its invocation ID. */
+    public byte[] digest() {
+        var digest = Sha256Digests.sha256();
+        try (var stream = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
+            request.toBuilder().clearInvocationId().build().writeTo(stream);
+            return digest.digest();
+        } catch (IOException failed) {
+            throw new UncheckedIOException(failed);
+        }
+    }
 
     public record Intent(String queryId, String commitFingerprint, String tenantId, String principal,
             byte[] writeOutputBinding, boolean pendingWithoutPublication, String ownerId, String ownerIncarnation,
@@ -73,7 +87,7 @@ public final class LanceOrdinaryPreparationRequest {
         var base = reservation.base();
         var selected = request.getReservation();
         var output = request.getOutputBinding();
-        if (request.getSerializedSize() > OrdinaryPublicationWire.MAX_REQUEST_BYTES
+        if (request.getSerializedSize() > MAX_REQUEST_BYTES
                 || !request.getUnknownFields().asMap().isEmpty() || !request.hasOrdinaryTargetWorker()
                 || request.getOrdinaryTargetWorkerId().isBlank() || !request.hasReservation() || !output.hasLance()
                 || !request.getExecutionId().equals(intent.queryId())

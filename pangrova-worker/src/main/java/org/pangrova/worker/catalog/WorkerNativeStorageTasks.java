@@ -1,5 +1,7 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
@@ -16,7 +18,6 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
-import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
 import java.util.Optional;
@@ -39,7 +40,7 @@ public final class WorkerNativeStorageTasks {
             if (catalogs == null) throw new IllegalStateException("No original CREATE admission");
             return catalogs.prepareOrdinaryFile(request);
         }
-        ExactSourceReadContract.requireTaskReadersSupported(request);
+        CanonicalTaskRequests.requireTaskReadersSupported(request);
         boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
         var trainingRead = directTrainingRead(request, qualification);
         var candidates = qualifiedArtifactBindings(request, trainingRead, qualification);

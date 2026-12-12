@@ -7,7 +7,7 @@ import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintRequest;
 import org.pangrova.protocol.v2.DatasetSchemaFingerprintResult;
 import org.pangrova.protocol.v2.LanceWriteFragment;
@@ -160,7 +160,7 @@ final class OrdinaryPublicationNativeProducer {
         assertThat(task.getWorkerLocalStorageBindingsCount()).isZero();
         var executor = nativeWorker.executor();
         executor.setCatalogRuntime(catalogs);
-        executor.setOrdinaryFileReporter(reporter);
+        executor.setOrdinaryFileTransport(reporter.ordinaryFileTransport());
         write.bindTask(attempt.getTaskId(), task);
         try {
             long handle = executor.createAdmittedTask(new ValidatedTaskSubmission(SubmitTaskRequest.from(task)));

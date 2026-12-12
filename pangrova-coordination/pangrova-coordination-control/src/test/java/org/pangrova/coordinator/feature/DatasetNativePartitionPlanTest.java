@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+
 import com.google.protobuf.ByteString;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
@@ -300,7 +302,7 @@ class DatasetNativePartitionPlanTest {
         assertThat(actual.toBuilder().setSplits(0, original).build()).isEqualTo(task);
         assertThat(actual.getSplits(1)).isEqualTo(iceberg);
         assertThat(actual.getSplits(2)).isEqualTo(paimon);
-        ExactSourceReadContract.requireTaskReadersSupported(actual);
+        CanonicalTaskRequests.requireTaskReadersSupported(actual);
         assertThat(preparation.workerSupport(job, restored).test(inventory)).isTrue();
         assertThat(actual.getResourceGrant()).isEqualTo(task.getResourceGrant());
     }

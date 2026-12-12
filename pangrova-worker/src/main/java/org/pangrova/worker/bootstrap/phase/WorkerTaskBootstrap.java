@@ -78,7 +78,7 @@ public final class WorkerTaskBootstrap {
         }
         if (config.transportSecurityConfig().fileCustodyTlsPort() != 0) {
             if (ordinaryFileOwner == null) throw new IllegalStateException("No Native original-file catalog owner");
-            ordinaryFileOwner.setOrdinaryFileReporter(reporter);
+            ordinaryFileOwner.setOrdinaryFileTransport(reporter.ordinaryFileTransport());
             if (workerBackends.stream().anyMatch(backend -> backend.supports(
                     org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST))
                     && refs.catalogResourceResolver()

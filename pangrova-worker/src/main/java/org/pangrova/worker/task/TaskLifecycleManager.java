@@ -7,7 +7,7 @@ import org.pangrova.observability.api.tracing.Span;
 import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.worker.result.ResultTransport;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.exchange.ExchangeTransport;

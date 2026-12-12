@@ -9,17 +9,15 @@ import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
 import org.pangrova.worker.jni.enums.OrdinaryFileReceiptPhase;
-import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 
 import java.net.URI;
 import java.util.HexFormat;
 import java.util.Objects;
-import java.util.function.Supplier;
 
 /**
  * One Native original Task admission's metadata-only callback owner. It holds
@@ -35,22 +33,11 @@ public final class NativeOrdinaryFileCallbacks {
     private final String transactionPrefix;
     private final String scope;
     private final StorageType provider;
-    private final RemoteTaskStatusReporter.OrdinaryFileTransport reporter;
+    private final OrdinaryFileTransport reporter;
 
-    /** Retain only the supplied original task, qualified scope and existing reporter. */
+    /** Binds the admitted task and local storage scope to its existing custody transport. */
     public NativeOrdinaryFileCallbacks(ValidatedTaskSubmission admission, ByteString localScope,
-            RemoteTaskStatusReporter reporter) {
-        this(admission, localScope, () -> Objects.requireNonNull(reporter).ordinaryFileTransport());
-    }
-
-    /** Constructs a Native callback using just the original custody transport. */
-    public static NativeOrdinaryFileCallbacks forTransport(ValidatedTaskSubmission admission, ByteString localScope,
-            RemoteTaskStatusReporter.OrdinaryFileTransport reporter) {
-        return new NativeOrdinaryFileCallbacks(admission, localScope, () -> reporter);
-    }
-
-    private NativeOrdinaryFileCallbacks(ValidatedTaskSubmission admission, ByteString localScope,
-            Supplier<RemoteTaskStatusReporter.OrdinaryFileTransport> reporter) {
+            OrdinaryFileTransport reporter) {
         original = Objects.requireNonNull(admission).submission().taskRequest();
         var bound = LanceOrdinaryFilePlan.require(original);
         if (localScope.size() != SHA256_BYTES || (bound.hasBaseManifest()
@@ -69,7 +56,7 @@ public final class NativeOrdinaryFileCallbacks {
         transactionPrefix = URI.create(LanceOrdinaryFilePlan.inventory(original).ordinaryTransaction().prefix())
                 .getRawPath().substring(1);
         scope = digest(localScope.toByteArray());
-        this.reporter = Objects.requireNonNull(reporter.get());
+        this.reporter = Objects.requireNonNull(reporter);
     }
 
     /** No retained task identifier, object key or security context is accepted from the Native callback. */

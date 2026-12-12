@@ -21,7 +21,7 @@ import org.pangrova.worker.enums.TaskState;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;

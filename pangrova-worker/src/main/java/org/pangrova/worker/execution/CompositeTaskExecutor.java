@@ -1,7 +1,7 @@
 package org.pangrova.worker.execution;
 
 import org.pangrova.common.api.annotation.Experimental;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.Optional;

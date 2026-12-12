@@ -1108,9 +1108,11 @@ acknowledgement. `TaskSubmission.task` carries one typed v2 `TaskRequest`.
 Private COPY submissions use the Worker mutual-TLS listener and carry the
 original canonical bytes and scoped ticket in `TaskSubmission.copy`. The
 Worker keeps the ticket outside the Native request. HTTP admission verifies the
-immutable task structure and plan checksum once in Worker Java. The validated
-submission is passed through task routing to Native task creation and projected
-directly into typed AI callback authority for local registration. Binary callback
+immutable task structure and plan checksum in Worker Java. The HTTP adapter
+retains the validated submission and its typed callback context together through
+task routing and Native task creation. For retained reads, admission checks the
+reader against the whole task, including the physical source projection and the
+I/O grant for export stages. Binary callback
 decoding and validation apply when a callback crosses JNI. Native also validates
 the local execution request at that boundary. Worker admission, memory accounting
 and progress reports read task metadata from the canonical request. Scan split

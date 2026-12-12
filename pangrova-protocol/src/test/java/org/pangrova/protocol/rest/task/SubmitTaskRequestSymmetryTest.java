@@ -18,7 +18,7 @@ import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.http.TaskSubmission;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskExecutionOptions;

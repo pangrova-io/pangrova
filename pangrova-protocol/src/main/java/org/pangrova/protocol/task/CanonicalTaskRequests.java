@@ -1,5 +1,11 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -35,7 +41,7 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.containsCandidate(task)
+        return PaimonOssLogicalReadQualification.containsCandidate(task)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
                 && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
                         || split.getFileDetail().hasLanceRealtimeHistory()));
@@ -118,7 +124,7 @@ public final class CanonicalTaskRequests {
         return callback;
     }
 
-    static ExecutionCallbackContext projectCallbackContext(TaskRequest request) {
+    private static ExecutionCallbackContext projectCallbackContext(TaskRequest request) {
         var callback = ExecutionCallbackContext.newBuilder()
                 .setProtocol(request.getProtocol()).setSecurity(request.getSecurity())
                 .setAttempt(request.getAttempt()).setResourceGrant(request.getResourceGrant())
@@ -183,7 +189,7 @@ public final class CanonicalTaskRequests {
         validateHistorySourceManifest(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
-        org.pangrova.protocol.source.ExactSourceReadContract.requireTaskReadersSupported(request);
+        requireTaskReadersSupported(request);
         boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
         if (!compact && request.getResourceGrant().hasCompactionNativeSort()) {
             throw new IllegalArgumentException("A Native sort reservation requires its original COMPACT stage");
@@ -663,6 +669,38 @@ public final class CanonicalTaskRequests {
                                                     .PredicateCase.PREDICATE_NOT_SET)) {
                 throw new IllegalArgumentException(
                         "TaskRequest initial runtime-filter binding is invalid");
+            }
+        }
+    }
+
+    /** The full original task contract is required for retained export stages, never the task kind alone. */
+    public static void requireTaskReadersSupported(TaskRequest request) {
+        if (PaimonOssLogicalReadQualification.containsCandidate(request)) {
+            // Only canonical shape is checked at the network boundary. The selected Worker
+            // independently verifies its installed release before lending any local credential.
+            PaimonOssLogicalReadQualification.requireTask(request);
+            return;
+        }
+        boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE)
+                && request.getSplitsList().stream().anyMatch(split ->
+                        ExactSourceReadContract.requiresExactFileReader(split)
+                                || ExactSourceReadContract.requiresRetainedPartitionReader(split));
+        if (!retained) {
+            request.getSplitsList().forEach(split ->
+                    ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
+            return;
+        }
+        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+        NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
+        for (var split : request.getSplitsList()) {
+            if (!ExactSourceReadContract.requiresExactFileReader(split)) continue;
+            var source = ExactSourceReadContract.publicationScope(split).orElseThrow(() ->
+                    new IllegalArgumentException("Retained exact file requires its original retained table root"));
+            if (ExactSourceReadContract.locatorKind(source.format().name()) != ExactSourceLocatorKind.OBJECT_REVISION
+                    || ExactSourceReadContract.isPaimonLogicalRead(split)
+                    || ExactSourceReadContract.require(split).provider() != StorageType.S3) {
+                throw new IllegalArgumentException("Retained exact file must use its qualified original S3 reader");
             }
         }
     }

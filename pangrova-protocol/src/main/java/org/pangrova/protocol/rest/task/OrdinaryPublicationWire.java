@@ -1,13 +1,14 @@
 package org.pangrova.protocol.rest.task;
 
 import com.google.protobuf.ByteString;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -20,31 +21,21 @@ import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 
-import java.io.IOException;
-import java.io.OutputStream;
-import java.io.UncheckedIOException;
-import java.security.DigestOutputStream;
 import java.util.HexFormat;
 import java.util.Optional;
 
 /** Bounded typed data conversion for a trusted original publication callback, not an authenticator. */
 public final class OrdinaryPublicationWire {
-    public static final int MAX_REQUEST_BYTES = 2 * 1024 * 1024;
+    public static final int MAX_REQUEST_BYTES = LanceOrdinaryPreparationRequest.MAX_REQUEST_BYTES;
     public static final int MAX_PROOF_BYTES = 8 * 1024 * 1024;
-    public static final int MAX_CANDIDATE_BYTES = 8 * 1024 * 1024;
+    public static final int MAX_CANDIDATE_BYTES = LanceOrdinaryFinalObjects.MAX_CANDIDATE_BYTES;
     public static final int MAX_SUBMISSION_BYTES = MAX_REQUEST_BYTES + MAX_CANDIDATE_BYTES + 1024;
 
     private OrdinaryPublicationWire() {}
 
     /** The actual persisted invocation hashes the command before inserting its invocation ID. */
     public static byte[] requestDigest(PrepareDistributedWriteRequest original) {
-        var digest = Sha256Digests.sha256();
-        try (var stream = new DigestOutputStream(OutputStream.nullOutputStream(), digest)) {
-            original.toBuilder().clearInvocationId().build().writeTo(stream);
-            return digest.digest();
-        } catch (IOException failed) {
-            throw new UncheckedIOException(failed);
-        }
+        return LanceOrdinaryPreparationRequest.from(original).digest();
     }
 
     /** Encode only the actual retained catalog invocation and original exact cohort. */
@@ -137,15 +128,7 @@ public final class OrdinaryPublicationWire {
 
     /** Raw metadata bytes are returned only by the synchronous, actual SDK producer. */
     public static OrdinaryInitialCandidate requireCandidate(OrdinaryInitialCandidate candidate) {
-        if (!candidate.getUnknownFields().asMap().isEmpty() || candidate.getManifest().isEmpty()
-                || candidate.getTransaction().isEmpty() || candidate.getRows() < 0
-                || (long) candidate.getManifest().size() + candidate.getTransaction().size() > MAX_CANDIDATE_BYTES
-                || !ProtocolChecksums.sha256(candidate.getManifest()).getDigest().equals(candidate.getManifestSha256())
-                || !ProtocolChecksums.sha256(candidate.getTransaction()).getDigest()
-                        .equals(candidate.getTransactionSha256())) {
-            throw new IllegalArgumentException("Ordinary SDK candidate has no complete bounded byte identity");
-        }
-        return candidate;
+        return LanceOrdinaryFinalObjects.Candidate.requireValue(candidate);
     }
 
     private static LanceOrdinaryPublication.Winner winner(String root, OriginalOrdinaryPublicationWinner value) {

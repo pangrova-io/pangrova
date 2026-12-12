@@ -1,5 +1,7 @@
 package org.pangrova.protocol.source;
 
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -74,7 +76,7 @@ class PaimonMowExactSourceFileContractTest {
                 .setResourceGrant(StageResourceGrant.newBuilder().setNativeMemoryBytes(1024)
                         .setObjectStoreReadBytes(264)).build();
         var source = PaimonOssLogicalReadQualification.requireTask(task);
-        ExactSourceReadContract.requireTaskReadersSupported(task);
+        CanonicalTaskRequests.requireTaskReadersSupported(task);
         assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.requiresOriginalWorkerPlacement(task)).isTrue();
         assertThat(source.tableRoot()).isEqualTo("oss://bucket/warehouse/table");
         assertThat(ExactSourceReadContract.memberRevisions(split)).extracting(ExactObjectRevision::provider)

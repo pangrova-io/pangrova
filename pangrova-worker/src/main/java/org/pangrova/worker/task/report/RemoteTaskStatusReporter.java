@@ -1,5 +1,7 @@
 package org.pangrova.worker.task.report;
 
+import org.pangrova.worker.jni.OrdinaryFileTransport;
+
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import java.io.IOException;
@@ -87,15 +89,6 @@ public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoC
     private volatile FileTransport fileTransport;
 
     private record FileTransport(String origin, org.pangrova.transport.http.client.ManagedHttpClient client) {}
-
-    /** The ordinary Native file callback does not own task reporting, routing, or client shutdown. */
-    @Internal
-    public interface OrdinaryFileTransport {
-        TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
-                long deadlineEpochMs);
-
-        TaskFileCustodyReply retainFileAcknowledgement(TaskFileCustodyWire file, TaskFileCustodyRequest request);
-    }
 
     /** Borrows the live scoped custody transport without exposing the reporter's other operations. */
     @Internal

@@ -147,8 +147,8 @@ final class OrdinaryFileCustodyTestTransport implements AutoCloseable {
     org.pangrova.worker.jni.NativeOrdinaryFileCallbacks callbacks(
             org.pangrova.protocol.v2.TaskRequest original, com.google.protobuf.ByteString scope) {
         return new org.pangrova.worker.jni.NativeOrdinaryFileCallbacks(
-                new org.pangrova.protocol.task.ValidatedTaskSubmission(
-                        org.pangrova.protocol.rest.task.SubmitTaskRequest.from(original)), scope, worker);
+                new org.pangrova.protocol.rest.task.ValidatedTaskSubmission(
+                        org.pangrova.protocol.rest.task.SubmitTaskRequest.from(original)), scope, worker.ordinaryFileTransport());
     }
 
     org.pangrova.worker.dataset.OrdinaryPublicationControl.Confirmed reopenPublication(

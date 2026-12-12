@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
 import org.pangrova.generation.api.job.GenerationJob;
@@ -117,7 +119,7 @@ public final class DurableSourceReadPreparation {
             }
             var hydrated = task.build();
             NativeDatasetReadPlanCodec.requireRetainedReadBudget(hydrated, projection);
-            ExactSourceReadContract.requireTaskReadersSupported(hydrated);
+            CanonicalTaskRequests.requireTaskReadersSupported(hydrated);
             updated.add(request.withBoundTask(hydrated));
         }
         if (cursor != selected.size() || !qualified.equals(retainedInventory(job, kind))) {

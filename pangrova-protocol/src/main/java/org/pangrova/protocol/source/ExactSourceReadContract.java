@@ -13,9 +13,6 @@ import org.pangrova.protocol.v2.FileSplitDetail;
 import org.pangrova.protocol.v2.IcebergSplitDetail;
 import org.pangrova.protocol.v2.IcebergReadMode;
 import org.pangrova.protocol.v2.TaskKind;
-import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
-import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -272,35 +269,6 @@ public final class ExactSourceReadContract {
         var partition = split.getFileDetail().getScanPartition();
         return partition.hasExactReadReceipts() || (partition.hasAcceptedSnapshot()
                 && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty());
-    }
-
-    /** The full original task contract is required for retained export stages, never the task kind alone. */
-    public static void requireTaskReadersSupported(TaskRequest request) {
-        if (PaimonOssLogicalReadQualification.containsCandidate(request)) {
-            // Only canonical shape is checked at the network boundary. The selected Worker
-            // independently verifies its installed release before lending any local credential.
-            PaimonOssLogicalReadQualification.requireTask(request);
-            return;
-        }
-        boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
-                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE)
-                && request.getSplitsList().stream().anyMatch(split ->
-                        requiresExactFileReader(split) || requiresRetainedPartitionReader(split));
-        if (!retained) {
-            request.getSplitsList().forEach(split -> requireTaskReaderSupported(split, request.getTaskKind()));
-            return;
-        }
-        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
-        NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
-        for (var split : request.getSplitsList()) {
-            if (!requiresExactFileReader(split)) continue;
-            var source = publicationScope(split).orElseThrow(() ->
-                    new IllegalArgumentException("Retained exact file requires its original retained table root"));
-            if (locatorKind(source.format().name()) != ExactSourceLocatorKind.OBJECT_REVISION
-                    || isPaimonLogicalRead(split) || require(split).provider() != StorageType.S3) {
-                throw new IllegalArgumentException("Retained exact file must use its qualified original S3 reader");
-            }
-        }
     }
 
     /** Path-only readers, including prefetch, must never open an exact split. */
