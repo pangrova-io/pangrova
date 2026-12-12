@@ -655,6 +655,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     long pid(String workerId) { return workers.get(workerId).process().pid(); }
+    boolean coordinatorReceiptReady(Path receipt) {
+        requireAlive(coordinator);
+        return Files.isRegularFile(receipt);
+    }
+
     long coordinatorPid() { return coordinator.process().pid(); }
 
     boolean coordinatorLogged(String marker) throws IOException {
@@ -1014,6 +1019,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private String coordinatorYaml(String role) {
+        boolean originalInputTasks = ordinaryReceiptPort != 0 || (coordinatorQualification != null
+                && coordinatorQualification.launcher()
+                        == org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.class);
         return """
                 coordinator:
                   id: "%s"
@@ -1059,7 +1067,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   enabled: %s
                   base-path: "%s"
                 """.formatted(coordinatorId(), COORDINATOR_HOST, coordinatorPort, role,
-                ordinaryReceiptPort != 0 ? "  task:\n    spill:\n      max-bytes: 268435456\n" : "",
+                originalInputTasks ? "  task:\n    spill:\n      max-bytes: 268435456\n" : "",
                 workspace.resolve("coordinator-admission"), internalSecret, security.queryPeerKey(),
                 speculation, COORDINATOR_HOST,
                 coordinatorIdentity.certificateChain(), coordinatorIdentity.privateKey(),

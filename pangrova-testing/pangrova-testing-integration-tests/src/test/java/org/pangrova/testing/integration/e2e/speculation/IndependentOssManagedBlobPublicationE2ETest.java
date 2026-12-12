@@ -82,7 +82,7 @@ class IndependentOssManagedBlobPublicationE2ETest extends ContainerTestBase {
                 Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                 var receipt = directory.resolve("receipt.json");
                 await("original OSS Blob Native producer, independent observation and original CAS")
-                        .atMost(Duration.ofMinutes(9)).until(() -> Files.isRegularFile(receipt));
+                        .atMost(Duration.ofMinutes(9)).until(() -> processes.coordinatorReceiptReady(receipt));
                 if (held) {
                     var generations = JsonMapperFactory.shared().readValue(receipt.toFile(),
                             ManagedBlobQualificationMain.OssHeldGenerations.class);

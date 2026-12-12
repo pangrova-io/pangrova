@@ -77,7 +77,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                     Files.move(staging, directory.resolve("input.json"), java.nio.file.StandardCopyOption.ATOMIC_MOVE);
                     var receiptPath = directory.resolve("receipt.json");
                     await("actual Native producer, joined SDK observation and catalog acceptance")
-                            .atMost(Duration.ofMinutes(9)).until(() -> Files.isRegularFile(receiptPath));
+                            .atMost(Duration.ofMinutes(9)).until(() -> processes.coordinatorReceiptReady(receiptPath));
                     var generations = JsonMapperFactory.shared().readValue(
                             receiptPath.toFile(), ManagedBlobQualificationMain.Generations.class);
                     var registrations = processes.reports().registrations().stream()
