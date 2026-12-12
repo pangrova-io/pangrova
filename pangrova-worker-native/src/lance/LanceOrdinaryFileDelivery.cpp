@@ -55,7 +55,7 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
     s3Body = S3ExactObjectSession::prepare(source, content, pool, requireCurrent);
   } else {
 #ifdef PANGROVA_LINK_OSS_READER
-    ossBody = withRetainedPoolScratch(pool, OssVersionedPutBody::kWindowBytes,
+    ossBody = withRetainedPoolScratch(pool, std::min<uint64_t>(content.size, OssVersionedPutBody::kWindowBytes),
         [&](std::span<char> scratch) {
           return std::make_unique<OssVersionedPutBody>(source, content, scratch, requireCurrent);
         });
@@ -129,7 +129,8 @@ pb::ExactObjectRevisionRef deliverOriginalObject(
     }
   }
   FileContentDigest digest;
-  withRetainedPoolScratch(pool, kVerificationWindowBytes, [&](std::span<char> scratch) {
+  const auto verificationBytes = std::min<uint64_t>(content.size, kVerificationWindowBytes);
+  withRetainedPoolScratch(pool, verificationBytes, [&](std::span<char> scratch) {
     for (uint64_t offset = 0; offset < content.size;) {
       const auto count = std::min<uint64_t>(content.size - offset, scratch.size());
       auto attempt = readBudget->begin(count);
