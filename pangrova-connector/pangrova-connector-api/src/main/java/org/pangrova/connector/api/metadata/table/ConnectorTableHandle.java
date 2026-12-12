@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.metadata.table;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.common.api.annotation.Experimental;
 
 /**
@@ -131,14 +133,8 @@ public interface ConnectorTableHandle {
         return java.util.Optional.empty();
     }
 
-    /** Planner input shape for DELETE; the default retains the existing copy-on-write contract. */
-    enum DeleteMutationMode { COPY_ON_WRITE, MATCHED_ROWS }
-
     /** Matched rows are the complete physical previous rows selected by the protected predicate. */
     default DeleteMutationMode plannedDeleteMode() { return DeleteMutationMode.COPY_ON_WRITE; }
-
-    /** Immutable ordinary MERGE planning contract; existing formats retain copy-on-write. */
-    enum MergeMutationMode { COPY_ON_WRITE, ORDERED_ACTIONS }
 
     default MergeMutationMode mergeMutationMode() { return MergeMutationMode.COPY_ON_WRITE; }
 

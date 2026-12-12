@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode;
 
 /**
  * Carries DML operation metadata through the dispatch chain so that

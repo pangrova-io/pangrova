@@ -1,5 +1,6 @@
 package org.pangrova.planner.substrait;
 
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.apache.calcite.plan.RelOptPlanner;
 import org.apache.calcite.plan.RelTrait;
 import org.apache.calcite.plan.RelTraitDef;
@@ -8,7 +9,6 @@ import org.apache.calcite.rel.logical.LogicalTableModify;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.planner.metadata.PlanTable;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode;
 
 /** Original parsed action shape, captured after policies and retained by typed Calcite copies. */
 @Internal

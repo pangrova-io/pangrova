@@ -1,5 +1,7 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
@@ -292,8 +294,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof Handle handle && handle.mergeMutationMode() == ConnectorTableHandle
-                .MergeMutationMode.ORDERED_ACTIONS;
+        return table instanceof Handle handle && handle.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS;
     }
 
     @Override public ConnectorOutputTableHandle beginMerge(ConnectorSession session, ConnectorTableHandle table) {
@@ -307,8 +308,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
-        return table instanceof Handle handle && handle.plannedDeleteMode() == ConnectorTableHandle
-                .DeleteMutationMode.MATCHED_ROWS;
+        return table instanceof Handle handle && handle.plannedDeleteMode() == DeleteMutationMode.MATCHED_ROWS;
     }
 
     @Override public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
@@ -329,9 +329,11 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     current.revision(), 0, current.seed(), Optional.empty()));
         }
         var requested = (Handle) table;
-        if (requested.timeTravel() || isMow(requested)) {
-            throw new IllegalArgumentException(
-                    "Paimon historical or read-only MOW selection cannot be an insert target");
+        if (requested.timeTravel()) {
+            throw new IllegalArgumentException("Paimon historical selection cannot be an insert target");
+        }
+        if (isMow(requested)) {
+            throw new IllegalArgumentException("Paimon read-only MOW selection cannot be an insert target");
         }
         var current = currentTarget(session, requested.observed());
         var parent = current.publication();

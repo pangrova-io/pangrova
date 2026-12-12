@@ -536,6 +536,8 @@ contract and the durable write journal.
 Connector implementations import `RowMutationAction` and `NativeDatasetSchemaProfile`
 from `org.pangrova.connector.api.enums`. Use `RowMutationAction.code()` for the row action
 carried by a write. `NativeDatasetSchemaProfile` identifies the declared schema semantics.
+The same package owns `DeleteMutationMode` and `MergeMutationMode`. The planner and
+coordinator use the table handle’s declared modes to choose the physical input for each write.
 The shared `org.pangrova.common.enums.CdcTargetKind` interprets the `cdc.target.kind`
 property for stream definitions and event tables.
 

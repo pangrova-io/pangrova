@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
@@ -543,13 +545,13 @@ final class QueryPipelineExecutor {
     private static boolean matchedDelete(PlannedQuery plan) {
         return plan.dmlWriteTarget().filter(target -> target.operation()
                 == org.pangrova.planner.enums.PlannedDmlOperation.DELETE).map(target -> target.deleteMutationMode()
-                == org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS)
+                == DeleteMutationMode.MATCHED_ROWS)
                 .orElse(false);
     }
 
     private static boolean orderedMerge(DispatchQueryContext ctx) {
         return ctx.dmlWriteContext().map(write -> write.mergeMutationMode()
-                == org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS)
+                == MergeMutationMode.ORDERED_ACTIONS)
                 .orElse(false);
     }
 

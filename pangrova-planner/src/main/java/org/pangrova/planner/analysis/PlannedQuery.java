@@ -13,6 +13,8 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.enums.PlannedDmlOperation;
 import org.pangrova.planner.enums.StageTerminalPurpose;
 import org.pangrova.planner.metadata.PlanTable;
@@ -386,18 +388,17 @@ public final class PlannedQuery {
                                 modify.getOperation().name()),
                         org.pangrova.planner.declaration.CompiledWriteDeclaration.capture(modify),
                         modify.getOperation() == TableModify.Operation.DELETE ? PlanTable.deleteMutationMode(modify)
-                                : org.pangrova.connector.api.metadata.table.ConnectorTableHandle
-                                        .DeleteMutationMode.COPY_ON_WRITE,
+                                : DeleteMutationMode.COPY_ON_WRITE,
                         mergeMutationMode(modify)));
     }
 
-    private static org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode
+    private static MergeMutationMode
             mergeMutationMode(TableModify modify) {
         return modify instanceof org.apache.calcite.rel.logical.LogicalTableModify logical
                 && org.pangrova.planner.substrait.OriginalMergeAction.selected(logical)
                         != org.pangrova.planner.substrait.OriginalMergeAction.NONE
-                ? org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
-                : org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.COPY_ON_WRITE;
+                ? MergeMutationMode.ORDERED_ACTIONS
+                : MergeMutationMode.COPY_ON_WRITE;
     }
 
     /** Captures the original parsed MERGE actions only after the normal protected compilation. */

@@ -1,5 +1,6 @@
 package org.pangrova.planner.security;
 
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.TableModify;
 import org.apache.calcite.rel.core.TableScan;
@@ -84,7 +85,7 @@ final class MutationPolicyInputs {
 
     private static LogicalProject mergeProject(LogicalTableModify modify, RelNode input) {
         if (org.pangrova.planner.metadata.PlanTable.mergeMutationMode(modify)
-                == org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS) {
+                == MergeMutationMode.ORDERED_ACTIONS) {
             return org.pangrova.planner.metadata.PlanTable.originalMergeProjection(modify);
         }
         if (!(input instanceof LogicalProject project) || !(project.getInput() instanceof LogicalJoin)) {

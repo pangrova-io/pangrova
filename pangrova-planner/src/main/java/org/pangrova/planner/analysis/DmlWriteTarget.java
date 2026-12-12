@@ -13,6 +13,8 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.enums.PlannedDmlOperation;
 
 import java.util.List;
@@ -27,21 +29,21 @@ public record DmlWriteTarget(
         List<String> qualifiedTableName,
         PlannedDmlOperation operation,
         Optional<WriteDeclarationSnapshot> declaration,
-        org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode deleteMutationMode,
-        org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode mergeMutationMode
+        DeleteMutationMode deleteMutationMode,
+        MergeMutationMode mergeMutationMode
 ) {
     public DmlWriteTarget(List<String> qualifiedTableName, PlannedDmlOperation operation,
             Optional<WriteDeclarationSnapshot> declaration) {
         this(qualifiedTableName, operation, declaration,
-                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode.COPY_ON_WRITE,
-                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.COPY_ON_WRITE);
+                DeleteMutationMode.COPY_ON_WRITE,
+                MergeMutationMode.COPY_ON_WRITE);
     }
 
     public DmlWriteTarget(List<String> name, PlannedDmlOperation operation,
             Optional<WriteDeclarationSnapshot> declaration,
-            org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode deleteMode) {
+            DeleteMutationMode deleteMode) {
         this(name, operation, declaration, deleteMode,
-                org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode.COPY_ON_WRITE);
+                MergeMutationMode.COPY_ON_WRITE);
     }
 
     public DmlWriteTarget {

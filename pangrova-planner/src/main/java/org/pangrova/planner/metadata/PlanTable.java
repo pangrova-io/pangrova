@@ -1,5 +1,7 @@
 package org.pangrova.planner.metadata;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.apache.calcite.plan.RelOptTable;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.TableModify;
@@ -8,8 +10,6 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.DeleteMutationMode;
-import org.pangrova.connector.api.metadata.table.ConnectorTableHandle.MergeMutationMode;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;

@@ -13,6 +13,8 @@
  */
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
 import org.pangrova.execution.authority.MaterializationScanScope;
@@ -315,10 +317,10 @@ final class QuerySchedulingEngine {
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.supportsOriginalSdkInsert(connectorSession, table);
             case "OVERWRITE" -> metadata.supportsOriginalSdkOverwrite(connectorSession, table);
-            case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
+            case "DELETE" -> context.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
                     && table.plannedDeleteMode() == context.deleteMutationMode()
                     && metadata.supportsOriginalSdkDelete(connectorSession, table);
-            case "MERGE" -> context.mergeMutationMode() == ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+            case "MERGE" -> context.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
                     && table.mergeMutationMode() == context.mergeMutationMode()
                     && metadata.supportsOriginalSdkMerge(connectorSession, table);
             default -> false;
@@ -473,12 +475,12 @@ final class QuerySchedulingEngine {
         String mode = context.writeMode().toUpperCase(java.util.Locale.ROOT);
         boolean requiresDelete = mode.equals("DELETE") || mode.equals("UPDATE")
                 || mode.equals("MERGE");
-        if (context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
+        if (context.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
                 && (!sdkWrite || table.plannedDeleteMode() != context.deleteMutationMode())) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Matched-row DELETE requires its explicitly qualified original SDK role");
         }
-        if (context.mergeMutationMode() == ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+        if (context.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
                 && (!sdkWrite || table.mergeMutationMode() != context.mergeMutationMode())) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
                     "Ordered-action MERGE requires its explicitly qualified original SDK role");
@@ -500,9 +502,9 @@ final class QuerySchedulingEngine {
             ConnectorTableHandle table, DmlWriteContext context) {
         return switch (context.writeMode()) {
             case "INSERT" -> metadata.beginInsert(session, table);
-            case "DELETE" -> context.deleteMutationMode() == ConnectorTableHandle.DeleteMutationMode.MATCHED_ROWS
+            case "DELETE" -> context.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
                     ? metadata.beginDelete(session, table) : overwrite(metadata, session, table, context);
-            case "MERGE" -> context.mergeMutationMode() == ConnectorTableHandle.MergeMutationMode.ORDERED_ACTIONS
+            case "MERGE" -> context.mergeMutationMode() == MergeMutationMode.ORDERED_ACTIONS
                     ? metadata.beginMerge(session, table) : overwrite(metadata, session, table, context);
             case "OVERWRITE", "UPDATE" -> overwrite(metadata, session, table, context);
             default -> throw new IllegalArgumentException(
