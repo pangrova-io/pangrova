@@ -51,7 +51,9 @@ TEST(ArtifactObjectDraftTest, SharesOriginalContentAddressAcrossScopedProviders)
 // tests common SPI composition, not physical S3/OSS backend qualification.
 class RecordingArtifactStorage final : public ScopedArtifactStorage {
  public:
-  explicit RecordingArtifactStorage(ArtifactObjectProvider provider) : provider_(provider) {}
+  explicit RecordingArtifactStorage(ArtifactObjectProvider provider, bool stat = false)
+      : provider_(provider), stat_(stat) {}
+  bool requiresCopyStat() const noexcept override { return stat_; }
   ArtifactObjectProvider provider() const noexcept override { return provider_; }
   const std::vector<std::pair<uint64_t, uint64_t>>& reads() const { return reads_; }
   const std::string& observed() const { return observed_; }
@@ -62,6 +64,13 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
   class Reader final : public ScopedObjectVersionReader {
    public:
     explicit Reader(RecordingArtifactStorage& owner) : owner_(owner) {}
+    ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
+      EXPECT_LT(ScopedRangeReadContext::Clock::now(), context.deadline);
+      EXPECT_NE(context.deadline, ScopedRangeReadContext::Clock::time_point::max());
+      EXPECT_FALSE(context.stopped());
+      context.beforeCall();
+      return {"recorded-original", owner_.observed_.size(), std::chrono::sys_seconds{}, std::nullopt};
+    }
     void readRange(uint64_t offset, uint64_t count, char* destination,
         const ScopedRangeReadContext&) const override {
       owner_.reads_.emplace_back(offset, count);
@@ -94,6 +103,7 @@ class RecordingArtifactStorage final : public ScopedArtifactStorage {
   }
 
   const ArtifactObjectProvider provider_;
+  const bool stat_;
   std::string observed_;
   std::string originalUri_;
   std::vector<std::pair<uint64_t, uint64_t>> reads_;
@@ -145,7 +155,7 @@ TEST(ArtifactObjectDraftTest, ReadsOriginalProviderVersionWithBoundedCommonBudge
     std::array<char, 4> window{};
     const auto draft = ArtifactObjectDraft::inspect(source, root, "TABULAR_DATA", window);
     rewindFileContent(source);
-    RecordingArtifactStorage storage(provider);
+    RecordingArtifactStorage storage(provider, provider == ArtifactObjectProvider::OSS);
     const auto original = storage.putVersionedFile(source, draft, nullptr);
 
     std::string output;
@@ -171,6 +181,7 @@ TEST(ArtifactObjectDraftTest, ReadsOriginalProviderVersionWithBoundedCommonBudge
     EXPECT_EQ(counters.requested_bytes, bytes.size());
     EXPECT_EQ(counters.returned_bytes, bytes.size());
     EXPECT_EQ(counters.payload_calls, storage.reads().size());
+    EXPECT_EQ(counters.metadata_calls, provider == ArtifactObjectProvider::OSS ? 1U : 0U);
     EXPECT_EQ(counters.failed_calls, 0U);
     EXPECT_EQ(budget->activeReads(), 1U);
   }

@@ -1,10 +1,12 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
 #include <span>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -61,6 +63,7 @@ class ScopedArtifactStorage {
     if (original.provider() != provider() || !destination || count == 0 || count > kExactReadRangeBytes) {
       throw std::invalid_argument("Invalid scoped artifact version range");
     }
+    if (requiresCopyStat()) throw std::invalid_argument("This artifact requires a budgeted exact-version stat");
     requireExactReadRange(original.size(), offset, count);
     auto reader = requireOriginalReader(original);
     reader->readRange(offset, count, destination);
@@ -86,6 +89,7 @@ class ScopedArtifactStorage {
 
  protected:
   ScopedArtifactStorage() = default;
+  virtual bool requiresCopyStat() const noexcept { return false; }
 
   virtual std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(
       const ArtifactObjectRevision& original) = 0;
@@ -114,12 +118,30 @@ class ScopedArtifactStorage {
       reader->readRange(offset, window.size(), window.data(), context);
       return {window.data(), window.size()};
     };
-    if (reserved) {
-      copyReservedFileRanges({original.sha256(), original.size()}, scratch, budget, *reserved,
-          read, consume, checkpoint);
-    } else {
-      copyAdmittedFileRanges({original.sha256(), original.size()}, scratch, budget, read, consume, checkpoint);
+    const FileContentIdentity expected{original.sha256(), original.size()};
+    requireFileRangeCopyInputs(expected, scratch, read, consume, checkpoint);
+    std::optional<TaskObjectReadBudget::Attempt> owned;
+    if (!reserved) {
+      checkpoint();
+      owned.emplace(budget.begin(expected.size));
+      reserved = &*owned;
     }
+    if (requiresCopyStat()) {
+      reserved->requireUnusedPayloadReservation(budget, expected.size);
+      checkpoint();
+      reader = requireOriginalReader(original);
+      auto metadata = budget.begin(0, TaskObjectReadBudget::Operation::METADATA);
+      ScopedRangeReadContext stat;
+      stat.deadline = ScopedRangeReadContext::Clock::now() + std::chrono::seconds(30);
+      stat.stopped = [&] { checkpoint(); return budget.stopped(); };
+      stat.beforeCall = [&] { checkpoint(); metadata.startCall(); };
+      const auto observed = reader->statExact(stat);
+      metadata.completeCall(0);
+      if (observed.version != original.version() || observed.size != expected.size) {
+        throw std::runtime_error("Exact artifact stat differs from its original version or size");
+      }
+    }
+    copyReservedFileRanges(expected, scratch, budget, *reserved, read, consume, checkpoint);
   }
 
   std::unique_ptr<ScopedObjectVersionReader> requireOriginalReader(const ArtifactObjectRevision& original) {

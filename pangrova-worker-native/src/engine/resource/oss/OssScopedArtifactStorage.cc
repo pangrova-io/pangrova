@@ -3,7 +3,6 @@
 #include "engine/resource/RetainedPoolBuffer.h"
 #include "engine/resource/oss/OssVersionedPutBody.h"
 
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include "velox/common/memory/MemoryPool.h"
@@ -53,37 +52,6 @@ class OssScopedArtifactStorage final : public ScopedArtifactStorage {
 // Observe the original immutable provider version and SSE under the same
 // joined range context, before its first read. Keep the real cancellation
 // predicate visible during the HEAD as well as each bounded range.
-class OriginalOssBlobVerifiedReader final : public ScopedObjectVersionReader {
- public:
-  OriginalOssBlobVerifiedReader(std::unique_ptr<ScopedObjectVersionReader> underlying,
-      std::string version, uint64_t size)
-      : underlying_(std::move(underlying)), version_(std::move(version)), size_(size) {}
-  ObservedObjectStat statExact(const ScopedRangeReadContext& context) const override {
-    auto observed = underlying_->statExact(context);
-    if (observed.version != version_ || observed.size != size_) {
-      throw std::runtime_error("Original OSS Blob readback differs from its immutable receipt");
-    }
-    return observed;
-  }
-  void readRange(uint64_t offset, uint64_t count, char* destination,
-      const ScopedRangeReadContext& context) const override {
-    {
-      std::lock_guard lock(check_);
-      if (!observed_) {
-        (void)statExact(context);
-        observed_ = true;
-      }
-    }
-    underlying_->readRange(offset, count, destination, context);
-  }
- private:
-  const std::unique_ptr<ScopedObjectVersionReader> underlying_;
-  const std::string version_;
-  const uint64_t size_;
-  mutable std::mutex check_;
-  mutable bool observed_{false};
-};
-
 // The existing provider implements the real versioned I/O. The original Blob
 // stage adds only its explicit role, exact target and input scope, and SSE.
 class OriginalOssBlobArtifactStorage final : public ScopedArtifactStorage {
@@ -111,14 +79,13 @@ class OriginalOssBlobArtifactStorage final : public ScopedArtifactStorage {
     }
     return OssEncryptionPolicy("KMS", policy.kms_key_id());
   }
+  bool requiresCopyStat() const noexcept override { return true; }
   std::unique_ptr<ScopedObjectVersionReader> openOriginalVersion(const ArtifactObjectRevision& receipt) override {
     if (original_.role == Role::ORIGINAL_INPUT || (original_.role == Role::STAGE_PRODUCER && !original_.input)) {
       throw std::invalid_argument("Original Blob producer cannot replace independent readback");
     }
     (void)requireOriginalOssBlobRoute(original_, receipt.uri(), local_, local_.tenant_id());
-    return std::make_unique<OriginalOssBlobVerifiedReader>(
-        session_->openVersion(receipt.uri(), receipt.version(), receipt.size(), encryption_),
-        receipt.version(), receipt.size());
+    return session_->openVersion(receipt.uri(), receipt.version(), receipt.size(), encryption_);
   }
   ArtifactObjectRevision putPreparedVersion(std::istream& source, const ArtifactObjectDraft& draft,
       facebook::velox::memory::MemoryPool* pool, const std::function<void()>& checkpoint) override {

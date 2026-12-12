@@ -51,6 +51,9 @@ acquire their own operation-specific provider leases. A Worker with the Native
 OSS reader checks for an OSS warehouse with a bucket, exclusive OSS settings,
 an HTTPS endpoint and a region before granting storage access. The exact read
 then validates the versioned object against the admitted warehouse and root.
+For a managed Blob copy, the Worker reserves the full payload before opening
+the object. It separately accounts for the exact-version HEAD that verifies
+the size and encryption policy before the first range GET.
 
 For an original Arrow write, the Worker obtains nested field names from the
 Substrait DML root. It binds the computed Velox batch to those names before
