@@ -1262,10 +1262,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         /** Stream an admitted exact range while retaining the original query operation through sink delivery. */
         long transfer(ConnectorSession session, long offset, long length, int windowBytes,
                 java.io.OutputStream sink) throws java.io.IOException {
-            var query = session.getQueryAuthority().orElseThrow();
-            try (var ignored = query.enterOperation()) {
-                return RetainedBlobTransfer.copy(size(), offset, length, windowBytes,
-                        (position, count) -> read(session, position, count), sink);
+            // Use the same owner and cancellation checks before and after each joined Native range.
+            try (var stream = openStream(session, offset, length, windowBytes)) {
+                return stream.transferTo(sink);
             }
         }
 

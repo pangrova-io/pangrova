@@ -23,22 +23,6 @@ final class RetainedBlobTransfer {
 
     private RetainedBlobTransfer() {}
 
-    /** The sink remains caller-owned; a failed range or sink write propagates without automatic replay. */
-    static long copy(long size, long offset, long length, int windowBytes,
-            RangeReader read, OutputStream sink) throws IOException {
-        Objects.requireNonNull(read);
-        Objects.requireNonNull(sink);
-        requireExtent(size, offset, length, windowBytes);
-        long copied = 0;
-        do {
-            int count = (int) Math.min(windowBytes, length - copied);
-            long position = offset + copied;
-            readPage(size, position, count, read).writeTo(sink);
-            copied += count;
-        } while (copied < length);
-        return copied;
-    }
-
     /** Open a lazy range stream; the caller transfers its already entered operation permit on success. */
     static InputStream open(long size, long offset, long length, int windowBytes, RangeReader read,
             Runnable checkpoint, Runnable release) {

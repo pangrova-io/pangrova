@@ -20,6 +20,21 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class RetainedBlobTransferTest {
     private static final byte[] PAYLOAD = {0, 1, 2, 3, 4, 5, 6};
 
+    private static long transfer(long size, long offset, long length, int window,
+            RetainedBlobTransfer.RangeReader reader, OutputStream sink) throws IOException {
+        var releases = new AtomicInteger();
+        var checkpoints = new AtomicLong();
+        try (var stream = RetainedBlobTransfer.open(size, offset, length, window, reader,
+                checkpoints::incrementAndGet, releases::incrementAndGet)) {
+            long delivered = stream.transferTo(sink);
+            long pages = (length + window - 1) / window;
+            assertThat(checkpoints.get()).isEqualTo(length == 0 ? 1 : pages * 2);
+            return delivered;
+        } finally {
+            assertThat(releases).hasValue(1);
+        }
+    }
+
     @Test
     void transfersJoinedPagesInOrderAndSupportsExactTailAndEof() throws Exception {
         var ranges = new ArrayList<String>();
@@ -28,15 +43,15 @@ class RetainedBlobTransferTest {
             ranges.add(offset + ":" + length);
             return page(offset, length);
         };
-        assertThat(RetainedBlobTransfer.copy(PAYLOAD.length, 0, PAYLOAD.length, 3, reader, sink))
+        assertThat(transfer(PAYLOAD.length, 0, PAYLOAD.length, 3, reader, sink))
                 .isEqualTo(PAYLOAD.length);
         assertThat(sink.toByteArray()).isEqualTo(PAYLOAD);
         assertThat(ranges).containsExactly("0:3", "3:3", "6:1");
         ranges.clear();
         sink.reset();
-        assertThat(RetainedBlobTransfer.copy(PAYLOAD.length, 4, 2, 3, reader, sink)).isEqualTo(2);
+        assertThat(transfer(PAYLOAD.length, 4, 2, 3, reader, sink)).isEqualTo(2);
         assertThat(sink.toByteArray()).containsExactly(4, 5);
-        assertThat(RetainedBlobTransfer.copy(PAYLOAD.length, PAYLOAD.length, 0, 3, reader, sink)).isZero();
+        assertThat(transfer(PAYLOAD.length, PAYLOAD.length, 0, 3, reader, sink)).isZero();
         assertThat(ranges).containsExactly("4:2", "7:0");
     }
 
@@ -48,7 +63,7 @@ class RetainedBlobTransferTest {
                 throw new IOException("fixture consumer closed");
             }
         };
-        assertThatThrownBy(() -> RetainedBlobTransfer.copy(PAYLOAD.length, 0, PAYLOAD.length, 2,
+        assertThatThrownBy(() -> transfer(PAYLOAD.length, 0, PAYLOAD.length, 2,
                 (offset, length) -> {
                     starts.add(offset);
                     return page(offset, length);
@@ -71,7 +86,7 @@ class RetainedBlobTransferTest {
                 received.addAndGet(length);
             }
         };
-        long copied = RetainedBlobTransfer.copy(total, 0, total, window, (offset, length) -> {
+        long copied = transfer(total, 0, total, window, (offset, length) -> {
             assertThat(offset).isEqualTo(received.get());
             assertThat(length).isEqualTo(window);
             requests.incrementAndGet();
