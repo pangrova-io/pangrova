@@ -3,6 +3,7 @@ package org.pangrova.parser.syntax;
 import org.pangrova.parser.format.AstPrinter;
 
 import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -161,6 +162,24 @@ class AstPrinterTest {
     @Test
     void printAlterCatalog() {
         assertRoundTrip("ALTER CATALOG my_cat SET PROPERTIES (connector = 'hive')");
+    }
+
+    @Test
+    void createTablePreservesColumnNullabilityAndDefaults() {
+        var original = (CreateTableStatement) parser.parse(
+                "CREATE TABLE samples (id BIGINT NOT NULL DEFAULT 7, title VARCHAR NOT NULL,"
+                        + " note VARCHAR DEFAULT NULL, embedding VECTOR(3, DOUBLE)) COMMENT 'table''s description'");
+        assertThat(original.columns()).extracting(CreateTableStatement.ColumnDefinition::nullable)
+                .containsExactly(false, false, true, true);
+        assertThat(original.columns().get(0).defaultValue()).isPresent();
+        assertThat(original.columns().get(1).defaultValue()).isEmpty();
+        assertThat(original.columns().get(2).defaultValue()).isPresent();
+        assertThat(original.columns().get(3).defaultValue()).isEmpty();
+
+        String printed = printer.print(original);
+        assertThat(printed).contains("id BIGINT NOT NULL DEFAULT 7", "title VARCHAR NOT NULL,",
+                "note VARCHAR DEFAULT NULL,", "embedding VECTOR(3,DOUBLE)", "COMMENT 'table''s description'");
+        assertThat(parser.parse(printed)).isEqualTo(original);
     }
 
     @Test

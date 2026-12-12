@@ -442,6 +442,9 @@ final class StatementPrinter {
     private String printCreateColumn(CreateTableStatement.ColumnDefinition column) {
         var text = new StringBuilder(printer.quote(column.name())).append(' ')
                 .append(column.type().toCanonicalString());
+        if (!column.nullable()) {
+            text.append(" NOT NULL");
+        }
         column.defaultValue().ifPresent(value -> text.append(" DEFAULT ").append(printer.printLiteral(value)));
         return text.toString();
     }
