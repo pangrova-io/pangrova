@@ -87,7 +87,7 @@ public final class TrustedReleaseEvidence {
                         DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
                 case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
                         OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
-                        LANCE_OSS_EXTERNAL_REGISTRATION -> 1;
+                        LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case PAIMON_OSS_LOGICAL_READ -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
@@ -171,6 +171,17 @@ public final class TrustedReleaseEvidence {
         }
 
         public Acceptance acceptance() { return acceptance; }
+
+        /** One signed exact destination scope. It neither selects storage nor grants access to any source. */
+        public String exactStageBackendSha256() {
+            if (acceptance.role() != TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION) {
+                throw new IllegalArgumentException("Expected independent exact FILE preparation acceptance");
+            }
+            var backend = acceptance.cohorts().iterator().next();
+            requireDigest(backend);
+            return backend;
+        }
+
         public Artifacts observedArtifacts() { return observed; }
         public Optional<ExternalMetadataArtifact> externalMetadataArtifact() { return externalMetadataArtifact; }
     }

@@ -102,13 +102,29 @@ public final class EmbeddedWorker implements AutoCloseable {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
             org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
+                java.util.Optional.empty());
+    }
+
+    /** The trusted deployment owner may install a separately accepted exact-only FILE preparation host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance) {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
         try {
             org.pangrova.server.worker.bootstrap.PangrovaWorkerMain.installConfiguredRoles(
                     configuration, bootstrap, originalPaimon, originalIceberg,
-                    realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance);
+                    realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
+                    exactStageAcceptance);
             bootstrap.start();
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
