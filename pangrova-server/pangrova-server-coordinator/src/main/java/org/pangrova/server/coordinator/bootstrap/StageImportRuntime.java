@@ -184,7 +184,7 @@ final class StageImportRuntime implements AutoCloseable {
                 exactKeys);
     }
 
-    StageImportsResource publicResource() {
+    synchronized StageImportsResource publicResource() {
         return publicationMode == StagePublicationMode.GOVERNED_CONTENT
                 ? new StageImportsResource(Objects.requireNonNull(service), deps.tenants()) : null;
     }
@@ -210,7 +210,16 @@ final class StageImportRuntime implements AutoCloseable {
         return service;
     }
 
-    void poll() { if (service != null) service.pollOnce(); }
+    void poll() {
+        StageImportJobService current = serviceForPoll();
+        if (current != null) current.pollOnce();
+    }
+
+    // Let the service own the bounded poll/drain lock without holding the runtime monitor.
+    private synchronized StageImportJobService serviceForPoll() {
+        return closed ? null : service;
+    }
+
     // The recovery observer can use retained key generations even when no poll is active.
     synchronized void recover(ExecutionAnchor anchor) { requireLiveService().recoverClaim(anchor); }
 
