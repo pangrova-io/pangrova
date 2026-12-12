@@ -191,8 +191,7 @@ final class PaimonMowCompactionEffects {
         var increment = compact.compactIncrement();
         var deleted = increment.deletedIndexFiles().isEmpty() ? null : increment.deletedIndexFiles().get(0);
         var added = increment.newIndexFiles().isEmpty() ? null : increment.newIndexFiles().get(0);
-        if (deleted != null && !deleted.equals(group.index()) || added != null && group.index() != null
-                && deleted == null) {
+        if (deleted != null && !deleted.equals(group.index())) {
             throw new IOException("MOW compact changed an index outside its original bucket");
         }
         var retained = deleted == null ? group.index() : null;
@@ -206,7 +205,10 @@ final class PaimonMowCompactionEffects {
         var selected = added == null ? retained : added;
         var vectors = selected == null ? Map.<String, DeletionFile>of()
                 : vectors(table, group.bucket(), selected, after, checkpoint);
-        return new IndexEffects(deleted, added, vectors);
+        // Paimon 2.1.1 can replace the complete bucket's DV index with only an ADD, even for zero ranges.
+        // The prior index leaves this snapshot's membership but remains available to historical readers.
+        var removed = deleted == null && added != null ? group.index() : deleted;
+        return new IndexEffects(removed, added, vectors);
     }
 
     private static Map<String, DeletionFile> vectors(FileStoreTable table, int bucket, IndexFileMeta index,

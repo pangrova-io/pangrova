@@ -16,6 +16,12 @@ that staged files are safe to delete. During compaction, if PostgreSQL commits
 an object's acknowledgement but its response is lost, the coordinator checks
 the durable staging slot for that exact object version before continuing.
 
+For fixed-bucket merge-on-write compaction, Paimon 2.1.1 can replace a
+bucket’s deletion-vector index with a single `ADD` entry. This includes an
+index with no remaining deletion ranges. Pangrova verifies the complete
+bucket, the new index and the resulting rows before accepting the replacement.
+The previous snapshot keeps its original index for historical reads.
+
 A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
 
 ## Paimon Connector
