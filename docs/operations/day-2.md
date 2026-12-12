@@ -95,6 +95,13 @@ The role launchers accept `--config <path>` and `--daemon`. The shipped health h
 
 Follow the appropriate [recovery runbook](game-day/index.md). Establish the affected scope, preserve exact owner/epoch and query or operation evidence, and coordinate recovery with the deployment owner. A new operation requiring live authorization or metadata authority must fail closed when that authority is unavailable. Do not blindly retry uncertain commits or delete objects based on age or names. Treat unproven drain and ownership as recovery blockers.
 
+For a managed Lance Blob write, the Coordinator logs
+`event=blob_stage_unconfirmed` with the original query ID, commit fingerprint,
+RPC failure and phase. The phase identifies preparation (`prepare`),
+member verification (`members`), candidate observation (`observe`), or
+retirement (`retire`). Use the identifiers to follow the existing
+invocation on its assigned Worker before deciding how to recover.
+
 ## Post-recovery checklist
 
 - [ ] Current authoritative metadata and control state verified.

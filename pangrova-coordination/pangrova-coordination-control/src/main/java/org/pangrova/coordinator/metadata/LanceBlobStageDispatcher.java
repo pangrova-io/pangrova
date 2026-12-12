@@ -39,6 +39,7 @@ import org.pangrova.protocol.catalog.enums.LanceBlobRetirementState;
 
 /** Private V269 dispatch. An uncertain SDK invocation is observed on its original Worker, never reissued. */
 final class LanceBlobStageDispatcher {
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanceBlobStageDispatcher.class);
     private final LanceBlobStageAuthority authority;
     private final NativeDatasetControlClient client;
 
@@ -129,6 +130,8 @@ final class LanceBlobStageDispatcher {
             var evidence = authority.observeBlobStage(reservation, invocation, result.getInventory().toByteArray());
             return Optional.of(new Prepared(issued, evidence));
         } catch (NativeDatasetControlRpcException uncertain) {
+            LOG.warn("event=blob_stage_unconfirmed phase=prepare queryId={} fingerprint={}",
+                    reservation.executionId(), reservation.fingerprint(), uncertain);
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob stage response is unconfirmed", malformed);
@@ -155,6 +158,8 @@ final class LanceBlobStageDispatcher {
             }
             return Optional.of(authority.verifiedBlobStage(reservation));
         } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
+            LOG.warn("event=blob_stage_unconfirmed phase=members queryId={} fingerprint={}",
+                    reservation.executionId(), reservation.fingerprint(), deferred);
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob member outcome is unconfirmed", malformed);
@@ -238,6 +243,8 @@ final class LanceBlobStageDispatcher {
             }
             LanceBlobStageRetirement.verify(issued.invocation(), proof);
         } catch (NativeDatasetControlRpcException uncertain) {
+            LOG.warn("event=blob_stage_unconfirmed phase=retire queryId={} fingerprint={}",
+                    reservation.executionId(), reservation.fingerprint(), uncertain);
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob retirement response is unconfirmed", malformed);
@@ -360,6 +367,8 @@ final class LanceBlobStageDispatcher {
                     call, response.getPayload().getValue().toByteArray());
             return Optional.of(retained.observation());
         } catch (NativeDatasetControlRpcException | NativeDatasetWorkerUnavailableException deferred) {
+            LOG.warn("event=blob_stage_unconfirmed phase=observe queryId={} fingerprint={}",
+                    reservation.executionId(), reservation.fingerprint(), deferred);
             return Optional.empty();
         } catch (InvalidProtocolBufferException malformed) {
             throw new NativeDatasetControlRpcException("Original Blob candidate observation unconfirmed", malformed);
