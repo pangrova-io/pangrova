@@ -13,6 +13,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataTypes;
@@ -180,7 +181,8 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         assertThat(proof.logicalRows().count()).isEqualTo(expected.size());
         assertThat(result.input().physicalObjects()).isEqualTo(group.inputs().size());
         assertThat(result.output().physicalObjects()).isEqualTo(proof.effect().physicalOutputs().size());
-        verifyMowReceiptBoundary(result.message());
+        var receipt = verifyMowReceiptBoundary(result.message());
+        var stage = PaimonCompactionStageMessage.decodeMow(table, parent, group, receipt, () -> {});
         assertThat(reload(catalog).latestSnapshot().orElseThrow().uuid()).isEqualTo(parent.uuid());
         try (var commit = table.newCommit(user)) {
             commit.withOperation(Snapshot.Operation.WRITE);
@@ -190,9 +192,33 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         assertThat(compacted.id()).isGreaterThan(parent.id());
         assertThat(compacted.commitKind()).isEqualTo(Snapshot.CommitKind.COMPACT);
         verifyMowClosure(catalog, compacted, expected, !proof.effect().resultVectors().isEmpty());
+        verifyMowReplacement(reload(catalog), parent, original, compacted, stage);
     }
 
-    private static void verifyMowReceiptBoundary(PaimonCompactionStageMessage.Encoded message) throws Exception {
+    private static void verifyMowReplacement(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.MowSelection original, Snapshot compacted,
+            PaimonCompactionStageMessage.Verified stage) throws Exception {
+        var increment = ((CommitMessageImpl) stage.message()).compactIncrement();
+        assertThat(increment.deletedIndexFiles()).isEmpty();
+        assertThat(increment.newIndexFiles()).hasSize(1);
+        var previous = original.indexes().get(0);
+        var added = increment.newIndexFiles().get(0);
+        assertThat(added.fileName()).isNotEqualTo(previous.fileName());
+        assertThat(added.dvRanges()).isEmpty();
+        var effect = stage.mow().orElseThrow().effect();
+        assertThat(effect.removedIndex()).isEqualTo(previous);
+        assertThat(effect.addedIndex()).isEqualTo(added);
+        var candidate = PaimonManifestClosure.inspectFixedMowSelection(table, compacted, table.fileIO(),
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        PaimonCompactionDelta.inspectMow(table, parent, original, compacted, candidate, List.of(stage), () -> {});
+        assertThat(candidate.indexes()).containsExactlyEntriesOf(Map.of(0, added));
+        var retained = PaimonManifestClosure.inspectFixedMowSelection(table, parent, table.fileIO(),
+                PaimonManifestClosure.Budget.maximum(), () -> {});
+        assertThat(retained.indexes()).isEqualTo(original.indexes());
+    }
+
+    private static PaimonMowStageReceipt.Decoded verifyMowReceiptBoundary(
+            PaimonCompactionStageMessage.Encoded message) throws Exception {
         var reference = PaimonMowStageReceipt.encode(message, 64 * 1024);
         int exactBytes = reference.getBytes(StandardCharsets.UTF_8).length;
         assertThat(PaimonMowStageReceipt.encode(message, exactBytes)).isEqualTo(reference);
@@ -203,6 +229,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
                 .isInstanceOf(java.io.IOException.class).hasMessage("MOW receipt exceeds admitted reference bytes");
         assertThatThrownBy(() -> PaimonMowStageReceipt.decode(reference, exactBytes - 1))
                 .isInstanceOf(java.io.IOException.class).hasMessage("MOW receipt exceeds admitted reference bytes");
+        return decoded;
     }
 
     private static void verifyMowClosure(Catalog catalog, Snapshot snapshot, Map<Integer, String> expected,
