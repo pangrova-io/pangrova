@@ -146,6 +146,11 @@ FOR SYSTEM_VERSION AS OF 42;
 The requested version must be positive and must resolve to a published manifest with the
 same table UUID, dataset URI, and schema fingerprint. Version 0 is the internal EMPTY snapshot for a created but unwritten table; an explicit SQL time-travel version must be positive.
 
+For a managed OSS publication, the task journal retains the exact storage-scope
+digest from the selected V2 manifest and the catalog revision that accepted it.
+The Coordinator checks the same identity when issuing a task. A changed
+catalog revision requires a new authorization before a Worker can read it.
+
 ## Writing data
 
 ```sql

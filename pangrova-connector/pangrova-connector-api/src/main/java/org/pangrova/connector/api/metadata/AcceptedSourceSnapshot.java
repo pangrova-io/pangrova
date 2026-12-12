@@ -30,16 +30,8 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         requireSourceIdentity(tenant, tableId, generation, datasetUri);
         // Strict historical Lance output handles omit the optional scope field.
         exactRevisionScopeSha256 = java.util.Objects.requireNonNullElse(exactRevisionScopeSha256, "");
-        // The original ordinary OSS identity is a metadata shape only. Its actual original V191/V192
-        // authority and exact version receipts must independently be verified before a catalog accepts it.
-        if (datasetUri.startsWith("oss://") && version > 0 && !exactRevisionScopeSha256.isEmpty()) {
-            if (!Sha256Digests.isSha256Hex(exactRevisionScopeSha256) || !"V2".equals(namingScheme)
-                    || acceptedOriginRevision != deployment.revision()) {
-                throw new IllegalArgumentException("Invalid original OSS source identity");
-            }
-        } else {
-            requireRevisionScope(datasetUri, exactRevisionScopeSha256);
-        }
+        requireAcceptedRevisionScope(datasetUri, exactRevisionScopeSha256, version, namingScheme,
+                acceptedOriginRevision, deployment.revision());
         if (version <= 0 || manifestSize <= 0 || manifestSize > 256L * 1024 * 1024
                 || manifestSha256.length != 32 || schemaSha256.length != 32
                 || !("V1".equals(namingScheme) || "V2".equals(namingScheme))
@@ -55,6 +47,21 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
     }
     @Override public byte[] manifestSha256() { return manifestSha256.clone(); }
     @Override public byte[] schemaSha256() { return schemaSha256.clone(); }
+
+    /** Validates the storage identity retained by both a connector snapshot and its task journal root. */
+    public static void requireAcceptedRevisionScope(String datasetUri, String scope, long version,
+            String namingScheme, long acceptedOriginRevision, long deploymentRevision) {
+        // The original ordinary OSS identity is a metadata shape only. Its actual original V191/V192
+        // authority and exact version receipts must independently be verified before a catalog accepts it.
+        if (datasetUri.startsWith("oss://") && version > 0 && scope != null && !scope.isEmpty()) {
+            if (!Sha256Digests.isSha256Hex(scope) || !"V2".equals(namingScheme)
+                    || acceptedOriginRevision != deploymentRevision) {
+                throw new IllegalArgumentException("Invalid original OSS source identity");
+            }
+        } else {
+            requireRevisionScope(datasetUri, scope);
+        }
+    }
 
     /** An absent historical scope is not an observed storage generation. */
     public static void requireRevisionScope(String datasetUri, String scope) {
