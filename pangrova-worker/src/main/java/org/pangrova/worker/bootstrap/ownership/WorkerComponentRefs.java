@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap.ownership;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.worker.resource.ResourceManager;
@@ -168,6 +169,20 @@ public final class WorkerComponentRefs {
             throw new IllegalStateException("Original OSS Blob read already qualified");
         }
         originalOssBlobReadQualification = java.util.Optional.of(qualification);
+    }
+
+    private java.util.Optional<ExactStagePreparationQualification> exactStagePreparation = java.util.Optional.empty();
+
+    public java.util.Optional<ExactStagePreparationQualification> exactStagePreparation() {
+        return exactStagePreparation;
+    }
+
+    /** The installed Stage mode is immutable throughout the registered process lifetime. */
+    public void installExactStagePreparation(ExactStagePreparationQualification role) {
+        if (exactStagePreparation.isPresent()) {
+            throw new IllegalStateException("Exact FILE preparation was already installed");
+        }
+        exactStagePreparation = java.util.Optional.of(role);
     }
 
     private java.util.Optional<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification> paimonOssLogicalRead =

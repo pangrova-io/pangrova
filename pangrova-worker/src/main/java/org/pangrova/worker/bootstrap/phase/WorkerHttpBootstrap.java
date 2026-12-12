@@ -1,5 +1,9 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.worker.copy.StagePreparationHost;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.enums.ClusterNodeType;
 
@@ -81,8 +85,7 @@ public final class WorkerHttpBootstrap {
             var controlPort = new java.util.concurrent.atomic.AtomicInteger();
             try {
                 control = datasetControl(config, workerHost, controlPort::get, refs);
-                stageLeases = copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
-                        WorkerHttpBootstrap.class.getClassLoader()));
+                stageLeases = copyStageLeases(config, refs);
                 fileSpace = buildFileSpaceResource(config, fileAudit);
                 server = new WorkerHttpServer(
                             httpConfig,
@@ -135,6 +138,33 @@ public final class WorkerHttpBootstrap {
             return new FileSpaceFileResource(accessors, secret, fileAudit);
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(failure, accessors);
+            throw failure;
+        }
+    }
+
+    static CopyStageLeases copyStageLeases(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
+        var exact = refs.exactStagePreparation();
+        if (exact.isEmpty()) {
+            return copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
+                    WorkerHttpBootstrap.class.getClassLoader()));
+        }
+        ExactStagePreparationQualification role = exact.orElseThrow();
+        if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                || !role.matchesInventory(CapabilityInventoryCodec.decode(refs.nativeCapabilityInventory()))) {
+            throw new IllegalStateException("Exact FILE preparation requires the accepted registered Worker");
+        }
+        var admissions = new org.pangrova.worker.copy.CopySourceReadClient(
+                config.coordinatorUrl(), config.internalAuthSecret());
+        var leases = StagePreparationHost.openExact(config.fileStorageConfig(), admissions);
+        try {
+            var capability = leases.stagePreparationCapability().orElseThrow();
+            if (!capability.matches(StagePublicationMode.EXACT_VERSIONED, role.backendSha256())
+                    || leases.supportsNativeInputs()) {
+                throw new IllegalStateException("Exact FILE preparation differs from the accepted destination");
+            }
+            return leases;
+        } catch (RuntimeException | Error failure) {
+            closeAfterFailure(failure, leases);
             throw failure;
         }
     }

@@ -394,6 +394,18 @@ branch/tag/consumer/audit state, external-catalog semantics, real cloud
 qualification, and public column/option visibility policies remain distinct
 acceptance work.
 
+### Retained scan statistics
+
+Schema discovery alone leaves statistics unknown for a published snapshot.
+After the reader holds the original publication and verifies its complete
+SDK plan, scan statistics count primary data bytes and independent work units.
+Append scans count rows and files. Merge-on-read scans count complete buckets
+and leave logical rows unknown until the merge. Merge-on-write scans count
+visible files and subtract the selected deletion vectors from physical rows.
+If any vector lacks a cardinality, the logical row count stays unknown.
+Index and sidecar bytes remain separate from primary data size and still
+consume the applicable read budgets.
+
 ### Stable retained whole-file checkpoints (internal)
 
 The private retained append reader can also enumerate stable whole-file splits.

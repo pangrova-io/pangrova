@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.worker.catalog.WorkerCatalogRuntime;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
@@ -84,6 +85,21 @@ public final class WorkerBootstrap {
                 refs.setCatalogResourceResolver(WorkerCatalogRuntime.discover(
                         config.coordinatorUrl(), config.internalAuthSecret(), loader, config.pluginDirectory(), tls));
             }
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
+    /** The private preparation role can only be installed before registration on the original COPY listener. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedExactStagePreparation(ExactStagePreparationQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                throw new IllegalStateException("Exact FILE preparation requires authenticated COPY mTLS");
+            }
+            refs.installExactStagePreparation(qualification);
         } finally {
             lifecycle.configured();
         }

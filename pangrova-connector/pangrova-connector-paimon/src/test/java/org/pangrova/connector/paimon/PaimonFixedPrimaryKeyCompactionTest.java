@@ -321,6 +321,11 @@ class PaimonFixedPrimaryKeyCompactionTest {
                     });
             assertThat(selection.snapshotId()).hasValue(snapshot.id());
             assertThat(candidates).isNotEmpty();
+            var statistics = selection.statistics();
+            assertThat(statistics.sourceWorkUnits()).isEqualTo(candidates.size());
+            assertThat(statistics.rowCount()).isEqualTo(-1);
+            assertThat(statistics.dataSize()).isEqualTo(candidates.stream().flatMap(read -> read.members().stream())
+                    .mapToLong(CatalogObjectMembership.Receipt::bytes).sum());
             for (var read : candidates) {
                 var split = read.submissionSplit();
                 assertThat(ExactSourceReadContract.isPaimonMerge(split)).isTrue();

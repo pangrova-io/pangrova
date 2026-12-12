@@ -12,6 +12,7 @@ import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -68,16 +69,21 @@ final class PaimonRetainedMergeScan {
                     input.io(), PaimonManifestClosure.Budget.maximum());
             var verified = verify(accepted, input, snapshot, bound, checkpoint);
             var groups = groups(verified, input, checkpoint);
-            int files = verified.inventory().physical().dataFiles().size();
+            long bytes = 0;
             for (var entry : groups.entrySet()) {
                 checkpoint.run();
                 owner.accept(publication);
+                for (var member : entry.getValue()) {
+                    bytes = Math.addExact(bytes, member.file().fileSize());
+                }
                 visitor.accept(List.of(candidate(publication, verified, declaration, entry.getKey(),
                         entry.getValue())));
             }
             owner.accept(publication);
             checkpoint.run();
-            return PaimonRetainedReadSelection.from(publication, verified.table(), files);
+            // A bucket is indivisible. Overlapping versions and retracts prevent a physical row sum.
+            var statistics = new TableStatistics(groups.isEmpty() ? 0 : -1, bytes, groups.size(), Map.of());
+            return PaimonRetainedReadSelection.from(publication, verified.table(), statistics);
         }
     }
 
