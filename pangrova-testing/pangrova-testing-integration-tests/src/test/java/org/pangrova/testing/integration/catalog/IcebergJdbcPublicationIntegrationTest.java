@@ -466,8 +466,14 @@ public class IcebergJdbcPublicationIntegrationTest {
     void compactionObjectOwnerRegistryBackfillsActualPriorReceipts() throws Exception {
         var db = SharedPostgres.isolatedDataSource();
         Flyway.configure().dataSource(db).locations("classpath:db/migration").target("244").load().migrate();
-        // Create the original ordinary SDK publication and recorded maintenance admission before V245.
-        exerciseCompactionAdmission(db, directory);
+        // Restore the original SDK write and admission through V244's own guarded transitions.
+        try (var fixture = IcebergJdbcPublicationIntegrationTest.class.getResourceAsStream(
+                "/iceberg/v244-original-publication.sql");
+             var connection = db.getConnection();
+             var statement = connection.createStatement()) {
+            statement.execute(new String(java.util.Objects.requireNonNull(fixture).readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8));
+        }
         var originalPointer = pointer(db);
         var originalSlots = count(db, "write_commit_reserved_objects");
         var originalReceipts = count(db, "write_commit_receipts");
