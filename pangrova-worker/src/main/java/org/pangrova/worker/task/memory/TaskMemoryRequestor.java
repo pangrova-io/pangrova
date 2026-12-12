@@ -258,9 +258,13 @@ public final class TaskMemoryRequestor {
     public void releaseBufferMemory(TaskMemoryAccount info) {
         long bufferMemory = info.takeAllocatedBufferMemory();
         if (bufferMemory > 0) {
-            arbitrator.release("buffer:" + info.taskId(), bufferMemory);
-            // Release from node pool to make budget available for other tasks
-            releaseNodePool(this.nodeMemoryPool, bufferMemory);
+            try {
+                arbitrator.release("buffer:" + info.taskId(), bufferMemory);
+            } catch (RuntimeException | Error failure) {
+                rollbackNodeReservation(nodeMemoryPool, bufferMemory, failure);
+                throw failure;
+            }
+            releaseNodePool(nodeMemoryPool, bufferMemory);
             LOG.debug("event=buffer_memory_released taskId={} bytes={}", info.taskId(), bufferMemory);
         }
     }

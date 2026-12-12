@@ -97,6 +97,24 @@ class TaskMemoryRequestorFailureTest {
         fixture.assertRolledBack();
     }
 
+    @Test
+    void bufferCleanupReleasesTheNodeCreditExactlyOnceAfterReleaseReportingFails() {
+        var failure = new IllegalStateException("release acknowledgement failed");
+        var fixture = new AllocationFixture(new FailingReleaseArbitrator(256, failure));
+        fixture.configure(new SpillManager(), null);
+        fixture.requestor.requestBufferMemory(fixture.account);
+        assertThat(fixture.account.allocatedBufferMemory()).isEqualTo(80);
+        assertThat(fixture.node.getUsedBytes()).isEqualTo(136);
+        assertThat(fixture.arbitrator.getUsedMemory()).isEqualTo(176);
+
+        assertThatThrownBy(() -> fixture.requestor.releaseBufferMemory(fixture.account)).isSameAs(failure);
+        fixture.requestor.releaseBufferMemory(fixture.account);
+        assertThat(fixture.account.allocatedBufferMemory()).isZero();
+        assertThat(fixture.arbitrator.getUsedMemory()).isEqualTo(96);
+        assertThat(fixture.node.getUsedBytes()).isEqualTo(56);
+        assertThat(fixture.node.getDoubleReleaseCount()).isZero();
+    }
+
     private static final class AllocationFixture {
         private final MemoryArbitrator arbitrator;
         private final RootMemoryPool root = new RootMemoryPool("root", 256);
@@ -198,7 +216,11 @@ class TaskMemoryRequestorFailureTest {
         private final RuntimeException failure;
 
         private FailingReleaseArbitrator(RuntimeException failure) {
-            super(100, 0);
+            this(100, failure);
+        }
+
+        private FailingReleaseArbitrator(long budget, RuntimeException failure) {
+            super(budget, 0);
             this.failure = failure;
         }
 
