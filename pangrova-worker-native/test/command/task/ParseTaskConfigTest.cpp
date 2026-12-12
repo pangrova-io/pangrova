@@ -1452,6 +1452,18 @@ TEST(ParseTaskConfigTest, UnqualifiedOssCannotFallThroughToS3OrLocalStorage) {
                    std::invalid_argument);
     }
   }
+  // Even a configured provider cannot be selected against a different or missing warehouse.
+  binding->clear_s3();
+  auto* settings = binding->mutable_oss();
+  settings->set_endpoint("https://localhost:9443");
+  settings->set_region("cn-hangzhou");
+  settings->set_tls_enabled(true);
+  for (const auto* warehouse : {"/warehouse", "s3://bucket/warehouse", "oss://"}) {
+    binding->set_warehouse_uri(warehouse);
+    EXPECT_THROW(pangrova::resource::requireWorkerLocalStorage(bindings, binding->catalog(), "tenant", ""),
+                 std::invalid_argument);
+  }
+  binding->set_warehouse_uri("oss://bucket/warehouse");
   binding->clear_oss();
   EXPECT_THROW(pangrova::resource::requireWorkerLocalStorage(bindings, binding->catalog(), "tenant", ""),
                std::invalid_argument);

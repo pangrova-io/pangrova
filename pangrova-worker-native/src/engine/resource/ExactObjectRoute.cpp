@@ -102,7 +102,7 @@ std::pair<std::string_view, std::string_view> requireExactObjectLocation(
   const auto bucket = separator == std::string_view::npos ? path : path.substr(0, separator);
   auto key = separator == std::string_view::npos ? std::string_view{} : path.substr(separator + 1);
   if (root && key.size() > 1 && key.ends_with('/')) key.remove_suffix(1);
-  if (!std::all_of(bucket.begin(), bucket.end(), [](unsigned char c) {
+  if (bucket.empty() || !std::all_of(bucket.begin(), bucket.end(), [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-';
       }) || (!(root && key.empty()) && !canonicalKey(key))) {
     throw std::invalid_argument("Invalid canonical exact source bucket or key");
