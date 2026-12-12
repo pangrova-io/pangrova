@@ -15,7 +15,8 @@ publish_boost_path() {
 
 stage_boost_source() (
   set -e
-  local dependency_dir="$1" url="$2" digest="$3" archive_dir="$4" staging cache incoming=''
+  # This function runs in a subshell. Bash 3 drops function locals before its EXIT trap.
+  dependency_dir="$1" url="$2" digest="$3" archive_dir="$4" incoming=''
   mkdir -p "$dependency_dir" "$archive_dir"
   staging=$(mktemp -d "$dependency_dir/.boost-release.XXXXXXXX")
   trap 'rm -rf -- "$staging"; if [[ -n "$incoming" ]]; then rm -f -- "$incoming"; fi' EXIT

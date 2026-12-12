@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ class MacOSNativeStageTest(unittest.TestCase):
         self.llvm = self.temp / "llvm"
         for path in (self.home, self.bin, self.llvm / "bin"):
             path.mkdir(parents=True)
+        (self.bin / "python3").symlink_to(sys.executable)
         self.executable(self.bin / "uname",
                         'case "$1" in -s) echo Darwin;; -m) echo "${TEST_ARCH:-arm64}";; esac')
         self.executable(self.bin / "sw_vers", 'echo "${TEST_OS_BUILD:-24D70}"')

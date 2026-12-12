@@ -2,7 +2,7 @@
 # Source-only JVM argument construction for the packaged role launchers.
 pangrova_java_options() {
     local defaults="$1" config="$2" requires_arrow="$3"
-    local line
+    local line expanded log_placeholder='\$\{PANGROVA_LOG_DIR(:-logs)?\}'
     local -a words=()
     JAVA_OPTS=()
 
@@ -19,9 +19,12 @@ pangrova_java_options() {
             line="${line#"${line%%[![:space:]]*}"}"
             line="${line%"${line##*[![:space:]]}"}"
             [[ -n "$line" ]] || continue
-            line="${line//\$\{PANGROVA_LOG_DIR:-logs\}/"$PANGROVA_LOG_DIR"}"
-            line="${line//\$\{PANGROVA_LOG_DIR\}/"$PANGROVA_LOG_DIR"}"
-            JAVA_OPTS+=("$line")
+            expanded=""
+            while [[ "$line" =~ $log_placeholder ]]; do
+                expanded+="${line%%"${BASH_REMATCH[0]}"*}$PANGROVA_LOG_DIR"
+                line="${line#*"${BASH_REMATCH[0]}"}"
+            done
+            JAVA_OPTS+=("$expanded$line")
         done < "$config"
     fi
 
