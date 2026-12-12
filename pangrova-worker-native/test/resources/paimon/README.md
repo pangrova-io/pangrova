@@ -90,6 +90,9 @@ encode those SDK member facts and provider receipts into twelve original
 canonical groups (three snapshots × two buckets × two providers). The fixture
 is textual, with capture, provider, snapshot, original split ID, member count,
 serialized DataSplit, and serialized Worker-local storage binding in each row.
+The Worker bindings use the catalog warehouse as their root. The Worker storage
+scope resolver validated the SDK table as a child of that warehouse for each
+provider. All serialized SDK splits, member versions and split IDs are preserved.
 The bindings use only inert test credentials and local fixture endpoints.
 Native tests check full member identities, ordering, and original task
 integration for S3, and private identity/route handling for OSS. No provider
@@ -97,4 +100,4 @@ endpoint is contacted by these descriptor/reader-construction tests. These
 fixtures alone do not establish a running Native MOR merge or production
 qualification.
 
-SHA-256: `f8b1990c35198be0456b66fefd10f50c69e3c33c25dc16f4d480fd9fadf75bd7`.
+SHA-256: `3cf0d10028078418892c60a2369ad63a51fa6a96c25a5d67ae2d8bee2ca497fe`.
