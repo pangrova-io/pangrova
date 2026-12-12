@@ -54,6 +54,7 @@ cd "$root"
 maven_python="${PANGROVA_FUNCTION_CONTRACT_PYTHON:-python3.12}"
 
 if [[ "$skip_maven" != --skip-maven ]]; then
+    bash pangrova-worker-native/bin/package-native-lib.sh "$native_library"
     echo "Building the ${classifier} Native classifier bundle"
     mvn -B -q -pl pangrova-native-bundle -am package -DskipTests \
         -Dpangrova.function-contract.python="$maven_python" \
@@ -142,6 +143,21 @@ for role in roles:
         for plugin in sorted((role_dir / "plugins").iterdir()):
             inventory.extend(frozen(plugin))
 inventory.extend(frozen(stage / "shuffle"))
+# Check each distinct JAR once. Role classpaths can hard-link the same archive.
+checked_jars = set()
+for path in inventory:
+    if path.suffix != ".jar":
+        continue
+    stat = path.stat()
+    identity = (stat.st_dev, stat.st_ino)
+    if identity in checked_jars:
+        continue
+    checked_jars.add(identity)
+    with zipfile.ZipFile(path) as jar:
+        if native_entry in jar.namelist():
+            with jar.open(native_entry) as library:
+                if digest(library) != expected_sha:
+                    raise SystemExit(f"ERROR: Stale canonical Native resource in {path}")
 manifest = stage / "runtime.sha256"
 manifest.write_text("".join(f"{file_digest(path)}  {path.relative_to(stage)}\n" for path in inventory))
 print(expected_sha)

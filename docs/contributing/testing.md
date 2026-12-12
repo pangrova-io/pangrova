@@ -82,6 +82,10 @@ mkdir -p /tmp/pangrova-runtime
 .pangrova/scripts/stage-local-runtime.sh pangrova-worker-native/build /tmp/pangrova-runtime
 ```
 
+The staging command packages the selected JNI library for both the Worker and
+the platform classifier. It verifies every staged copy of that platform resource
+before writing the manifest. With `--skip-maven`, all copies must already match.
+
 The script needs a Release CMake build directory and prints the three
 `-Dpangrova.e2e.local.*` properties that the suites require. Pass the AI fixture
 image ID and `-Dpangrova.e2e.excludedGroups=` as the other E2E suites do. The
