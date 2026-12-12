@@ -1,5 +1,7 @@
 package org.pangrova.streaming.format.debezium;
 
+import org.pangrova.streaming.format.debezium.exception.UnsupportedDebeziumSchemaException;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.kafka.connect.data.Date;
@@ -57,7 +59,7 @@ final class DebeziumSourceImageSchema {
                     declared(before, 0, budget), declared(after, 0, budget));
             return Optional.of(new CdcSourceImageSchema(Sha256Digests.sha256Hex(record.value()),
                     Sha256Digests.sha256Hex(mapper.writeValueAsBytes(schema)), List.of(declarations)));
-        } catch (IOException | UnsupportedSchema unavailable) {
+        } catch (IOException | UnsupportedDebeziumSchemaException unavailable) {
             // The ordinary decoder is unchanged. A real-time sink cannot use
             // an incomplete or unsupported declaration as an image contract.
             return Optional.empty();
@@ -68,18 +70,18 @@ final class DebeziumSourceImageSchema {
         JsonNode found = null;
         for (JsonNode child : schema.path("fields")) {
             if (wanted.equals(child.path("field").asText())) {
-                if (found != null) throw new UnsupportedSchema();
+                if (found != null) throw new UnsupportedDebeziumSchemaException();
                 found = child;
             }
         }
-        if (found == null) throw new UnsupportedSchema();
+        if (found == null) throw new UnsupportedDebeziumSchemaException();
         return found;
     }
 
     private static DeclaredType declared(JsonNode schema, int depth, DeclarationBudget budget) {
         budget.visit();
         if (depth > MAX_DEPTH || !schema.path("optional").isBoolean()) {
-            throw new UnsupportedSchema();
+            throw new UnsupportedDebeziumSchemaException();
         }
         boolean nullable = schema.path("optional").booleanValue();
         String kind = schema.path("type").asText("");
@@ -108,7 +110,7 @@ final class DebeziumSourceImageSchema {
             return scalar("VARBINARY", nullable);
         }
         if (!name.isEmpty() && (!"struct".equals(kind) || "io.debezium.data.VariableScaleDecimal".equals(name))) {
-            throw new UnsupportedSchema();
+            throw new UnsupportedDebeziumSchemaException();
         }
         return structuralOrPrimitive(schema, nullable, kind, depth, budget);
     }
@@ -129,21 +131,21 @@ final class DebeziumSourceImageSchema {
             case "boolean" -> scalar("BOOLEAN", nullable);
             case "bytes" -> scalar("VARBINARY", nullable);
             case "string" -> new DeclaredType(VarcharType.UNBOUNDED.getTypeSignature(), nullable, List.of());
-            default -> throw new UnsupportedSchema();
+            default -> throw new UnsupportedDebeziumSchemaException();
         };
     }
 
     private static DeclaredType row(JsonNode schema, boolean nullable, int depth, DeclarationBudget budget) {
         JsonNode fields = schema.path("fields");
         if (!fields.isArray() || fields.isEmpty() || fields.size() > MAX_FIELDS) {
-            throw new UnsupportedSchema();
+            throw new UnsupportedDebeziumSchemaException();
         }
         List<DeclaredType> children = new ArrayList<>();
         List<TypeParameter> parameters = new ArrayList<>();
         var names = new HashSet<String>();
         for (JsonNode field : fields) {
             String name = field.path("field").asText("");
-            if (name.isBlank() || !names.add(name)) throw new UnsupportedSchema();
+            if (name.isBlank() || !names.add(name)) throw new UnsupportedDebeziumSchemaException();
             var child = declared(field, depth + 1, budget);
             children.add(child);
             parameters.add(TypeParameter.ofNamedType(name, child.signature()));
@@ -155,7 +157,7 @@ final class DebeziumSourceImageSchema {
         var key = declared(schema.path("keys"), depth + 1, budget);
         var value = declared(schema.path("values"), depth + 1, budget);
         if (key.nullable() || !key.children().isEmpty() || "VARBINARY".equals(key.signature().base())) {
-            throw new UnsupportedSchema();
+            throw new UnsupportedDebeziumSchemaException();
         }
         return collection("MAP", nullable, List.of(key, value));
     }
@@ -175,7 +177,7 @@ final class DebeziumSourceImageSchema {
         int scale = number(parameters.path(Decimal.SCALE_FIELD));
         int precision = number(parameters.path("connect.decimal.precision"));
         if (precision <= 0 || precision > MAX_DECIMAL_PRECISION || scale < 0 || scale > precision) {
-            throw new UnsupportedSchema();
+            throw new UnsupportedDebeziumSchemaException();
         }
         return new DeclaredType(new TypeSignature("DECIMAL",
                 List.of(TypeParameter.ofLong(precision), TypeParameter.ofLong(scale))), nullable, List.of());
@@ -186,9 +188,9 @@ final class DebeziumSourceImageSchema {
             if (node.isIntegralNumber() && node.canConvertToInt()) return node.intValue();
             if (node.isTextual()) return Integer.parseInt(node.textValue());
         } catch (NumberFormatException malformed) {
-            throw new UnsupportedSchema();
+            throw new UnsupportedDebeziumSchemaException();
         }
-        throw new UnsupportedSchema();
+        throw new UnsupportedDebeziumSchemaException();
     }
 
     private static DeclaredType time(String name, String kind, boolean nullable) {
@@ -219,18 +221,15 @@ final class DebeziumSourceImageSchema {
     }
 
     private static void requireKind(String actual, String expected) {
-        if (!expected.equals(actual)) throw new UnsupportedSchema();
+        if (!expected.equals(actual)) throw new UnsupportedDebeziumSchemaException();
     }
 
     private static final class DeclarationBudget {
         private int remaining = MAX_FIELDS;
 
         private void visit() {
-            if (remaining-- <= 0) throw new UnsupportedSchema();
+            if (remaining-- <= 0) throw new UnsupportedDebeziumSchemaException();
         }
     }
 
-    private static final class UnsupportedSchema extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-    }
 }

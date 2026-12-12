@@ -1,5 +1,7 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.exception.RealtimeEventBatchTooLargeException;
+
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.OutOfMemoryException;
 import org.pangrova.common.api.annotation.Internal;
@@ -69,7 +71,7 @@ public final class RealtimeCdcStageWriter {
             byte[] ipc;
             try {
                 ipc = RealtimeEventArrowBatch.encode(first.shardId(), records, allocator, spec.bufferBudget());
-            } catch (RealtimeEventArrowBatch.BatchTooLarge | OutOfMemoryException tooLarge) {
+            } catch (RealtimeEventBatchTooLargeException | OutOfMemoryException tooLarge) {
                 // Split only the not-yet-transferred Arrow fragment. Preserve each complete source record
                 // and its decode ordinal; do not retry or repeat any external stage operation here.
                 if (records.size() == 1) throw tooLarge;

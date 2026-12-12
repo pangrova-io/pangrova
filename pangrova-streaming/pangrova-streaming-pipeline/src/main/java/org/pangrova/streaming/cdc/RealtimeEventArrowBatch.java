@@ -1,5 +1,7 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.exception.RealtimeEventBatchTooLargeException;
+
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
@@ -81,7 +83,7 @@ final class RealtimeEventArrowBatch {
                 throw new IllegalArgumentException("Realtime event batch must retain one ordered source partition");
             }
             count = Math.addExact(count, record.envelopes().size());
-            if (count > MAX_EVENTS) throw new BatchTooLarge();
+            if (count > MAX_EVENTS) throw new RealtimeEventBatchTooLargeException();
             previousOffset = record.offset();
         }
         return count;
@@ -140,13 +142,6 @@ final class RealtimeEventArrowBatch {
     }
 
     /** Only the private staging caller can split a completed, not-yet-transferred fragment. */
-    static final class BatchTooLarge extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-
-        private BatchTooLarge() {
-            super("Realtime event Arrow fragment exceeds the admitted staging budget");
-        }
-    }
 
     private static final class BoundedOutput extends OutputStream {
         private final long limit;
@@ -170,7 +165,7 @@ final class RealtimeEventArrowBatch {
         }
 
         private void reserve(int count) {
-            if (count > limit - bytes.size()) throw new BatchTooLarge();
+            if (count > limit - bytes.size()) throw new RealtimeEventBatchTooLargeException();
         }
 
         private byte[] bytes() {

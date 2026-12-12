@@ -1,5 +1,7 @@
 package org.pangrova.streaming.cdc;
 
+import org.pangrova.streaming.exception.RealtimeEventBatchTooLargeException;
+
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TimeMicroVector;
@@ -192,7 +194,7 @@ class RealtimeEventArrowBatchTest {
             assertThatThrownBy(() -> RealtimeEventArrowBatch.encode(first.shardId(), List.of(first, second), allocator,
                     CdcBufferBudget.standard())).isInstanceOf(IllegalArgumentException.class).hasMessageContaining("partition");
             assertThatThrownBy(() -> RealtimeEventArrowBatch.encode(first.shardId(), List.of(first), allocator,
-                    new CdcBufferBudget(100, 100))).isInstanceOf(RealtimeEventArrowBatch.BatchTooLarge.class);
+                    new CdcBufferBudget(100, 100))).isInstanceOf(RealtimeEventBatchTooLargeException.class);
             assertThat(allocator.getAllocatedMemory()).isZero();
         }
     }
