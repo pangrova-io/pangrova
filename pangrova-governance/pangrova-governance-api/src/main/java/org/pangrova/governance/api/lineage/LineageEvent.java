@@ -19,6 +19,9 @@ public record LineageEvent(
     Map<String, String> facets,
     Instant timestamp
 ) {
+    /** Stable identifier of a frozen logical fact, shared across physical delivery attempts. */
+    public static final String DELIVERY_EVENT_ID = "deliveryEventId";
+
     public LineageEvent {
         inputDatasets = inputDatasets == null ? List.of() : List.copyOf(inputDatasets);
         outputDatasets = outputDatasets == null ? List.of() : List.copyOf(outputDatasets);

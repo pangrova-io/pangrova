@@ -98,6 +98,91 @@ class QueryLineageHttpRecoveryIntegrationTest {
     }
 
     @Test
+    void failedLocalAcknowledgementReplaysTheAcceptedFactWithItsOriginalDeliveryId() throws Exception {
+        String run = UUID.randomUUID().toString();
+        var start = fact(run, LineageEventType.START, System.currentTimeMillis());
+        var fail = fact(run, LineageEventType.FAIL, start.timestampMs() + 1);
+        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
+            statement.execute("ALTER TABLE query_lineage_outbox ADD CONSTRAINT hold_ack CHECK (delivered_at IS NULL)");
+            try (var owner = new LineageEventEmitter(transport(null, FORMAL_HTTP_TIMEOUT_MS),
+                    outbox, reference.namespace())) {
+                owner.record(start);
+                owner.record(fail);
+                await().atMost(Duration.ofSeconds(10)).untilAsserted(() ->
+                        assertThat(reference.events(UUID.fromString(run))).isNotEmpty());
+            }
+            var accepted = reference.events(UUID.fromString(run));
+            assertThat(accepted).allSatisfy(event -> assertThat(event.at("/run/facets/pangrova_delivery/eventId")
+                    .asText()).isEqualTo(start.eventId().toString()));
+            assertThat(outbox.pendingCount()).isEqualTo(2);
+            statement.execute("ALTER TABLE query_lineage_outbox DROP CONSTRAINT hold_ack");
+            try (var successor = new LineageEventEmitter(transport(null, FORMAL_HTTP_TIMEOUT_MS),
+                    new JdbcQueryLineageOutbox(dataSource), reference.namespace())) {
+                await().atMost(Duration.ofSeconds(15)).untilAsserted(() -> assertThat(outbox.pendingCount()).isZero());
+                var events = reference.events(UUID.fromString(run));
+                assertThat(events).hasSize(accepted.size() + 2);
+                assertThat(events.subList(0, events.size() - 1)).allSatisfy(event -> {
+                    assertThat(event.path("eventType").asText()).isEqualTo("START");
+                    assertThat(event.at("/run/facets/pangrova_delivery/eventId").asText())
+                            .isEqualTo(start.eventId().toString());
+                });
+                var terminal = events.get(events.size() - 1);
+                assertThat(terminal.path("eventType").asText()).isEqualTo("FAIL");
+                assertThat(terminal.at("/run/facets/errorMessage/message").asText()).isEqualTo("actual query failure");
+                assertThat(terminal.at("/run/facets/pangrova_delivery/eventId").asText())
+                        .isEqualTo(fail.eventId().toString()).isNotEqualTo(start.eventId().toString());
+            }
+        }
+    }
+
+    @Test
+    void successorDrainsTheRetainedBacklogAndTheReceiverSeesEachOrderedPair(
+            org.junit.jupiter.api.TestReporter reporter) throws Exception {
+        long originalTime = System.currentTimeMillis() - Duration.ofMinutes(2).toMillis();
+        var runs = new java.util.ArrayList<UUID>();
+        for (int index = 0; index < 32; index++) {
+            UUID run = UUID.randomUUID();
+            runs.add(run);
+            outbox.append(fact(run.toString(), LineageEventType.COMPLETE, originalTime + 1));
+            outbox.append(fact(run.toString(), LineageEventType.START, originalTime));
+        }
+        try (var connection = dataSource.getConnection(); var sample = connection.prepareStatement("""
+                SELECT count(*) FILTER (WHERE delivered_at IS NULL),
+                       extract(epoch FROM statement_timestamp()) -
+                           min(created_at_ms) FILTER (WHERE delivered_at IS NULL) / 1000.0,
+                       count(*) FILTER (WHERE delivered_at >= statement_timestamp() - interval '1 minute')
+                FROM query_lineage_outbox WHERE namespace = ?
+                """)) {
+            sample.setString(1, reference.namespace());
+            try (var rows = sample.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getInt(1)).isEqualTo(64);
+                assertThat(rows.getDouble(2)).isGreaterThanOrEqualTo(119.0);
+                assertThat(rows.getInt(3)).isZero();
+            }
+            long began = System.nanoTime();
+            try (var successor = new LineageEventEmitter(transport(null, FORMAL_HTTP_TIMEOUT_MS),
+                    new JdbcQueryLineageOutbox(dataSource), reference.namespace())) {
+                await().atMost(Duration.ofMinutes(2)).untilAsserted(() -> assertThat(outbox.pendingCount()).isZero());
+                long elapsed = Duration.ofNanos(System.nanoTime() - began).toMillis();
+                try (var rows = sample.executeQuery()) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isZero();
+                    assertThat(rows.getObject(2)).isNull();
+                    assertThat(rows.getInt(3)).isPositive();
+                    reporter.publishEntry(Map.of("backlogFacts", "64", "drainMillis", Long.toString(elapsed),
+                            "acknowledgementsLastMinute", Integer.toString(rows.getInt(3))));
+                }
+                for (UUID run : runs) {
+                    var events = reference.events(run);
+                    assertThat(events).extracting(event -> event.path("eventType").asText())
+                            .containsExactly("START", "COMPLETE");
+                }
+            }
+        }
+    }
+
+    @Test
     void actualHttpNonAcceptanceRetainsBothFactsForSuccessor() throws Exception {
         String run = UUID.randomUUID().toString();
         outbox.append(fact(run, LineageEventType.START, 1000));

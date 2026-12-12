@@ -37,7 +37,7 @@ public final class OpenLineageHttpTransport implements LineageBackend {
     private static final int HTTP_SUCCESS_MIN = 200;
     private static final int HTTP_SUCCESS_LIMIT = 300;
     private static final int MILLIS_PER_SECOND = 1000;
-    private static final String PRODUCER = "https://github.com/pangrova/pangrova-governance";
+    private static final String PRODUCER = "https://github.com/pangrova-io/pangrova";
 
     private final OpenLineageClient client;
     private final OpenLineage openLineage;
@@ -171,11 +171,18 @@ public final class OpenLineageHttpTransport implements LineageBackend {
 
     private OpenLineage.RunEvent toRunEvent(LineageEvent event) {
         var runBuilder = openLineage.newRunBuilder().runId(normalizeRunId(event.runId()));
+        var facets = openLineage.newRunFacetsBuilder();
         String error = event.facets().get("error");
+        String eventId = event.facets().get(LineageEvent.DELIVERY_EVENT_ID);
         if (error != null) {
-            runBuilder.facets(openLineage.newRunFacetsBuilder().errorMessage(
-                    openLineage.newErrorMessageRunFacetBuilder().message(error)
-                            .programmingLanguage("SQL").build()).build());
+            facets.errorMessage(openLineage.newErrorMessageRunFacetBuilder().message(error)
+                    .programmingLanguage("SQL").build());
+        }
+        if (eventId != null) {
+            facets.put("pangrova_delivery", new DeliveryRunFacet(eventId));
+        }
+        if (error != null || eventId != null) {
+            runBuilder.facets(facets.build());
         }
         OpenLineage.Run run = runBuilder.build();
 
@@ -204,6 +211,20 @@ public final class OpenLineageHttpTransport implements LineageBackend {
                 .inputs(inputs)
                 .outputs(outputs)
                 .build();
+    }
+
+    private static final class DeliveryRunFacet extends OpenLineage.DefaultRunFacet {
+        private static final URI SCHEMA = URI.create(
+                "https://pangrova-io.github.io/pangrova/schemas/lineage/delivery-v1.json");
+
+        DeliveryRunFacet(String eventId) {
+            super(URI.create(PRODUCER));
+            getAdditionalProperties().put("eventId", UUID.fromString(eventId).toString());
+        }
+
+        @Override public URI get_schemaURL() {
+            return SCHEMA;
+        }
     }
 
     private OpenLineage.InputDataset toInputDataset(DatasetRef ref) {

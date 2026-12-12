@@ -14,10 +14,12 @@ final class LineageFacts {
     private LineageFacts() { }
 
     static LineageEvent event(QueryLineageFact fact) {
+        String eventId = fact.eventId().toString();
+        var facets = fact.failureMessage() == null ? Map.of(LineageEvent.DELIVERY_EVENT_ID, eventId)
+                : Map.of(LineageEvent.DELIVERY_EVENT_ID, eventId, "error", fact.failureMessage());
         return new LineageEvent(fact.phase(), fact.queryId(), "pangrova-query", fact.sql(),
                 datasets(fact.lineage().inputs()),
-                datasets(fact.lineage().outputs()), fact.failureMessage() == null ? Map.of()
-                        : Map.of("error", fact.failureMessage()), Instant.ofEpochMilli(fact.timestampMs()));
+                datasets(fact.lineage().outputs()), facets, Instant.ofEpochMilli(fact.timestampMs()));
     }
 
     static QueryLineageFact fact(String namespace, LineageEvent event) {

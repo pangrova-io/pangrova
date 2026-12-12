@@ -62,6 +62,34 @@ Duplicate IDs, incompatible factory versions and missing dependencies fail initi
 The provider owns SDK configuration, and the Server transfers its fresh transport to
 the emitter. External providers declare either transient or durable-outbox delivery.
 
+Durable HTTP delivery is at least once. Each published fact carries
+`run.facets.pangrova_delivery.eventId`, derived from the deployment namespace,
+query identity and START or terminal category. A receiver that performs side
+effects must persist this ID and apply its effect in the same transaction.
+The run UUID is shared by START and terminal. The delivery ID distinguishes
+these facts and stays constant when a successor resends an accepted event
+after a Coordinator stops before its PostgreSQL acknowledgement commits.
+A terminal becomes eligible after the START acknowledgement commits.
+
+Operators can sample the outbox with read access to the Coordinator's
+PostgreSQL schema. Set the psql variable `namespace` to the deployed lineage
+namespace. The oldest age measures time since the original event. The rate
+counts acknowledgements committed in the trailing minute, including recovered
+facts. An outstanding lease continues to count toward the backlog.
+
+```sql
+SELECT count(*) AS pending,
+       EXTRACT(EPOCH FROM statement_timestamp()) -
+           min(created_at_ms) / 1000.0 AS oldest_event_age_seconds
+FROM query_lineage_outbox
+WHERE namespace = :'namespace' AND delivered_at IS NULL;
+
+SELECT count(*) / 60.0 AS acknowledgements_per_second
+FROM query_lineage_outbox
+WHERE namespace = :'namespace'
+  AND delivered_at >= statement_timestamp() - interval '1 minute';
+```
+
 The emitter consumer owns its HTTP transport. Actual queued sends and shutdown drain
 finish before the consumer closes the transport. A logical terminal event, a timeout,
 or a cancel request is not evidence of physical query or transport drain.
