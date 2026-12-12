@@ -4,7 +4,7 @@ import com.google.protobuf.ByteString;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
-import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;
 import org.pangrova.protocol.v2.CdcWriteOperation;
@@ -93,7 +93,7 @@ public final class CdcTaskBindingFactory {
                 .setBaseSnapshotId(baseSnapshotId)
                 .addAllAllowedOperations(operations);
         if (writePlan.outputHandle() instanceof RealtimeCdcOutputHandle event) {
-            binding.setRealtimeOutput(RealtimeEventTaskContract.encode(event.eventAllocation(),
+            binding.setRealtimeOutput(RealtimeEventOutputCodec.encode(event.eventAllocation(),
                     writePlan.writeBinding().getConnector().getCatalog(), stream.targetTable(), stream.checkpointId(),
                     writePlan.authorizationReceipt().authorizationScope()));
         }

@@ -28,6 +28,7 @@ import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.rest.task.RealtimeEventCustodyWire;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
@@ -155,7 +156,7 @@ class JdbcRealtimeEventStageAuthorityTest {
     private static void verifyOriginalPublication(DataSource db, AcceptedSourceSnapshot base,
             TaskRequest request, List<byte[]> fragments, boolean contiguous) throws Exception {
         var anchor = new JdbcExecutionAnchorStore(db).current(request.getAttempt().getQueryOrJobId()).orElseThrow();
-        var original = RealtimeEventTaskContract.requireTask(request);
+        var original = RealtimeEventOutputCodec.requireTask(request);
         var receipt = authorization();
         long second = contiguous ? 11 : 13;
         var ranges = List.of(new org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11),
@@ -456,7 +457,7 @@ class JdbcRealtimeEventStageAuthorityTest {
                 .setWrite(output).setCommitIntentId("fixture-event-intent")
                 .setCommitIdentitySha256(ProtocolChecksums.sha256(new byte[]{2})).setTargetTableUuid(base.tableId())
                 .setBaseSnapshotId(base.version()).addAllowedOperations(CdcWriteOperation.CDC_WRITE_OPERATION_INSERT)
-                .setRealtimeOutput(RealtimeEventTaskContract.encode(allocation, catalog, "scope.db.records",
+                .setRealtimeOutput(RealtimeEventOutputCodec.encode(allocation, catalog, "scope.db.records",
                         "event-checkpoint", authorization().authorizationScope()))
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0).setStartOffset(10).setEndOffset(11))
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0)

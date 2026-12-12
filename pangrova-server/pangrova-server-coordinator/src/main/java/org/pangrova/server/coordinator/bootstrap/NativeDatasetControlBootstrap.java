@@ -133,7 +133,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private synchronized boolean supportsPaimonOssLogicalWorker(
-            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source,
+            org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source source,
             org.pangrova.coordinator.worker.WorkerInfo worker) {
         var installed = paimonOssLogicalRead;
         return !closed && installed != null && installed.supports(source, worker.workerExecutionIdentity())
@@ -141,7 +141,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private synchronized boolean supportsPaimonOssLogicalRoot(
-            org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source) {
+            org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source source) {
         return !closed && paimonOssLogicalRead != null
                 && dependencies.workers().get().stream()
                         .anyMatch(worker -> supportsPaimonOssLogicalWorker(source, worker));

@@ -463,7 +463,7 @@ final class LeafStageDispatcher {
             int partition) {
         var splits = prepared.partitionedSplits().get(partition);
         if (splits.stream().noneMatch(
-                org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification::isCandidate)) {
+                org.pangrova.protocol.source.PaimonOssLogicalReadContract::isCandidate)) {
             return Optional.empty();
         }
         if (input.writeConfig() != null || input.indexReadWorker().isPresent()
@@ -471,9 +471,9 @@ final class LeafStageDispatcher {
             throw new IllegalArgumentException("Paimon OSS logical placement requires its original READ stage");
         }
         var tenant = input.session().tenantId();
-        var source = org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.source(splits.get(0), tenant);
+        var source = org.pangrova.protocol.source.PaimonOssLogicalReadContract.source(splits.get(0), tenant);
         for (var split : splits) {
-            if (!source.equals(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.source(split, tenant))) {
+            if (!source.equals(org.pangrova.protocol.source.PaimonOssLogicalReadContract.source(split, tenant))) {
                 throw new IllegalArgumentException("Paimon OSS logical placement requires one original retained scope");
             }
         }

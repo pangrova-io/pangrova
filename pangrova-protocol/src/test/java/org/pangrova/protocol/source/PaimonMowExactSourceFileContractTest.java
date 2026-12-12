@@ -75,7 +75,7 @@ class PaimonMowExactSourceFileContractTest {
                 .setSecurity(SecurityContext.newBuilder().setTenantId("fixture"))
                 .setResourceGrant(StageResourceGrant.newBuilder().setNativeMemoryBytes(1024)
                         .setObjectStoreReadBytes(264)).build();
-        var source = PaimonOssLogicalReadQualification.requireTask(task);
+        var source = PaimonOssLogicalReadContract.requireTask(task);
         CanonicalTaskRequests.requireTaskReadersSupported(task);
         assertThat(org.pangrova.protocol.task.CanonicalTaskRequests.requiresOriginalWorkerPlacement(task)).isTrue();
         assertThat(source.tableRoot()).isEqualTo("oss://bucket/warehouse/table");

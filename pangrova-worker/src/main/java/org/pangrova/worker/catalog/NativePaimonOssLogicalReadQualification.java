@@ -5,6 +5,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.CapabilityInventory;
@@ -39,7 +40,7 @@ public final class NativePaimonOssLogicalReadQualification {
     /** Lends the existing local read route to the same admitted and still active original task. */
     public TaskRequest prepare(TaskRequest original, WorkerCatalogRuntime catalogs) {
         CanonicalTaskRequests.validateForAdmission(original);
-        var source = PaimonOssLogicalReadQualification.requireTask(original);
+        var source = PaimonOssLogicalReadContract.requireTask(original);
         requireCurrent(original);
         if (catalogs == null || !qualification.supports(source, taskChecks.workerExecutionIdentity())) {
             throw new IllegalStateException("The Worker is not independently qualified for this Paimon OSS root");

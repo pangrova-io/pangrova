@@ -4,7 +4,7 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
-import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.worker.file.ObjectStoreAccessorFactory;
@@ -32,8 +32,8 @@ final class WorkerRealtimeEventResources implements CatalogResourceResolver.Real
     static WorkerRealtimeEventResources open(TaskRequest original, RealtimeCdcOutputHandle handle,
             ObjectStoreExecutionBinding storage, RealtimeEventCustodyTransport transport,
             ObjectStoreAccessorFactory stores, NodeMemoryPool node, MemoryArbitrator arbitrator) {
-        var allocation = RealtimeEventTaskContract.requireTask(original);
-        RealtimeEventTaskContract.requireOriginalHandle(original.getCdcIngest(), handle.eventAllocation());
+        var allocation = RealtimeEventOutputCodec.requireTask(original);
+        RealtimeEventOutputCodec.requireOriginalHandle(original.getCdcIngest(), handle.eventAllocation());
         var accepted = original.getCdcIngest().getRealtimeOutput().getAcceptedBase();
         if (!storage.getCatalog().equals(accepted.getCatalog())
                 || !storage.getTenantId().equals(allocation.acceptedBase().tenant())) {

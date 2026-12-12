@@ -15,6 +15,7 @@ import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.CdcSourceRange;
@@ -100,7 +101,7 @@ class RealtimeEventStageReceiptsTest {
                 .setCommitIntentId("intent").setCommitIdentitySha256(ProtocolChecksums.sha256(new byte[]{2}))
                 .setTargetTableUuid(base.tableId()).setBaseSnapshotId(base.version())
                 .addAllowedOperations(CdcWriteOperation.CDC_WRITE_OPERATION_INSERT)
-                .setRealtimeOutput(RealtimeEventTaskContract.encode(allocation, catalog, "lake.db.events",
+                .setRealtimeOutput(RealtimeEventOutputCodec.encode(allocation, catalog, "lake.db.events",
                         "checkpoint", new byte[]{3}))
                 .addRanges(CdcSourceRange.newBuilder().setTopic("orders").setPartition(0)
                         .setStartOffset(10).setEndOffset(14))

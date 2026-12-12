@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 
 /** Catalog-scoped port for query reads of exclusively enrolled Paimon main-branch publications. */
 public interface PaimonServingCatalog {
@@ -37,7 +38,7 @@ public interface PaimonServingCatalog {
     Optional<Selected> select(SourceTableKey key, OptionalLong snapshot);
 
     /** Independent registered Native role; original publication permissions continue to be checked separately. */
-    default boolean supportsOssLogicalRead(PaimonOssLogicalReadQualification.Source source) { return false; }
+    default boolean supportsOssLogicalRead(PaimonOssLogicalReadContract.Source source) { return false; }
 
     /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
     default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }

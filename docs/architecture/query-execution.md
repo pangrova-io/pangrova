@@ -40,6 +40,8 @@ runtime package behind explicit execution, admission, audit, journal and tenant
 ports; the Coordinator supplies the adapters. Query API still loads without the
 SDK, Coordinator, Worker, Client DTOs or provider implementations.
 
+The protocol source package defines the wire representation shared by task validation and storage consumers. For an exact Paimon logical read on OSS it checks the retained table root, member revisions and total bytes against the original task grant. For CDC event output it checks the original storage allocation, checkpoint and authorization digest. The catalog layer selects qualified readers and owns durable event receipts.
+
 ## 1. End-to-End Query Flow
 
 

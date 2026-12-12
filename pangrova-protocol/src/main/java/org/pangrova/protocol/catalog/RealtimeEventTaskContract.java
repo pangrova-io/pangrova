@@ -1,93 +1,25 @@
 package org.pangrova.protocol.catalog;
 
-import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
-import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
-import org.pangrova.protocol.source.SourceSnapshotCodec;
-import org.pangrova.protocol.v2.CatalogExecutionBinding;
-import org.pangrova.protocol.v2.CdcIngestBinding;
 import org.pangrova.protocol.v2.RealtimeEventOutputAllocation;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.HexFormat;
 import java.util.List;
-import java.util.UUID;
 
-/** Exact event output projection shared by Coordinator and the bound Worker, not a write grant. */
+/** Durable CDC event task issuance and its publication authority. */
 public final class RealtimeEventTaskContract {
     private RealtimeEventTaskContract() {}
 
-    /** Projects the exact connector allocation and original admitted authorization digest. */
-    public static RealtimeEventOutputAllocation encode(RealtimeCdcEventAllocation allocation,
-            CatalogExecutionBinding catalog, String target, String checkpointId, byte[] authorization) {
-        return RealtimeEventOutputAllocation.newBuilder()
-                .setAcceptedBase(SourceSnapshotCodec.encode(allocation.acceptedBase(), catalog))
-                .setEventStoreIncarnation(allocation.eventStoreIncarnation())
-                .setAllocationId(allocation.writeId().toString()).setQualifiedTarget(target)
-                .setCheckpointId(checkpointId)
-                .setAuthorizationScopeSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(authorization))).build();
-    }
-
-    /** Reopens the original typed output identity without acquiring any write authority. */
-    public static RealtimeCdcEventAllocation require(CdcIngestBinding cdc) {
-        if (!cdc.hasRealtimeOutput() || !cdc.getWrite().hasConnector()) {
-            throw new IllegalArgumentException("Event output requires its original connector binding");
-        }
-        var event = cdc.getRealtimeOutput();
-        var connector = cdc.getWrite().getConnector();
-        var catalog = connector.getCatalog();
-        UUID allocation = UUID.fromString(event.getAllocationId());
-        var base = SourceSnapshotCodec.decode(event.getAcceptedBase(), catalog);
-        if (!event.getUnknownFields().asMap().isEmpty()
-                || !allocation.toString().equals(event.getAllocationId())
-                || !base.tenant().equals(cdc.getTenantId()) || !base.tableId().equals(cdc.getTargetTableUuid())
-                || base.version() != cdc.getBaseSnapshotId() || event.getCheckpointId().isBlank()
-                || event.getAuthorizationScopeSha256().size() != 32
-                || !event.getQualifiedTarget().startsWith(
-                        catalog.getCatalogName() + ".") || event.getQualifiedTarget().length() > 512) {
-            throw new IllegalArgumentException("Event allocation differs from the original admitted CDC target");
-        }
-        return new RealtimeCdcEventAllocation(base, event.getEventStoreIncarnation(), allocation);
-    }
-
-    /** Validates the original task grant and its exact qualified storage reference. */
-    public static RealtimeCdcEventAllocation requireTask(TaskRequest request) {
-        var allocation = require(request.getCdcIngest());
-        var grant = request.getResourceGrant();
-        long max = 256L * 1024 * 1024;
-        if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST
-                || grant.getObjectStoreReadBytes() <= 0 || grant.getObjectStoreReadBytes() > max
-                || grant.getObjectStoreWriteBytes() <= 0 || grant.getObjectStoreWriteBytes() > max
-                || allocation.acceptedBase().exactRevisionScopeSha256().isEmpty()) {
-            throw new IllegalArgumentException("Event task requires independently admitted bounded exact storage I/O");
-        }
-        return allocation;
-    }
-
-    /** Compares the actual decoded connector output with the original task. */
-    public static void requireOriginalHandle(CdcIngestBinding cdc, RealtimeCdcEventAllocation actual) {
-        var expected = require(cdc);
-        if (!expected.matchesAcceptedBase(actual.acceptedBase()) || !expected.writeId().equals(actual.writeId())
-                || !expected.eventStoreIncarnation().equals(actual.eventStoreIncarnation())) {
-            throw new IllegalStateException("Decoded event handle differs from the original task allocation");
-        }
-    }
-
-    /** Computes a private content-addressed name only within the original staging extent. */
-    public static String fragmentPath(RealtimeCdcEventAllocation allocation, String requestSha256, String sha256) {
-        if (!Sha256Digests.isSha256Hex(requestSha256) || !Sha256Digests.isSha256Hex(sha256)) {
-            throw new IllegalArgumentException("Event fragment requires exact original task and content digests");
-        }
-        return allocation.stagingPrefix() + "/attempt-" + requestSha256 + "/fragment-" + sha256 + ".arrow";
-    }
     /** Projects the original admitted event task into the existing durable physical issuance inventory. */
     public static PhysicalWriteIssuance inventory(TaskRequest request) {
         var cdc = request.getCdcIngest();
-        var allocation = requireTask(request);
+        var allocation = RealtimeEventOutputCodec.requireTask(request);
         var base = allocation.acceptedBase();
         var output = cdc.getRealtimeOutput();
         var connector = cdc.getWrite().getConnector();
@@ -111,7 +43,6 @@ public final class RealtimeEventTaskContract {
                 List.of(), null, extent);
     }
 
-
     /** Reconstructs only the actual original journal output, independently of the current publisher process. */
     public static PublicationOutput publication(RealtimeEventPublicationAuthority.Claim claim, String target) {
         var context = claim.context();
@@ -122,7 +53,7 @@ public final class RealtimeEventTaskContract {
                 throw new IllegalArgumentException("Realtime journal has no exact canonical connector output");
             }
             var connector = serialized.getConnector();
-            var output = encode(claim.allocation(), connector.getCatalog(), target,
+            var output = RealtimeEventOutputCodec.encode(claim.allocation(), connector.getCatalog(), target,
                     context.cdcSource().sourceEpoch(), context.authorizationReceipt().authorizationScope());
             var hex = HexFormat.of();
             return new PublicationOutput(output,
@@ -168,7 +99,7 @@ public final class RealtimeEventTaskContract {
         private final byte[] seal;
 
         private Issued(TaskRequest request, WorkerExecutionIdentity worker, CatalogObjectMembership.Scope scope) {
-            var base = requireTask(request).acceptedBase();
+            var base = RealtimeEventOutputCodec.requireTask(request).acceptedBase();
             if (!request.getAttempt().getWorkerExecutionIdentity().equals(worker.toProto())
                     || !scope.tableRoot().equals(base.datasetUri())
                     || !scope.namespaceId().equals(base.exactRevisionScopeSha256())) {

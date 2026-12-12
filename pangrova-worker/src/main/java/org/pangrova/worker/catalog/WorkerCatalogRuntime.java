@@ -3,6 +3,7 @@ package org.pangrova.worker.catalog;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.PaimonTaskReadAccess;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogEntry;
 import org.pangrova.worker.catalog.WorkerCatalogRegistry.CatalogRuntime;
 
@@ -25,7 +26,6 @@ import org.pangrova.security.api.secret.SecretResolver;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
-import org.pangrova.protocol.catalog.RealtimeEventTaskContract;
 
 import java.security.MessageDigest;
 import java.util.List;
@@ -332,7 +332,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                     throw new IllegalArgumentException("Event handle requires the original distinct CDC task binding");
                 }
                 var selected = (RealtimeCdcOutputHandle) outputHandle;
-                RealtimeEventTaskContract.requireOriginalHandle(request.getCdcIngest(), selected.eventAllocation());
+                RealtimeEventOutputCodec.requireOriginalHandle(request.getCdcIngest(), selected.eventAllocation());
                 var target = selected.targetTable().orElseThrow();
                 if (!(catalogBinding.getCatalogName() + "." + target.schema() + "." + target.table())
                         .equals(request.getCdcIngest().getRealtimeOutput().getQualifiedTarget())) {

@@ -2,8 +2,8 @@ package org.pangrova.protocol.task;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
-import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
@@ -41,7 +41,7 @@ public final class CanonicalTaskRequests {
     /** Private whole-source selections rely on the independently qualified original Worker.
      * Generic task cloning must not substitute another process without the original stage planner. */
     public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
-        return PaimonOssLogicalReadQualification.containsCandidate(task)
+        return PaimonOssLogicalReadContract.containsCandidate(task)
                 || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
                 && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
                         || split.getFileDetail().hasLanceRealtimeHistory()));
@@ -367,7 +367,7 @@ public final class CanonicalTaskRequests {
             throw new IllegalArgumentException("CDC ingest task requires its exact connector write binding");
         }
         if (cdc.hasRealtimeOutput()) {
-            org.pangrova.protocol.catalog.RealtimeEventTaskContract.requireTask(request);
+            org.pangrova.protocol.source.RealtimeEventOutputCodec.requireTask(request);
         }
         var checksum = cdc.getCommitIdentitySha256();
         if (cdc.getCommitIdentitySha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
@@ -675,10 +675,10 @@ public final class CanonicalTaskRequests {
 
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
-        if (PaimonOssLogicalReadQualification.containsCandidate(request)) {
+        if (PaimonOssLogicalReadContract.containsCandidate(request)) {
             // Only canonical shape is checked at the network boundary. The selected Worker
             // independently verifies its installed release before lending any local credential.
-            PaimonOssLogicalReadQualification.requireTask(request);
+            PaimonOssLogicalReadContract.requireTask(request);
             return;
         }
         boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT

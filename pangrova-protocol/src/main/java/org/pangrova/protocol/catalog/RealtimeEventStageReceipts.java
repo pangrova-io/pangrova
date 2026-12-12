@@ -9,6 +9,7 @@ import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.connector.api.commit.CdcCommitEventTimeEvidence;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity.OffsetRange;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.RealtimeEventStageReceipt;
@@ -30,7 +31,7 @@ public final class RealtimeEventStageReceipts {
 
     private static RealtimeEventStageReceipt.Builder original(TaskRequest request) {
         var cdc = request.getCdcIngest();
-        var event = RealtimeEventTaskContract.requireTask(request);
+        var event = RealtimeEventOutputCodec.requireTask(request);
         return RealtimeEventStageReceipt.newBuilder().setAttempt(request.getAttempt())
                 .setCanonicalRequestSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(request)))
                 .setAllocationId(event.writeId().toString()).setSourceProvider(cdc.getSourceProvider())
@@ -43,7 +44,7 @@ public final class RealtimeEventStageReceipts {
 
     /** The actual task and complete source record batch determine the original staging target. */
     public static RealtimeEventStageReceipt template(TaskRequest request, RealtimeCdcEventStage.Batch batch) {
-        var allocation = RealtimeEventTaskContract.requireTask(request);
+        var allocation = RealtimeEventOutputCodec.requireTask(request);
         if (!batch.source().provider().equals(request.getCdcIngest().getSourceProvider())
                 || !batch.source().incarnation().equals(request.getCdcIngest().getSourceIncarnation())
                 || batch.ipc().remaining() > MAX_FRAGMENT_BYTES) {
@@ -57,7 +58,7 @@ public final class RealtimeEventStageReceipts {
                 .setFirstOffset(batch.firstOffset()).setLastOffsetExclusive(batch.lastOffsetExclusive())
                 .setRows(batch.rows()).setShardId(ByteString.copyFrom(shard.array()))
                 .setContentSha256(ByteString.copyFrom(hash.parseHex(batch.sha256())))
-                .setRelativePath(RealtimeEventTaskContract.fragmentPath(allocation,
+                .setRelativePath(RealtimeEventOutputCodec.fragmentPath(allocation,
                         hash.formatHex(original.getCanonicalRequestSha256().toByteArray()), batch.sha256())).build();
         requireTemplate(request, receipt);
         return receipt;
@@ -66,7 +67,7 @@ public final class RealtimeEventStageReceipts {
     /** Checks the exact original task and admitted interval without reading or reserving any object. */
     public static void requireTemplate(TaskRequest request, RealtimeEventStageReceipt receipt) {
         var cdc = request.getCdcIngest();
-        var allocation = RealtimeEventTaskContract.require(cdc);
+        var allocation = RealtimeEventOutputCodec.require(cdc);
         var expected = original(request);
         if (!receipt.getUnknownFields().asMap().isEmpty() || !receipt.getAttempt().equals(expected.getAttempt())
                 || !receipt.getCanonicalRequestSha256().equals(expected.getCanonicalRequestSha256())
@@ -84,7 +85,7 @@ public final class RealtimeEventStageReceipts {
         if (receipt.getRows() <= 0 || !canonicalShard(receipt).equals(receipt.getShardId())
                 || receipt.getContentSha256().size() != 32
                 || receipt.getFirstOffset() < 0 || receipt.getLastOffsetExclusive() <= receipt.getFirstOffset()
-                || !receipt.getRelativePath().equals(RealtimeEventTaskContract.fragmentPath(allocation,
+                || !receipt.getRelativePath().equals(RealtimeEventOutputCodec.fragmentPath(allocation,
                         hex.formatHex(receipt.getCanonicalRequestSha256().toByteArray()),
                         hex.formatHex(receipt.getContentSha256().toByteArray())))
                 || cdc.getRangesList().stream().noneMatch(range -> range.getTopic().equals(receipt.getTopic())
@@ -107,7 +108,7 @@ public final class RealtimeEventStageReceipts {
     public static RealtimeEventStageReceipt completed(TaskRequest request, RealtimeEventStageReceipt original,
             ExactObjectRevision observed) {
         requireTemplate(request, original);
-        var allocation = RealtimeEventTaskContract.requireTask(request);
+        var allocation = RealtimeEventOutputCodec.requireTask(request);
         var location = java.net.URI.create(allocation.acceptedBase().datasetUri() + "/" + original.getRelativePath());
         if (original.getEmpty() || observed.sizeBytes() <= 0 || observed.sizeBytes() > MAX_FRAGMENT_BYTES
                 || !observed.scopeSha256().equals(allocation.acceptedBase().exactRevisionScopeSha256())

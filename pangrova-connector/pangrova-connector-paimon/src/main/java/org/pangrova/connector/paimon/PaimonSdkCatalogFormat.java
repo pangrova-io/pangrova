@@ -29,9 +29,9 @@ import org.pangrova.protocol.catalog.PaimonCatalogFormat;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
-import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 import org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs;
 import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
@@ -518,7 +518,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
     ConnectorReadSelection inspectServing(PaimonAcceptedRequest accepted,
             Iterator<CatalogObjectMembership.Receipt> members, Map<String, String> resolvedCatalog,
             SourceCatalogDeclaration declaration, PaimonInitialSchema seed,
-            java.util.function.Predicate<PaimonOssLogicalReadQualification.Source>
+            java.util.function.Predicate<PaimonOssLogicalReadContract.Source>
                     requireOssLogicalRead,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
             Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception {
@@ -531,7 +531,7 @@ public final class PaimonSdkCatalogFormat implements PaimonCatalogFormat {
                 accepted.accepted().root().scope().tableRoot());
         var root = accepted.accepted().root();
         boolean qualifiedOss = location.profile().type() == org.pangrova.common.enums.StorageType.OSS
-                && requireOssLogicalRead.test(new PaimonOssLogicalReadQualification.Source(
+                && requireOssLogicalRead.test(new PaimonOssLogicalReadContract.Source(
                         PaimonRetainedNativeSplit.catalog(root, declaration), root.tenant(),
                         root.scope().tableRoot(),
                         root.scope().namespaceId()));

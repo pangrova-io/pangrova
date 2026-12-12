@@ -179,7 +179,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
             org.pangrova.protocol.v2.TaskRequest request) {
-        if (org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.containsCandidate(request)) {
+        if (org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
             return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
                     .prepare(request, catalogRuntime);

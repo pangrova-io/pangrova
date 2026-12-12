@@ -72,7 +72,7 @@ public final class WorkerNativeStorageTasks {
         if (NativeScalarReadTaskQualification.containsScalar(request)
                 || NativeOfficialReadTaskQualification.containsOfficial(request)
                 || NativeRealtimeHistoryReadTaskQualification.containsHistory(request)
-                || org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.containsCandidate(request)) {
+                || org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
             throw new IllegalArgumentException("Selected read requires its separately qualified original task owner");
         }
     }

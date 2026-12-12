@@ -24,12 +24,12 @@ public final class NativeReadReceiptPorts {
     private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
     private volatile ScalarQualificationResolver scalarQualification;
     private volatile OfficialQualificationResolver officialQualification;
-    private volatile BiPredicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source,
+    private volatile BiPredicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source,
             org.pangrova.coordinator.worker.WorkerInfo> paimonOssLogicalRead;
 
     /** Independent release placement over the registered Worker inventory, not a new read permission. */
     public synchronized void bindPrivatePaimonOssLogicalRead(
-            BiPredicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source,
+            BiPredicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source,
                     org.pangrova.coordinator.worker.WorkerInfo> placement) {
         if (paimonOssLogicalRead != null) {
             throw new IllegalStateException("Original Paimon OSS logical placement is already installed");
@@ -37,7 +37,7 @@ public final class NativeReadReceiptPorts {
         paimonOssLogicalRead = Objects.requireNonNull(placement);
     }
 
-    boolean supportsPaimonOssLogicalRead(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification.Source source,
+    boolean supportsPaimonOssLogicalRead(org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source source,
             org.pangrova.coordinator.worker.WorkerInfo worker) {
         var installed = paimonOssLogicalRead;
         return installed != null && installed.test(source, worker);

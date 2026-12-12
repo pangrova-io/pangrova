@@ -15,6 +15,7 @@ import org.pangrova.protocol.http.FilePutPermission;
 import org.pangrova.protocol.http.TaskFileCustodyReply;
 import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.source.RealtimeEventOutputCodec;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 
@@ -54,7 +55,7 @@ public final class RealtimeEventCustodyExchange {
         var retained = Objects.requireNonNull(tasks.apply(request.getTaskId()), "original event task");
         var task = retained.taskRequest();
         var seal = CanonicalTaskAdmissionSeals.create(task);
-        var allocation = RealtimeEventTaskContract.requireTask(task);
+        var allocation = RealtimeEventOutputCodec.requireTask(task);
         var fragment = request.getRealtimeEventFragment();
         RealtimeEventStageReceipts.requireTemplate(task, fragment);
         if (fragment.getEmpty() || !seal.getAttempt().getWorkerExecutionIdentity().equals(peer.toProto())
