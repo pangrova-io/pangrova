@@ -81,6 +81,10 @@ artifact against the publisher checksum lock rather than the host inventory.
 The isolated Coordinator creates the local schema and table with official
 Iceberg Hadoop catalog support, and the independent Worker and Standalone
 inventories reopen the same persisted declaration and close their own loaders.
+The host and isolated connectors share the `CanonicalConnectorSplit` interface
+and the generated `DataSplit` message. For each staged Iceberg data split the
+qualification probe calls the host conversion used by Coordinator scheduling
+and checks the data file against the plugin's split before reading its rows.
 The combined `--qualify-isolated-catalogs` option stages both independent
 closures within the same role inventory. Both catalogs are active together;
 the probe checks the shared typed declaration and distinct private Hadoop

@@ -98,6 +98,7 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.catalog.CatalogObjectMembership",
             "org.pangrova.protocol.catalog.CatalogWriteObjectReservation",
             "org.pangrova.protocol.catalog.CompactionPlanningRequest",
+            "org.pangrova.protocol.catalog.CompactionStageLocator",
             "org.pangrova.protocol.catalog.CompactionStageRequest",
             "org.pangrova.protocol.catalog.IcebergCatalogPublication",
             "org.pangrova.protocol.catalog.IcebergCdcIssuedWrite",
@@ -143,7 +144,9 @@ public enum SharedPackagePolicy {
             "org.pangrova.protocol.execution.AiTaskLifecycle",
             "org.pangrova.protocol.maintenance.CompactionCatalogFormat",
             "org.pangrova.protocol.maintenance.CompactionStageCodec",
-            "org.pangrova.protocol.maintenance.CompactionWorkerResources");
+            "org.pangrova.protocol.maintenance.CompactionWorkerResources",
+            "org.pangrova.protocol.source.CanonicalConnectorSplit",
+            "org.pangrova.protocol.source.PaimonOssLogicalReadContract");
 
     /** The exact same interface roots used when resolving parent-first signature dependencies. */
     public static boolean isExplicitSpiType(String name) {

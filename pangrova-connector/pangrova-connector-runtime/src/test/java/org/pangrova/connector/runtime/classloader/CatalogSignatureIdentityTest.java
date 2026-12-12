@@ -36,11 +36,12 @@ class CatalogSignatureIdentityTest {
         // original write and fixed-output catalog contracts, not a count-only allowlist.
         assertThat(types).extracting(Class::getSimpleName).containsExactly(
                 "AcceptedSourceClosure", "CatalogObjectMembership", "CatalogWriteObjectReservation",
-                "CompactionPlanningRequest", "CompactionStageRequest", "IcebergCatalogPublication",
+                "CompactionPlanningRequest", "CompactionStageLocator", "CompactionStageRequest", "IcebergCatalogPublication",
+                "IcebergCdcIssuedWrite", "IcebergCdcReadParent",
                 "IcebergCompactionAdmission", "IcebergCompactionFinalizationFormat", "IcebergCompactionPlanningFormat",
-                "IcebergCompactionTerminalEvidence", "IcebergIssuedWrite",
+                "IcebergCompactionTerminalEvidence", "IcebergInitialSeed", "IcebergIssuedWrite",
                 "IcebergOriginalSdkWriteFormat", "IcebergOriginalWriteIntent",
-                "IcebergOriginalWriteParent", "IcebergTaskReadAccess", "IcebergCdcIssuedWrite", "IcebergCdcReadParent",
+                "IcebergOriginalWriteParent", "IcebergTaskReadAccess",
                 "LanceCompactionAuthority", "LanceCompactionCatalogFormat", "MaintenanceStageObjectAuthority",
                 "NativeLanceRewriteLease", "OriginalSdkWriteAdmission", "OriginalSdkWriteIssuance",
                 "PaimonAcceptedRequest", "PaimonAppendAuthority", "PaimonAppendSelection", "PaimonCatalogCommit",

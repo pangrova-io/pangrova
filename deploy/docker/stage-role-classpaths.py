@@ -698,6 +698,9 @@ public class ReleaseIsolatedCatalogProbe {
                     var batch = source.getNextBatch(1);
                     require(batch.size() <= 1, "Iceberg split batch exceeded its bound");
                     for (var split : batch) {
+                        var execution = org.pangrova.protocol.source.CanonicalConnectorSplit.from(split);
+                        require(split.dataFilePaths().contains(execution.getOpaqueLocation()),
+                                "Host execution split must identify the original Iceberg data file");
                         var reader = connector.getPageSourceProvider().createPageSource(tx, session,
                             split, handle, List.of(columnHandles.get("id"), columnHandles.get("value")),
                             DynamicFilter.ALL);
