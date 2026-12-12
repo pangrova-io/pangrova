@@ -294,7 +294,7 @@ def verify_runtime(distribution, isolated_connectors=()):
         for role, main in ROLE_MAINS.items():
             classpath = os.pathsep.join(map(str, read_role_classpath(distribution, role)))
             arguments = [java, "-cp", classpath, str(probe), main]
-            if role == "worker":
+            if role in ("worker", "standalone"):
                 arguments.append(NATIVE_LOADER)
             subprocess.run(arguments, check=True, cwd=work, env=env, timeout=120)
         for directory, pattern, main in (

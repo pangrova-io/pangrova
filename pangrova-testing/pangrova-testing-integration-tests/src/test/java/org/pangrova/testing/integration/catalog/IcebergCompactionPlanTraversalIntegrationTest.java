@@ -191,8 +191,11 @@ class IcebergCompactionPlanTraversalIntegrationTest {
         assertThat(activeConnections).hasValue(0);
         readQueries.set(0);
         openedConnections.set(0);
-        var fenceChecks = new AtomicInteger();
-        var original = replay.seal(observedAuthority).open(fenceChecks::incrementAndGet);
+        var readsAtFence = new ArrayList<Integer>();
+        var original = replay.seal(observedAuthority).open(() -> {
+            assertThat(activeConnections).hasValue(0);
+            readsAtFence.add(readQueries.get());
+        });
         CompactionMaintenance.SettlementSource settlements = visitor -> original.visit(settlement -> {
             assertThat(activeConnections).hasValue(0);
             visitor.accept(settlement);
@@ -200,12 +203,15 @@ class IcebergCompactionPlanTraversalIntegrationTest {
         var visited = new ArrayList<CompactionPlanPage>();
         settlements.visit(settlement -> {
             assertThat(activeConnections).hasValue(0);
+            // One fence before the window read, then a fresh fence before each format callback.
+            assertThat(readsAtFence).hasSize(visited.size() + 2).startsWith(0).endsWith(1);
             visited.add(settlement.page());
         });
         assertThat(visited).containsExactlyElementsOf(expected);
         assertThat(readQueries).hasValue(1);
         assertThat(openedConnections).hasValue(1);
-        assertThat(fenceChecks).hasValue(expected.size() + 1);
+        // The sealed replay also checks the lease after verifying the complete sequence.
+        assertThat(readsAtFence).hasSize(expected.size() + 2).endsWith(1);
         return settlements;
     }
 
