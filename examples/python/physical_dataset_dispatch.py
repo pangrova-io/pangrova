@@ -41,12 +41,13 @@ class PhysicalDatasetDispatch:
         self.manifest = manifest
         self.expected_schema = expected_schema
         self.worker_count = worker_count
-        identity = json.dumps({
+        identity = {
             "layout": "physical-dataset-dispatch-v1",
             "manifest": asdict(manifest),
             "schema": sha256(expected_schema.serialize().to_pybytes()).hexdigest(),
             "workers": worker_count,
-        }, sort_keys=True, separators=(",", ":"))
+        }
+        encoded = self._encoded_identity(identity)
         with self._transaction() as connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS dispatch_metadata (
                 id INTEGER PRIMARY KEY CHECK (id = 1), identity TEXT NOT NULL,
@@ -59,9 +60,26 @@ class PhysicalDatasetDispatch:
             connection.execute("""CREATE INDEX IF NOT EXISTS dispatch_unfinished
                 ON dispatch_members (complete) WHERE complete = 0""")
             connection.execute("INSERT OR IGNORE INTO dispatch_metadata VALUES (1, ?, NULL, NULL, 0, 0)",
-                               (identity,))
-            if connection.execute("SELECT identity FROM dispatch_metadata WHERE id = 1").fetchone() != (identity,):
+                               (encoded,))
+            previous, original_plan = connection.execute(
+                "SELECT identity, plan FROM dispatch_metadata WHERE id = 1").fetchone()
+            if previous != encoded and not self._same_after_preparation(previous, identity, original_plan):
                 raise ValueError("Consumer database belongs to a different exact Dataset or worker layout")
+
+    @staticmethod
+    def _encoded_identity(identity):
+        return json.dumps(identity, sort_keys=True, separators=(",", ":"))
+
+    @classmethod
+    def _same_after_preparation(cls, previous, current, original_plan):
+        manifest = current["manifest"]
+        physical = manifest["physical_read"]
+        if original_plan is None or physical is None or physical["plan_sha256"] != original_plan:
+            return False
+        # GET can expose the plan this dispatcher already sealed and persisted. Only the single
+        # previously absent digest may differ; leave the original assignment and cursor intact.
+        unprepared = {**manifest, "physical_read": {**physical, "plan_sha256": None}}
+        return cls._encoded_identity({**current, "manifest": unprepared}) == previous
 
     @contextmanager
     def _transaction(self):
