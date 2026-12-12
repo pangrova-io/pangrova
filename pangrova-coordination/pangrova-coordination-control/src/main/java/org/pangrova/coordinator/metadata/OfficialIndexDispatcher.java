@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import com.google.protobuf.Any;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -140,7 +141,7 @@ final class OfficialIndexDispatcher {
         var prepared = original.joined().orElseThrow();
         var output = slot.output();
         org.pangrova.common.file.ExactObjectRevision revision;
-        if (output.role() == LanceOfficialIndexCandidate.Role.INDEX) {
+        if (output.role() == LanceIndexObjectRole.INDEX) {
             var worker = originalTarget.apply(original.request().worker());
             requireOriginalEndpoint(original, worker);
             var request = LanceOfficialIndexEvidence.memberPut(prepared, slot.id(), ordinal, evidenceLease(lease),
@@ -178,7 +179,7 @@ final class OfficialIndexDispatcher {
             throws IOException {
         var slot = row.slot();
         var exact = row.revision().orElseThrow();
-        if (slot.output().role() != LanceOfficialIndexCandidate.Role.INDEX) return exact;
+        if (slot.output().role() != LanceIndexObjectRole.INDEX) return exact;
         var prepared = original.joined().orElseThrow();
         var worker = originalTarget.apply(original.request().worker());
         requireOriginalEndpoint(original, worker);

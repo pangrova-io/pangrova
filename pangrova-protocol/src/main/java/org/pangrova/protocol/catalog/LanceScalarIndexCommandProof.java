@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -30,15 +31,13 @@ import java.util.UUID;
 public final class LanceScalarIndexCommandProof {
     public static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
 
-    public enum Operation { PREPARE, MEMBER, OBSERVE, RETIRE }
-
-    private final Operation operation;
+    private final LanceIndexCommandOperation operation;
     private final LanceScalarIndexPrepareRequest original;
     private final Message body;
     private final Lease lease;
     private final Worker worker;
 
-    private LanceScalarIndexCommandProof(Operation operation, LanceScalarIndexPrepareRequest original,
+    private LanceScalarIndexCommandProof(LanceIndexCommandOperation operation, LanceScalarIndexPrepareRequest original,
             Message body, ExecutionOwnerIdentity owner, long epoch, long deadline,
             String workerId, WorkerExecutionIdentity identity) {
         this.operation = operation;
@@ -55,27 +54,27 @@ public final class LanceScalarIndexCommandProof {
         LanceScalarIndexCommandProof result = switch (command.getCommandType()) {
             case RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX -> {
                 var prepare = command.getPayload().unpack(LanceScalarIndexPrepareRequest.class);
-                yield new LanceScalarIndexCommandProof(Operation.PREPARE, prepare, prepare,
+                yield new LanceScalarIndexCommandProof(LanceIndexCommandOperation.PREPARE, prepare, prepare,
                         prepare.getExecutionOwner(), prepare.getControlEpoch(), prepare.getDeadlineEpochMs(),
                         prepare.getTargetWorkerId(), prepare.getTargetWorker());
             }
             case RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER -> {
                 var member = command.getPayload().unpack(LanceScalarIndexMemberPutRequest.class);
                 var prepare = member.getOriginal();
-                yield new LanceScalarIndexCommandProof(Operation.MEMBER, prepare, member,
+                yield new LanceScalarIndexCommandProof(LanceIndexCommandOperation.MEMBER, prepare, member,
                         member.getExecutionOwner(), member.getControlEpoch(), member.getDeadlineEpochMs(),
                         prepare.getTargetWorkerId(), prepare.getTargetWorker());
             }
             case RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX -> {
                 var observe = command.getPayload().unpack(LanceScalarIndexObserveRequest.class);
-                yield new LanceScalarIndexCommandProof(Operation.OBSERVE, observe.getOriginal(), observe,
+                yield new LanceScalarIndexCommandProof(LanceIndexCommandOperation.OBSERVE, observe.getOriginal(), observe,
                         observe.getExecutionOwner(), observe.getControlEpoch(), observe.getDeadlineEpochMs(),
                         observe.getObserverWorkerId(), observe.getObserverWorker());
             }
             case RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX -> {
                 var retire = command.getPayload().unpack(LanceScalarIndexRetireRequest.class);
                 var prepare = retire.getObservation().getOriginal();
-                yield new LanceScalarIndexCommandProof(Operation.RETIRE, prepare, retire,
+                yield new LanceScalarIndexCommandProof(LanceIndexCommandOperation.RETIRE, prepare, retire,
                         retire.getExecutionOwner(), retire.getControlEpoch(), retire.getDeadlineEpochMs(),
                         prepare.getTargetWorkerId(), prepare.getTargetWorker());
             }
@@ -89,7 +88,7 @@ public final class LanceScalarIndexCommandProof {
         return result;
     }
 
-    public Operation operation() { return operation; }
+    public LanceIndexCommandOperation operation() { return operation; }
     public Lease lease() { return lease; }
     public Worker worker() { return worker; }
     public String executionId() { return original.getExecutionId(); }

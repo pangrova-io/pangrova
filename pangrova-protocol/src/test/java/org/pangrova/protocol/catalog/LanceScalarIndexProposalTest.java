@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
@@ -66,8 +67,8 @@ class LanceScalarIndexProposalTest {
                 ByteString.copyFromUtf8("official transaction fixture"), members);
         var outputs = candidate.outputs();
         assertThat(outputs).extracting(LanceScalarIndexCandidate.Output::role).containsExactly(
-                LanceScalarIndexCandidate.Role.INDEX, LanceScalarIndexCandidate.Role.INDEX,
-                LanceScalarIndexCandidate.Role.TRANSACTION, LanceScalarIndexCandidate.Role.MANIFEST);
+                LanceIndexObjectRole.INDEX, LanceIndexObjectRole.INDEX,
+                LanceIndexObjectRole.TRANSACTION, LanceIndexObjectRole.MANIFEST);
         assertThat(outputs.get(0).relativePath()).endsWith("lookup.lance");
         assertThat(outputs.get(1).relativePath()).endsWith("pages.lance");
         assertThat(outputs.get(2).relativePath()).isEqualTo(proposal.transactionRelativePath());

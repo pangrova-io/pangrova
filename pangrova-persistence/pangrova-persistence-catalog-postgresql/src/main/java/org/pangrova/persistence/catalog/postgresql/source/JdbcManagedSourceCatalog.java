@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
 import org.pangrova.connector.api.enums.LogicalRowIdOperation;
 import java.util.OptionalLong;
@@ -1661,7 +1662,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     intent.indexName(), proof.budget());
             var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
             proof.requireOriginal(original);
-            if (proof.operation() != LanceScalarIndexCommandProof.Operation.RETIRE) {
+            if (proof.operation() != LanceIndexCommandOperation.RETIRE) {
                 requireCurrentMutationBase(connection, source);
             }
             requireIndexStageProof(connection, owner, original, proof);
@@ -1676,7 +1677,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var reservation = original.request().reservation();
         var state = requireReservation(connection, reservation, false);
         requireScopedReservation(connection, reservation);
-        if (!(proof.operation() == LanceScalarIndexCommandProof.Operation.RETIRE
+        if (!(proof.operation() == LanceIndexCommandOperation.RETIRE
                 ? "ACCEPTED".equals(state) : "PREPARING".equals(state))) {
             throw new IllegalStateException("Scalar index command is outside its original publication state");
         }
@@ -2033,7 +2034,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     intent.indexName(), proof.spec(), proof.budget());
             var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
             proof.requireOriginal(original);
-            if (proof.operation() != LanceOfficialIndexCommandProof.Operation.RETIRE) {
+            if (proof.operation() != LanceIndexCommandOperation.RETIRE) {
                 requireCurrentMutationBase(connection, source);
             }
             requireIndexStageProof(connection, owner, original, proof);
@@ -2048,7 +2049,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var reservation = original.request().reservation();
         var state = requireReservation(connection, reservation, false);
         requireScopedReservation(connection, reservation);
-        if (!(proof.operation() == LanceOfficialIndexCommandProof.Operation.RETIRE
+        if (!(proof.operation() == LanceIndexCommandOperation.RETIRE
                 ? "ACCEPTED".equals(state) : "PREPARING".equals(state))) {
             throw new IllegalStateException("Official index command is outside its original publication state");
         }

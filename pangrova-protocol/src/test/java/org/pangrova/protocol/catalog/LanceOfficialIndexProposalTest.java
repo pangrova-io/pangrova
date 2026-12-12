@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -95,9 +96,9 @@ class LanceOfficialIndexProposalTest {
             int indexMembers = proposal.kindTag() == 1 ? 2 : 4;
             assertThat(outputs).hasSize(indexMembers + 2);
             assertThat(outputs.subList(0, indexMembers)).extracting(LanceOfficialIndexCandidate.Output::role)
-                    .containsOnly(LanceOfficialIndexCandidate.Role.INDEX);
-            assertThat(outputs.get(indexMembers).role()).isEqualTo(LanceOfficialIndexCandidate.Role.TRANSACTION);
-            assertThat(outputs.get(indexMembers + 1).role()).isEqualTo(LanceOfficialIndexCandidate.Role.MANIFEST);
+                    .containsOnly(LanceIndexObjectRole.INDEX);
+            assertThat(outputs.get(indexMembers).role()).isEqualTo(LanceIndexObjectRole.TRANSACTION);
+            assertThat(outputs.get(indexMembers + 1).role()).isEqualTo(LanceIndexObjectRole.MANIFEST);
             assertThat(prepared.candidate().metadataBytes(outputs.get(0))).isEmpty();
             assertThat(prepared.candidate().metadataBytes(outputs.get(indexMembers))).contains(transaction);
             assertThat(prepared.candidate().metadataBytes(outputs.get(indexMembers + 1))).contains(manifest);

@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.protobuf.Message;
@@ -31,15 +32,13 @@ import java.util.UUID;
 public final class LanceOfficialIndexCommandProof {
     public static final int MAX_BODY_BYTES = 16 * 1024 * 1024;
 
-    public enum Operation { PREPARE, MEMBER, OBSERVE, RETIRE }
-
-    private final Operation operation;
+    private final LanceIndexCommandOperation operation;
     private final LanceOfficialIndexPrepareRequest original;
     private final Message body;
     private final Lease lease;
     private final Worker worker;
 
-    private LanceOfficialIndexCommandProof(Operation operation, LanceOfficialIndexPrepareRequest original,
+    private LanceOfficialIndexCommandProof(LanceIndexCommandOperation operation, LanceOfficialIndexPrepareRequest original,
             Message body, ExecutionOwnerIdentity owner, long epoch, long deadline,
             String workerId, WorkerExecutionIdentity identity) {
         this.operation = operation;
@@ -56,27 +55,27 @@ public final class LanceOfficialIndexCommandProof {
         LanceOfficialIndexCommandProof result = switch (command.getCommandType()) {
             case RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX -> {
                 var prepare = command.getPayload().unpack(LanceOfficialIndexPrepareRequest.class);
-                yield new LanceOfficialIndexCommandProof(Operation.PREPARE, prepare, prepare,
+                yield new LanceOfficialIndexCommandProof(LanceIndexCommandOperation.PREPARE, prepare, prepare,
                         prepare.getExecutionOwner(), prepare.getControlEpoch(), prepare.getDeadlineEpochMs(),
                         prepare.getTargetWorkerId(), prepare.getTargetWorker());
             }
             case RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER -> {
                 var member = command.getPayload().unpack(LanceOfficialIndexMemberPutRequest.class);
                 var prepare = member.getOriginal();
-                yield new LanceOfficialIndexCommandProof(Operation.MEMBER, prepare, member,
+                yield new LanceOfficialIndexCommandProof(LanceIndexCommandOperation.MEMBER, prepare, member,
                         member.getExecutionOwner(), member.getControlEpoch(), member.getDeadlineEpochMs(),
                         prepare.getTargetWorkerId(), prepare.getTargetWorker());
             }
             case RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX -> {
                 var observe = command.getPayload().unpack(LanceOfficialIndexObserveRequest.class);
-                yield new LanceOfficialIndexCommandProof(Operation.OBSERVE, observe.getOriginal(), observe,
+                yield new LanceOfficialIndexCommandProof(LanceIndexCommandOperation.OBSERVE, observe.getOriginal(), observe,
                         observe.getExecutionOwner(), observe.getControlEpoch(), observe.getDeadlineEpochMs(),
                         observe.getObserverWorkerId(), observe.getObserverWorker());
             }
             case RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX -> {
                 var retire = command.getPayload().unpack(LanceOfficialIndexRetireRequest.class);
                 var prepare = retire.getObservation().getOriginal();
-                yield new LanceOfficialIndexCommandProof(Operation.RETIRE, prepare, retire,
+                yield new LanceOfficialIndexCommandProof(LanceIndexCommandOperation.RETIRE, prepare, retire,
                         retire.getExecutionOwner(), retire.getControlEpoch(), retire.getDeadlineEpochMs(),
                         prepare.getTargetWorkerId(), prepare.getTargetWorker());
             }
@@ -90,7 +89,7 @@ public final class LanceOfficialIndexCommandProof {
         return result;
     }
 
-    public Operation operation() { return operation; }
+    public LanceIndexCommandOperation operation() { return operation; }
     public Lease lease() { return lease; }
     public Worker worker() { return worker; }
     public String executionId() { return original.getExecutionId(); }

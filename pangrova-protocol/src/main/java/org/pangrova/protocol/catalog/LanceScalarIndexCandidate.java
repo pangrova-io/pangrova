@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -25,8 +26,6 @@ import java.util.UUID;
 @Internal
 public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID indexId, UUID transactionId,
         int fieldId, long indexedRows, ByteString manifest, ByteString transaction, List<IndexMember> indexMembers) {
-    public enum Role { INDEX, MANIFEST, TRANSACTION }
-
     /** One actual closed SDK index object, not its bytes or authority to write a storage key. */
     public record IndexMember(String relativePath, long bytes, String sha256) {
         public IndexMember {
@@ -38,7 +37,7 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
     }
 
     /** Only exact targets and byte identities enter the existing physical reservation ledger. */
-    public record Output(Role role, String relativePath, ExactObjectRevision.Target target, String sha256) {
+    public record Output(LanceIndexObjectRole role, String relativePath, ExactObjectRevision.Target target, String sha256) {
         public Output {
             Objects.requireNonNull(role);
             Objects.requireNonNull(target);
@@ -88,11 +87,11 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
     public List<Output> outputs() {
         var result = new ArrayList<Output>(indexMembers.size() + 2);
         for (var member : indexMembers) {
-            result.add(new Output(Role.INDEX, member.relativePath(),
+            result.add(new Output(LanceIndexObjectRole.INDEX, member.relativePath(),
                     indexTarget(proposal, indexId, member), member.sha256()));
         }
-        result.add(metadata(Role.TRANSACTION, proposal.transactionRelativePath(), transaction));
-        result.add(metadata(Role.MANIFEST, proposal.reservation().manifestRelativePath(), manifest));
+        result.add(metadata(LanceIndexObjectRole.TRANSACTION, proposal.transactionRelativePath(), transaction));
+        result.add(metadata(LanceIndexObjectRole.MANIFEST, proposal.reservation().manifestRelativePath(), manifest));
         return List.copyOf(result);
     }
 
@@ -124,7 +123,7 @@ public record LanceScalarIndexCandidate(LanceScalarIndexProposal proposal, UUID 
                 proposal.source().reference().exactRevisionScopeSha256(), key, member.bytes());
     }
 
-    private Output metadata(Role role, String path, ByteString body) {
+    private Output metadata(LanceIndexObjectRole role, String path, ByteString body) {
         var root = proposal.source().table().datasetUri();
         String key = URI.create(root + "/" + path).getRawPath().substring(1);
         var target = new ExactObjectRevision.Target(StorageType.S3,
