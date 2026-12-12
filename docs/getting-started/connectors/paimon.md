@@ -15,6 +15,8 @@ durable commit fingerprint before replay; an exception alone does not prove
 that staged files are safe to delete.
 
 
+A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
+
 ## Paimon Connector
 
 Apache Paimon provides streaming lakehouse capabilities with real-time data ingestion.

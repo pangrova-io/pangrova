@@ -78,7 +78,8 @@ final class PaimonRetainedReadSelection {
         var statistics = state == ReadSnapshotState.EMPTY ? new TableStatistics(0, 0, 0, Map.of())
                 : new TableStatistics(-1, -1, files, Map.of());
         return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
-                Optional.of(schemaIdentity), Optional.empty(), Optional.of(PaimonRetainedPhysicalOwners.owner(root)));
+                Optional.of(schemaIdentity), Optional.empty(),
+                snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());
     }
 
     /** No mutable catalog operation or ordinary SDK dispatch capability is attached to this handle. */
