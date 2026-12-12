@@ -962,6 +962,9 @@ public final class TrainingDatasetStatementService {
         }
         var logical = requireOwner(key, caller);
         var members = authorizePublicSources(version, logical, caller);
+        if (!servingPolicy().approvesRetained(members.stream().map(member -> member.hold().source()).toList())) {
+            return java.util.Optional.empty();
+        }
         validateRetainedSource(version);
         return vectorManifestDescription.describe(version, logical, members);
     }

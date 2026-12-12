@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ConnectorFormat;
@@ -162,6 +163,13 @@ public final class DatasetPhysicalServingPolicy {
         } catch (IllegalArgumentException unsupported) {
             return false;
         }
+    }
+
+    /** Existing physical-vector evidence is S3-only; a format match is not OSS qualification. */
+    boolean approvesRetained(List<Source> sources) {
+        return sources.stream().allMatch(source -> source.location().startsWith("s3://"))
+                && approves(sources.stream().map(source -> new TrainingDatasetStatementService.SourceVersion(
+                        source.id(), source.format(), source.snapshot())).toList());
     }
 
     /** Requires the exact same inventory and real Native operators at dispatch time. */

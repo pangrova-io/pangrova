@@ -217,7 +217,18 @@ class PhysicalLocatorPagePlanTest {
                         org.pangrova.common.crypto.Sha256Digests.sha256Hex(inventory.toByteArray()),
                         Set.of(cohort)));
         assertThat(policy.approves(sources)).isTrue();
+        var paimon = retained(sources.get(0), "s3://lake/warehouse/events");
+        var lance = retained(sources.get(1), "s3://lake/warehouse/media");
+        assertThat(policy.approvesRetained(List.of(paimon, lance))).isTrue();
+        assertThat(policy.approvesRetained(List.of(retained(sources.get(0), "oss://lake/warehouse/events"),
+                lance))).isFalse();
         assertThat(policy.supports(inventory)).isTrue();
+    }
+
+    private static org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source retained(
+            TrainingDatasetStatementService.SourceVersion source, String location) {
+        return new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                source.sourceId(), source.snapshot(), source.format(), "fixture", location, "fixture");
     }
 
     @Test

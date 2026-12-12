@@ -362,13 +362,9 @@ public final class TrainingDatasetReadService {
     }
 
     private void requirePublicPhysical(TrainingDatasetStatementService.SnapshotRead read) {
-        var sources = read.members().stream().map(member -> {
-            var source = member.hold().source();
-            return new TrainingDatasetStatementService.SourceVersion(source.id(), source.format(), source.snapshot());
-        }).toList();
+        var sources = read.members().stream().map(member -> member.hold().source()).toList();
         if (!read.version().definition().publicSnapshotVector()
-                || !statements.servingPolicy().approves(sources)
-                || read.members().stream().anyMatch(member -> !member.hold().source().location().startsWith("s3://"))
+                || !statements.servingPolicy().approvesRetained(sources)
                 || !qualifiedPhysicalWorker(read.session().tenantId())) {
             throw new IllegalStateException("Stable physical Dataset supply is not qualified for this deployment");
         }
