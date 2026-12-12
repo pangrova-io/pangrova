@@ -55,6 +55,12 @@ class StagePreparationPolicyTest {
                 Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
         assertThat(StageImportPreparationDispatcher.selectWorker(List.of(worker), BACKEND, mode, HEAP,
                 source, false, Optional.of(role))).isSameAs(worker);
+        var otherRole = new ExactStagePreparationQualification(Sha256Digests.sha256Hex("different-root"),
+                role.acceptanceEvidenceSha256(), role.nativeInventorySha256());
+        assertThatThrownBy(() -> StageImportPreparationDispatcher.selectWorker(List.of(worker), BACKEND, mode, HEAP,
+                source, false, Optional.of(otherRole)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Stage manifest differs from the accepted exact FILE destination");
     }
 
     private static WorkerInfo worker(String name, StagePreparationCapability capability) {

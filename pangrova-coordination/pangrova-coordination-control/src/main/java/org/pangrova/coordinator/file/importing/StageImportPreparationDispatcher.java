@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.file.importing;
 
 import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.coordinator.scheduler.contract.ManagedFilePreparationTransport;
@@ -184,7 +185,7 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
             long heapBytes, StageImportManifest.Source source, boolean cleanupOnly,
             Optional<ExactStagePreparationQualification> exactQualification) {
         if (exactQualification.isPresent() && (mode != StagePublicationMode.EXACT_VERSIONED
-                || !exactQualification.orElseThrow().backendSha256().equals(backendSha256))) {
+                || !Sha256Digests.equalSha256(exactQualification.orElseThrow().backendSha256(), backendSha256))) {
             throw new IllegalStateException("Stage manifest differs from the accepted exact FILE destination");
         }
         String mimeType = StageImportManifest.mimeType(source.relativePath());
