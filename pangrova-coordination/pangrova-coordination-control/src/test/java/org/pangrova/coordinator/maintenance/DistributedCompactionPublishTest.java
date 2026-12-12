@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import org.pangrova.coordinator.query.statement.CompactionPageExecution;
 import org.pangrova.coordinator.query.statement.CompactionSettlementReplay;
 
@@ -108,9 +109,35 @@ class DistributedCompactionPublishTest {
         var observed = new ArrayList<CompactionMaintenance.Settlement>();
         current.visit(observed::add);
         assertThat(observed).containsExactlyElementsOf(initial);
-        assertThat(checks.get()).isEqualTo(2); // One page and the final verified sequence.
-        org.assertj.core.api.Assertions.assertThatThrownBy(() -> original.visit(ignored -> {}))
+        assertThat(checks.get()).isEqualTo(3); // Before reading, before the callback, and after verification.
+        assertThatThrownBy(() -> original.visit(ignored -> {}))
                 .isInstanceOf(IllegalStateException.class).hasMessage("Original visitor expired");
+    }
+
+    @Test
+    void visitorDeadlineDuringWindowLoadStopsBeforeTheFirstFormatCallback() {
+        var fixture = new PublishFixture();
+        var state = fixture.execution().advance(FIRST, fixture::requireAuthority);
+        var replay = new CompactionSettlementReplay(PLAN);
+        replay.append(state);
+        var sealed = replay.seal(fixture);
+        var active = new AtomicBoolean(true);
+        fixture.afterWindowRead = () -> active.set(false);
+        var source = sealed.open(() -> {
+            if (!active.get()) throw new IllegalStateException("Original visitor expired");
+        });
+        var observed = new ArrayList<CompactionMaintenance.Settlement>();
+
+        assertThatThrownBy(() -> source.visit(observed::add))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Original visitor expired");
+        assertThat(fixture.windowReads).isOne();
+        assertThat(observed).isEmpty();
+
+        sealed.open(fixture::requireAuthority).visit(observed::add);
+        assertThat(observed).containsExactly(
+                new CompactionMaintenance.Settlement(state.issued().page(), state.settled().orElseThrow()));
+        assertThat(fixture.windowReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(2);
     }
 
     @Test
@@ -168,6 +195,8 @@ class DistributedCompactionPublishTest {
         private final List<String> events = new ArrayList<>();
         private boolean published = false;
         private int actualStages;
+        private int windowReads;
+        private Runnable afterWindowRead = () -> {};
 
         private PublishFixture() {
             pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.empty()));
@@ -230,6 +259,14 @@ class DistributedCompactionPublishTest {
         public Optional<State> load(CompactionPlanPage.Cursor cursor) {
             requireAuthority();
             return Optional.ofNullable(records.get(cursor));
+        }
+
+        @Override
+        public List<State> loadWindow(CompactionPlanPage.Cursor first, int maxPages) {
+            var window = CompactionPageAuthority.super.loadWindow(first, maxPages);
+            windowReads++;
+            afterWindowRead.run();
+            return window;
         }
 
         @Override

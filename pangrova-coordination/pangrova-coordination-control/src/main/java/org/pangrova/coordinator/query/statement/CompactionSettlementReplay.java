@@ -95,12 +95,10 @@ public final class CompactionSettlementReplay {
             if (states.isEmpty() || states.size() > requested) {
                 throw new IllegalStateException("Compaction settlement missing during publication replay");
             }
-            boolean first = true;
             for (var state : states) {
-                // The read window owns no active transaction during a format
-                // callback. Recheck the original live fence before each use.
-                if (!first) requireLease.run();
-                first = false;
+                // The durable read may outlast the current visitor's fence.
+                // Recheck after the read, including before the first format callback.
+                requireLease.run();
                 replay.append(state);
                 visitor.accept(new CompactionMaintenance.Settlement(
                         state.issued().page(), state.settled().orElseThrow()));
