@@ -459,6 +459,11 @@ public class NativeLibraryLoader {
             java.nio.file.Files.copy(input, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
         System.load(target.toString());
+        var jar = java.nio.file.Path.of(NativeLibraryLoader.class.getProtectionDomain()
+                .getCodeSource().getLocation().toURI());
+        var role = jar.getParent().getFileName().toString();
+        java.nio.file.Files.write(java.nio.file.Path.of(System.getenv("FIXTURE_NATIVE_LOADS")),
+                java.util.List.of(role), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
     }
 }
 """)
@@ -643,7 +648,11 @@ public class ObjectStoreProviders {
             target.mkdir(parents=True)
             jar(target / f"{artifact}-{VERSION}-exec.jar", f'fixture.{artifact.replace("-", "_")}', [main])
         output = self.root / "output"
-        release.assemble(project, TAG, commit, "linux-x86_64", native_dir, bundle_dir, output, 10, 2, candidate=True)
+        loads = self.root / "native-loads.txt"
+        with patch.dict(os.environ, {"FIXTURE_NATIVE_LOADS": str(loads)}):
+            release.assemble(project, TAG, commit, "linux-x86_64", native_dir, bundle_dir, output, 10, 2,
+                             candidate=True)
+        self.assertCountEqual(loads.read_text().splitlines(), ["worker", "standalone"])
         name = f"pangrova-{TAG[1:]}-linux-x86_64"
         metadata = json.loads((output / (name + ".json")).read_text())
         self.assertEqual({"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True},
