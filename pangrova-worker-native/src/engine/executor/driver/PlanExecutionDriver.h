@@ -100,6 +100,7 @@ class PlanExecutionDriver {
   // Propagates cancel to VeloxTaskRunner if active, closes output
   // queue to unblock consumers, and transitions lifecycle to CANCELLED.
   void cancel();
+  void discardResultOutput();
 
   // Whether cancel has been requested (atomic, lock-free).
   bool isCancelled() const;

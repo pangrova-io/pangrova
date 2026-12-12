@@ -215,6 +215,15 @@ void PlanExecutionDriver::cancel() {
   }
 }
 
+void PlanExecutionDriver::discardResultOutput() {
+  std::shared_ptr<velox::VeloxTaskRunner> runner;
+  {
+    std::lock_guard<std::mutex> lock(runner_mutex_);
+    runner = active_runner_;
+  }
+  if (runner) runner->abortResultOutput(arrow::Status::Cancelled("Result task cancelled"));
+}
+
 bool PlanExecutionDriver::isCancelled() const {
   return cancelled_.load();
 }

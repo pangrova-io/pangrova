@@ -188,6 +188,11 @@ void TaskExecutor::bindHandle(int64_t executor_handle, const TaskFailureReporter
 }
 
 void TaskExecutor::cancel() {
+  stopExecution();
+  if (config_.is_result_task) execution_driver_->discardResultOutput();
+}
+
+void TaskExecutor::stopExecution() {
   sealShuffleStarts();
   stopDeadlineWatchdog();
   if (lifecycle_.isTerminal()) return;
@@ -223,7 +228,7 @@ void TaskExecutor::releaseInternal() {
   if (lifecycle_.state() != ExecutorState::FINISHED) {
     router_.abortShuffle();
   }
-  cancel();
+  stopExecution();
   if (execution_driver_) {
     execution_driver_->join();
   }

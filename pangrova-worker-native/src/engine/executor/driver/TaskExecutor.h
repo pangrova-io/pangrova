@@ -320,6 +320,7 @@ class TaskExecutor {
   void startDeadlineWatchdog();
   void stopDeadlineWatchdog();
   void failDeadline();
+  void stopExecution();
   void releaseInternal();
   void sealShuffleStarts();
   shuffle::ShuffleControlGate::Lease acquireExecutionStart();

@@ -1280,9 +1280,16 @@ bool VeloxTaskRunner::commitResultOutput() {
 }
 
 void VeloxTaskRunner::failResultOutput(const std::string& failure) {
+  abortResultOutput(arrow::Status::ExecutionError(failure));
+}
+
+void VeloxTaskRunner::abortResultOutput(const arrow::Status& failure) {
   if (!result_queue_) return;
   result_ownership_->revokeAuthority();
-  result_queue_->abort(arrow::Status::ExecutionError(failure));
+  result_queue_->abort(failure);
+  // Explicit cancellation also revokes a sealed result already held for a reader.
+  // Outstanding RPC and batch owners release their individual leases independently.
+  result_ownership_->revokeAndClearQueue();
   revokeResultOutput();
 }
 

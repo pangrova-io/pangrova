@@ -1788,7 +1788,10 @@ requires `STREAM`; update paths accept terminal `NONE` without opening Flight. T
 JDBC result set holds the current Flight batch,
 while the Arrow allocator bounds the transport receive window. Closing a partial
 result closes the Flight call and requests cancellation for its active query
-identity. Cancellation acknowledgement and physical release are separate events.
+identity. An explicit cancellation revokes result access and discards queued rows,
+including a sealed page that no client opened. A normal producer completion keeps
+those rows available for Flight. Readers and exported Arrow batches retain their
+own resources until they close.
 
 #### 3.3.12 Configuration Reference
 

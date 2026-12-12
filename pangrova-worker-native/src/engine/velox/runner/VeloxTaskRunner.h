@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <arrow/status.h>
 #include <folly/futures/Future.h>
 
 #include "engine/executor/driver/TaskFailureReporter.h"
@@ -252,6 +253,7 @@ class VeloxTaskRunner
   // successful terminal state. A failed flush must leave the stream abortable.
   void finalizeShuffleOutput();
   bool commitResultOutput();
+  void abortResultOutput(const arrow::Status& failure);
   void failResultOutput(const std::string& failure);
 
   void cleanup();

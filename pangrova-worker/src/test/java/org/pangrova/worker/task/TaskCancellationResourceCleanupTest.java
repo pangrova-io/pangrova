@@ -113,6 +113,22 @@ class TaskCancellationResourceCleanupTest {
     }
 
     @Test
+    void cancellingASealedUnclaimedResultReleasesItsBufferedRows() throws Exception {
+        try (var runtime = new ActualNativeTaskFixture();
+                var tasks = new ActualTaskManagerFixture(runtime, "sealed-unclaimed-result")) {
+            var request = runtime.valuesRequest(true);
+            var info = tasks.submitReadable(request);
+            long handle = info.executorHandle();
+            await().atMost(Duration.ofSeconds(20))
+                    .until(() -> runtime.drainEvidence(handle, request).getProducerStopped());
+            assertThat(runtime.drainEvidence(handle, request).getDrained()).isFalse();
+            assertThat(tasks.manager().cancelTask(info.taskId()).isSuccess()).isTrue();
+            tasks.awaitState(info, org.pangrova.worker.enums.TaskState.CANCELLED);
+            assertRetired(runtime, info, handle);
+        }
+    }
+
+    @Test
     void failedNativeJoinKeepsBudgetAndRetriesAfterActualRpcDrains() throws Exception {
         try (var runtime = new ActualNativeTaskFixture();
              var tasks = new ActualTaskManagerFixture(runtime, "actual-cancel-rpc")) {
