@@ -13,11 +13,13 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.enums.FieldIdStability;
+import org.pangrova.connector.api.enums.FileGranularity;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -26,6 +28,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -69,6 +72,7 @@ import java.util.Set;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Typed retained Paimon cohort and real Calcite graph only, not claimed as a serving SDK publication. */
 class PaimonMaterializationInputQualificationTest {
@@ -79,17 +83,10 @@ class PaimonMaterializationInputQualificationTest {
 
     @Test
     void originalPaimonReceiptsProduceDeterministicRelationalInputAllocation() {
-        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", "s3://qualification/warehouse", "metastore", "pangrova"), "", Set.of(TENANT),
-                UUID.randomUUID().toString(), 1, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
+        var descriptor = catalog();
         var fixture = new RetainedPaimonFixture(descriptor);
         var relation = relation(fixture.selection());
-        var root = fixture.publication.root();
-        var hold = new DatasetSourceHold(new TrainingDatasetLifecycleStore.Source(SOURCE, "1", "PAIMON",
-                root.tableUuid().toString(), TABLE_ROOT, root.schemaFingerprint()),
-                Sha256Digests.sha256Hex(CatalogExecutionBindingFactory.from(descriptor).toByteArray()),
-                fixture.publication.reference().readIdentity(),
-                SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("fixture")).id());
+        var hold = fixture.hold(descriptor);
         var members = List.of(new TrainingDatasetLifecycleStore.SourceHoldStatus(hold, TrainingDatasetPinState.PINNED));
         var plan = new RetainedMaterializationInputPlan(members, relation);
         var reverse = new RetainedMaterializationInputPlan(members, relation);
@@ -109,6 +106,90 @@ class PaimonMaterializationInputQualificationTest {
         var expected = FeatureExportStageGraph.fixedAllocation(relation.stageGraph(), Map.of(SOURCE, original));
         assertThat(result.allocationSha256()).isEqualTo(expected.sha256());
         assertThat(reverse.finish()).isEqualTo(result);
+    }
+
+    @Test
+    void authoritativeFilesChargeTheirLargestUsedVariantOnceInTheSharedBudget() {
+        var descriptor = catalog();
+        var fixture = new RetainedPaimonFixture(descriptor);
+        var hold = fixture.hold(descriptor);
+        var costs = fixture.files.stream().mapToInt(PaimonMaterializationInputQualificationTest::encodedBytes).sum();
+        var ordinary = ordinaryShard(descriptor, costs);
+        var budget = ordinary.budget();
+        var uses = Set.of(RetainedDescriptorUse.values());
+        for (var file : fixture.files) {
+            var observed = DatasetRetainedSourceAuthority.RetainedSplitEvidence.observe(
+                    hold, file.candidate().descriptor(), file, uses, budget);
+            assertThat(observed.descriptor(RetainedDescriptorUse.COVERAGE)).isEqualTo(file.candidate().descriptor());
+            assertThat(observed.descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)).isEqualTo(file.submissionSplit());
+            assertThat(ExactSourceReadContract.require(observed.descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)))
+                    .isEqualTo(ExactSourceReadContract.require(file.candidate().descriptor()));
+        }
+        assertThat(ordinary.encoded().remainingBytes()).isZero();
+    }
+
+    @Test
+    void rejectedAuthoritativeFileNeverBecomesASecondEmittedMember() {
+        var descriptor = catalog();
+        var fixture = new RetainedPaimonFixture(descriptor);
+        var hold = fixture.hold(descriptor);
+        var first = fixture.files.get(0);
+        var second = fixture.files.get(1);
+        int bytes = first.submissionSplit().getSerializedSize() + second.submissionSplit().getSerializedSize() - 1;
+        var ordinary = ordinaryShard(descriptor, bytes);
+        var budget = ordinary.budget();
+        var uses = Set.of(RetainedDescriptorUse.PHYSICAL_LOCATOR);
+        var members = new java.util.ArrayList<org.pangrova.protocol.v2.DataSplit>();
+
+        members.add(DatasetRetainedSourceAuthority.RetainedSplitEvidence.observe(
+                hold, first.candidate().descriptor(), first, uses, budget)
+                .descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR));
+        assertThat(ordinary.encoded().remainingBytes()).isEqualTo(second.submissionSplit().getSerializedSize() - 1);
+        assertThatThrownBy(() -> members.add(DatasetRetainedSourceAuthority.RetainedSplitEvidence.observe(
+                hold, second.candidate().descriptor(), second, uses, budget)
+                .descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("stage metadata budget");
+        assertThat(members).containsExactly(first.submissionSplit());
+    }
+
+    private record SharedBudget(DatasetRetainedSourceAuthority.CoverageBudget budget,
+            SplitPlanningBudget.EncodedMetadataBudget encoded) {}
+
+    private static SharedBudget ordinaryShard(CatalogDescriptor descriptor, long retainedPaimonBytes) {
+        var catalog = CatalogExecutionBindingFactory.from(descriptor).toBuilder()
+                .setConnectorProvider("iceberg").build();
+        var source = new TrainingDatasetLifecycleStore.Source("lake.db.ordinary", "47", "ICEBERG",
+                UUID.randomUUID().toString(), "s3://qualification/warehouse/ordinary", "d".repeat(64));
+        var hold = new DatasetSourceHold(source, Sha256Digests.sha256Hex(catalog.toByteArray()),
+                Sha256Digests.sha256Hex("ordinary"), SnapshotPinOwner.forTrainingDataset("7".repeat(64)).id());
+        var uri = source.location() + "/data.parquet";
+        var ordinary = DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
+                "iceberg", source.id(), source.snapshot(), uri, uri, 0, 128, Map.of(),
+                FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_PARQUET).build()))
+                .toBuilder().setCatalog(catalog).build();
+        int bytes = ordinary.getSerializedSize();
+        var encoded = new SplitPlanningBudget.EncodedMetadataBudget(retainedPaimonBytes + bytes);
+        // Ordinary connector metadata has already consumed its original stage byte reservation.
+        assertThat(encoded.reserve(bytes)).isEqualTo(bytes);
+        var stage = new SplitPlanningBudget(SplitPlanningBudget.standard().deadlineNanos(),
+                8, FileGranularity.WHOLE_OBJECT, encoded);
+        var budget = new DatasetRetainedSourceAuthority.CoverageBudget(stage);
+        var observed = DatasetRetainedSourceAuthority.RetainedSplitEvidence.observe(
+                hold, ordinary, null, Set.of(RetainedDescriptorUse.values()), budget);
+        assertThat(observed.descriptor(RetainedDescriptorUse.COVERAGE)).isSameAs(ordinary);
+        assertThat(observed.descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)).isSameAs(ordinary);
+        assertThat(encoded.remainingBytes()).isEqualTo(retainedPaimonBytes);
+        return new SharedBudget(budget, encoded);
+    }
+
+    private static int encodedBytes(PaimonRetainedFileRead file) {
+        return Math.max(file.candidate().descriptor().getSerializedSize(), file.submissionSplit().getSerializedSize());
+    }
+
+    private static CatalogDescriptor catalog() {
+        return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("warehouse", "s3://qualification/warehouse", "metastore", "pangrova"), "", Set.of(TENANT),
+                UUID.randomUUID().toString(), 1, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
     }
 
     private static AuthorizedRelation relation(ConnectorReadSelection selected) {
@@ -191,6 +272,15 @@ class PaimonMaterializationInputQualificationTest {
             return new PaimonRetainedFileRead(publication, new PaimonRetainedFileRead.Candidate(index,
                     ExactSourceReadContract.attach(raw, location.exactRevision(key, revision, 200))),
                     new CatalogObjectMembership.Receipt(scope.namespaceId(), uri, revision, 200, "e".repeat(64)));
+        }
+
+        DatasetSourceHold hold(CatalogDescriptor descriptor) {
+            var root = publication.root();
+            return new DatasetSourceHold(new TrainingDatasetLifecycleStore.Source(SOURCE, "1", "PAIMON",
+                    root.tableUuid().toString(), TABLE_ROOT, root.schemaFingerprint()),
+                    Sha256Digests.sha256Hex(CatalogExecutionBindingFactory.from(descriptor).toByteArray()),
+                    publication.reference().readIdentity(),
+                    SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex("fixture")).id());
         }
 
         ConnectorReadSelection selection() { return observation.selection(); }

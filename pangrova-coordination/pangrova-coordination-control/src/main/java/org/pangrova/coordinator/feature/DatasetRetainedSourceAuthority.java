@@ -22,6 +22,7 @@ import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.split.SplitFetcher;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.query.api.session.QuerySession;
@@ -353,7 +354,7 @@ public final class DatasetRetainedSourceAuthority {
 
         private CandidatePlan inspect(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
                 QuerySession caller, AuthorizedRelation relation) {
-            return inspectLocked(receipt, caller, relation, catalogs, retention, ignored -> {});
+            return inspectLocked(receipt, caller, relation, catalogs, retention, Optional.empty());
         }
 
         /** Enumerate real protected split metadata under the same locked version/member observation. */
@@ -386,7 +387,7 @@ public final class DatasetRetainedSourceAuthority {
                 var receipt = lifecycle.snapshotQualifications().recordQualification(key, intent, now, locked -> {
                     var allocator = new RetainedMaterializationInputPlan(locked.members(), relation);
                     var coverage = inspectLocked(locked, caller, relation, catalogs, retention,
-                            evidence -> allocator.accept(evidence.descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)));
+                            Optional.of(allocator::accept));
                     var allocation = allocator.finish();
                     if (caller.queryAuthority().orElseThrow().isClosed()) {
                         throw new IllegalStateException("Dataset query closed during materialization allocation");
@@ -449,7 +450,7 @@ public final class DatasetRetainedSourceAuthority {
 
     private static CandidatePlan inspectLocked(TrainingDatasetLifecycleStore.SnapshotPlanningReceipt receipt,
             QuerySession caller, AuthorizedRelation relation, CatalogRegistry catalogs,
-            TrainingDatasetSourceRetention retention, Consumer<RetainedSplitEvidence> additional) {
+            TrainingDatasetSourceRetention retention, Optional<Consumer<DataSplit>> allocation) {
         var validateOwner = retention.ownerValidator(receipt.version(), receipt.members());
         verifyPlanningSchemas(receipt, relation);
         var fence = pinnedFence(receipt.version(), receipt.logical(), receipt.members(), relation, validateOwner);
@@ -464,10 +465,14 @@ public final class DatasetRetainedSourceAuthority {
             coverage.put(id, new java.util.TreeMap<>(org.pangrova.common.text.Utf8Order::compareUnsigned));
         }
         var guarded = caller.withSourceSnapshots(selectors).withSnapshotReadFence(fence);
+        var uses = allocation.isPresent()
+                ? Set.of(RetainedDescriptorUse.COVERAGE, RetainedDescriptorUse.PHYSICAL_LOCATOR)
+                : Set.of(RetainedDescriptorUse.COVERAGE);
         visitRetainedEvidence(receipt.version(), receipt.members(), guarded, relation, catalogs, retention,
-                validateOwner, SplitPlanningBudget.standard(), evidence -> {
+                validateOwner, SplitPlanningBudget.standard(), uses, evidence -> {
                     recordSplit(evidence.descriptor(RetainedDescriptorUse.COVERAGE), coverage);
-                    additional.accept(evidence);
+                    allocation.ifPresent(consumer -> consumer.accept(
+                            evidence.descriptor(RetainedDescriptorUse.PHYSICAL_LOCATOR)));
                 });
         var summary = new HashMap<String, SplitCoverage>();
         coverage.forEach((id, descriptors) -> summary.put(id, coverage(id, descriptors)));
@@ -476,12 +481,38 @@ public final class DatasetRetainedSourceAuthority {
     }
 
     /** Both descriptor domains are derived from the same exact retained source observation. */
-    private record RetainedSplitEvidence(DatasetSourceHold hold, DataSplit ordinary,
-            org.pangrova.protocol.catalog.PaimonRetainedFileRead authoritative) {
+    record RetainedSplitEvidence(DataSplit coverage, DataSplit physical) {
+        static RetainedSplitEvidence observe(DatasetSourceHold hold, DataSplit ordinary,
+                PaimonRetainedFileRead authoritative, Set<RetainedDescriptorUse> uses, CoverageBudget budget) {
+            if (authoritative == null) {
+                DatasetSelectedSourceEvidence.requireSplit(hold, ordinary);
+                return new RetainedSplitEvidence(ordinary, ordinary);
+            }
+            var coverage = select(hold, authoritative, uses, RetainedDescriptorUse.COVERAGE);
+            var physical = select(hold, authoritative, uses, RetainedDescriptorUse.PHYSICAL_LOCATOR);
+            // The requested variants describe one immutable Paimon split, not two source reads.
+            budget.requireAuthoritativeBytes(Math.max(encodedBytes(coverage), encodedBytes(physical)));
+            return new RetainedSplitEvidence(coverage, physical);
+        }
+
+        private static DataSplit select(DatasetSourceHold hold, PaimonRetainedFileRead authoritative,
+                Set<RetainedDescriptorUse> uses, RetainedDescriptorUse use) {
+            if (!uses.contains(use)) return null;
+            var split = use.fromPaimon(authoritative);
+            DatasetSelectedSourceEvidence.requireSplit(hold, split);
+            return split;
+        }
+
+        private static int encodedBytes(DataSplit split) {
+            return split == null ? 0 : split.getSerializedSize();
+        }
+
         DataSplit descriptor(RetainedDescriptorUse use) {
-            var selected = authoritative == null ? ordinary : use.fromPaimon(authoritative);
-            DatasetSelectedSourceEvidence.requireSplit(hold, selected);
-            return selected;
+            var selected = switch (use) {
+                case COVERAGE -> coverage;
+                case PHYSICAL_LOCATOR -> physical;
+            };
+            return Objects.requireNonNull(selected, "Original retained split descriptor");
         }
     }
 
@@ -495,13 +526,13 @@ public final class DatasetRetainedSourceAuthority {
             Consumer<DatasetSourceHold> validateOwner, SplitPlanningBudget planningBudget,
             RetainedDescriptorUse use, Consumer<DataSplit> visitor) {
         visitRetainedEvidence(version, retained, guarded, relation, catalogs, retention, validateOwner,
-                planningBudget, evidence -> visitor.accept(evidence.descriptor(use)));
+                planningBudget, Set.of(use), evidence -> visitor.accept(evidence.descriptor(use)));
     }
 
     private static void visitRetainedEvidence(Version version, List<SourceHoldStatus> retained, QuerySession guarded,
             AuthorizedRelation relation, CatalogRegistry catalogs, TrainingDatasetSourceRetention retention,
             Consumer<DatasetSourceHold> validateOwner, SplitPlanningBudget planningBudget,
-            Consumer<RetainedSplitEvidence> visitor) {
+            Set<RetainedDescriptorUse> uses, Consumer<RetainedSplitEvidence> visitor) {
         var members = new HashMap<String, DatasetSourceHold>();
         retained.forEach(member -> members.put(member.hold().source().id(), member.hold()));
         var budget = new CoverageBudget(planningBudget);
@@ -511,13 +542,13 @@ public final class DatasetRetainedSourceAuthority {
                 throw new IllegalStateException("Dataset retained metadata query closed during planning");
             }
         };
-        java.util.function.BiConsumer<DataSplit, org.pangrova.protocol.catalog.PaimonRetainedFileRead> visit =
+        java.util.function.BiConsumer<DataSplit, PaimonRetainedFileRead> visit =
                 (split, authoritative) -> {
                     checkpoint.run();
                     budget.record();
                     var hold = members.get(split.getSourceId());
                     if (hold == null) throw new IllegalStateException("Dataset split contains an unretained source");
-                    visitor.accept(new RetainedSplitEvidence(hold, split, authoritative));
+                    visitor.accept(RetainedSplitEvidence.observe(hold, split, authoritative, uses, budget));
                 };
         checkpoint.run();
         retained.forEach(member -> validateOwner.accept(member.hold()));
@@ -596,6 +627,13 @@ public final class DatasetRetainedSourceAuthority {
                 throw new IllegalStateException("Dataset split coverage exceeds its stage capacity");
             }
             count++;
+        }
+
+        void requireAuthoritativeBytes(int bytes) {
+            requireCurrent();
+            if (stage.encodedMetadata().reserve(bytes) != bytes) {
+                throw new IllegalStateException("Dataset retained Paimon split exceeds its stage metadata budget");
+            }
         }
 
         void requireCurrent() {
