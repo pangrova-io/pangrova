@@ -157,7 +157,7 @@ final class IcebergAcceptedReads {
     }
 
     void requireOrdinarySystemTable(ConnectorSession session, SchemaTableName table) {
-        if (lookup(session, table, OptionalLong.empty()).isPresent()) {
+        if (lookup(session, table, OptionalLong.empty()).isPresent() || initialWriteSeed(session, table).isPresent()) {
             throw new UnsupportedOperationException(
                     "Iceberg system metadata requires original manifest versions for receipt-backed tables");
         }

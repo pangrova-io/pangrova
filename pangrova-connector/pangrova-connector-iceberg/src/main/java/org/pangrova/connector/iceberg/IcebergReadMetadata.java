@@ -567,8 +567,12 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
     @Override
     public Optional<java.time.Instant> resolveSnapshotTimestamp(
             ConnectorSession session, String schemaName, String tableName, long snapshotId) {
-        var head = acceptedReads.lookup(session, new SchemaTableName(schemaName, tableName), OptionalLong.empty());
+        var name = new SchemaTableName(schemaName, tableName);
+        var head = acceptedReads.lookup(session, name, OptionalLong.empty());
         if (head.isPresent()) return acceptedReads.withTable(head.get(), sdk ->
+                IcebergSnapshotResolver.resolveTimestamp(sdk, snapshotId));
+        var initial = acceptedReads.initialWriteSeed(session, name);
+        if (initial.isPresent()) return acceptedReads.withInitialTable(initial.orElseThrow(), sdk ->
                 IcebergSnapshotResolver.resolveTimestamp(sdk, snapshotId));
         return IcebergSnapshotResolver.resolveTimestamp(catalog, schemaName, tableName, snapshotId);
     }
@@ -579,6 +583,9 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
         IcebergTableHandle handle = (IcebergTableHandle) table;
         var selected = acceptedReads.lookup(session, handle);
         if (selected.isPresent()) return acceptedReads.withTable(selected.get(), IcebergReadMetadata::references);
+        var initial = acceptedReads.initialWriteSeed(session, handle);
+        if (initial.isPresent()) return acceptedReads.withInitialTable(
+                initial.orElseThrow(), IcebergReadMetadata::references);
         return references(catalogTables.resolveTable(handle));
     }
 
@@ -599,6 +606,9 @@ abstract class IcebergReadMetadata implements ConnectorMetadata, QuerySnapshotRe
             String refType, String refName) {
         var head = acceptedReads.lookup(session, tableName, OptionalLong.empty());
         if (head.isPresent()) return acceptedReads.withTable(head.get(), sdk ->
+                IcebergSnapshotResolver.resolveRefSnapshotId(sdk, refType, refName));
+        var initial = acceptedReads.initialWriteSeed(session, tableName);
+        if (initial.isPresent()) return acceptedReads.withInitialTable(initial.orElseThrow(), sdk ->
                 IcebergSnapshotResolver.resolveRefSnapshotId(sdk, refType, refName));
         return IcebergSnapshotResolver.resolveRefSnapshotId(catalog, tableName, refType, refName);
     }

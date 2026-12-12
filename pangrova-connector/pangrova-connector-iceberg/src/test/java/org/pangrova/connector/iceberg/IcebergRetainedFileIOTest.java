@@ -591,7 +591,7 @@ class IcebergRetainedFileIOTest {
         };
     }
 
-    private static OssVersionedObjectFixture versionedWire(SSLContext tls) throws IOException {
+    static OssVersionedObjectFixture versionedWire(SSLContext tls) throws IOException {
         return new OssVersionedObjectFixture(tls, bytes -> {
             var crc = new CRC64();
             crc.update(bytes, 0, bytes.length);

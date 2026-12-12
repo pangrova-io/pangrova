@@ -1,12 +1,15 @@
 package org.pangrova.connector.iceberg;
 
 import org.pangrova.protocol.source.CanonicalConnectorSplit;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
@@ -24,7 +27,16 @@ import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
+import org.pangrova.connector.api.metadata.IcebergInitialWriteSeed;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
 import org.pangrova.connector.api.metadata.DynamicFilter;
@@ -59,6 +71,120 @@ class IcebergReadSelectionIntegrationTest {
         @Override public Optional<String> getSchema() { return Optional.of("db"); }
         @Override public Map<String, String> getProperties() { return Map.of("queryId", "read", "tenant_id", "tenant"); }
     };
+
+    @Test
+    void originalCreateResolvesSnapshotAndBranchMetadataOnlyFromItsVerifiedEmptySeed() throws Exception {
+        var name = new SchemaTableName("db", "seed");
+        try (var catalog = catalog();
+                var ca = new TestTlsAuthority(warehouse);
+                var wire = IcebergRetainedFileIOTest.versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("iceberg-seed", "localhost", false)))) {
+            Table live = create(catalog, name.table());
+            write(live, 1);
+            long newer = live.currentSnapshot().snapshotId();
+            var ordinary = new IcebergMetadata(catalog, "bound");
+            assertThat(ordinary.resolveSnapshotTimestamp(SESSION, name.schema(), name.table(), newer)).isPresent();
+            assertThat(ordinary.resolveRefSnapshotId(SESSION, name, "BRANCH", "main")).hasValue(newer);
+
+            var tls = TestHttpsEndpoint.trustContext(ca.root());
+            var seed = originalSeed(name, wire.endpoint(), tls);
+            var host = (ManagedSourceCatalog) java.lang.reflect.Proxy.newProxyInstance(
+                    ManagedSourceCatalog.class.getClassLoader(), new Class<?>[]{ManagedSourceCatalog.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "deployment" -> seed.catalog().deployment();
+                        case "retainedIcebergSnapshot" -> Optional.empty();
+                        case "initialIcebergWriteSeed" -> {
+                            assertThat(args[0]).isEqualTo(seed.key());
+                            yield Optional.of(seed);
+                        }
+                        default -> throw new AssertionError(method);
+                    });
+            var reads = new IcebergAcceptedReads(Optional.of(host), () -> IcebergRetainedFileIOTest.provider(tls));
+            var metadata = new IcebergMetadata(catalog, "bound", IcebergMetadata.DEFAULT_PIN_TTL_MS,
+                    IcebergMetadata.DEFAULT_COMMIT_TIMEOUT_MS, Set.of(), null, true,
+                    new IcebergMetadata.HostPorts(reads, Optional.empty()));
+            var handle = metadata.getTableHandle(SESSION, name);
+            wire.clearRequests();
+            assertThat(metadata.resolveSnapshotTimestamp(SESSION, name.schema(), name.table(), newer)).isEmpty();
+            assertThat(metadata.resolveRefSnapshotId(SESSION, name, "BRANCH", "main")).isEmpty();
+            assertThat(metadata.listSnapshotReferences(SESSION, handle)).isEmpty();
+            assertThat(wire.requests()).isNotEmpty().allSatisfy(request -> {
+                assertThat(request.method()).isIn("GET", "HEAD");
+                assertThat(request.query()).isEqualTo("versionId=" + seed.metadata().revision().versionId());
+            });
+            assertThatThrownBy(() -> metadata.getSystemTable(SESSION, handle, "refs"))
+                    .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("original manifest");
+        }
+    }
+
+    private static IcebergInitialWriteSeed originalSeed(SchemaTableName name, String endpoint,
+            javax.net.ssl.SSLContext tls) throws Exception {
+        String warehouseUri = "oss://fixture-bucket/warehouse";
+        String root = warehouseUri + "/seed";
+        String relative = "metadata/00000.metadata.json";
+        var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("bound", "original", 1),
+                "iceberg", Map.of("type", "jdbc", "warehouse", warehouseUri,
+                        "native.storage.oss.endpoint", endpoint, "native.storage.oss.region", "cn-hangzhou",
+                        "native.storage.oss.path-style-access", "true"), Set.of("tenant"));
+        var location = IcebergReservedWritePlan.location(declaration, root);
+        var table = TableMetadata.newTableMetadata(SCHEMA, PartitionSpec.unpartitioned(), root,
+                Map.of("format-version", "2"));
+        byte[] bytes = TableMetadataParser.toJson(table).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        try (var store = IcebergRetainedFileIOTest.provider(tls)) {
+            var revision = store.accessor(location.profile()).putReservedRevision(location, relative,
+                    new java.io.ByteArrayInputStream(bytes), bytes.length, "application/json");
+            var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), root);
+            var exact = new CatalogObjectMembership.ExactReceipt(root + "/" + relative, revision,
+                    Sha256Digests.sha256Hex(bytes));
+            var membership = CatalogObjectMembership.retained(scope,
+                    List.of(exact.toMembershipReceipt(scope)).iterator());
+            return new IcebergInitialWriteSeed(declaration, new SourceTableKey("tenant", name),
+                    UUID.fromString(table.uuid()), root, exact.uri(), new RetainedIcebergSnapshot.Member(revision,
+                    exact.sha256()), membership.digest(scope));
+        }
+    }
+
+    @Test
+    void identityPartitionUsesItsSelectedFieldIdAcrossRenameAndNameReuse() throws Exception {
+        try (var catalog = catalog()) {
+            var schema = new Schema(Types.NestedField.optional(1, "area", Types.StringType.get()));
+            var spec = PartitionSpec.builderFor(schema).identity("area", "area_key").build();
+            var name = new SchemaTableName("db", "areas");
+            var table = catalog.createTable(TableIdentifier.of(name.schema(), name.table()), schema, spec,
+                    Map.of("format-version", "2"));
+            var append = table.newAppend();
+            for (String value : new String[]{"west", "null", null}) {
+                var row = GenericRecord.create(table.schema());
+                row.setField("area", value);
+                var partition = new org.apache.iceberg.PartitionKey(table.spec(), table.schema());
+                partition.partition(row);
+                var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+                var writer = Parquet.writeData(output).schema(table.schema())
+                        .createWriterFunc(GenericParquetWriter::create)
+                        .withSpec(table.spec()).withPartition(partition).build();
+                try (writer) {
+                    writer.write(row);
+                }
+                append.appendFile(writer.toDataFile());
+            }
+            append.commit();
+            String original = Long.toString(table.currentSnapshot().snapshotId());
+            table.updateSchema().renameColumn("area", "region").commit();
+            table.updateSchema().addColumn("area", Types.StringType.get()).commit();
+
+            var metadata = new IcebergMetadata(catalog, "bound");
+            var handle = metadata.getTableHandle(SESSION, name);
+            var manager = new IcebergSplitManager("bound", catalog, new IcebergExpressionToSubstrait());
+            for (boolean history : new boolean[]{false, true}) {
+                var binding = metadata.bindRead(SESSION, history ? handle.withTimeTravelSnapshot(original) : handle);
+                var planned = drainSplits(manager.getBoundSplits(ConnectorTransactionHandle.empty(), SESSION,
+                        metadata, binding, DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard()));
+                String column = history ? "area" : "region";
+                assertThat(planned.stream().map(DataSplitProtoCodec::stringPartitionValues).toList())
+                        .containsExactlyInAnyOrder(Map.of(column, "west"), Map.of(column, "null"), Map.of());
+            }
+        }
+    }
 
     @Test
     void schemaIdentityKeepsAFieldAcrossRenameAndDoesNotReuseItAfterReplacement() throws Exception {
