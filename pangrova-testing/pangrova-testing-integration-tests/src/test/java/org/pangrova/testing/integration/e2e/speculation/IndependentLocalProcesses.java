@@ -88,6 +88,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean tlsClosed;
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
+    private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
     private String artifactRoot;
     private Path ossQualificationCa;
@@ -275,6 +276,47 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void enablePhysicalDatasetQualification() {
         if (coordinator != null) throw new IllegalStateException("Configure qualification before starting Coordinator");
         physicalDatasetQualification = true;
+    }
+
+    void enableOrdinaryWriteReceipts() throws IOException {
+        if (coordinator != null) throw new IllegalStateException("Configure ordinary receipts before startup");
+        ordinaryReceiptPort = availablePort();
+    }
+
+    private Path ordinaryRoster() {
+        return workspace.resolve("ordinary-worker-roster.json");
+    }
+
+    void enrollOrdinaryWorkers() throws Exception {
+        var peers = new LinkedHashMap<String, org.pangrova.coordination.api.membership.WorkerRegistrationIdentity>();
+        for (var worker : workers.entrySet()) {
+            requireAlive(worker.getValue());
+            String id = worker.getKey();
+            var actual = org.pangrova.common.lifecycle.ProcessIncarnationStore.readPublishedIdentity(
+                    workspace.resolve("admission-" + id));
+            var registered = acceptedWorkers.get(id).request().workerExecutionIdentity();
+            if (!actual.ownershipDomainId().equals(registered.admissionDomainId())
+                    || !actual.incarnationId().equals(registered.incarnationId())) {
+                throw new IllegalStateException("Local Worker identity differs from registration: " + id);
+            }
+            try (var leaf = Files.newInputStream(workerIdentities.get(id).certificateChain())) {
+                var certificate = java.security.cert.CertificateFactory.getInstance("X.509").generateCertificate(leaf);
+                peers.put(org.pangrova.common.crypto.Sha256Digests.sha256Hex(certificate.getEncoded()),
+                        new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(id,
+                                actual.ownershipDomainId(), actual.incarnationId()));
+            }
+        }
+        reports.setMembershipUnavailable(true);
+        try {
+            stopCoordinator();
+            JsonMapperFactory.shared().writeValue(ordinaryRoster().toFile(),
+                    Map.of("version", 1, "port", ordinaryReceiptPort, "peers", peers));
+            launchQueryCoordinator();
+        } finally {
+            reports.setMembershipUnavailable(false);
+        }
+        long started = System.nanoTime();
+        for (var worker : workers.entrySet()) awaitWorkerCapacity(worker.getKey(), started, worker.getValue());
     }
 
     /** Dedicated trusted fixture entry only; packaged role jars retain their verified classpath and precedence. */
@@ -555,6 +597,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         awaitHealth(id, process, registration.httpPort());
         awaitWorkerCapacity(id, accepted.receivedNanos(), process);
         acceptedWorkers.put(id, accepted);
+
     }
 
     void stopAndRestartFirstWorker() throws Exception {
@@ -573,6 +616,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
             query("SELECT 42", ResultProtocol.GRPC_TLS); // second Worker serves a public query alone
             whileStopped.run();
         });
+    }
+
+    void restartWorker(String id) throws Exception {
+        terminateGracefully(Objects.requireNonNull(workers.get(id)), Duration.ofSeconds(60));
+        replaceExitedWorker(id);
     }
 
     void replaceExitedWorker(String id) throws Exception {
@@ -971,7 +1019,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   host: "%s"
                   port: %d
                   role: %s
-                  admission:
+                %s  admission:
                     state-directory: "%s"
                   internal-auth-secret: "%s"
                   query-peer-key: "%s"
@@ -1009,11 +1057,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 indexing:
                   enabled: %s
                 """.formatted(coordinatorId(), COORDINATOR_HOST, coordinatorPort, role,
+                ordinaryReceiptPort != 0 ? "  task:\n    spill:\n      max-bytes: 268435456\n" : "",
                 workspace.resolve("coordinator-admission"), internalSecret, security.queryPeerKey(),
                 speculation, COORDINATOR_HOST,
                 coordinatorIdentity.certificateChain(), coordinatorIdentity.privateKey(),
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
                 coordinatorJdbcUrl(), security.hostLdapUrl(), indexing)
+                + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
+                        ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");
     }
 
@@ -1079,6 +1130,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
                 + aiWorkerYaml() + stageStorageYaml(id)
+                + (ordinaryReceiptPort == 0 ? "" : "worker.task.file-custody.coordinator-tls-port: "
+                        + ordinaryReceiptPort + "\n")
                 + (originalOssHeldMedia && id.equals(workerId(2))
                         ? "worker.task.file-custody.coordinator-tls-port: " + originalOssHeldCustodyPort + "\n" : "")
                 + (cdcKafkaBootstrap == null ? "" : "worker.cdc.kafka.bootstrap-servers: "

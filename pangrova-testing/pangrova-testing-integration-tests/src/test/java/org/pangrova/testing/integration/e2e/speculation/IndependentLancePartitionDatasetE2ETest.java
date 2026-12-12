@@ -53,13 +53,6 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
              var firstWorker = new ProcessWorkerHttpRelay(firstTarget::get);
              var secondWorker = new ProcessWorkerHttpRelay(secondTarget::get);
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            // Observe the actual admitted Worker requests without modifying or replacing any receipt.
-            processes.reports().mapWorkerHttpPorts(worker -> {
-                boolean initial = worker.workerId().equals("local-worker-1");
-                (initial ? firstTarget : secondTarget).set(
-                        URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
-                return (initial ? firstWorker : secondWorker).port();
-            });
             var relays = List.of(firstWorker, secondWorker);
             objects.start();
             var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
@@ -73,7 +66,17 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             try {
                 processes.allowCatalog(CATALOG, "default");
                 processes.enablePhysicalDatasetQualification();
+                var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
+                processes.reports().mapWorkerHttpPorts(worker -> {
+                    if (!observeReads.get()) return worker.httpPort();
+                    boolean initial = worker.workerId().equals("local-worker-1");
+                    (initial ? firstTarget : secondTarget).set(
+                            URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                    return (initial ? firstWorker : secondWorker).port();
+                });
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
+                processes.enrollOrdinaryWorkers();
                 processes.createSourceCatalog();
                 processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
                         + "'warehouse'='s3://fixture-bucket/warehouse',"
@@ -88,6 +91,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 long snapshot = acceptedVersion(processes.metadataDataSource());
                 assertThat(snapshot).isPositive();
                 processes.command("INSERT INTO " + SOURCE + " VALUES (99, 990, 9900)", FLIGHT);
+                observeReads.set(true);
+                processes.restartWorker("local-worker-1");
                 publish(processes, snapshot);
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 var metadata = api.get(API);

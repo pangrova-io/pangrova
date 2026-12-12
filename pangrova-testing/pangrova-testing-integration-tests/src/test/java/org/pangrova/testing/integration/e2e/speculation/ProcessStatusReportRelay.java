@@ -26,6 +26,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 import java.util.function.ToIntFunction;
 
@@ -44,6 +45,8 @@ final class ProcessStatusReportRelay implements AutoCloseable {
     private final CopyOnWriteArrayList<Throwable> forwardingFailures = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<ReportHold> holds = new CopyOnWriteArrayList<>();
     private volatile ToIntFunction<WorkerRegistrationRequest> httpPortMapping = WorkerRegistrationRequest::httpPort;
+    private final ReentrantReadWriteLock membershipRouting = new ReentrantReadWriteLock(true);
+    private boolean membershipUnavailable;
     private volatile URI coordinator;
     private volatile boolean closed;
 
@@ -64,6 +67,17 @@ final class ProcessStatusReportRelay implements AutoCloseable {
     void reconnect(URI actualCoordinator) {
         if (coordinator == null) throw new IllegalStateException("Coordinator endpoint is not bound");
         coordinator = Objects.requireNonNull(actualCoordinator);
+    }
+
+    /** Drain in-flight membership forwards before intentionally stopping the upstream for roster installation. */
+    void setMembershipUnavailable(boolean unavailable) {
+        var lock = membershipRouting.writeLock();
+        lock.lock();
+        try {
+            membershipUnavailable = unavailable;
+        } finally {
+            lock.unlock();
+        }
     }
 
     void mapWorkerHttpPorts(ToIntFunction<WorkerRegistrationRequest> mapping) {
@@ -94,7 +108,22 @@ final class ProcessStatusReportRelay implements AutoCloseable {
             Registration registration = observeRegistration(exchange, body);
             Heartbeat heartbeat = observeHeartbeat(exchange, body);
             delaySelected(delivery);
-            HttpResponse<byte[]> response = send(exchange, registration == null ? body : mappedRegistration(registration));
+            HttpResponse<byte[]> response;
+            if (registration != null || heartbeat != null) {
+                var lock = membershipRouting.readLock();
+                lock.lock();
+                try {
+                    if (membershipUnavailable) {
+                        exchange.sendResponseHeaders(503, -1);
+                        return;
+                    }
+                    response = send(exchange, registration == null ? body : mappedRegistration(registration));
+                } finally {
+                    lock.unlock();
+                }
+            } else {
+                response = send(exchange, body);
+            }
             if (delivery != null) delivery.response().set(response);
             if (registration != null) registration.response().set(response);
             if (heartbeat != null) heartbeat.response().set(response);

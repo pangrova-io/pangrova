@@ -69,12 +69,6 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
              var firstWorker = new ProcessWorkerHttpRelay(firstTarget::get);
              var secondWorker = new ProcessWorkerHttpRelay(secondTarget::get);
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
-            processes.reports().mapWorkerHttpPorts(worker -> {
-                boolean initial = worker.workerId().equals("local-worker-1");
-                (initial ? firstTarget : secondTarget).set(
-                        URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
-                return (initial ? firstWorker : secondWorker).port();
-            });
             var relays = List.of(firstWorker, secondWorker);
             objects.start();
             var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
@@ -89,12 +83,24 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 processes.allowCatalog("lake", "db");
                 processes.allowCatalog("lance_physical", "default");
                 processes.enablePhysicalDatasetQualification();
+                var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
+                processes.reports().mapWorkerHttpPorts(worker -> {
+                    if (!observeReads.get()) return worker.httpPort();
+                    boolean initial = worker.workerId().equals("local-worker-1");
+                    (initial ? firstTarget : secondTarget).set(
+                            URI.create("http://" + worker.httpHost() + ":" + worker.httpPort()));
+                    return (initial ? firstWorker : secondWorker).port();
+                });
+                processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
+                processes.enrollOrdinaryWorkers();
                 processes.createSourceCatalog();
                 var db = processes.metadataDataSource();
                 String whole = Long.toString(publishWholeSource(processes, db, connector, endpoint, credentials));
                 String partition = Long.toString(publishLanceSource(processes, db, endpoint));
                 var snapshots = Map.of(WHOLE_SOURCE, whole, PARTITION_SOURCE, partition);
+                observeReads.set(true);
+                processes.restartWorker("local-worker-1");
                 publishDataset(processes, snapshots);
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 String manifest = assertMetadata(api, snapshots);
