@@ -103,9 +103,12 @@ final class NativeOutputAllocationValidation {
         validateSchemaAndStaging(binding, allocation);
         var expectedProfile = org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(
                 handle.nativeDatasetSchemaProfile());
-        if (binding.hasOrdinaryFile() && (!binding.getSchemaProfile().equals(expectedProfile)
-                || !binding.getOrdinaryFileVectorsList().equals(
-                    org.pangrova.protocol.write.OrdinaryDatasetVectorColumns.encode(handle)))) {
+        if (binding.getSchemaProfile() != expectedProfile
+                || binding.hasOrdinaryFile() != handle.nativeDatasetFileLimits().isPresent()) {
+            throw mismatch();
+        }
+        if (binding.hasOrdinaryFile() && !binding.getOrdinaryFileVectorsList().equals(
+                org.pangrova.protocol.write.OrdinaryDatasetVectorColumns.encode(handle))) {
             throw mismatch();
         }
         if (!binding.hasOrdinaryFile() && binding.getOrdinaryFileVectorsCount() != 0) throw mismatch();

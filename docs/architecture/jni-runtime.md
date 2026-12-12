@@ -59,6 +59,10 @@ For an original Arrow write, the Worker obtains nested field names from the
 Substrait DML root. It binds the computed Velox batch to those names before
 checking the connector's frozen Arrow layout and writing the retained segments.
 The binding preserves the original buffers and validates scalar representations.
+For every Lance sink the Java Worker compares the requested schema profile
+and the presence of an ordinary file plan with the decoded connector allocation
+before admitting Native work. This check also applies to original Arrow writes
+and realtime CREATE.
 
 ### 1.3 Messages That Cross the JNI Boundary
 

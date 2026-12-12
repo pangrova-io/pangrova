@@ -8,6 +8,7 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -15,6 +16,7 @@ import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
@@ -34,8 +36,34 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 class OriginalArrowProducerAdmissionTest {
+    @Test
+    void ordinaryFileHandleRequiresItsFilePlanEvenWithTheStandardSchema() {
+        var fence = ProtocolChecksums.sha256(new byte[]{1});
+        var allocation = new NativeWriteAllocation("s3://warehouse/table", NativeWriteOperation.CREATE, 0,
+                fence.getDigest().toByteArray(), "write", "_pangrova/write-staging/write", "generation",
+                List.of("id"));
+        var handle = new ConnectorOutputTableHandle() {
+            @Override public Optional<NativeWriteAllocation> nativeWriteAllocation() {
+                return Optional.of(allocation);
+            }
+            @Override public Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+                return Optional.of(new NativeDatasetFileLimits(65536, 1024, 8192));
+            }
+        };
+        var binding = LanceWriteBinding.newBuilder().setDatasetUri(allocation.datasetUri())
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE).setWriteId(allocation.writeId())
+                .setGeneration(allocation.generation()).setSchemaFenceSha256(fence)
+                .setAllocationStagingPrefix(allocation.stagingPrefix()).addAllWriteColumnNames(allocation.writeColumnNames());
+        var planned = binding.setOrdinaryFile(OrdinaryFileTaskLease.template(handle)).build();
+        NativeOutputAllocationValidation.validateLanceAllocation(planned, handle);
+        assertThatIllegalArgumentException().isThrownBy(() -> NativeOutputAllocationValidation.validateLanceAllocation(
+                planned.toBuilder().clearOrdinaryFile().build(), handle))
+                .withMessage("Native output binding differs from connector allocation");
+    }
+
     @Test
     void originalConnectorCompanionAdmitsItsBoundPrivateProducerOnly() {
         var fence = ProtocolChecksums.sha256(new byte[]{1});
@@ -83,6 +111,11 @@ class OriginalArrowProducerAdmissionTest {
         var planned = OriginalArrowInputTaskPlan.bind(
                 request, OriginalArrowInputAllocationCodec.encode(original), authority);
         NativeOutputAllocationValidation.validateTask(planned, handle);
+        var received = planned.getExecutionOptions().getWrite().getOutputBinding().getLance();
+        assertThatIllegalArgumentException().isThrownBy(() -> NativeOutputAllocationValidation.validate(
+                received.toBuilder().setSchemaProfile(
+                        LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT).build(), handle))
+                .withMessage("Native output binding differs from connector allocation");
         assertThat(OriginalArrowInputTaskPlan.require(planned).getObjectUrisList())
                 .containsExactly(root + "/segment-0.arrow", root + "/segment-1.arrow");
     }
