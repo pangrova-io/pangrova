@@ -21,6 +21,7 @@ import org.pangrova.common.text.Utf8Order;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -111,15 +112,27 @@ final class PaimonRetainedMowScan {
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(), snapshot,
                     input.io(), PaimonManifestClosure.Budget.maximum());
             var prepared = prepare(accepted, input, snapshot, bound, checkpoint);
+            long rows = 0;
+            long bytes = 0;
             for (var entry : prepared.visible()) {
                 checkpoint.run();
                 owner.accept(publication);
+                rows = addVisibleRows(rows, entry.file(), entry.deletion());
+                bytes = Math.addExact(bytes, entry.file().fileSize());
                 visitor.accept(List.of(candidate(publication, prepared.table(), declaration, entry)));
             }
             owner.accept(publication);
             checkpoint.run();
-            return PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.visible().size());
+            var statistics = new TableStatistics(rows, bytes, prepared.visible().size(), Map.of());
+            return PaimonRetainedReadSelection.from(publication, prepared.table(), statistics);
         }
+    }
+
+    /** Only visible SDK files with a reconciled vector contribute a known logical row count. */
+    static long addVisibleRows(long rows, DataFileMeta file, DeletionFile deletion) {
+        if (rows < 0 || (deletion != null && deletion.cardinality() == null)) return -1;
+        long removed = deletion == null ? 0 : deletion.cardinality();
+        return Math.addExact(rows, Math.subtractExact(file.rowCount(), removed));
     }
 
     /** The independent format SDK performs its normal snapshot read over the same exact retained objects. */

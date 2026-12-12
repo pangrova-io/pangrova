@@ -13,6 +13,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -115,7 +116,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     public synchronized org.pangrova.connector.api.metadata.table.ConnectorReadSelection readSelection() {
         requireActiveOwner();
         if (selection == null) {
-            var selected = PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.ordered().size());
+            var selected = PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.statistics());
             requireActiveOwner();
             selection = selected;
         }
@@ -264,7 +265,8 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     /** The accepted inventory's canonical URI order is also the immutable PG ordinal order. */
     private record IndexedReceipt(CatalogObjectMembership.Receipt receipt, long ordinal) {}
 
-    private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId) {
+    private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId,
+            TableStatistics statistics) {
         Prepared {
             ordered = List.copyOf(ordered);
             byId = Map.copyOf(byId);
@@ -272,12 +274,17 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
 
         static Prepared of(FileStoreTable table, ReadBuilder builder, List<File> files) {
             var index = new HashMap<String, File>();
+            long rows = 0;
+            long bytes = 0;
             for (var file : files) {
+                rows = Math.addExact(rows, file.identity().rows());
+                bytes = Math.addExact(bytes, file.metadata().fileSize());
                 if (index.putIfAbsent(file.identity().id(), file) != null) {
                     throw new IllegalStateException("Duplicate Paimon retained file identity");
                 }
             }
-            return new Prepared(table, builder, files.stream().map(File::identity).toList(), index);
+            return new Prepared(table, builder, files.stream().map(File::identity).toList(), index,
+                    new TableStatistics(rows, bytes, files.size(), Map.of()));
         }
     }
 

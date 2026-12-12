@@ -243,6 +243,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
         var planned = builder.newScan().plan();
         var visible = new java.util.HashSet<String>();
         Map<String, DeletionFile> vectors = new HashMap<>();
+        long visibleRows = 0;
         for (var split : planned.splits()) {
             var raw = (DataSplit) split;
             assertThat(raw.rawConvertible()).isTrue();
@@ -252,9 +253,16 @@ class PaimonDeletionVectorCompactionIntegrationTest {
                 String path = PaimonDataFileExtractor.buildFilePath(raw, file);
                 assertThat(visible.add(path)).isTrue();
                 var deletion = raw.deletionFiles().isPresent() ? raw.deletionFiles().orElseThrow().get(i) : null;
-                if (deletion != null) vectors.put(path, deletion);
+                visibleRows = PaimonRetainedMowScan.addVisibleRows(visibleRows, file, deletion);
+                if (deletion != null) {
+                    vectors.put(path, deletion);
+                    var unknown = new DeletionFile(deletion.path(), deletion.offset(), deletion.length(), null);
+                    long missing = PaimonRetainedMowScan.addVisibleRows(0, file, unknown);
+                    assertThat(PaimonRetainedMowScan.addVisibleRows(missing, file, null)).isEqualTo(-1);
+                }
             }
         }
+        assertThat(visibleRows).isEqualTo(expected.size());
         assertThat(visible).containsExactlyInAnyOrderElementsOf(selected.sdkFiles().entrySet().stream()
                 .filter(entry -> entry.getValue().level() > 0).map(Map.Entry::getKey).toList());
         assertThat(vectors.keySet()).containsExactlyInAnyOrderElementsOf(selected.vectors().keySet());

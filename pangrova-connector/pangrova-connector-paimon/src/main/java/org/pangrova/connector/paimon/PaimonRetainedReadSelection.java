@@ -25,20 +25,21 @@ import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 final class PaimonRetainedReadSelection {
     private PaimonRetainedReadSelection() {}
 
-    static ConnectorReadSelection from(PaimonRetainedPublication publication, FileStoreTable table, int files) {
+    static ConnectorReadSelection from(PaimonRetainedPublication publication, FileStoreTable table,
+            TableStatistics statistics) {
         if (!publication.root().scope().tableRoot().equals(table.location().toString())) {
             throw new IllegalStateException("Retained Paimon selected table differs from the accepted publication");
         }
-        return fromSchema(publication, table.schema(), files);
+        return fromSchema(publication, table.schema(), statistics);
     }
 
     static ConnectorReadSelection fromMetadata(PaimonRetainedPublication publication, TableSchema schema) {
-        return fromSchema(publication, schema, -1);
+        return fromSchema(publication, schema, TableStatistics.UNKNOWN);
     }
 
     private static ConnectorReadSelection fromSchema(PaimonRetainedPublication publication, TableSchema schema,
-            int files) {
-        return fromDeclaration(publication.root(), schema, files, ReadSnapshotState.SNAPSHOT,
+            TableStatistics statistics) {
+        return fromDeclaration(publication.root(), schema, statistics, ReadSnapshotState.SNAPSHOT,
                 OptionalLong.of(publication.snapshot()), publication.reference().readIdentity());
     }
 
@@ -47,11 +48,12 @@ final class PaimonRetainedReadSelection {
         var root = initial.root();
         String identity = "paimon-empty-v1:" + root.tableUuid() + ":" + initial.revision()
                 + ":" + root.schemaFingerprint();
-        return fromDeclaration(root, schema, 0, ReadSnapshotState.EMPTY, OptionalLong.empty(), identity);
+        return fromDeclaration(root, schema, new TableStatistics(0, 0, 0, Map.of()),
+                ReadSnapshotState.EMPTY, OptionalLong.empty(), identity);
     }
 
     private static ConnectorReadSelection fromDeclaration(PaimonRetainedPublication.Root root, TableSchema schema,
-            int files, ReadSnapshotState state, OptionalLong snapshot, String selectedIdentity) {
+            TableStatistics statistics, ReadSnapshotState state, OptionalLong snapshot, String selectedIdentity) {
         if (root.schemaId() != schema.id()
                 || !root.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(schema))) {
             throw new IllegalStateException("Retained Paimon selected schema differs from the accepted publication");
@@ -75,8 +77,6 @@ final class PaimonRetainedReadSelection {
         var handle = new Handle(identity, selectedIdentity, snapshot.orElse(-1), schema.partitionKeys());
         var schemaIdentity = new ConnectorReadSchemaIdentity(identity, "paimon.branch-fields.v1:" + root.branch(),
                 fields, FieldIdStability.SELECTED_SOURCE);
-        var statistics = state == ReadSnapshotState.EMPTY ? new TableStatistics(0, 0, 0, Map.of())
-                : new TableStatistics(-1, -1, files, Map.of());
         return new ConnectorReadSelection(handle, declaration, statistics, state, snapshot, handle.readIdentity(),
                 Optional.of(schemaIdentity), Optional.empty(),
                 snapshot.isPresent() ? Optional.of(PaimonRetainedPhysicalOwners.owner(root)) : Optional.empty());

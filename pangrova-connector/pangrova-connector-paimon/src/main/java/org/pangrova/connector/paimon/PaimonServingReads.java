@@ -466,6 +466,9 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                     || !binding.schemaIdentity().equals(checked.schemaIdentity())) {
                 throw new IllegalStateException("Paimon SDK scan differs from the selected publication");
             }
+            if (checked.statistics().sourceWorkUnits() != splits.size()) {
+                throw new IllegalStateException("Paimon retained split count differs from the verified SDK plan");
+            }
             return ConnectorSplitSource.fixed(splits);
         } catch (IOException failure) {
             throw new UncheckedIOException("Cannot scan the selected Paimon publication", failure);

@@ -18,6 +18,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -81,6 +82,8 @@ class PaimonRetainedCompactionPagesTest {
             var published = new PaimonRetainedPublication(root, UUID.randomUUID(), 2,
                     second.proposal().fingerprint(), second.proposal().requestDigest(), second.proposal().membershipDigest(),
                     second.receipts().size());
+            verifyStatistics(location, fixture, firstPublished, first, 512);
+            verifyStatistics(location, fixture, published, second, 1024);
             var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
                     PaimonCompactionAuthority.version(published).token());
             String json = org.apache.paimon.utils.JsonSerdeUtil.toJson(schema.schema());
@@ -103,6 +106,21 @@ class PaimonRetainedCompactionPagesTest {
                             () -> new PaimonSharedObjectFileIOTest.Owner(provider, fixture.store),
                             groupBudget, schemaBudget, () -> {});
             verifyFixedPlanPages(open, second.receipts(), planBudget, fixture);
+        }
+    }
+
+    private static void verifyStatistics(ObjectLocation location, PaimonSharedObjectFileIOTest.Owner fixture,
+            PaimonRetainedPublication publication, PaimonSdkAppendFixture.Capture captured, long rows) throws Exception {
+        var request = new PaimonAcceptedRequest(publication, captured.proposal(), PaimonAcceptedRequestKind.APPEND);
+        var files = captured.receipts().stream().filter(receipt -> receipt.uri().endsWith(".parquet")).toList();
+        long bytes = files.stream().mapToLong(CatalogObjectMembership.Receipt::bytes).sum();
+        try (var scan = PaimonRetainedFileScan.open(request, captured.receipts().iterator(), location,
+                () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
+                observed -> assertThat(observed).isEqualTo(publication))) {
+            var selected = scan.readSelection();
+            assertThat(selected.snapshotId()).hasValue(publication.snapshot());
+            assertThat(selected.statistics()).isEqualTo(new TableStatistics(rows, bytes, files.size(), Map.of()));
+            assertThat(scan.readSelection()).isSameAs(selected);
         }
     }
 
