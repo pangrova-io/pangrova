@@ -49,6 +49,14 @@ class JniDeclarationSymmetryTest(unittest.TestCase):
         declarations = declarations_in(JAVA)
         self.assertEqual(["openHandle", "closeHandle"], [item[2] for item in declarations])
 
+    def test_packaged_abi_covers_internal_owners_without_opening_overloads(self):
+        declarations = declarations_in(JAVA.replace("public final class", "final class"))
+        self.assertEqual([BASE + "closeHandle", BASE + "openHandle"],
+                         symmetry.packaged_short_symbols(declarations))
+        overloaded = [*declarations, (*declarations[1][:3], "I")]
+        with self.assertRaisesRegex(ValueError, "overloaded JNI method requires javac -h"):
+            symmetry.packaged_short_symbols(overloaded)
+
     def test_declaration_without_definition_fails(self):
         errors = symmetry.evaluate(declarations_in(JAVA), {BASE + "openHandle"})
         self.assertEqual(

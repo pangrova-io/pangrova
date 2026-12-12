@@ -156,12 +156,26 @@ def native_symbols(texts):
     return symbols
 
 
+def short_symbol(package, cls, method):
+    owner = "/".join(filter(None, (package.replace(".", "/"), cls)))
+    return f"Java_{jni_mangle(owner)}_{jni_mangle(method)}"
+
+
+def packaged_short_symbols(declarations):
+    # The packaged ABI is short-only; do not guess names for future overloads.
+    owners = Counter((package, cls, method) for package, cls, method, _ in declarations)
+    for (package, cls, method), count in owners.items():
+        if count > 1:
+            qualified_owner = ".".join(filter(None, (package, cls)))
+            raise ValueError(f"overloaded JNI method requires javac -h: {qualified_owner}.{method}")
+    return sorted(short_symbol(*owner) for owner in owners)
+
+
 def evaluate(declarations, symbols):
     errors = []
     overloads = Counter((package, cls, method) for package, cls, method, _ in declarations)
     for package, cls, method, signature in declarations:
-        owner = "/".join(filter(None, (package.replace(".", "/"), cls)))
-        base = f"Java_{jni_mangle(owner)}_{jni_mangle(method)}"
+        base = short_symbol(package, cls, method)
         overloaded = overloads[package, cls, method] > 1
         qualified = base + "__" + jni_mangle(signature)
         if qualified in symbols or (not overloaded and base in symbols):
@@ -192,6 +206,16 @@ def main():
     if not declarations:
         print("FAIL: no Java native declaration was found", file=sys.stderr)
         return 1
+    if sys.argv[1:] == ["--print-packaged-short-symbols"]:
+        try:
+            print("\n".join(packaged_short_symbols(declarations)))
+        except ValueError as error:
+            print(f"FAIL: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if sys.argv[1:]:
+        print("Usage: check-jni-declaration-symmetry.py [--print-packaged-short-symbols]", file=sys.stderr)
+        return 2
     errors = evaluate(declarations, repository_symbols())
     if errors:
         print("\n".join(f"FAIL: {error}" for error in errors), file=sys.stderr)
