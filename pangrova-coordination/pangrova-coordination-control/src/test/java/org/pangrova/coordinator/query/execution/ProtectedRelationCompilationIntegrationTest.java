@@ -123,6 +123,17 @@ class ProtectedRelationCompilationIntegrationTest extends ContainerTestBase {
     }
 
     @Test
+    void compilesAnAuthorizedTopLevelSetQuery() throws Exception {
+        rowPolicies.savePolicy(policy("department = 'sales'"));
+        var relation = pipeline.compileAuthorizedRelation(
+                "SELECT id FROM orders WHERE id < 10 UNION ALL SELECT id FROM orders WHERE id > 20", actor);
+        assertThat(relation.sourceSchemas()).containsOnlyKeys("default.default.orders");
+        assertThat(relation.observedPolicies().get("default.default.orders").rowFilter())
+                .contains("(department = 'sales')");
+        assertThat(io.substrait.proto.Plan.parseFrom(relation.planBytes()).toString()).contains("sales");
+    }
+
+    @Test
     void rejectsAnonymousAndWriteIntents() {
         assertThatThrownBy(() -> pipeline.compileAuthorizedRelation("SELECT id FROM orders", null))
                 .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);

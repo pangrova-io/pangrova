@@ -9,6 +9,9 @@ Status: architectural direction and draft implementation, not production
 qualification. The current draft separates explicit materialized reads from
 ordinary reference snapshot SQL reads for retained Iceberg, accepted managed Lance,
 or accepted Paimon snapshots in a serving Pangrova catalog on versioned S3.
+A read-only Dataset source query can combine authorized scans with a top-level
+`UNION ALL`. Publication compiles every branch under the query owner and checks
+the resulting scans against the declared source snapshots.
 The Paimon multi-source path now requires exact accepted publication and retained
 owner evidence for each member. The independent mixed-format Flight test remains
 a qualification gate. External Lance registration remains unqualified. The reproducible

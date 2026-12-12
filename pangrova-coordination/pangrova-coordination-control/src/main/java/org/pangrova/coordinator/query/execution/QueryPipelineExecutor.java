@@ -250,6 +250,7 @@ final class QueryPipelineExecutor {
         var parsed = TimeTravelSqlClauses.extract(sql);
         var statement = parsed.statement();
         if (!(statement instanceof org.pangrova.parser.api.ast.Query)
+                && !(statement instanceof org.pangrova.parser.api.ast.SetQuery)
                 && !(statement instanceof org.pangrova.parser.api.ast.CteQuery)) {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent must be a read-only query");
