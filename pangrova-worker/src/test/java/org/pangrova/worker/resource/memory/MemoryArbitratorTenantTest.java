@@ -6,6 +6,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests per-tenant quota enforcement in {@link MemoryArbitrator}.
@@ -88,5 +89,25 @@ class MemoryArbitratorTenantTest {
 
         // t2 is independent
         assertThat(arbitrator.requestMemory("q3", "t2", 3000)).isEqualTo(3000);
+    }
+
+    @Test
+    void activeQueryKeepsItsTenantAcrossConcurrentOwnersAndPartialRelease() {
+        assertThat(arbitrator.requestMemory("one", "tenant-a", 2500)).isEqualTo(2500);
+        assertThat(arbitrator.requestMemory("two", "tenant-b", 4000)).isEqualTo(4000);
+        assertThatThrownBy(() -> arbitrator.requestMemory("one", "tenant-b", 750))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> arbitrator.requestMemory("one", 750))
+                .isInstanceOf(IllegalArgumentException.class);
+        arbitrator.release("unknown", Long.MAX_VALUE);
+        arbitrator.release("one", 500);
+        assertThat(tracker.getMemoryUsage("tenant-a")).isEqualTo(2000);
+        arbitrator.release("one", Long.MAX_VALUE);
+        arbitrator.release("one", 2000);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(4000);
+        assertThat(tracker.getMemoryUsage("tenant-a")).isZero();
+        assertThat(tracker.getMemoryUsage("tenant-b")).isEqualTo(4000);
+        arbitrator.clearAllocations();
+        assertThat(tracker.getMemoryUsage("tenant-b")).isZero();
     }
 }

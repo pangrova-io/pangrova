@@ -13,8 +13,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
  * is the source of truth. Local tracking in the parent {@link MemoryPool}
  * is used only for per-pool metrics visibility.</p>
  *
- * <p>Concurrency strategy: inherits AtomicLong CAS from MemoryPool base;
- * arbitrator calls are themselves thread-safe.</p>
+ * <p>Operations on this pool serialize the local cap check and its corresponding global grant.</p>
  */
 @ThreadSafe
 public final class ArbitratedMemoryPool extends MemoryPool {
@@ -40,7 +39,7 @@ public final class ArbitratedMemoryPool extends MemoryPool {
      * @return actual bytes reserved (may be less than requested)
      */
     @Override
-    public long tryReserve(long bytes) {
+    public synchronized long tryReserve(long bytes) {
         if (bytes <= 0) {
             return 0;
         }
@@ -63,7 +62,7 @@ public final class ArbitratedMemoryPool extends MemoryPool {
      * @throws DoubleReleaseException if bytes exceeds current usage
      */
     @Override
-    public void free(long bytes) {
+    public synchronized void free(long bytes) {
         if (bytes <= 0) {
             return;
         }

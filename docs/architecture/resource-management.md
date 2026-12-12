@@ -132,77 +132,9 @@ public class ResourceManager implements Lifecycle {
 
 ## 4. Memory Arbitrator
 
-```java
-// MemoryArbitrator.java - Memory arbitrator
-package org.pangrova.worker.resource;
+The Worker charges each grant to a query and its original tenant, a specific pool instance, or an unkeyed reservation made through the native callback interface. A release returns at most the bytes outstanding for that owner. Pool names aggregate metrics across instances. A long-running query holds its grant until release or Worker shutdown. Shrink callbacks run outside the accounting lock so consumers can return bytes while another thread requests memory.
 
-/**
- * Memory arbitrator (naming aligned with Velox MemoryArbitrator)
- * Responsible for cross-query memory allocation and reclamation decisions
- */
-public class MemoryArbitrator {
-
-    private final long totalBudget;
-    private final AtomicLong usedMemory = new AtomicLong(0);
-    private final Map<QueryId, QueryMemoryContext> queryContexts = new ConcurrentHashMap<>();
-    private final PriorityQueue<SpillCandidate> spillCandidates = new PriorityQueue<>();
-
-    /**
-     * Request a memory allocation
-     * @return the number of bytes actually allocated (may be less than requested)
-     */
-    public long requestMemory(QueryId queryId, long bytes) {
-        QueryMemoryContext context = queryContexts.get(queryId);
-
-        // 1. Check the query quota
-        if (context.getUsed() + bytes > context.getQuota()) {
-            // Quota exceeded; try to borrow from other queries or trigger Spill
-            bytes = handleOverQuota(queryId, bytes);
-        }
-
-        // 2. Check global memory
-        long available = totalBudget - usedMemory.get();
-        if (bytes > available) {
-            // Insufficient global memory; trigger Spill
-            long spilled = triggerSpill(bytes - available);
-            available += spilled;
-        }
-
-        // 3. Allocate memory
-        long allocated = Math.min(bytes, available);
-        usedMemory.addAndGet(allocated);
-        context.addUsed(allocated);
-
-        return allocated;
-    }
-
-    /**
-     * Trigger Spill to release memory
-     */
-    private long triggerSpill(long targetBytes) {
-        long spilled = 0;
-
-        while (spilled < targetBytes && !spillCandidates.isEmpty()) {
-            SpillCandidate candidate = spillCandidates.poll();
-            long freed = candidate.spill();
-            spilled += freed;
-
-            // Update statistics
-            metrics.recordSpill(candidate.getQueryId(), freed);
-        }
-
-        return spilled;
-    }
-
-    /**
-     * Register a spillable component
-     */
-    public void registerSpillable(QueryId queryId, Spillable spillable) {
-        spillCandidates.add(new SpillCandidate(queryId, spillable));
-    }
-}
-```
-
+When native growth exceeds the available global budget, the arbitrator asks registered consumers to shrink in descending order of current usage. After the callbacks return, the arbitrator grants only the bytes available in the ledger. A callback's reported spill volume cannot create credit. Requests that require their entire reservation return a partial grant before rejecting the task.
 
 ## 5. Native Memory Pool Integration
 

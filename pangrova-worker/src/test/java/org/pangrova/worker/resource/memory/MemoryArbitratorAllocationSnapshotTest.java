@@ -27,4 +27,22 @@ class MemoryArbitratorAllocationSnapshotTest {
         arbitrator.release(pool, 128);
         assertThat(arbitrator.getUsedMemory()).isZero();
     }
+
+    @Test
+    void sameNameAndUnkeyedReleasesCannotSpendAnotherPoolOrQuery() {
+        var arbitrator = new MemoryArbitrator(1024, 0);
+        var first = new RootMemoryPool("shared-label", 128);
+        var second = new RootMemoryPool("shared-label", 256);
+        assertThat(arbitrator.reserve(first, 512)).isEqualTo(128);
+        assertThat(arbitrator.reserve(second, 256)).isEqualTo(256);
+        assertThat(arbitrator.requestMemory("query", 64)).isEqualTo(64);
+        assertThat(arbitrator.reserve(16)).isEqualTo(16);
+        assertThat(arbitrator.snapshot()).containsEntry("shared-label", 384L);
+        arbitrator.release(first, Long.MAX_VALUE);
+        arbitrator.release(first, Long.MAX_VALUE);
+        arbitrator.releaseReservation(Long.MAX_VALUE);
+        assertThat(arbitrator.snapshot()).containsEntry("shared-label", 256L);
+        assertThat(arbitrator.queryAllocationsSnapshot()).containsEntry("query", 64L);
+        assertThat(arbitrator.getUsedMemory()).isEqualTo(320);
+    }
 }

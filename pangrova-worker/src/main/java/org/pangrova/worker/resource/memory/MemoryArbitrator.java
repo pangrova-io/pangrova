@@ -6,13 +6,12 @@ import org.pangrova.worker.resource.tenant.TenantResourceTracker;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.time.Duration;
-import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Objects;
 import java.util.stream.Collectors;
 
 /**
@@ -22,8 +21,8 @@ import java.util.stream.Collectors;
  * reserve/release operations through this arbitrator. This eliminates dual-ledger inconsistency by
  * ensuring exactly one authoritative counter for global memory usage.</p>
  *
- * <p>Concurrency strategy: all mutable state is managed via {@link AtomicLong} with CAS loops,
- * ensuring thread-safe allocation and release without locks.</p>
+ * <p>The owner ledger and global usage change together under this object's monitor. Shrink
+ * callbacks execute outside the monitor and may return reservations concurrently.</p>
  */
 @ThreadSafe
 public class MemoryArbitrator {
@@ -33,25 +32,13 @@ public class MemoryArbitrator {
     private final long totalBudget;
     private final long systemPoolReserved;
     private final long allocatableBudget;
-    private final AtomicLong usedMemory = new AtomicLong(0);
-    private final ConcurrentHashMap<String, AtomicLong> queryAllocations =
-            new ConcurrentHashMap<>();
+    private volatile long usedMemory;
+    private long unkeyedReservations;
+    private final Map<String, QueryAllocation> queryAllocations = new HashMap<>();
+    private final Map<MemoryPool, Long> poolAllocations = new HashMap<>();
+    private final TenantResourceTracker tenantTracker;
 
-    /** Per-pool tracking for sub-pools created via {@link #subPool}. */
-    private final ConcurrentHashMap<String, AtomicLong> poolAllocations = new ConcurrentHashMap<>();
-
-    /** Tracks when each query allocation was last updated, for stale allocation detection. */
-    private final ConcurrentHashMap<String, Instant> queryAllocationTimestamps =
-            new ConcurrentHashMap<>();
-
-    /** Maximum age for a query allocation before it is considered stale. */
-    private static final Duration STALE_ALLOCATION_THRESHOLD = Duration.ofMinutes(60);
-
-    /** Per-tenant resource tracker; null means no tenant enforcement. */
-    private volatile TenantResourceTracker tenantTracker;
-
-    /** Maps queryId → tenantId for tenant-aware release. */
-    private final ConcurrentHashMap<String, String> queryTenantMap = new ConcurrentHashMap<>();
+    private record QueryAllocation(String tenantId, long bytes) {}
 
     /** Registered shrinkable consumers that can release memory on demand. */
     private final ConcurrentHashMap<String, ShrinkableMemoryConsumer> consumers =
@@ -70,6 +57,9 @@ public class MemoryArbitrator {
      */
     public MemoryArbitrator(
             long totalBudget, long systemPoolReserved, TenantResourceTracker tenantTracker) {
+        if (systemPoolReserved < 0 || totalBudget < systemPoolReserved) {
+            throw new IllegalArgumentException("Reserved system memory must fit the total budget");
+        }
         this.totalBudget = totalBudget;
         this.systemPoolReserved = systemPoolReserved;
         this.allocatableBudget = totalBudget - systemPoolReserved;
@@ -93,10 +83,10 @@ public class MemoryArbitrator {
      * @param parent parent pool (used for hierarchy tracking; may be null for root-level)
      * @return a new ArbitratedMemoryPool that delegates to this arbitrator
      */
-    public ArbitratedMemoryPool subPool(String name, MemoryPool parent) {
+    public synchronized ArbitratedMemoryPool subPool(String name, MemoryPool parent) {
         long parentMax = parent != null ? parent.getMaxBytes() : allocatableBudget;
         ArbitratedMemoryPool pool = new ArbitratedMemoryPool(name, parentMax, this);
-        poolAllocations.putIfAbsent(name, new AtomicLong(0));
+        poolAllocations.put(pool, 0L);
         LOG.info("event=sub_pool_created name={} maxBytes={}", name, parentMax);
         return pool;
     }
@@ -109,15 +99,14 @@ public class MemoryArbitrator {
      * @param bytes requested byte count (positive)
      * @return actual bytes reserved (0 if denied)
      */
-    public long reserve(MemoryPool pool, long bytes) {
+    public synchronized long reserve(MemoryPool pool, long bytes) {
         if (bytes <= 0 || pool == null) {
             return 0;
         }
-        long allocated = tryAllocate(bytes);
+        long owned = poolAllocations.getOrDefault(pool, 0L);
+        long allocated = tryAllocate(Math.min(bytes, pool.getMaxBytes() - owned));
         if (allocated > 0) {
-            poolAllocations
-                    .computeIfAbsent(pool.getName(), k -> new AtomicLong(0))
-                    .addAndGet(allocated);
+            poolAllocations.merge(pool, allocated, Long::sum);
         }
         return allocated;
     }
@@ -128,16 +117,19 @@ public class MemoryArbitrator {
      * @param pool the pool releasing memory
      * @param bytes byte count to release (positive)
      */
-    public void release(MemoryPool pool, long bytes) {
+    public synchronized void release(MemoryPool pool, long bytes) {
         if (bytes <= 0 || pool == null) {
             return;
         }
-        long released = releaseGlobalMemory(bytes);
+        long owned = poolAllocations.getOrDefault(pool, 0L);
+        long released = Math.min(bytes, owned);
         if (released > 0) {
-            AtomicLong poolUsage = poolAllocations.get(pool.getName());
-            if (poolUsage != null) {
-                decrementAtomicLong(poolUsage, released);
+            if (released == owned) {
+                poolAllocations.remove(pool);
+            } else {
+                poolAllocations.put(pool, owned - released);
             }
+            usedMemory -= released;
         }
     }
 
@@ -147,109 +139,74 @@ public class MemoryArbitrator {
      *
      * @return unmodifiable map of pool name to allocated bytes
      */
-    public Map<String, Long> snapshot() {
+    public synchronized Map<String, Long> snapshot() {
         return poolAllocations.entrySet().stream()
-                .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, e -> e.getValue().get()));
+                .collect(Collectors.toUnmodifiableMap(e -> e.getKey().getName(), Map.Entry::getValue, Long::sum));
     }
 
     /**
      * Returns an immutable snapshot of actual query-key allocations, including serialized buffers.
      */
-    public Map<String, Long> queryAllocationsSnapshot() {
+    public synchronized Map<String, Long> queryAllocationsSnapshot() {
         return queryAllocations.entrySet().stream()
                 .collect(
                         Collectors.toUnmodifiableMap(
-                                Map.Entry::getKey, entry -> entry.getValue().get()));
+                                Map.Entry::getKey, entry -> entry.getValue().bytes()));
     }
 
     // --- Query-based allocation API (existing) ---
 
     public MemoryPressure getPressure() {
-        double ratio = (double) usedMemory.get() / allocatableBudget;
+        double ratio = (double) usedMemory / allocatableBudget;
         return MemoryPressure.fromRatio(ratio);
     }
 
     /** Requests memory for a query against the global allocatable budget. */
     public long requestMemory(String queryId, long bytes) {
-        if (bytes <= 0) {
-            return 0;
+        return requestMemory(queryId, null, bytes);
+    }
+
+    /** Charges the original tenant and the global budget for the lifetime of this query allocation. */
+    public synchronized long requestMemory(String queryId, String tenantId, long bytes) {
+        if (bytes <= 0) return 0;
+        Objects.requireNonNull(queryId, "queryId");
+        var current = queryAllocations.get(queryId);
+        if (current != null && !Objects.equals(current.tenantId(), tenantId)) {
+            throw new IllegalArgumentException("Query allocation tenant differs from its current owner");
         }
+        boolean tracked = tenantTracker != null && tenantId != null;
+        if (tracked && !tenantTracker.tryAllocateMemory(tenantId, bytes)) return 0;
         long allocated = tryAllocate(bytes);
+        if (tracked && allocated < bytes) tenantTracker.releaseMemory(tenantId, bytes - allocated);
         if (allocated > 0) {
-            trackQueryAllocation(queryId, allocated);
+            long owned = current == null ? 0 : current.bytes();
+            queryAllocations.put(queryId, new QueryAllocation(tenantId, owned + allocated));
         }
         return allocated;
     }
 
-    /**
-     * Requests memory for a query with per-tenant quota enforcement. Checks tenant budget before
-     * global allocation.
-     *
-     * @return allocated bytes (0 if rejected by tenant quota or global budget)
-     */
-    public long requestMemory(String queryId, String tenantId, long bytes) {
-        if (bytes <= 0) {
-            return 0;
+    /** Releases up to the outstanding bytes charged to this query and its original tenant. */
+    public synchronized void release(String queryId, long bytes) {
+        var current = queryAllocations.get(queryId);
+        if (bytes <= 0 || current == null) return;
+        long released = Math.min(bytes, current.bytes());
+        if (tenantTracker != null && current.tenantId() != null) {
+            tenantTracker.releaseMemory(current.tenantId(), released);
         }
-        TenantResourceTracker tracker = this.tenantTracker;
-        if (tracker != null && tenantId != null) {
-            return allocateWithTenantQuota(queryId, tenantId, bytes, tracker);
+        if (released == current.bytes()) {
+            queryAllocations.remove(queryId);
+        } else {
+            queryAllocations.put(queryId, new QueryAllocation(current.tenantId(), current.bytes() - released));
         }
-        return requestMemory(queryId, bytes);
-    }
-
-    private long allocateWithTenantQuota(
-            String queryId, String tenantId, long bytes, TenantResourceTracker tracker) {
-        if (!tracker.tryAllocateMemory(tenantId, bytes)) {
-            return 0;
-        }
-        long allocated = tryAllocate(bytes);
-        adjustTenantAfterAllocation(queryId, tenantId, bytes, allocated, tracker);
-        return allocated;
-    }
-
-    private void adjustTenantAfterAllocation(
-            String queryId,
-            String tenantId,
-            long requested,
-            long allocated,
-            TenantResourceTracker tracker) {
-        if (allocated > 0) {
-            queryTenantMap.putIfAbsent(queryId, tenantId);
-            trackQueryAllocation(queryId, allocated);
-        }
-        long overReserved = requested - Math.max(allocated, 0);
-        if (overReserved > 0) {
-            tracker.releaseMemory(tenantId, overReserved);
-        }
-    }
-
-    /** Releases memory for a query. Uses CAS loop to ensure usedMemory never goes below zero. */
-    public void release(String queryId, long bytes) {
-        if (bytes <= 0) {
-            return;
-        }
-        long released = releaseGlobalMemory(bytes);
-        if (released > 0) {
-            releaseTenantMemory(queryId, released);
-            decrementQueryAllocation(queryId, released);
-        }
-    }
-
-    private void releaseTenantMemory(String queryId, long bytes) {
-        TenantResourceTracker tracker = this.tenantTracker;
-        String tenantId = queryTenantMap.get(queryId);
-        if (tracker != null && tenantId != null) {
-            tracker.releaseMemory(tenantId, bytes);
-        }
+        usedMemory -= released;
     }
 
     public long getUsedMemory() {
-        return usedMemory.get();
+        return usedMemory;
     }
 
     public long getAvailableMemory() {
-        return allocatableBudget - usedMemory.get();
+        return allocatableBudget - usedMemory;
     }
 
     public long getTotalBudget() {
@@ -264,49 +221,18 @@ public class MemoryArbitrator {
      * Clears all query and pool allocations and resets used memory to zero. Called during shutdown
      * to release all tracked resources.
      */
-    public void clearAllocations() {
+    public synchronized void clearAllocations() {
         int cleared = queryAllocations.size() + poolAllocations.size();
-        queryAllocations.clear();
-        queryTenantMap.clear();
-        queryAllocationTimestamps.clear();
-        poolAllocations.clear();
-        usedMemory.set(0);
-        LOG.info("Cleared {} allocations during shutdown", cleared);
-    }
-
-    /**
-     * Detects and releases query allocations that have not been updated within {@link
-     * #STALE_ALLOCATION_THRESHOLD}. This acts as a watchdog against leaked allocations from queries
-     * that terminated abnormally without calling {@link #release(String, long)}.
-     *
-     * <p>Intended to be called periodically by an external scheduler (e.g., every 10 minutes).</p>
-     *
-     * @return the number of stale query allocations evicted
-     */
-    public int evictStaleAllocations() {
-        Instant cutoff = Instant.now().minus(STALE_ALLOCATION_THRESHOLD);
-        int evicted = 0;
-        for (Map.Entry<String, Instant> entry : queryAllocationTimestamps.entrySet()) {
-            if (entry.getValue().isBefore(cutoff)) {
-                String queryId = entry.getKey();
-                AtomicLong allocation = queryAllocations.remove(queryId);
-                if (allocation != null) {
-                    long leaked = allocation.get();
-                    if (leaked > 0) {
-                        releaseGlobalMemory(leaked);
-                        releaseTenantMemory(queryId, leaked);
-                    }
-                    LOG.warn(
-                            "event=stale_allocation_evicted queryId={} leakedBytes={}",
-                            queryId,
-                            leaked);
-                    evicted++;
-                }
-                queryTenantMap.remove(queryId);
-                queryAllocationTimestamps.remove(queryId);
+        if (tenantTracker != null) {
+            for (var owner : queryAllocations.values()) {
+                if (owner.tenantId() != null) tenantTracker.releaseMemory(owner.tenantId(), owner.bytes());
             }
         }
-        return evicted;
+        queryAllocations.clear();
+        poolAllocations.clear();
+        unkeyedReservations = 0;
+        usedMemory = 0;
+        LOG.info("Cleared {} allocations during shutdown", cleared);
     }
 
     // --- Shrinkable consumer registration and global reserve API ---
@@ -347,22 +273,15 @@ public class MemoryArbitrator {
         if (bytes <= 0) {
             return 0;
         }
-        long available = allocatableBudget - usedMemory.get();
-        if (available >= bytes) {
-            long allocated = tryAllocate(bytes);
-            if (allocated == bytes) {
-                return allocated;
-            }
-            if (allocated > 0) {
-                releaseGlobalMemory(allocated);
-            }
+        long available;
+        synchronized (this) {
+            available = getAvailableMemory();
+            if (bytes <= available) return reserveUnkeyed(bytes);
         }
-        long deficit = bytes - Math.max(0, available);
-        long reclaimed = triggerShrink(deficit);
-        if (reclaimed > 0 || available > 0) {
-            return tryAllocate(bytes);
+        triggerShrink(bytes - available);
+        synchronized (this) {
+            return reserveUnkeyed(bytes);
         }
-        return 0;
     }
 
     /**
@@ -371,11 +290,13 @@ public class MemoryArbitrator {
      *
      * @param bytes byte count to release (positive)
      */
-    public void releaseReservation(long bytes) {
+    public synchronized void releaseReservation(long bytes) {
         if (bytes <= 0) {
             return;
         }
-        releaseGlobalMemory(bytes);
+        long released = Math.min(bytes, unkeyedReservations);
+        unkeyedReservations -= released;
+        usedMemory -= released;
     }
 
     /**
@@ -412,60 +333,14 @@ public class MemoryArbitrator {
     // --- Internal helpers ---
 
     private long tryAllocate(long requested) {
-        while (true) {
-            long current = usedMemory.get();
-            long available = allocatableBudget - current;
-            long toAllocate = Math.min(requested, available);
-            if (toAllocate <= 0) {
-                return 0;
-            }
-            if (usedMemory.compareAndSet(current, current + toAllocate)) {
-                return toAllocate;
-            }
-        }
+        long allocated = Math.min(requested, getAvailableMemory());
+        usedMemory += allocated;
+        return allocated;
     }
 
-    private long releaseGlobalMemory(long bytes) {
-        while (true) {
-            long current = usedMemory.get();
-            long toRelease = Math.min(bytes, current);
-            if (toRelease <= 0) {
-                return 0;
-            }
-            if (usedMemory.compareAndSet(current, current - toRelease)) {
-                return toRelease;
-            }
-        }
-    }
-
-    private void trackQueryAllocation(String queryId, long bytes) {
-        queryAllocations.computeIfAbsent(queryId, k -> new AtomicLong(0)).addAndGet(bytes);
-        queryAllocationTimestamps.put(queryId, Instant.now());
-    }
-
-    private void decrementQueryAllocation(String queryId, long bytes) {
-        AtomicLong allocation = queryAllocations.get(queryId);
-        if (allocation == null) {
-            return;
-        }
-        long remaining = decrementAtomicLong(allocation, bytes);
-        if (remaining <= 0) {
-            queryAllocations.remove(queryId);
-            queryTenantMap.remove(queryId);
-            queryAllocationTimestamps.remove(queryId);
-        }
-    }
-
-    private long decrementAtomicLong(AtomicLong counter, long bytes) {
-        while (true) {
-            long current = counter.get();
-            long toRelease = Math.min(bytes, current);
-            if (toRelease <= 0) {
-                return current;
-            }
-            if (counter.compareAndSet(current, current - toRelease)) {
-                return current - toRelease;
-            }
-        }
+    private long reserveUnkeyed(long requested) {
+        long allocated = tryAllocate(requested);
+        unkeyedReservations += allocated;
+        return allocated;
     }
 }

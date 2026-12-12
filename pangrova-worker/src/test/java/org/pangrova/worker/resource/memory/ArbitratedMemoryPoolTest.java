@@ -5,7 +5,12 @@ import org.pangrova.worker.exception.DoubleReleaseException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -165,5 +170,31 @@ class ArbitratedMemoryPoolTest {
 
         assertThat(arbitrator.getUsedMemory()).isZero();
         assertThat(arbitrator.snapshot()).isEmpty();
+    }
+
+    @Test
+    void concurrentReservationsCannotOverspendOneLocalCap() throws Exception {
+        var pool = arbitrator.subPool("bounded", new RootMemoryPool("parent", 1024));
+        var executor = Executors.newFixedThreadPool(8);
+        try {
+            var start = new CountDownLatch(1);
+            var grants = new ArrayList<Future<Long>>();
+            for (int i = 0; i < 8; i++) {
+                grants.add(executor.submit(() -> {
+                    start.await();
+                    return pool.tryReserve(384);
+                }));
+            }
+            start.countDown();
+            long total = 0;
+            for (var grant : grants) total += grant.get(10, TimeUnit.SECONDS);
+            assertThat(total).isEqualTo(1024);
+            assertThat(pool.getUsedBytes()).isEqualTo(total);
+            assertThat(arbitrator.getUsedMemory()).isEqualTo(total);
+            pool.free(total);
+            assertThat(arbitrator.getUsedMemory()).isZero();
+        } finally {
+            executor.shutdownNow();
+        }
     }
 }
