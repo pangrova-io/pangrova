@@ -504,6 +504,66 @@ class DatasetReadClientFlightTest {
     }
 
     @Test
+    void interruptedPhysicalDraftClosesItsExactFlightReadAndPreservesCommittedCheckpoint() throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            var selected = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(selected, null, 8, TIMEOUT).members().get(0);
+            var confirmed = datasets.readPhysicalPage(selected, start, COLUMNS, 1, new PhysicalDraft(),
+                    TIMEOUT).checkpoint();
+            String frozen = confirmed.token();
+            var outcome = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            var preserved = new java.util.concurrent.atomic.AtomicBoolean();
+            var drafts = new AtomicInteger();
+
+            fixture.holdOpen = true;
+            var consumer = new Thread(() -> {
+                try {
+                    datasets.readPhysicalPage(selected, confirmed, COLUMNS, 2,
+                            new DatasetClient.PhysicalPageDraft() {
+                                @Override public void schema(List<ColumnDescriptor> projection,
+                                        ResultSchemaIdentity schemaIdentity) {}
+
+                                @Override public void append(Object[] projectedRow) {
+                                    assertThat(projectedRow[0]).isEqualTo(42L);
+                                    drafts.incrementAndGet();
+                                    Thread.currentThread().interrupt();
+                                }
+                            }, TIMEOUT);
+                } catch (Throwable failure) {
+                    outcome.set(failure);
+                } finally {
+                    preserved.set(Thread.currentThread().isInterrupted());
+                }
+            });
+            consumer.start();
+            consumer.join(TIMEOUT.toMillis());
+            assertThat(consumer.isAlive()).isFalse();
+            assertThat(outcome.get()).isInstanceOf(PangrovaClientException.class)
+                    .hasMessageContaining("interrupted");
+            assertThat(preserved.get()).isTrue();
+            assertThat(drafts).hasValue(1);
+            assertThat(confirmed.token()).isEqualTo(frozen);
+            assertThat(fixture.cancelled.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(fixture.statusCalls).hasValue(1);
+            assertThat(fixture.closeCalls).hasValue(2);
+            assertThat(fixture.active.get()).isNull();
+
+            fixture.holdOpen = false;
+            var restarted = new PhysicalDraft();
+            var next = datasets.readPhysicalPage(selected, DatasetPhysicalCheckpoint.fromToken(frozen), COLUMNS, 3,
+                    restarted, TIMEOUT);
+            assertThat(restarted.ids).containsExactly(42L, 43L);
+            assertThat(next.checkpoint().confirmedPosition()).isEqualTo(8);
+            assertThat(next.checkpoint().exhausted()).isTrue();
+            assertThat(fixture.openRequests.get(1).path("checkpointToken").asText()).isEqualTo(frozen);
+            assertThat(fixture.openRequests.get(2).path("checkpointToken").asText()).isEqualTo(frozen);
+            assertThat(fixture.closeCalls).hasValue(3);
+        }
+    }
+
+    @Test
     void earlyCloseCancelsActualStreamThenSendsOnlyOneExactClose() throws Exception {
         try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
             fixture.holdOpen = true;
@@ -932,7 +992,7 @@ class DatasetReadClientFlightTest {
                     root.setRowCount(slice.count());
                     if (slice.count() > 0) listener.putNext();
                     read.sent.set(true);
-                    listener.completed();
+                    if (!holdOpen) listener.completed();
                 } catch (RuntimeException failure) {
                     listener.error(failure);
                 }

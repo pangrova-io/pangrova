@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -253,7 +254,7 @@ public final class DatasetClient {
         wireColumns.addAll(columns);
         var admission = admit(status, versionPath(status.id()) + "/physical-page", body,
                 node -> DatasetPhysicalWire.page(node, status, checkpoint, projection, maxRows),
-                node -> node.path("read"), new QueryObservation(timeout));
+                node -> node.path("read"), new QueryObservation(timeout), this::closePhysicalRead);
         long position = checkpoint.confirmedPosition();
         int count = 0;
         try (var cursor = openCursor(status, null, wireColumns, admission)) {
@@ -437,18 +438,18 @@ public final class DatasetClient {
 
     private Admission admit(DatasetVersionStatus status, String path, Object payload,
             Function<JsonNode, DatasetReadWire.Opened> decoder, QueryObservation observation) {
-        return admit(status, path, payload, decoder, Function.identity(), observation);
+        return admit(status, path, payload, decoder, Function.identity(), observation, transport::close);
     }
 
     private Admission admit(DatasetVersionStatus status, String path, Object payload,
             Function<JsonNode, DatasetReadWire.Opened> decoder, Function<JsonNode, JsonNode> identity,
-            QueryObservation observation) {
+            QueryObservation observation, BiConsumer<EndpointSelector.Selection, String> closeRead) {
         requireRetained(status);
         var origin = transport.current();
         // A single POST owns admission. An unknown or lost receipt must never be replayed.
         var node = DatasetReadWire.receipt(transport.open(origin, path, payload, observation));
         String readId = DatasetReadWire.readId(identity.apply(node));
-        Runnable release = () -> transport.close(origin, readId);
+        Runnable release = () -> closeRead.accept(origin, readId);
         try {
             var opened = decoder.apply(node);
             Instant expires = Instant.ofEpochMilli(opened.expiresAtEpochMs());
@@ -464,6 +465,17 @@ public final class DatasetClient {
             // A known canonical read ID is enough for exact close intent even if its other receipt fields fail.
             ResourceCloser.closeAll(failure, release);
             throw failure;
+        }
+    }
+
+    private void closePhysicalRead(EndpointSelector.Selection origin, String readId) {
+        // An interrupted draft still owns the exact read. Do not let the existing
+        // interrupt cancel its one bounded cleanup exchange before it reaches the owner.
+        boolean interrupted = Thread.interrupted();
+        try {
+            transport.close(origin, readId);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
