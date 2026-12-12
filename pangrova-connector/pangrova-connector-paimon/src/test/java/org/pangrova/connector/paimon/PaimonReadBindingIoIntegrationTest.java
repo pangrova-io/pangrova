@@ -167,7 +167,7 @@ class PaimonReadBindingIoIntegrationTest {
                 assertThat(row.isNullAt(1)).isTrue();
                 assertThat(rows.hasNext()).isFalse();
             }
-            assertThat(plan(new PaimonSplitManager(catalog, registry), metadata, reopened, session, Constraint.EMPTY))
+            assertThat(plan(new PaimonSplitManager(metadata.getCatalogName(), catalog, registry), metadata, reopened, session, Constraint.EMPTY))
                     .singleElement().satisfies(split -> assertThat(split.rowCount()).isEqualTo(1));
         }
     }
@@ -206,7 +206,7 @@ class PaimonReadBindingIoIntegrationTest {
                     ? () -> Map.of(new PaimonColumnHandle(0, "id", PangrovaType.BIGINT),
                             new Domain.Range(10L, 10L, true, true))
                     : Constraint.EMPTY;
-            var splits = new PaimonSplitManager(catalog, registry);
+            var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
             io.snapshotOpens = 0;
             io.snapshotExists = 0;
             assertThat(plan(splits, metadata, binding, session, constraint)).singleElement().satisfies(split -> {
@@ -266,7 +266,7 @@ class PaimonReadBindingIoIntegrationTest {
             assertThat(physicalRead.snapshotId()).hasValue(2);
             assertThat(((PaimonSystemTableHandle) systemRead.handle()).objects()).hasSize(1);
 
-            var physicalSplits = plan(new PaimonSplitManager(catalog, registry), metadata,
+            var physicalSplits = plan(new PaimonSplitManager(metadata.getCatalogName(), catalog, registry), metadata,
                     physicalRead, session, Constraint.EMPTY);
             assertThat(physicalSplits).isNotEmpty().allSatisfy(split ->
                     assertThat(split.tableName()).endsWith("orders$snapshots"));

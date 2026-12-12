@@ -103,7 +103,7 @@ class PaimonHistoricalAppendRangeIntegrationTest {
                 while (reader.hasNext()) rows.add(reader.next().getLong(0));
             }
             assertThat(rows).containsExactlyInAnyOrder(20L, 30L);
-            var splits = new PaimonSplitManager(catalog, registry)
+            var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry)
                     .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
                             Constraint.EMPTY, SplitPlanningBudget.standard())
                     .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
@@ -124,7 +124,7 @@ class PaimonHistoricalAppendRangeIntegrationTest {
             var fullSession = new ReadSession("full-snapshot");
             metadata.beginQuery(fullSession);
             var full = metadata.bindRead(fullSession, selector.withTimeTravelSnapshot(Long.toString(target)));
-            var fullSplits = new PaimonSplitManager(catalog, registry)
+            var fullSplits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry)
                     .getBoundSplits(null, fullSession, metadata, full, DynamicFilter.ALL,
                             Constraint.EMPTY, SplitPlanningBudget.standard())
                     .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();

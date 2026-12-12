@@ -637,7 +637,7 @@ class PaimonMaterializationSourceProviderTest {
         try (var registry = new PaimonSplitRegistry()) {
             registry.beginQuery(session);
             var metadata = new PaimonMetadata(catalog, "lake", registry);
-            var splits = new PaimonSplitManager(catalog, registry);
+            var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
             var bound = metadata.bindRead(session, selected.handle());
             assertThat(bound.sourceIdentity()).isEqualTo(selected.sourceIdentity());
             assertThat(metadata.bindRead(session, bound.handle())).isEqualTo(bound);

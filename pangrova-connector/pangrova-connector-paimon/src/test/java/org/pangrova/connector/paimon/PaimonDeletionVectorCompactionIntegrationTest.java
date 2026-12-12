@@ -291,7 +291,7 @@ class PaimonDeletionVectorCompactionIntegrationTest {
             metadata.beginQuery(session);
             var selector = (PaimonTableHandle) metadata.getTableHandle(session, new SchemaTableName("db", "events"));
             var binding = metadata.bindRead(session, selector.withTimeTravelSnapshot(Long.toString(snapshot.id())));
-            var source = new PaimonSplitManager(catalog, registry).getBoundSplits(null, session, metadata, binding,
+            var source = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry).getBoundSplits(null, session, metadata, binding,
                     DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
             var splits = source.getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
             assertThat(splits).hasSize(merge ? 1 : physicalFiles);

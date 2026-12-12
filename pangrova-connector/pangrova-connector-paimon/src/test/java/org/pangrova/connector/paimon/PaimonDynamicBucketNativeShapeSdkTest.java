@@ -176,7 +176,7 @@ class PaimonDynamicBucketNativeShapeSdkTest {
             var table = (PaimonTableHandle) metadata.getTableHandle(
                     session, new SchemaTableName("db", "dynamic_native_shape"));
             var binding = metadata.bindRead(session, table.withTimeTravelSnapshot(Long.toString(snapshot.id())));
-            var source = new PaimonSplitManager(catalog, registry).getBoundSplits(null, session, metadata,
+            var source = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry).getBoundSplits(null, session, metadata,
                     binding, DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
             try {
                 while (!source.isFinished()) {

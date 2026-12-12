@@ -91,7 +91,7 @@ class PaimonBranchMetadataBudgetIntegrationTest {
             assertThat(bound.sourceIdentity()).isEqualTo(Sha256Digests.sha256Hex(transcript));
             assertThat(bound.statistics().rowCount()).isEqualTo(expected.size());
             assertThat(bound.statistics().sourceWorkUnits()).isEqualTo(expected.size());
-            var splits = new PaimonSplitManager(catalog, registry);
+            var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
             assertTypedSplits(splits, metadata, session, bound);
             assertThatThrownBy(() -> splits.getBoundSplits(null, session, metadata, bound, DynamicFilter.ALL,
                     Constraint.EMPTY, new SplitPlanningBudget(System.nanoTime() + TimeUnit.SECONDS.toNanos(10), 1)))
@@ -177,7 +177,7 @@ class PaimonBranchMetadataBudgetIntegrationTest {
             var split = encoded.get(index);
             var branch = handle.directories().get(index);
             var detail = split.getFileDetail();
-            assertThat(split.getSourceId()).isEqualTo(handle.tableName());
+            assertThat(split.getSourceId()).isEqualTo("paimon.db.orders$branches");
             assertThat(split.getSourceSnapshot()).isEqualTo(selected.sourceIdentity());
             assertThat(split.getOpaqueLocation()).isEqualTo(branch.uri());
             assertThat(split.getDataObjectId()).isEqualTo(branch.uri());

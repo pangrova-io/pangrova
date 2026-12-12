@@ -264,7 +264,7 @@ class PaimonPhysicalSchemaIntegrationTest {
                 metadata.beginQuery(session);
                 var handle = metadata.getTableHandle(session, new SchemaTableName("db", "lance_clock"));
                 var binding = metadata.bindRead(session, handle);
-                var splits = new PaimonSplitManager(catalog, registry)
+                var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry)
                         .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
                                 Constraint.EMPTY, SplitPlanningBudget.standard())
                         .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
@@ -328,7 +328,7 @@ class PaimonPhysicalSchemaIntegrationTest {
                     metadata.beginQuery(session);
                     var handle = metadata.getTableHandle(session, new SchemaTableName("db", tableName));
                     var binding = metadata.bindRead(session, handle);
-                    var splits = new PaimonSplitManager(catalog, registry)
+                    var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry)
                             .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
                                     Constraint.EMPTY, SplitPlanningBudget.standard())
                             .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();
@@ -424,7 +424,7 @@ class PaimonPhysicalSchemaIntegrationTest {
                 metadata.beginQuery(session);
                 var handle = metadata.getTableHandle(session, new SchemaTableName("db", "observations"));
                 var binding = metadata.bindRead(session, handle);
-                var splits = new PaimonSplitManager(catalog, registry)
+                var splits = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry)
                         .getBoundSplits(null, session, metadata, binding, DynamicFilter.ALL,
                                 Constraint.EMPTY, SplitPlanningBudget.standard())
                         .getNextBatch(16).stream().map(PaimonSplit.class::cast).toList();

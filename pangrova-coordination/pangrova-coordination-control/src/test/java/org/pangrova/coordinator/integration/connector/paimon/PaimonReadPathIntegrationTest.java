@@ -92,7 +92,7 @@ class PaimonReadPathIntegrationTest {
         PaimonSplitRegistry registry = new PaimonSplitRegistry();
         metadata = new PaimonMetadata(catalog, CATALOG_NAME, registry);
         metadata.beginQuery(QUERY.authority());
-        splitManager = new PaimonSplitManager(catalog, registry);
+        splitManager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
         pageSourceProvider = new PaimonPageSourceProvider(registry);
     }
 
