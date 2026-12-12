@@ -1243,6 +1243,14 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
         return dialect.foldIdentifier(ctx.getText());
     }
 
+    /** Decodes an opaque CREATE CATALOG provider or option name without SQL case folding. */
+    String extractCreateCatalogToken(PangrovaSqlParser.IdentifierContext ctx) {
+        if (ctx.QUOTED_IDENTIFIER() != null || ctx.BACKTICK_IDENTIFIER() != null) {
+            return extractIdentifierText(ctx);
+        }
+        return ctx.getText();
+    }
+
     static String stripQuotes(String s) {
         if (s.length() >= 2 && s.startsWith("'") && s.endsWith("'")) {
             return s.substring(1, s.length() - 1).replace("''", "'");

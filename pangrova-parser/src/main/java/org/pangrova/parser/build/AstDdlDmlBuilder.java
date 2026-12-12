@@ -43,6 +43,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * Handles DDL and DML parse-tree visitor methods, delegated from AstBuilder.
@@ -83,9 +84,9 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public CreateCatalogStatement visitCreateCatalog(PangrovaSqlParser.CreateCatalogContext ctx) {
         String name = parent.extractIdentifierText(ctx.name);
         Optional<String> connectorType = ctx.connectorType != null
-                ? Optional.of(parent.extractIdentifierText(ctx.connectorType))
+                ? Optional.of(parent.extractCreateCatalogToken(ctx.connectorType))
                 : Optional.empty();
-        Map<String, Literal> props = visitPropertyMap(ctx.propertyList());
+        Map<String, Literal> props = visitPropertyMap(ctx.propertyList(), parent::extractCreateCatalogToken);
         return new CreateCatalogStatement(name, connectorType, props);
     }
 
@@ -107,7 +108,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public AlterCatalogStatement visitAlterCatalog(PangrovaSqlParser.AlterCatalogContext ctx) {
         String name = parent.extractIdentifierText(ctx.identifier());
-        Map<String, Literal> props = visitPropertyMap(ctx.propertyList());
+        Map<String, Literal> props = visitPropertyMap(ctx.propertyList(), parent::extractIdentifierText);
         return new AlterCatalogStatement(name, props);
     }
 
@@ -572,10 +573,11 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return Optional.of(raw.substring(1, raw.length() - 1).replace("''", "'"));
     }
 
-    private Map<String, Literal> visitPropertyMap(PangrovaSqlParser.PropertyListContext ctx) {
+    private Map<String, Literal> visitPropertyMap(PangrovaSqlParser.PropertyListContext ctx,
+            Function<PangrovaSqlParser.IdentifierContext, String> identifierText) {
         Map<String, Literal> props = new LinkedHashMap<>();
         for (PangrovaSqlParser.PropertyContext prop : ctx.property()) {
-            String key = extractPropertyKey(prop);
+            String key = extractPropertyKey(prop, identifierText);
             Literal value = (Literal) parent.visit(prop.literal());
             props.put(key, value);
         }
@@ -586,7 +588,7 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     Map<String, String> propertyTextMap(PangrovaSqlParser.PropertyListContext ctx) {
         Map<String, String> props = new LinkedHashMap<>();
         for (PangrovaSqlParser.PropertyContext prop : ctx.property()) {
-            String key = extractPropertyKey(prop);
+            String key = extractPropertyKey(prop, parent::extractIdentifierText);
             Literal value = (Literal) parent.visit(prop.literal());
             props.put(key, literalText(value));
         }
@@ -610,9 +612,10 @@ class AstDdlDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         return value.toString();
     }
 
-    private String extractPropertyKey(PangrovaSqlParser.PropertyContext prop) {
+    private static String extractPropertyKey(PangrovaSqlParser.PropertyContext prop,
+            Function<PangrovaSqlParser.IdentifierContext, String> identifierText) {
         if (prop.key != null) {
-            return parent.extractIdentifierText(prop.key);
+            return identifierText.apply(prop.key);
         }
         return stripQuotes(prop.stringKey.getText());
     }
