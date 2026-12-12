@@ -19,6 +19,7 @@ import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.impl.AbstractSchema;
 import org.apache.calcite.schema.impl.AbstractTable;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.Constraint;
 import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
@@ -48,6 +49,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -219,14 +222,7 @@ class FeatureExportAllocationTest {
         assertThat(branches).extracting(IndependentUnionInputs.Branch::ordinal).containsExactly(0, 1);
         assertThat(branches).extracting(IndependentUnionInputs.Branch::sourceId).containsExactly(SOURCE, right);
         // The physical member path specializes this exact compiler output, not freshly authored SQL.
-        for (var branch : branches) {
-            byte[] one = IndependentUnionInputs.branchPlan(stage.serializedPlan().planBytes(),
-                    sourceIds, branch.ordinal());
-            byte[] page = new PhysicalLocatorPagePlan(one, List.of(branch.sourceId().split("\\.")))
-                    .page(-1, 2, List.of("id"));
-            assertThat(CompiledScanSchemas.occurrences(page))
-                    .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(branch.sourceId());
-        }
+        assertSelectedBranchesPreserveOriginalWire(stage.serializedPlan().planBytes(), sourceIds);
         var leftSplits = List.of(partition(SOURCE, "left-0", 1200), partition(SOURCE, "left-1", 60));
         var rightSplits = List.of(partition(right, "right-0", 300), partition(right, "right-1", 40));
         var allocations = Map.of(SOURCE, leftSplits, right, rightSplits);
@@ -251,6 +247,82 @@ class FeatureExportAllocationTest {
                 Map.of(right, List.of(rightSplits.get(1), rightSplits.get(0)),
                         SOURCE, List.of(leftSplits.get(1), leftSplits.get(0)))).sha256())
                 .isEqualTo(allocation.sha256());
+    }
+
+    @Test
+    void selectedPhysicalBranchPreservesAllSixteenOriginalOccurrenceAndPageKeys() throws Exception {
+        var sources = IntStream.range(0, 16).mapToObj(i -> "lake.raw.branch_" + i).toList();
+        var plan = physicalUnion(sources, false);
+        assertSelectedBranchesPreserveOriginalWire(plan, Set.copyOf(sources));
+    }
+
+    @Test
+    void selectedPhysicalBranchStillRejectsAnUnselectedSchemaBeforeResolvingTheOrdinal() {
+        var sources = List.of("lake.raw.selected", "lake.raw.unselected");
+        var inconsistent = physicalUnion(sources, true);
+        var cohort = Set.copyOf(sources);
+        assertThat(IndependentUnionInputs.prove(inconsistent, cohort).orElseThrow()).hasSize(2);
+        assertThatThrownBy(() -> IndependentUnionInputs.branchPlans(inconsistent, cohort))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Independent physical branch must preserve the union output schema");
+        for (int selected : List.of(0, 2)) {
+            // A nullable first branch agrees with the root. The later required branch must still be checked,
+            // even when selecting the valid first branch or requesting an ordinal outside the proven cohort.
+            assertThatThrownBy(() -> IndependentUnionInputs.branchPlan(inconsistent, cohort, selected))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Independent physical branch must preserve the union output schema");
+        }
+        assertThatThrownBy(() -> IndependentUnionInputs.branchPlan(inconsistent, Set.of(sources.get(0)), 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Physical source pages require a proven independent union");
+    }
+
+    private static void assertSelectedBranchesPreserveOriginalWire(byte[] admitted, Set<String> sources) {
+        final Plan original;
+        try {
+            original = org.pangrova.protocol.substrait.SubstraitPlanCodec.parse(admitted);
+        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
+            throw new AssertionError(failure);
+        }
+        var root = original.getRelations(0).getRoot();
+        var all = IndependentUnionInputs.branchPlans(admitted, sources);
+        var branches = IndependentUnionInputs.prove(admitted, sources).orElseThrow();
+        var distinct = new java.util.HashSet<String>();
+        for (var branch : branches) {
+            byte[] originalWire = original.toBuilder().setRelations(0, original.getRelations(0).toBuilder()
+                    .setRoot(root.toBuilder().setInput(branch.relation()))).build().toByteArray();
+            byte[] one = IndependentUnionInputs.branchPlan(admitted, sources, branch.ordinal());
+            assertThat(one).isEqualTo(originalWire).isEqualTo(all.get(branch.ordinal()));
+            String key = Sha256Digests.sha256Hex(originalWire);
+            assertThat(Sha256Digests.sha256Hex(one)).isEqualTo(key);
+            assertThat(distinct.add(key)).isTrue();
+            var name = List.of(branch.sourceId().split("\\."));
+            for (long confirmed : List.of(-1L, 1L)) {
+                var page = new PhysicalLocatorPagePlan(one, name).page(confirmed, 2, List.of("id"));
+                var legacy = new PhysicalLocatorPagePlan(originalWire, name).page(confirmed, 2, List.of("id"));
+                assertThat(page).isEqualTo(legacy);
+                assertThat(CompiledScanSchemas.occurrences(page))
+                        .extracting(CompiledScanSchemas.ReadOccurrence::sourceId).containsExactly(branch.sourceId());
+            }
+        }
+        assertThat(branches.stream().map(IndependentUnionInputs.Branch::sourceId).collect(Collectors.toSet()))
+                .isEqualTo(sources);
+    }
+
+    private static byte[] physicalUnion(List<String> sources, boolean firstNullable) {
+        var union = SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL);
+        for (var source : sources) {
+            var nullability = firstNullable && union.getInputsCount() == 0
+                    ? Type.Nullability.NULLABILITY_NULLABLE : Type.Nullability.NULLABILITY_REQUIRED;
+            var field = Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(nullability));
+            var schema = NamedStruct.newBuilder().addNames("id").setStruct(Type.Struct.newBuilder().addTypes(field));
+            var read = ReadRel.newBuilder().setBaseSchema(schema).setNamedTable(ReadRel.NamedTable.newBuilder()
+                    .addAllNames(List.of(source.split("\\."))));
+            union.addInputs(Rel.newBuilder().setRead(read));
+        }
+        return Plan.newBuilder().setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder().addNames("id")
+                        .setInput(Rel.newBuilder().setSet(union)))).build().toByteArray();
     }
 
     private static void requireOriginalAllocation(AuthorizedStageGraph graph, Set<String> sources) {

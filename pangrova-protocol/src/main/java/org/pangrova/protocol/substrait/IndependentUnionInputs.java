@@ -4,6 +4,7 @@ import com.google.protobuf.Descriptors;
 import com.google.protobuf.Message;
 import io.substrait.proto.Expression;
 import io.substrait.proto.Rel;
+import io.substrait.proto.RelRoot;
 import io.substrait.proto.SetRel;
 import io.substrait.proto.Plan;
 import org.pangrova.common.api.annotation.Internal;
@@ -29,59 +30,73 @@ public final class IndependentUnionInputs {
      * the original allocation rule.
      */
     public static Optional<List<Branch>> prove(byte[] planBytes, Set<String> expectedSources) {
+        return prove(parseIndependentPlan(planBytes), expectedSources);
+    }
+
+    private static Plan parseIndependentPlan(byte[] planBytes) {
         try {
-            var plan = SubstraitPlanCodec.parse(planBytes);
-            if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot() || !localFields(plan)) {
-                return Optional.empty();
-            }
-            var root = plan.getRelations(0).getRoot().getInput();
-            if (!root.hasSet() || root.getSet().getOp() != SetRel.SetOp.SET_OP_UNION_ALL
-                    || root.getSet().getInputsCount() < 2) {
-                return Optional.empty();
-            }
-            var observed = new HashSet<String>();
-            var branches = new ArrayList<Branch>();
-            for (Rel input : root.getSet().getInputsList()) {
-                var source = linearSource(input);
-                if (source.isEmpty() || !observed.add(source.orElseThrow())) return Optional.empty();
-                branches.add(new Branch(branches.size(), source.orElseThrow(), input));
-            }
-            return observed.equals(expectedSources) ? Optional.of(List.copyOf(branches)) : Optional.empty();
+            return SubstraitPlanCodec.parse(planBytes);
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("Independent union must be a server-compiled plan", failure);
         }
     }
 
+    private static Optional<List<Branch>> prove(Plan plan, Set<String> expectedSources) {
+        if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot() || !localFields(plan)) {
+            return Optional.empty();
+        }
+        var root = plan.getRelations(0).getRoot().getInput();
+        if (!root.hasSet() || root.getSet().getOp() != SetRel.SetOp.SET_OP_UNION_ALL
+                || root.getSet().getInputsCount() < 2) {
+            return Optional.empty();
+        }
+        var observed = new HashSet<String>();
+        var branches = new ArrayList<Branch>();
+        for (Rel input : root.getSet().getInputsList()) {
+            var source = linearSource(input);
+            if (source.isEmpty() || !observed.add(source.orElseThrow())) return Optional.empty();
+            branches.add(new Branch(branches.size(), source.orElseThrow(), input));
+        }
+        return observed.equals(expectedSources) ? Optional.of(List.copyOf(branches)) : Optional.empty();
+    }
+
     /** Exact one-branch wire used only after the complete admitted occurrence set has been proved. */
     public static byte[] branchPlan(byte[] admittedPlan, Set<String> expectedSources, int ordinal) {
-        return branchPlans(admittedPlan, expectedSources).get(ordinal).clone();
+        var physical = physicalBranches(admittedPlan, expectedSources);
+        return physical.serialize(physical.roots().get(ordinal));
     }
 
     /** Reuses the original parsed plan and output schema across all physical occurrence specializations. */
     public static List<byte[]> branchPlans(byte[] admittedPlan, Set<String> expectedSources) {
-        var branches = prove(admittedPlan, expectedSources).orElseThrow(
+        var physical = physicalBranches(admittedPlan, expectedSources);
+        return physical.roots().stream().map(physical::serialize).toList();
+    }
+
+    private static PhysicalBranches physicalBranches(byte[] admittedPlan, Set<String> expectedSources) {
+        Plan plan = parseIndependentPlan(admittedPlan);
+        var branches = prove(plan, expectedSources).orElseThrow(
                 () -> new IllegalArgumentException("Physical source pages require a proven independent union"));
-        try {
-            Plan plan = SubstraitPlanCodec.parse(admittedPlan);
-            var root = plan.getRelations(0).getRoot();
-            var set = root.getInput().getSet();
-            if (set.hasCommon() && set.getCommon().hasEmit()) {
-                throw new IllegalArgumentException("Independent physical union requires direct output fields");
+        var root = plan.getRelations(0).getRoot();
+        var set = root.getInput().getSet();
+        if (set.hasCommon() && set.getCommon().hasEmit()) {
+            throw new IllegalArgumentException("Independent physical union requires direct output fields");
+        }
+        var schema = SubstraitRelationLayout.rootSchema(root);
+        var validated = new ArrayList<RelRoot>(branches.size());
+        for (var branch : branches) {
+            var selected = root.toBuilder().setInput(branch.relation()).build();
+            if (!schema.equals(SubstraitRelationLayout.rootSchema(selected))) {
+                throw new IllegalArgumentException("Independent physical branch must preserve the union output schema");
             }
-            var schema = SubstraitRelationLayout.rootSchema(root);
-            var result = new ArrayList<byte[]>(branches.size());
-            for (var branch : branches) {
-                var selected = root.toBuilder().setInput(branch.relation()).build();
-                if (!schema.equals(SubstraitRelationLayout.rootSchema(selected))) {
-                    throw new IllegalArgumentException(
-                            "Independent physical branch must preserve the union output schema");
-                }
-                result.add(plan.toBuilder().setRelations(0,
-                        plan.getRelations(0).toBuilder().setRoot(selected)).build().toByteArray());
-            }
-            return List.copyOf(result);
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalArgumentException("Invalid original protected union", failure);
+            validated.add(selected);
+        }
+        return new PhysicalBranches(plan, List.copyOf(validated));
+    }
+
+    private record PhysicalBranches(Plan original, List<RelRoot> roots) {
+        byte[] serialize(RelRoot selected) {
+            return original.toBuilder().setRelations(0,
+                    original.getRelations(0).toBuilder().setRoot(selected)).build().toByteArray();
         }
     }
 
