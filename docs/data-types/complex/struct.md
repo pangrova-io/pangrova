@@ -27,6 +27,10 @@ CREATE TABLE contacts (
 );
 ```
 
+Query output schemas preserve the field order and names of a projected struct,
+including inside arrays and maps. CTAS uses the same declaration when deriving
+the destination column type.
+
 ## Construction
 
 ```sql

@@ -123,6 +123,13 @@ public final class PlannedQuery {
         }
         org.apache.calcite.sql.type.SqlTypeName sqlType = type.getSqlTypeName();
         return switch (sqlType) {
+            case ROW -> new org.pangrova.parser.api.ast.type.DataTypeSpec.StructType(
+                    type.getFieldList().stream().map(field -> new org.pangrova.parser.api.ast.type.FieldSpec(
+                            field.getName(), org.pangrova.parser.build.type.RawSqlTypeParser.parse(
+                                    mapSqlTypeName(field.getType())))).toList()).toCanonicalString();
+            case ARRAY -> "ARRAY(" + mapSqlTypeName(type.getComponentType()) + ")";
+            case MAP -> "MAP(" + mapSqlTypeName(type.getKeyType()) + ", "
+                    + mapSqlTypeName(type.getValueType()) + ")";
             case INTEGER -> "INT";
             case BIGINT -> "BIGINT";
             case SMALLINT -> "SMALLINT";
