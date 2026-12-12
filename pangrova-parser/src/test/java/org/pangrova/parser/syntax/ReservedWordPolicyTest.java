@@ -33,7 +33,7 @@ class ReservedWordPolicyTest {
                 "AS", "ON", "AND", "OR", "NOT", "TRUE", "FALSE", "NULL",
                 "ASC", "DESC", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
                 "UNION", "ALL", "IN", "DISTINCT", "CREATE", "DROP", "ALTER",
-                "OF", "WHEN", "CAST"
+                "OF", "WHEN", "CAST", "UNNEST", "ORDINALITY", "PRECISION"
         })
         void reservedKeywordsAreReserved(String word) {
             assertThat(policy.isReserved(word))
@@ -76,7 +76,7 @@ class ReservedWordPolicyTest {
                 "BETWEEN", "CASE", "ELSE", "END", "LIKE",
                 "YEAR", "MONTH", "DAY", "HOUR",
                 "STREAM", "INDEX", "SNAPSHOT", "WINDOW", "RANGE",
-                "QUALIFY", "PIVOT", "UNPIVOT"
+                "QUALIFY", "PIVOT", "UNPIVOT", "FILE", "STRING", "ROW", "SYSTEM", "TRAINING"
         })
         void nonReservedKeywordsAreNotReserved(String word) {
             assertThat(policy.isReserved(word))
@@ -162,16 +162,7 @@ class ReservedWordPolicyTest {
 
         @Test
         void reservedAndNonReservedDoNotOverlap() {
-            // SHOW is a special case - it appears in the grammar as both a statement
-            // leader and in nonReservedKeyword. In the map it's classified as whatever
-            // the last writer set. We just verify the map is consistent.
-            Set<String> reserved = policy.reservedWords();
-            Set<String> nonReserved = policy.nonReservedWords();
-            // Each word in the map has exactly one category
-            for (String word : policy.allKeywords()) {
-                KeywordCategory cat = policy.classify(word);
-                assertThat(cat).isNotNull();
-            }
+            assertThat(policy.reservedWords()).doesNotContainAnyElementsOf(policy.nonReservedWords());
         }
     }
 

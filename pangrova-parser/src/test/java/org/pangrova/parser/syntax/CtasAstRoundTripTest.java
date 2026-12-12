@@ -14,6 +14,7 @@ class CtasAstRoundTripTest {
 
     @ParameterizedTest
     @ValueSource(strings = {
+        "CREATE TABLE \"JOIN\" AS SELECT \"NULL\", \"指标\", \"UNNEST\" AS \"order\" FROM \"a\"\"b\"",
         "CREATE TABLE new_table AS SELECT * FROM old_table",
         "CREATE TABLE IF NOT EXISTS archive AS SELECT id, name FROM users WHERE active = true",
         "CREATE TABLE lake.ml.\"prepared samples\" AS SELECT measurement[1] AS first_value FROM scenes",

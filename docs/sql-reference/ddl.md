@@ -628,6 +628,10 @@ DESCRIBE STAGE name;
 
 ## CREATE TABLE AS SELECT (CTAS)
 
+Double-quote column and table names that use reserved words or non-ASCII characters.
+For example, `CREATE TABLE summary AS SELECT "NULL" AS "指标" FROM readings` copies
+the values of the column named `NULL`.
+
 With `IF NOT EXISTS`, an existing destination keeps its rows. Only a newly created table receives the query output.
 
 ```sql

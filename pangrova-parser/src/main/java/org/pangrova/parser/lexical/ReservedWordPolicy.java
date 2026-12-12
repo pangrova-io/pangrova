@@ -3,12 +3,14 @@ package org.pangrova.parser.lexical;
 import org.pangrova.parser.api.syntax.enums.KeywordCategory;
 import org.pangrova.parser.api.enums.SqlDialect;
 
+import org.pangrova.parser.build.antlr.PangrovaSqlLexer;
+import org.pangrova.parser.build.antlr.PangrovaSqlParser;
+
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /**
@@ -30,9 +32,7 @@ import java.util.stream.Collectors;
  * <h3>ANSI SQL comparison</h3>
  * <p>The SQL:2016 standard (Part 2, Section 5.2) distinguishes reserved words from
  * non-reserved words. Pangrova's reserved set is intentionally minimal — only keywords
- * that are structurally ambiguous with identifiers are reserved. Most DDL/DML action
- * verbs (CREATE, DROP, INSERT, DELETE, etc.) appear in the non-reserved list because
- * the grammar can distinguish them from identifiers by context.</p>
+ * that are structurally ambiguous with identifiers are reserved.</p>
  *
  * <h3>Thread safety</h3>
  * <p>This class is immutable and thread-safe. The singleton {@link #INSTANCE} can be
@@ -45,163 +45,23 @@ public final class ReservedWordPolicy {
     /** Singleton instance — the keyword classification is derived from the grammar. */
     public static final ReservedWordPolicy INSTANCE = new ReservedWordPolicy();
 
-    /*
-     * Reserved keywords — those that appear as lexer tokens in the grammar but are
-     * NOT listed in the nonReservedKeyword parser rule.  These cannot be used as
-     * unquoted identifiers.
-     *
-     * Derived from PangrovaSql.g4 by comparing the full keyword token list against
-     * the nonReservedKeyword alternatives.
-     */
-    private static final Set<String> RESERVED_WORDS;
+    private static final Map<String, KeywordCategory> KEYWORD_MAP = buildKeywordMap();
 
-    /*
-     * Non-reserved keywords — those listed in the nonReservedKeyword parser rule.
-     * Can be used as unquoted identifiers.
-     */
-    private static final Set<String> NON_RESERVED_WORDS;
-
-    /** Combined map: keyword (upper-case) -> category. */
-    private static final Map<String, KeywordCategory> KEYWORD_MAP;
-
-    static {
-        // ── Reserved keywords ──
-        // These tokens appear in the grammar as structural syntax and are NOT
-        // listed in the nonReservedKeyword rule.
-        Set<String> reserved = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        reserved.addAll(java.util.List.of(
-                "SELECT", "FROM", "WHERE", "GROUP", "BY",
-                "HAVING", "ORDER",
-                "AS", "ON",
-                "AND", "OR", "NOT",
-                "TRUE", "FALSE", "NULL",
-                "ASC", "DESC",
-                // Join keywords (except OUTER which is non-reserved)
-                "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS",
-                // Set operations (UNION/ALL reserved; INTERSECT/EXCEPT are non-reserved)
-                "UNION", "ALL",
-                // Subquery
-                "IN", "DISTINCT",
-                // DDL verbs (CREATE/DROP/ALTER are NOT in nonReservedKeyword;
-                // SHOW IS non-reserved per the grammar)
-                "CREATE", "DROP", "ALTER", "GRANT", "REVOKE",
-                // OF
-                "OF",
-                // WHEN (MERGE syntax)
-                "WHEN",
-                // AI_EMBED (compound token)
-                "AI_EMBED",
-                // CAST and function-like keywords
-                "CAST"
-        ));
-        RESERVED_WORDS = Collections.unmodifiableSet(reserved);
-
-        // ── Non-reserved keywords ──
-        // Exactly mirrors the nonReservedKeyword rule in PangrovaSql.g4.
-        Set<String> nonReserved = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        nonReserved.addAll(java.util.List.of(
-                // Extension/DDL
-                "ROLE", "OPTION", "PRIVILEGES", "RESTRICT", "PRIVILEGE", "MUTATION",
-                "REFRESH", "MATERIALIZED", "MATERIALIZE", "VIEW", "SEMANTIC", "FEATURE",
-                "PUBLISH", "EXPECTING",
-                "INCREMENTAL",
-                "COMPACT", "OPTIMIZE", "VACUUM",
-                "CATALOG", "CATALOGS", "DESCRIBE", "PROPERTIES", "CALL",
-                // Time travel
-                "SYSTEM_TIME", "SYSTEM_VERSION", "VERSION", "SET", "WITH",
-                "SHOW", // Note: SHOW appears in both but grammar context disambiguates
-                "LIMIT",
-                // Table DDL
-                "TABLE", "IF", "EXISTS", "INTO", "VALUES", "INSERT",
-                "PARTITIONED", "COMMENT", "TBLPROPERTIES",
-                // Types
-                "BIGINT", "INT", "VARCHAR", "DOUBLE", "BOOLEAN", "DATE",
-                "OFFSET", "TIMESTAMP", "STRING", "INTEGER",
-                "OUTER", "OVER", "PARTITION",
-                "DECIMAL", "NUMERIC", "FLOAT", "TINYINT", "SMALLINT",
-                "VECTOR", "ARRAY", "MAP", "STRUCT",
-                // Constraints
-                "PRIMARY", "KEY", "ENFORCED",
-                // DML
-                "DELETE", "UPDATE", "MERGE", "USING", "MATCHED", "THEN", "IS",
-                // Additional
-                "OVERWRITE", "ADD", "COLUMN", "RENAME", "TO",
-                "SCHEMAS", "SCHEMA", "TABLES",
-                "DATA", "TYPE", "LIKE", "BETWEEN", "CASE", "ELSE", "END", "DEFAULT",
-                // Window frame
-                "ROWS", "UNBOUNDED", "PRECEDING", "FOLLOWING", "CURRENT", "ROW",
-                // Set ops (non-reserved in Pangrova)
-                "INTERSECT", "EXCEPT",
-                // Dynamic table
-                "DYNAMIC", "TARGET_LAG", "REFRESH_MODE", "WAREHOUSE", "REDEFINE",
-                "SUSPEND", "RESUME", "CASCADE", "CDC", "AUTO", "SNAPSHOT",
-                // Time units
-                "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND",
-                // Functions
-                "INTERVAL", "EXTRACT", "SUBSTRING",
-                // Explain
-                "EXPLAIN", "SPEC",
-                // Grouping
-                "GROUPING", "SETS", "CUBE", "ROLLUP",
-                // Lateral
-                "LATERAL", "EXPLODE", "POSEXPLODE", "UNNEST", "ORDINALITY",
-                // Index
-                "INDEX", "INDEXES", "REBUILD", "FORCE",
-                // Clustering
-                "CLUSTERING", "RECLUSTER", "INTERLEAVE", "LINEAR", "MODE", "STATUS",
-                "FOR",
-                // Stream
-                "STREAM", "STREAMS", "KAFKA", "FORMAT",
-                // Volume / Stage
-                "VOLUME", "VOLUMES", "STAGE", "STAGES", "MANAGED", "EXTERNAL", "INTERNAL",
-                "LOCATION", "URL", "OWNER", "DIRECTORY", "ENABLE", "SUBPATH", "STORAGE_PROFILE",
-                "LIST", "REMOVE",
-                // Variant/geo types
-                "VARIANT", "GEOMETRY", "GEOGRAPHY", "TIMESTAMP_NS",
-                // Metadata
-                "VIEWS", "SNAPSHOTS", "FILES", "MANIFESTS", "PARTITIONS",
-                "BRANCH", "TAG", "SORTED", "ZORDER",
-                "BRANCHES", "TAGS", "MAIN", "USE", "UNSET",
-                "CHANGES", "MATCH",
-                // Embedding
-                "EMBEDDING", "MODEL", "MODELS",
-                "GENERATED", "ALWAYS", "SYNC", "ASYNC",
-                // Rerank
-                "RERANK", "RRF", "LINEAR_COMBINATION", "CROSS_ENCODER",
-                // Backfill
-                "BACKFILL", "BATCH_SIZE", "CONCURRENCY", "CANCEL",
-                // BLOB functions
-                "BLOB", "FROM_FILE", "TO_FILE", "BLOB_SIZE", "BLOB_MIME_TYPE",
-                // Feature engineering
-                "TOKENIZE", "NORMALIZE", "ONE_HOT_ENCODE", "BUCKETIZE",
-                // CTE
-                "RECURSIVE",
-                "SEARCH", "DEPTH", "BREADTH", "CYCLE",
-                // Temporal
-                "TIME", "ZONE",
-                // QUALIFY
-                "QUALIFY",
-                // TABLESAMPLE
-                "TABLESAMPLE", "BERNOULLI", "REPEATABLE", "SYSTEM",
-                // Window
-                "WINDOW", "RANGE",
-                // PIVOT/UNPIVOT
-                "PIVOT", "UNPIVOT", "INCLUDE", "EXCLUDE", "NULLS"
-        ));
-        // SHOW appears in both reserved (as statement leader) and non-reserved
-        // (as usable identifier per grammar). The grammar resolves it by context.
-        // We classify it as NON_RESERVED since the grammar allows it as an identifier.
-        NON_RESERVED_WORDS = Collections.unmodifiableSet(nonReserved);
-
-        // Build combined map
-        Map<String, KeywordCategory> map = new LinkedHashMap<>();
-        for (String word : reserved) {
-            map.put(word.toUpperCase(Locale.ROOT), KeywordCategory.RESERVED);
+    private static Map<String, KeywordCategory> buildKeywordMap() {
+        var grammar = PangrovaSqlParser._ATN;
+        var identifiers = grammar.nextTokens(grammar.ruleToStartState[PangrovaSqlParser.RULE_identifier]);
+        Map<String, KeywordCategory> keywords = new LinkedHashMap<>();
+        // The grammar declares its keyword tokens before the operators, starting with SELECT.
+        for (int token = PangrovaSqlLexer.SELECT; token < PangrovaSqlLexer.AT_SIGN; token++) {
+            String symbol = PangrovaSqlLexer.VOCABULARY.getSymbolicName(token);
+            String word = switch (token) {
+                case PangrovaSqlLexer.STRING_TYPE -> "STRING";
+                case PangrovaSqlLexer.FILE_TYPE_KW -> "FILE";
+                default -> symbol.endsWith("_KW") ? symbol.substring(0, symbol.length() - 3) : symbol;
+            };
+            keywords.put(word, identifiers.contains(token) ? KeywordCategory.NON_RESERVED : KeywordCategory.RESERVED);
         }
-        for (String word : nonReserved) {
-            map.put(word.toUpperCase(Locale.ROOT), KeywordCategory.NON_RESERVED);
-        }
-        KEYWORD_MAP = Collections.unmodifiableMap(map);
+        return Collections.unmodifiableMap(keywords);
     }
 
     private ReservedWordPolicy() {
@@ -217,10 +77,7 @@ public final class ReservedWordPolicy {
      * @return true if the word is a reserved keyword
      */
     public boolean isReserved(String word) {
-        if (word == null || word.isEmpty()) {
-            return false;
-        }
-        return RESERVED_WORDS.contains(word);
+        return classify(word) == KeywordCategory.RESERVED;
     }
 
     /**
@@ -233,10 +90,7 @@ public final class ReservedWordPolicy {
      * @return true if the word is a non-reserved keyword
      */
     public boolean isNonReserved(String word) {
-        if (word == null || word.isEmpty()) {
-            return false;
-        }
-        return NON_RESERVED_WORDS.contains(word);
+        return classify(word) == KeywordCategory.NON_RESERVED;
     }
 
     /**
@@ -248,7 +102,7 @@ public final class ReservedWordPolicy {
      * @return true if the word is a keyword
      */
     public boolean isKeyword(String word) {
-        return isReserved(word) || isNonReserved(word);
+        return classify(word) != null;
     }
 
     /**
@@ -271,8 +125,9 @@ public final class ReservedWordPolicy {
      * Returns an unmodifiable set of all reserved keywords (upper-case).
      */
     public Set<String> reservedWords() {
-        return RESERVED_WORDS.stream()
-                .map(w -> w.toUpperCase(Locale.ROOT))
+        return KEYWORD_MAP.entrySet().stream()
+                .filter(entry -> entry.getValue() == KeywordCategory.RESERVED)
+                .map(Map.Entry::getKey)
                 .collect(Collectors.toUnmodifiableSet());
     }
 
@@ -280,8 +135,9 @@ public final class ReservedWordPolicy {
      * Returns an unmodifiable set of all non-reserved keywords (upper-case).
      */
     public Set<String> nonReservedWords() {
-        return NON_RESERVED_WORDS.stream()
-                .map(w -> w.toUpperCase(Locale.ROOT))
+        return KEYWORD_MAP.entrySet().stream()
+                .filter(entry -> entry.getValue() == KeywordCategory.NON_RESERVED)
+                .map(Map.Entry::getKey)
                 .collect(Collectors.toUnmodifiableSet());
     }
 
@@ -290,7 +146,7 @@ public final class ReservedWordPolicy {
      * non-reserved), upper-case.
      */
     public Set<String> allKeywords() {
-        return Collections.unmodifiableSet(KEYWORD_MAP.keySet());
+        return KEYWORD_MAP.keySet();
     }
 
     /**

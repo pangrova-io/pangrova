@@ -62,12 +62,13 @@ import org.pangrova.parser.api.ast.statement.maintenance.CompactStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.OptimizeStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.VacuumStatement;
 
-import java.util.Locale;
+import org.pangrova.parser.lexical.ReservedWordPolicy;
+
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Map;
-import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -713,20 +714,9 @@ public final class AstPrinter {
         return needsQuoting(name) ? "\"" + name.replace("\"", "\"\"") + "\"" : name;
     }
 
-    private boolean needsQuoting(String name) {
-        if (name.isEmpty() || RESERVED.contains(name.toUpperCase(Locale.ROOT))) return true;
-        char first = name.charAt(0);
-        if (!Character.isLetter(first) && first != '_') return true;
-        for (int i = 1; i < name.length(); i++) {
-            char c = name.charAt(i);
-            if (!Character.isLetterOrDigit(c) && c != '_') return true;
-        }
-        return false;
-    }
+    private static final Pattern SIMPLE_IDENTIFIER = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
 
-    private static final Set<String> RESERVED = Set.of(
-            "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING",
-            "ORDER", "AS", "ON", "AND", "OR", "NOT", "TRUE", "FALSE",
-            "ASC", "DESC", "CREATE", "DROP", "ALTER", "FOR", "OF"
-    );
+    private boolean needsQuoting(String name) {
+        return !SIMPLE_IDENTIFIER.matcher(name).matches() || ReservedWordPolicy.INSTANCE.isReserved(name);
+    }
 }
