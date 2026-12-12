@@ -28,7 +28,6 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.connector.iceberg.IcebergPublicationProof;
@@ -300,8 +299,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         var desc = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(desc);
-        var deployment = new SourceCatalogDeployment("lake", desc.incarnationId(), 1);
-        var declaration = new SourceCatalogDeclaration(deployment, "iceberg", properties, Set.of("tenant"));
+        var declaration = desc.sourceDeclaration();
         return prepareRegistered(db, declaration, stores, metadataCompression, sortOrder);
     }
 

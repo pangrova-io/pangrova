@@ -254,8 +254,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 || !CatalogExecutionBindingFactory.from(descriptor).equals(binding)) {
             throw new IllegalArgumentException("Original Paimon task catalog differs from its serving deployment");
         }
-        var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                descriptor.allowedTenants(), descriptor.storageContract());
+        var declaration = descriptor.sourceDeclaration();
         return format.reopenWorkerAdmission(request, declaration);
     }
 
@@ -535,8 +534,7 @@ public final class PaimonAuthoritativeCatalogFactory {
                 Planned planned, org.pangrova.protocol.v2.TaskRequest request) {
             requireDeployment(planned.root().deployment());
             var descriptor = current(deployment);
-            var declaration = new SourceCatalogDeclaration(deployment, descriptor.provider(), descriptor.properties(),
-                    descriptor.allowedTenants(), descriptor.storageContract());
+            var declaration = descriptor.sourceDeclaration();
             if (!planned.root().tenant().equals(request.getSecurity().getTenantId())
                     || (!declaration.allowedTenants().isEmpty()
                             && !declaration.allowedTenants().contains(planned.root().tenant()))

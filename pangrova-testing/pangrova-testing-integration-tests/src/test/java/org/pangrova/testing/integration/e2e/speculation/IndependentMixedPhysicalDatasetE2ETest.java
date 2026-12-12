@@ -4,8 +4,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -142,8 +140,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         }
         processes.command("CREATE CATALOG lake WITH (" + configuration + storage("warehouse", endpoint) + ")", FLIGHT);
         var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-        var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
-                deployed.revision()), connector, deployed.properties(), deployed.allowedTenants());
+        var catalog = deployed.sourceDeclaration();
         if ("iceberg".equals(connector)) {
             var history = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog,
                     ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER,

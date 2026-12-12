@@ -18,8 +18,6 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
@@ -86,8 +84,7 @@ class IndependentPhysicalDatasetE2ETest extends ContainerTestBase {
                         + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
                         ResultProtocol.GRPC_TLS);
                 var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-                var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
-                        deployed.revision()), "iceberg", deployed.properties(), deployed.allowedTenants());
+                var catalog = deployed.sourceDeclaration();
                 var snapshots = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog,
                         ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER,
                         () -> new S3ObjectStoreAccessorProvider(credentials), spool);

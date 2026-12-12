@@ -17,8 +17,6 @@ import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.security.api.enums.Privilege;
@@ -88,8 +86,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 // writes into local Iceberg and managed Lance. No private route is enabled.
                 var db = processes.metadataDataSource();
                 var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-                var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
-                        deployed.revision()), "paimon", deployed.properties(), deployed.allowedTenants());
+                var catalog = deployed.sourceDeclaration();
                 var publications = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
                         ProcessSecurityAuthority.TENANT, drafts);
                 var old = publications.get(0);
@@ -227,8 +224,7 @@ class IndependentPaimonDatasetSnapshotE2ETest extends ContainerTestBase {
                 if (mixed) processes.startSecondWorker();
                 var db = processes.metadataDataSource();
                 var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
-                var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
-                        deployed.revision()), "paimon", deployed.properties(), deployed.allowedTenants());
+                var catalog = deployed.sourceDeclaration();
                 var publications = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog,
                         ProcessSecurityAuthority.TENANT, drafts);
                 var old = publications.get(0);

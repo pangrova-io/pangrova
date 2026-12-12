@@ -2,8 +2,6 @@ package org.pangrova.testing.integration.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.testing.integration.e2e.SqlE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.pangrova.testing.integration.e2e.fixture.catalog.TestCatalogRegistrar;
@@ -54,8 +52,7 @@ class PaimonOriginalVersionSqlE2ETest extends SqlE2ETestBase {
                 var serving = new ConnectorTestConfig("lake", "db", "paimon", config);
                 TestCatalogRegistrar.register(testCatalogRegistry(), serving);
                 var deployed = testCatalogRegistry().getCatalog("lake").getDescriptor();
-                var catalog = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", deployed.incarnationId(),
-                        deployed.revision()), "paimon", deployed.properties(), deployed.allowedTenants());
+                var catalog = deployed.sourceDeclaration();
                 var snapshots = PaimonIssuedWorkerIntegrationTest.publishForSql(db, catalog, e2eTenantId(), spool);
                 registerTestConnectors(List.of(serving));
                 String oldQuery = "SELECT id FROM lake.db.docs FOR VERSION AS OF "

@@ -5,6 +5,8 @@ import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 
 import java.util.Map;
 import java.util.Optional;
@@ -96,6 +98,12 @@ public record CatalogDescriptor(
     /** Configuration for provider initialization only. Keep properties() for the raw deployment fingerprint. */
     public Map<String, String> providerProperties() {
         return ConnectorCatalogProperties.forProvider(properties);
+    }
+
+    /** The complete original declaration used for provider admission and deployment fingerprints. */
+    public SourceCatalogDeclaration sourceDeclaration() {
+        return new SourceCatalogDeclaration(new SourceCatalogDeployment(name, incarnationId, revision),
+                provider, properties, allowedTenants, storageContract);
     }
 
     /** Seals a new revision from the actual installed role; never replaces an existing seal. */

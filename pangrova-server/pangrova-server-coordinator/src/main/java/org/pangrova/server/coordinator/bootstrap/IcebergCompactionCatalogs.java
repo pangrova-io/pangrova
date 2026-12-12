@@ -82,9 +82,7 @@ public final class IcebergCompactionCatalogs {
                 || (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant))) {
             throw new IllegalStateException("No independent qualification for this exact Iceberg deployment");
         }
-        return new Current(descriptor, scopes.get(key), new SourceCatalogDeclaration(key.deployment(),
-                descriptor.provider(), descriptor.properties(), descriptor.allowedTenants(),
-                descriptor.storageContract()));
+        return new Current(descriptor, scopes.get(key), descriptor.sourceDeclaration());
     }
 
     /** Refine the existing finite grant for a format-recognized sorted group only. */

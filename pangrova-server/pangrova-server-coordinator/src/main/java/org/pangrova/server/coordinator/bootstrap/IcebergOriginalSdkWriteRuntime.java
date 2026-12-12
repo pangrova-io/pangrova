@@ -2,7 +2,6 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
@@ -126,7 +125,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         if (!CatalogExecutionBindingFactory.from(current).equals(binding)) {
             throw new IllegalArgumentException("Original Iceberg task differs from its exact catalog revision");
         }
-        return unchecked(format -> format.reopenWorker(task, declaration(current)));
+        return unchecked(format -> format.reopenWorker(task, current.sourceDeclaration()));
     }
 
     long cdcSpoolLimit() { return deployment.cdcQualified() ? deployment.spoolLimit() : 0L; }
@@ -168,7 +167,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             throw new IllegalArgumentException("Original Iceberg CDC task differs from its exact catalog revision");
         }
         return unchecked(format -> format.recognizesCdc(request)
-                ? Optional.of(format.reopenCdcWorker(request, declaration(selected))) : Optional.empty());
+                ? Optional.of(format.reopenCdcWorker(request, selected.sourceDeclaration())) : Optional.empty());
     }
 
     private OriginalSdkWriteAdmission.IcebergCdc reopenCdcTask(TaskRequest task) {
@@ -191,7 +190,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             }
             var owner = state.journalGrant();
             var actor = session.userIdentity();
-            var declaration = declaration(catalog);
+            var declaration = catalog.sourceDeclaration();
             var seed = unchecked(sdk, format -> format.initialSeed(declaration, definition));
             var name = definition.table();
             var control = TableRegistrations.freshCreatedRecord(catalog.name(), name.schema(), name.table(),
@@ -241,7 +240,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             return WriteRecoveryOutcome.DEFERRED;
         }
         var catalog = current(descriptor, intent.tenantId());
-        var declaration = declaration(catalog);
+        var declaration = catalog.sourceDeclaration();
         var authority = initialAuthority(declaration);
         var prepared = authority.original(intent);
         var control = new JdbcTableControlStore(data).findById(prepared.plan().controlTableId())
@@ -503,7 +502,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
         }
         var table = handle.targetTable().orElseThrow();
         var identity = handle.tableIdentity().filter(value -> "ICEBERG".equals(value.format())).orElseThrow();
-        var selected = reads.parent(declaration(descriptor).deployment(), new SourceTableKey(tenant, table), snapshot);
+        var selected = reads.parent(descriptor.sourceDeclaration().deployment(), new SourceTableKey(tenant, table), snapshot);
         var observed = selected.parent().identity();
         if (!observed.tableUuid().equals(UUID.fromString(identity.formatTableUuid()))
                 || !observed.tableRoot().equals(identity.location())
@@ -521,12 +520,6 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             throw new IllegalStateException("No independent qualification for the original Iceberg deployment");
         }
         return actual;
-    }
-
-    private static SourceCatalogDeclaration declaration(CatalogDescriptor descriptor) {
-        return new SourceCatalogDeclaration(new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
-                descriptor.revision()), descriptor.provider(), descriptor.properties(), descriptor.allowedTenants(),
-                descriptor.storageContract());
     }
 
     private Map<String, String> resolve(CatalogDescriptor descriptor, String tenant) {
