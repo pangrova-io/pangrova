@@ -11,6 +11,7 @@ import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.build.antlr.PangrovaSqlBaseVisitor;
 import org.pangrova.parser.build.antlr.PangrovaSqlParser;
 import org.pangrova.parser.api.ast.AllColumns;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.ast.CreateCatalogStatement;
 import org.pangrova.parser.api.ast.CreateDynamicTableStatement;
 import org.pangrova.parser.api.ast.CreateMaterializedViewStatement;
@@ -1190,6 +1191,10 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
     }
     @Override public Expression visitSubstringFromForExpr(PangrovaSqlParser.SubstringFromForExprContext ctx) {
         return expr.visitSubstringFromForExpr(ctx);
+    }
+    @Override
+    public DataTypeSpec visitColumnType(PangrovaSqlParser.ColumnTypeContext ctx) {
+        return ddlDml.visitColumnType(ctx);
     }
     @Override
     public Identifier visitQualifiedName(PangrovaSqlParser.QualifiedNameContext ctx) {

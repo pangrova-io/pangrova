@@ -5,6 +5,8 @@ import org.pangrova.parser.api.syntax.enums.IdentifierQuotingStyle;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
@@ -110,6 +112,24 @@ class SqlDialectTest {
             // PANGROVA default: case preserved
             assertThat(id.parts()).containsExactly("MyColumn");
         }
+    }
+
+    @Test
+    void declarationsAndInsertTargetsUseTheSameDialectAsColumnExpressions() {
+        var ansi = new AntlrSqlParser(SqlDialect.ANSI);
+        var create = (CreateTableStatement) ansi.parse(
+                "CREATE TABLE myTable (myCol STRUCT(nestedName INT))");
+        assertThat(create.tableName().parts()).containsExactly("MYTABLE");
+        assertThat(create.columns().get(0).name()).isEqualTo("MYCOL");
+        var nested = (DataTypeSpec.StructType) create.columns().get(0).type();
+        assertThat(nested.fields().get(0).name()).isEqualTo("NESTEDNAME");
+
+        var spark = new AntlrSqlParser(SqlDialect.SPARK);
+        var insert = (InsertStatement) spark.parse("INSERT INTO myTable (`a``b`) VALUES (1)");
+        assertThat(insert.columns()).contains(List.of("a`b"));
+        assertThatThrownBy(() -> ansi.parse("CREATE TABLE myTable (myCol STRUCT(`bad` INT))"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("Backtick-quoted identifiers are not allowed in ANSI dialect");
     }
 
     // ── ANSI dialect ──

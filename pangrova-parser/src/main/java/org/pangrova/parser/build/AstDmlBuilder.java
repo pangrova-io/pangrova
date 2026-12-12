@@ -45,7 +45,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         Optional<List<String>> columns = ctx.columnNameList() != null
                 ? Optional.of(ctx.columnNameList().identifier().stream()
-                        .map(AstDdlDmlBuilder::extractIdentifierText).toList())
+                        .map(parent::extractIdentifierText).toList())
                 : Optional.empty();
         List<List<Expression>> values = ctx.insertValuesList().insertValueTuple().stream()
                 .map(tuple -> tuple.insertValue().stream()
@@ -62,7 +62,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         Optional<List<String>> columns = ctx.columnNameList() != null
                 ? Optional.of(ctx.columnNameList().identifier().stream()
-                        .map(AstDdlDmlBuilder::extractIdentifierText).toList())
+                        .map(parent::extractIdentifierText).toList())
                 : Optional.empty();
         Optional<Map<String, Literal>> partitionSpec = ctx.partitionSpec() != null
                 ? Optional.of(parsePartitionSpec(ctx.partitionSpec()))
@@ -79,7 +79,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         Optional<List<String>> columns = ctx.columnNameList() != null
                 ? Optional.of(ctx.columnNameList().identifier().stream()
-                        .map(AstDdlDmlBuilder::extractIdentifierText).toList())
+                        .map(parent::extractIdentifierText).toList())
                 : Optional.empty();
         boolean overwrite = ctx.OVERWRITE() != null;
         Statement selectStmt = (Statement) parent.visit(ctx.setQuery());
@@ -129,7 +129,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     public MergeStatement visitMergeInto(PangrovaSqlParser.MergeIntoContext ctx) {
         Identifier targetTable = parent.visitQualifiedName(ctx.qualifiedName());
         Optional<String> targetAlias = ctx.alias != null
-                ? Optional.of(AstDdlDmlBuilder.extractIdentifierText(ctx.alias))
+                ? Optional.of(parent.extractIdentifierText(ctx.alias))
                 : Optional.empty();
         TableRef sourceTable = (TableRef) parent.visit(ctx.tableRef());
         Expression onCondition = (Expression) parent.visit(ctx.expression());
@@ -168,7 +168,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
         PangrovaSqlParser.MergeInsertContext mi = ctx.mergeInsert();
         Optional<List<String>> columns = mi.columnNameList() != null
                 ? Optional.of(mi.columnNameList().identifier().stream()
-                        .map(AstDdlDmlBuilder::extractIdentifierText).toList())
+                        .map(parent::extractIdentifierText).toList())
                 : Optional.empty();
         List<Expression> values = mi.valueTuple().expression().stream()
                 .map(e -> (Expression) parent.visit(e)).toList();
@@ -179,7 +179,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.SetClauseListContext ctx) {
         return ctx.setClause().stream()
                 .map(sc -> new UpdateStatement.Assignment(
-                        AstDdlDmlBuilder.extractIdentifierText(sc.identifier()),
+                        parent.extractIdentifierText(sc.identifier()),
                         (Expression) parent.visit(sc.expression())))
                 .toList();
     }
@@ -187,7 +187,7 @@ class AstDmlBuilder extends PangrovaSqlBaseVisitor<Object> {
     private Map<String, Literal> parsePartitionSpec(PangrovaSqlParser.PartitionSpecContext ctx) {
         Map<String, Literal> spec = new LinkedHashMap<>();
         for (PangrovaSqlParser.PartitionAssignmentContext pa : ctx.partitionAssignment()) {
-            String key = AstDdlDmlBuilder.extractIdentifierText(pa.identifier());
+            String key = parent.extractIdentifierText(pa.identifier());
             Literal value = (Literal) parent.visit(pa.literal());
             spec.put(key, value);
         }

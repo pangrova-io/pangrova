@@ -294,7 +294,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
      * rejection points at the declaration instead of failing later inside the planner.
      */
     private DataTypeSpec castTarget(PangrovaSqlParser.ColumnTypeContext ctx) {
-        DataTypeSpec type = AstDdlDmlBuilder.buildDataTypeSpec(ctx);
+        DataTypeSpec type = parent.visitColumnType(ctx);
         if (type.supportsCast()) {
             return type;
         }

@@ -203,7 +203,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public AlterDynamicTableStatement visitAlterDtBackfillEmbedding(
             PangrovaSqlParser.AlterDtBackfillEmbeddingContext ctx) {
-        String columnName = AstDdlDmlBuilder.extractIdentifierText(ctx.columnName);
+        String columnName = parent.extractIdentifierText(ctx.columnName);
         return new AlterDynamicTableStatement(
                 parent.visitQualifiedName(ctx.qualifiedName()),
                 new AlterDynamicTableAction.BackfillEmbedding(columnName));
@@ -405,11 +405,11 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public CreateIndexStatement visitCreateIndex(PangrovaSqlParser.CreateIndexContext ctx) {
-        String indexName = AstDdlDmlBuilder.extractIdentifierText(ctx.indexName);
+        String indexName = parent.extractIdentifierText(ctx.indexName);
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         List<String> columns = ctx.columnNameList().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
-        String indexType = AstDdlDmlBuilder.extractIdentifierText(ctx.indexTypeName)
+                .map(parent::extractIdentifierText).toList();
+        String indexType = parent.extractIdentifierText(ctx.indexTypeName)
                 .toUpperCase(java.util.Locale.ROOT);
         boolean ifNotExists = ctx.EXISTS() != null;
         Map<String, String> properties = Map.of();
@@ -428,7 +428,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public DropIndexStatement visitDropIndex(PangrovaSqlParser.DropIndexContext ctx) {
-        String indexName = AstDdlDmlBuilder.extractIdentifierText(ctx.indexName);
+        String indexName = parent.extractIdentifierText(ctx.indexName);
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         boolean ifExists = ctx.EXISTS() != null;
         return new DropIndexStatement(indexName, tableName, ifExists);
@@ -441,7 +441,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public AlterIndexStatement visitAlterIndex(PangrovaSqlParser.AlterIndexContext ctx) {
-        String indexName = AstDdlDmlBuilder.extractIdentifierText(ctx.indexName);
+        String indexName = parent.extractIdentifierText(ctx.indexName);
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         return new AlterIndexStatement(indexName, tableName);
     }
@@ -486,7 +486,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.SetClusteringOrderContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.qualifiedName());
         List<String> columns = ctx.columnNameList().identifier().stream()
-                .map(AstDdlDmlBuilder::extractIdentifierText).toList();
+                .map(parent::extractIdentifierText).toList();
         String mode = ctx.clusteringMode != null
                 ? ctx.clusteringMode.getText().toUpperCase(java.util.Locale.ROOT) : null;
         return new SetClusteringOrderStatement(tableName, columns, mode);
@@ -510,7 +510,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
 
     @Override
     public CreateStreamStatement visitCreateStream(PangrovaSqlParser.CreateStreamContext ctx) {
-        Identifier name = Identifier.of(AstDdlDmlBuilder.extractIdentifierText(ctx.name));
+        Identifier name = Identifier.of(parent.extractIdentifierText(ctx.name));
         boolean ifNotExists = ctx.EXISTS() != null;
         Map<String, String> sourceProperties = visitStreamPropertyMap(ctx.streamPropertyList(0));
         String sourceFormat = AstDdlDmlBuilder.stripQuotes(ctx.sourceFormat.getText());
@@ -519,21 +519,21 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
                 ? visitStreamPropertyMap(ctx.streamPropertyList(1))
                 : Map.of();
         return new CreateStreamStatement(name, ifNotExists,
-                AstDdlDmlBuilder.extractIdentifierText(ctx.sourceProvider), sourceProperties,
+                parent.extractIdentifierText(ctx.sourceProvider), sourceProperties,
                 sourceFormat, targetTable, withProperties);
     }
     @Override
     public AlterStreamStatement visitAlterStreamSuspend(
             PangrovaSqlParser.AlterStreamSuspendContext ctx) {
         return new AlterStreamStatement(
-                Identifier.of(AstDdlDmlBuilder.extractIdentifierText(ctx.name)),
+                Identifier.of(parent.extractIdentifierText(ctx.name)),
                 new AlterStreamAction.Suspend());
     }
     @Override
     public AlterStreamStatement visitAlterStreamResume(
             PangrovaSqlParser.AlterStreamResumeContext ctx) {
         return new AlterStreamStatement(
-                Identifier.of(AstDdlDmlBuilder.extractIdentifierText(ctx.name)),
+                Identifier.of(parent.extractIdentifierText(ctx.name)),
                 new AlterStreamAction.Resume());
     }
     @Override
@@ -541,12 +541,12 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.AlterStreamSetPropertiesContext ctx) {
         Map<String, String> properties = visitStreamPropertyMap(ctx.streamPropertyList());
         return new AlterStreamStatement(
-                Identifier.of(AstDdlDmlBuilder.extractIdentifierText(ctx.name)),
+                Identifier.of(parent.extractIdentifierText(ctx.name)),
                 new AlterStreamAction.SetProperties(properties));
     }
     @Override
     public DropStreamStatement visitDropStream(PangrovaSqlParser.DropStreamContext ctx) {
-        Identifier name = Identifier.of(AstDdlDmlBuilder.extractIdentifierText(ctx.name));
+        Identifier name = Identifier.of(parent.extractIdentifierText(ctx.name));
         boolean ifExists = ctx.EXISTS() != null;
         return new DropStreamStatement(name, ifExists);
     }
@@ -557,26 +557,26 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public DescribeStreamStatement visitDescribeStream(PangrovaSqlParser.DescribeStreamContext ctx) {
         return new DescribeStreamStatement(
-                Identifier.of(AstDdlDmlBuilder.extractIdentifierText(ctx.name)));
+                Identifier.of(parent.extractIdentifierText(ctx.name)));
     }
     @Override
     public CreateEmbeddingModelStatement visitCreateEmbeddingModel(
             PangrovaSqlParser.CreateEmbeddingModelContext ctx) {
-        String modelName = AstDdlDmlBuilder.extractIdentifierText(ctx.modelName);
+        String modelName = parent.extractIdentifierText(ctx.modelName);
         Map<String, String> properties = visitEmbeddingPropertyMap(ctx.embeddingPropertyList());
         return new CreateEmbeddingModelStatement(modelName, properties);
     }
     @Override
     public AlterEmbeddingModelStatement visitAlterEmbeddingModel(
             PangrovaSqlParser.AlterEmbeddingModelContext ctx) {
-        String modelName = AstDdlDmlBuilder.extractIdentifierText(ctx.modelName);
+        String modelName = parent.extractIdentifierText(ctx.modelName);
         Map<String, String> properties = visitEmbeddingPropertyMap(ctx.embeddingPropertyList());
         return new AlterEmbeddingModelStatement(modelName, properties);
     }
     @Override
     public DropEmbeddingModelStatement visitDropEmbeddingModel(
             PangrovaSqlParser.DropEmbeddingModelContext ctx) {
-        String modelName = AstDdlDmlBuilder.extractIdentifierText(ctx.modelName);
+        String modelName = parent.extractIdentifierText(ctx.modelName);
         boolean cascade = ctx.CASCADE() != null;
         return new DropEmbeddingModelStatement(modelName, cascade);
     }
@@ -588,7 +588,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public BackfillColumnStatement visitBackfillColumn(PangrovaSqlParser.BackfillColumnContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.tableName);
-        String columnName = AstDdlDmlBuilder.extractIdentifierText(ctx.columnName);
+        String columnName = parent.extractIdentifierText(ctx.columnName);
         Optional<Expression> where = ctx.where != null
                 ? Optional.of((Expression) parent.visit(ctx.where))
                 : Optional.empty();
@@ -599,7 +599,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public CancelBackfillStatement visitCancelBackfill(PangrovaSqlParser.CancelBackfillContext ctx) {
         Identifier tableName = parent.visitQualifiedName(ctx.tableName);
-        String columnName = AstDdlDmlBuilder.extractIdentifierText(ctx.columnName);
+        String columnName = parent.extractIdentifierText(ctx.columnName);
         return new CancelBackfillStatement(tableName, columnName);
     }
 
@@ -612,7 +612,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public CreateStorageProfileStatement visitCreateStorageProfile(
             PangrovaSqlParser.CreateStorageProfileContext ctx) {
-        String profileName = AstDdlDmlBuilder.extractIdentifierText(ctx.profileName);
+        String profileName = parent.extractIdentifierText(ctx.profileName);
         boolean ifNotExists = ctx.EXISTS() != null;
         Map<String, String> properties = visitStorageProfileProperties(ctx.storageProfilePropertyList());
         return new CreateStorageProfileStatement(profileName, ifNotExists, properties);
@@ -621,7 +621,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
     @Override
     public DropStorageProfileStatement visitDropStorageProfile(
             PangrovaSqlParser.DropStorageProfileContext ctx) {
-        String profileName = AstDdlDmlBuilder.extractIdentifierText(ctx.profileName);
+        String profileName = parent.extractIdentifierText(ctx.profileName);
         boolean ifExists = ctx.EXISTS() != null;
         return new DropStorageProfileStatement(profileName, ifExists);
     }
@@ -660,7 +660,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
                     parent.visitQualifiedName(ctx.qualifiedName(1)));
         } else if (ctx.OWNER() != null) {
             action = new AlterVolumeAction.SetOwner(
-                    AstDdlDmlBuilder.extractIdentifierText(ctx.identifier()));
+                    parent.extractIdentifierText(ctx.identifier()));
         } else if (ctx.COMMENT() != null) {
             action = new AlterVolumeAction.SetComment(
                     AstDdlDmlBuilder.stripQuotes(ctx.STRING_LITERAL().getText()));
@@ -726,7 +726,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
                     parent.visitQualifiedName(ctx.qualifiedName(1)));
         } else if (ctx.OWNER() != null) {
             action = new AlterStageAction.SetOwner(
-                    AstDdlDmlBuilder.extractIdentifierText(ctx.identifier()));
+                    parent.extractIdentifierText(ctx.identifier()));
         } else if (ctx.URL() != null) {
             action = new AlterStageAction.SetUrl(
                     AstDdlDmlBuilder.stripQuotes(ctx.STRING_LITERAL().getText()));
@@ -803,7 +803,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             if (prop.skey != null) {
                 key = AstDdlDmlBuilder.stripQuotes(prop.skey.getText());
             } else {
-                key = AstDdlDmlBuilder.extractIdentifierText(prop.key);
+                key = parent.extractIdentifierText(prop.key);
             }
             String value = prop.value != null
                     ? AstDdlDmlBuilder.stripQuotes(prop.value.getText())
@@ -887,7 +887,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
                 props.put(AstDdlDmlBuilder.stripQuotes(ssp.stringKey.getText()),
                         AstDdlDmlBuilder.stripQuotes(ssp.stringValue.getText()));
             } else if (sp instanceof PangrovaSqlParser.StreamIdentPropertyContext sip) {
-                String key = AstDdlDmlBuilder.extractIdentifierText(sip.identKey);
+                String key = parent.extractIdentifierText(sip.identKey);
                 String value = sip.identValue.getType() == PangrovaSqlParser.STRING_LITERAL
                         ? AstDdlDmlBuilder.stripQuotes(sip.identValue.getText())
                         : sip.identValue.getText();
@@ -901,7 +901,7 @@ final class AstExtendedDdlBuilder extends PangrovaSqlBaseVisitor<Object> {
             PangrovaSqlParser.EmbeddingPropertyListContext ctx) {
         Map<String, String> props = new LinkedHashMap<>();
         for (PangrovaSqlParser.EmbeddingPropertyContext prop : ctx.embeddingProperty()) {
-            String key = AstDdlDmlBuilder.extractIdentifierText(prop.key);
+            String key = parent.extractIdentifierText(prop.key);
             String value = prop.value.getType() == PangrovaSqlParser.STRING_LITERAL
                     ? AstDdlDmlBuilder.stripQuotes(prop.value.getText())
                     : prop.value.getText();

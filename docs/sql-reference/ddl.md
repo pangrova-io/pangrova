@@ -7,6 +7,7 @@ description: "CREATE / ALTER / DROP statements for catalogs, schemas, tables, vi
 
 Data definition statements for managing catalogs, schemas, tables, views, and storage profiles.
 
+The SQL parser applies the same identifier rules to column declarations, nested STRUCT fields, and INSERT target columns as it does to SELECT expressions. ANSI folds unquoted names to uppercase and Trino folds them to lowercase. Both preserve names in double quotes. Spark preserves case and accepts backtick-quoted names. The default Pangrova dialect preserves case and accepts either quoting style. Double the delimiter inside a quoted name to include it in the name.
 
 ## Catalog DDL
 
