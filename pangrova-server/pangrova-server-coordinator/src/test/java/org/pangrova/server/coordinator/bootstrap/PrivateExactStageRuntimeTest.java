@@ -2,7 +2,11 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.config.file.FileStorageConfig;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
@@ -80,6 +84,43 @@ class PrivateExactStageRuntimeTest {
         } finally {
             catalog.shutdown();
         }
+    }
+
+    @Test
+    void signedPreparationMatchesInstalledOssRootAndOriginalWorkerInventory() throws Exception {
+        var file = new FileStorageConfig(Map.of("file.storage-backend", "oss",
+                "file.storage.oss.bucket", "stage-fixture", "file.storage.oss.region", "cn-hangzhou",
+                "file.storage.oss.endpoint", "https://storage.example.test", "file.storage.oss.prefix", "managed",
+                "file.storage.oss.sse", "AES256", "file.storage.oss.path-style-access", "true"));
+        var scope = StageImportRuntime.exactDestination(file, Optional.empty()).revisionScopeSha256();
+        var release = new TrustedReleaseEvidence.Release("e".repeat(40), "file-fixture", "linux-x86_64", "7", "1");
+        Path coordinator = Files.writeString(directory.resolve("coordinator"), "fixture coordinator");
+        Path worker = Files.writeString(directory.resolve("worker"), "fixture worker");
+        Path nativeArtifact = Files.writeString(directory.resolve("native"), "fixture native");
+        var actual = TestWorkerInfoBuilder.canonicalInventory();
+        Path inventory = Files.write(directory.resolve("inventory"), actual.toByteArray());
+        Path report = Files.writeString(directory.resolve("report"), "fixture exact FILE preparation");
+        var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                digest(nativeArtifact), digest(inventory));
+        var acceptance = new TrustedReleaseEvidence.Acceptance(TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION,
+                release, artifacts, "exact-file-fixture", digest(report), java.util.Set.of(scope));
+        var keys = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signature = java.security.Signature.getInstance("Ed25519");
+        signature.initSign(keys.getPrivate());
+        signature.update(acceptance.canonicalPayload());
+        var verified = TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signature.sign(),
+                new TrustedReleaseEvidence.Observation(
+                        release, coordinator, worker, nativeArtifact, inventory, report));
+        var exact = new TrustedExactStageRelease(verified, file, keyReferences());
+        var role = exact.qualification();
+        assertThat(role.matchesInventory(actual)).isTrue();
+        assertThat(StageImportRuntime.exactDestination(exact.file(), Optional.of(role)).revisionScopeSha256())
+                .isEqualTo(scope);
+        assertThat(CoordinatorQueryReleasePolicies.unavailable().exactStage()).isEmpty();
+    }
+
+    private static String digest(Path artifact) throws java.io.IOException {
+        return Sha256Digests.sha256Hex(Files.readAllBytes(artifact));
     }
 
     private FileCapabilityKeys keyReferences() throws Exception {

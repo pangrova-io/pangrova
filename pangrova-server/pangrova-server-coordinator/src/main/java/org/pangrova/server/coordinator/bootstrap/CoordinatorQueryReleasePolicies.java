@@ -15,7 +15,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Optional<HistoryReadRole> retainedRealtimeHistory,
         TrustedRealtimeEventRelease.Roles realtimeEvents, Optional<GeneratedSourceRole> generatedSource,
         List<TrustedExternalLanceRegistration.Enrollment> externalRegistrations,
-        TrustedExternalTableMetadataRelease.Roles externalMetadata) {
+        TrustedExternalTableMetadataRelease.Roles externalMetadata, Optional<TrustedExactStageRelease> exactStage) {
     CoordinatorQueryReleasePolicies {
         Objects.requireNonNull(synchronousGeneratedWrites);
         Objects.requireNonNull(datasetPhysicalServing);
@@ -24,6 +24,7 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
         Objects.requireNonNull(generatedSource);
         externalRegistrations = List.copyOf(externalRegistrations);
         Objects.requireNonNull(externalMetadata);
+        Objects.requireNonNull(exactStage);
     }
 
     CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,
@@ -33,7 +34,8 @@ record CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy>
             Optional<TrustedExternalLanceRegistration.Enrollment> externalRegistration) {
         this(synchronousGeneratedWrites, datasetPhysicalServing, retainedRealtimeHistory, realtimeEvents,
                 generatedSource, externalRegistration.stream().toList(),
-                TrustedExternalTableMetadataRelease.unavailable().resolve(java.util.stream.Stream.empty()));
+                TrustedExternalTableMetadataRelease.unavailable().resolve(java.util.stream.Stream.empty()),
+                Optional.empty());
     }
 
     CoordinatorQueryReleasePolicies(Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites,

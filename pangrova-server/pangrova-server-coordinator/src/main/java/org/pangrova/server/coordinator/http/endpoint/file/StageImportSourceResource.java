@@ -48,6 +48,13 @@ public final class StageImportSourceResource {
         this.currentAnchor = Objects.requireNonNull(coordination)::requireExecutionAnchor;
     }
 
+    /** The companion endpoint shares this exact store and live execution anchor, never a public route. */
+    public java.util.Optional<StageExactPublicationResource> exactPublication() {
+        return authority.publicationMode() == org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED
+                ? java.util.Optional.of(new StageExactPublicationResource(store, currentAnchor))
+                : java.util.Optional.empty();
+    }
+
     /** Redeems one exact private ticket for its admitted Worker. */
     @POST
     @Path("/redeem")

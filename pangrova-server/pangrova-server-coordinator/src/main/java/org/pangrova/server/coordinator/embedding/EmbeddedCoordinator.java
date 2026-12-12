@@ -1,5 +1,8 @@
 package org.pangrova.server.coordinator.embedding;
 
+import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -156,6 +159,20 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     /** Actual bound HTTP port, or {@code -1} when the server is not listening. */
     public int httpPort() {
         return bootstrap.getHttpPort();
+    }
+
+    /** The enrolling host can submit exact preparation only. Consumes and closes the authentication request. */
+    @org.pangrova.common.api.annotation.Internal
+    public void submitExactStagePreparation(TrustedExactStageRelease owner, AuthenticationRequest authentication,
+            StageImportRequest request) {
+        bootstrap.submitExactStagePreparation(owner, authentication, request);
+    }
+
+    /** Uses the same installed role and a fresh authentication request for cancellation. */
+    @org.pangrova.common.api.annotation.Internal
+    public void cancelExactStagePreparation(TrustedExactStageRelease owner, AuthenticationRequest authentication,
+            java.util.UUID importId) {
+        bootstrap.cancelExactStagePreparation(owner, authentication, importId);
     }
 
     public boolean isStarted() {

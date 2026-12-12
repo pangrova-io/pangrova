@@ -292,19 +292,27 @@ public final class CoordinatorHttpServer {
             }
             config.register(deps.trainingDatasetsResource());
         }
-        if (deps.stageImportsResource() != null || deps.stageImportSourceResource() != null) {
-            if (deps.authenticationManager() == null || deps.internalAuthSecret() == null
-                    || deps.internalAuthSecret().isBlank() || deps.stageImportsResource() == null
-                    || deps.stageImportSourceResource() == null) {
-                throw new IllegalArgumentException("Stage import requires both authenticated public and private ports");
-            }
-            config.register(deps.stageImportsResource());
-            config.register(deps.stageImportSourceResource());
-        }
+        registerStageResources(config, deps);
         registerSqlSessionResource(config, deps, queryPeers);
         registerIfPresent(config, deps.lineageResource(), resource -> resource);
         registerIfPresent(config, deps.lanceSnapshotResource(), resource -> resource);
         registerQueryResources(config, deps, statusWaits, ownerEndpoint, queryPeers);
+    }
+
+    private static void registerStageResources(ResourceConfig config, CoordinatorHttpServerContext deps) {
+        if (deps.stageImportsResource() != null || deps.stageImportSourceResource() != null) {
+            if (deps.authenticationManager() == null || deps.internalAuthSecret() == null
+                    || deps.internalAuthSecret().isBlank() || deps.stageImportSourceResource() == null) {
+                throw new IllegalArgumentException("Stage import requires authenticated source preparation");
+            }
+            var exact = deps.stageImportSourceResource().exactPublication();
+            if (exact.isPresent() == (deps.stageImportsResource() != null)) {
+                throw new IllegalArgumentException("Stage import requires exactly one installed publication mode");
+            }
+            if (exact.isPresent()) config.register(exact.orElseThrow());
+            else config.register(deps.stageImportsResource());
+            config.register(deps.stageImportSourceResource());
+        }
     }
 
     private static void registerSqlSessionResource(ResourceConfig config, CoordinatorHttpServerContext deps,

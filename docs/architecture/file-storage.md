@@ -571,9 +571,9 @@ uses actual original task issuance, the existing Stage PostgreSQL authority and
 the private exact resource; its isolated OSS source projection is not a change
 to public Stage provider eligibility. This does not qualify real cloud
 deployments, Native execution, real large-file workloads, production scheduler
-registration, child acceptance or all managed-reference readers. The exact
-publication resource is not registered in the production control plane;
-normal active transport does not expose a remote late-receipt operation.
+registration, child acceptance or all managed-reference readers. Only the
+independently enrolled exact host registers the internal publication resource.
+Normal active transport does not expose a remote late-receipt operation.
 No new public managed-provider route or physical GC is admitted by these
 private proofs.
 
@@ -608,6 +608,23 @@ rollout therefore requires draining pre-mode work before migration. Drained
 historical terminal records and their exact durable ownership evidence are
 retained verbatim, not reinterpreted, assigned a default or removed. This does
 not activate exact public import, child acceptance, public reads or reclamation.
+
+The trusted release owner can install `FILE_EXACT_STAGE_PREPARATION` on the
+original Coordinator and Worker. Its single signed cohort is the installed
+destination's revision scope SHA-256, including provider, physical root,
+addressing and encryption. The same release must cover the actual registered
+Worker inventory. The Worker requires a configured HTTPS Coordinator URL
+and a private COPY mTLS listener. The Coordinator requires its COPY mTLS
+client, authenticated tenant and durable query services, the matching
+filesystem location and versioned capability key references. An explicitly
+configured governed Stage backend cannot share this host.
+
+Only the original enrolled embedding can submit or cancel preparation.
+Each call consumes a fresh authentication request and resolves current
+tenant membership. The Worker advertises preparation only after its TLS
+listener starts. The Coordinator checks that registration, its inventory,
+source policy and root before issuing work. There is no Native COPY
+materializer on this host. Ordinary startup leaves the role absent.
 
 The explicit private exact host uses the same Stage job reconciler, current
 subject/source and table authority, installed filesystem location, Worker

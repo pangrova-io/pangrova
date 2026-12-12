@@ -13,7 +13,7 @@ public record TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.Verified
         TrustedRealtimeEventRelease realtimeEvents,
         Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource,
         TrustedExternalLanceRegistration externalRegistration,
-        TrustedExternalTableMetadataRelease externalMetadata) {
+        TrustedExternalTableMetadataRelease externalMetadata, Optional<TrustedExactStageRelease> exactStage) {
     public TrustedCoordinatorRelease {
         Objects.requireNonNull(synchronous);
         Objects.requireNonNull(datasets);
@@ -22,6 +22,17 @@ public record TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.Verified
         Objects.requireNonNull(generatedSource);
         Objects.requireNonNull(externalRegistration);
         Objects.requireNonNull(externalMetadata);
+        Objects.requireNonNull(exactStage);
+    }
+
+    /** Existing release owners retain the governed Stage path without enrolling any exact destination. */
+    public TrustedCoordinatorRelease(Optional<TrustedReleaseEvidence.VerifiedRole> synchronous,
+            TrustedDatasetRelease datasets, Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistory,
+            TrustedRealtimeEventRelease realtimeEvents, Optional<TrustedReleaseEvidence.VerifiedRole> generatedSource,
+            TrustedExternalLanceRegistration externalRegistration,
+            TrustedExternalTableMetadataRelease externalMetadata) {
+        this(synchronous, datasets, retainedHistory, realtimeEvents, generatedSource, externalRegistration,
+                externalMetadata, Optional.empty());
     }
 
     /** Preserve the prior independently qualified roles without enabling generated-source observation. */

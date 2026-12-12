@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportBaseReader;
 import org.pangrova.persistence.workflow.postgresql.file.JdbcStageImportAuthority;
 import org.pangrova.common.enums.StagePublicationMode;
@@ -45,6 +46,7 @@ import org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource;
 
 import javax.sql.DataSource;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Optional first-cohort Stage composition; only explicit trusted backend identity enables the surface. */
 final class StageImportRuntime implements AutoCloseable {
@@ -58,6 +60,7 @@ final class StageImportRuntime implements AutoCloseable {
     private final WorkerFileClient fileClient;
     private final StagePublicationMode publicationMode;
     private final ManagedFileCapabilityKeyring exactKeys;
+    private final Optional<ExactStagePreparationQualification> exactQualification;
     private StageImportJobService service;
     private boolean closed;
 
@@ -65,31 +68,61 @@ final class StageImportRuntime implements AutoCloseable {
                         CoordinatorBootstrapConfig config, WorkerManager workers, AuditEventEmitter audit,
                         TenantResolver tenants, HighAvailabilityCoordinationService coordination) {}
 
+    /** Only an independently verified deployment can replace governed preparation with an exact-only host. */
+    static StageImportRuntime create(Dependencies deps, Optional<TrustedExactStageRelease> release,
+            SecretResolver secrets) {
+        if (release.isEmpty()) return create(deps);
+        if (!System.getProperty(BACKEND_PROPERTY, "").isBlank()) {
+            throw new IllegalStateException("A Stage host must have one publication mode");
+        }
+        var exact = release.orElseThrow();
+        exact.requireDeployment(deps.config());
+        return createPrivateExact(deps, exact.file(), exact.keys(), secrets, Optional.of(exact.qualification()));
+    }
+
     /** Requires explicit operator-selected physical managed backend; absent configuration advertises nothing. */
     static StageImportRuntime create(Dependencies deps) {
         String backend = System.getProperty(BACKEND_PROPERTY, "");
         if (backend.isBlank()) return null;
         if (!Sha256Digests.isSha256Hex(backend)) throw new IllegalArgumentException("Invalid managed Stage backend");
-        return new StageImportRuntime(deps, backend, StagePublicationMode.GOVERNED_CONTENT, null, null);
+        return new StageImportRuntime(deps, backend, StagePublicationMode.GOVERNED_CONTENT, null, null,
+                Optional.empty());
     }
 
     /** Explicit private host assembly; never selected by public deployment configuration or automatic startup. */
     static StageImportRuntime createPrivateExact(Dependencies deps, FileStorageConfig file, FileCapabilityKeys refs,
             SecretResolver secrets) {
-        var destination = BlobStorageFactory.requireExactManagedLocation(file.providerProperties(),
-                java.util.ServiceLoader.load(BlobStorageFactory.class, StageImportRuntime.class.getClassLoader()));
+        return createPrivateExact(deps, file, refs, secrets, Optional.empty());
+    }
+
+    private static StageImportRuntime createPrivateExact(Dependencies deps, FileStorageConfig file,
+            FileCapabilityKeys refs, SecretResolver secrets, Optional<ExactStagePreparationQualification> role) {
+        var destination = exactDestination(file, role);
         var keys = refs.open(secrets);
         try {
             return new StageImportRuntime(deps, destination.revisionScopeSha256(),
-                    StagePublicationMode.EXACT_VERSIONED, destination, keys);
+                    StagePublicationMode.EXACT_VERSIONED, destination, keys, role);
         } catch (RuntimeException | Error failure) {
             keys.close();
             throw failure;
         }
     }
 
+    static ObjectLocation exactDestination(FileStorageConfig file, Optional<ExactStagePreparationQualification> role) {
+        var destination = BlobStorageFactory.requireExactManagedLocation(file.providerProperties(),
+                java.util.ServiceLoader.load(BlobStorageFactory.class, StageImportRuntime.class.getClassLoader()));
+        role.ifPresent(accepted -> {
+            if (!Sha256Digests.equalSha256(accepted.backendSha256(), destination.revisionScopeSha256())) {
+                throw new IllegalStateException("Exact FILE destination differs from the signed preparation scope");
+            }
+        });
+        return destination;
+    }
+
     private StageImportRuntime(Dependencies deps, String backend, StagePublicationMode publicationMode,
-            ObjectLocation exactDestination, ManagedFileCapabilityKeyring exactKeys) {
+            ObjectLocation exactDestination, ManagedFileCapabilityKeyring exactKeys,
+            Optional<ExactStagePreparationQualification> exactQualification) {
+        this.exactQualification = Objects.requireNonNull(exactQualification);
         this.deps = deps;
         this.exactKeys = exactKeys;
         this.publicationMode = Objects.requireNonNull(publicationMode);
@@ -138,7 +171,8 @@ final class StageImportRuntime implements AutoCloseable {
                RemoteTaskDispatcher dispatcher) {
         if (closed || service != null) throw new IllegalStateException("Stage runtime already started or closed");
         var prep = new org.pangrova.coordinator.file.importing.StageImportPreparationDispatcher(
-                imports, journal, deps.source(), deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch);
+                imports, journal, deps.source(), deps.workers(), dispatcher, deps.coordination()::getCurrentEpoch,
+                exactQualification);
         var child = publicationMode == StagePublicationMode.GOVERNED_CONTENT
                 ? new StageImportChildWriter(queries, journal, writes, new OtelExecutionTraceContextFactory()) : null;
         service = new StageImportJobService(new StageImportJobService.Dependencies(jobs, imports,
@@ -160,20 +194,25 @@ final class StageImportRuntime implements AutoCloseable {
     }
 
     StageExactPublicationResource privateExactResource() {
-        return publicationMode == StagePublicationMode.EXACT_VERSIONED
-                ? new StageExactPublicationResource(imports, deps.coordination()::requireExecutionAnchor) : null;
+        return privateResource().exactPublication().orElse(null);
     }
 
-    void submitPrivateExact(String tenantId, UserIdentity identity, StageImportRequest request) {
-        Objects.requireNonNull(service).submitPrivateExact(tenantId, identity, request);
+    synchronized void submitPrivateExact(String tenantId, UserIdentity identity, StageImportRequest request) {
+        requireLiveService().submitPrivateExact(tenantId, identity, request);
     }
 
-    void cancelPrivateExact(java.util.UUID id, String tenantId, UserIdentity identity) {
-        Objects.requireNonNull(service).cancelPrivateExact(id, tenantId, identity);
+    synchronized void cancelPrivateExact(java.util.UUID id, String tenantId, UserIdentity identity) {
+        requireLiveService().cancelPrivateExact(id, tenantId, identity);
+    }
+
+    private StageImportJobService requireLiveService() {
+        if (closed || service == null) throw new IllegalStateException("Stage runtime is not running");
+        return service;
     }
 
     void poll() { if (service != null) service.pollOnce(); }
-    void recover(ExecutionAnchor anchor) { if (service != null) service.recoverClaim(anchor); }
+    // The recovery observer can use retained key generations even when no poll is active.
+    synchronized void recover(ExecutionAnchor anchor) { requireLiveService().recoverClaim(anchor); }
 
     @Override
     public synchronized void close() {

@@ -178,7 +178,10 @@ class WorkerHttpBootstrapTest {
         var cleanup = new IOException("close copy staging");
         var closed = new ArrayList<String>();
         WorkerHttpBootstrap.closeAfterFailure(failure, null,
-                () -> { closed.add("copy"); throw cleanup; }, () -> closed.add("dataset"));
+                () -> {
+                    closed.add("copy");
+                    throw cleanup;
+                }, () -> closed.add("dataset"));
         assertThat(closed).containsExactly("copy", "dataset");
         assertThat(failure.getSuppressed()).containsExactly(cleanup);
     }

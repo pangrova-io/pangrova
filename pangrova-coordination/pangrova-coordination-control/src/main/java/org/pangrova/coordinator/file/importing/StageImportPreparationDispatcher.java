@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import org.pangrova.coordinator.scheduler.contract.ManagedFilePreparationTransport;
@@ -33,6 +34,7 @@ import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Objects;
 import java.util.UUID;
 import java.util.function.Consumer;
@@ -49,10 +51,19 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     private final Supplier<List<WorkerInfo>> activeWorkers;
     private final ManagedFilePreparationTransport dispatcher;
     private final LongSupplier epoch;
+    private final Optional<ExactStagePreparationQualification> exactQualification;
 
     /** Binds normal task-journal issuance and existing private Worker transport. */
     public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal, DataSource dataSource,
             WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch) {
+        this(imports, journal, dataSource, workers, dispatcher, epoch, Optional.empty());
+    }
+
+    /** Retains the original journal and transport while constraining placement to the accepted release. */
+    public StageImportPreparationDispatcher(StageImportStore imports, QueryStateJournal journal, DataSource dataSource,
+            WorkerManager workers, ManagedFilePreparationTransport dispatcher, LongSupplier epoch,
+            Optional<ExactStagePreparationQualification> exactQualification) {
+        this.exactQualification = Objects.requireNonNull(exactQualification);
         this.imports = Objects.requireNonNull(imports);
         this.persistIssuances = Objects.requireNonNull(journal)::appendTaskIssuancesSync;
         this.connections = Objects.requireNonNull(dataSource)::getConnection;
@@ -117,7 +128,8 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
             throw new IllegalArgumentException("Stage preparation mode differs from immutable manifest");
         }
         long heap = StageImportManifest.preparationHeapBytes(source.sizeBytes(), cleanupOnly);
-        var worker = selectWorker(activeWorkers.get(), manifest.backendSha256(), mode, heap, source, cleanupOnly);
+        var worker = selectWorker(activeWorkers.get(), manifest.backendSha256(), mode, heap, source, cleanupOnly,
+                exactQualification);
         var target = ManagedFilePreparationTransport.Target.from(worker);
         var taskId = "stage-source-" + UUID.randomUUID();
         long deadline = java.time.Instant.now().plus(PREPARATION_DEADLINE).toEpochMilli();
@@ -165,12 +177,24 @@ public final class StageImportPreparationDispatcher implements StageImportJobSer
     /** Current durable membership must establish the exact Java operation and root, never just a TLS port. */
     static WorkerInfo selectWorker(List<WorkerInfo> workers, String backendSha256,
             StagePublicationMode mode, long heapBytes, StageImportManifest.Source source, boolean cleanupOnly) {
+        return selectWorker(workers, backendSha256, mode, heapBytes, source, cleanupOnly, Optional.empty());
+    }
+
+    static WorkerInfo selectWorker(List<WorkerInfo> workers, String backendSha256, StagePublicationMode mode,
+            long heapBytes, StageImportManifest.Source source, boolean cleanupOnly,
+            Optional<ExactStagePreparationQualification> exactQualification) {
+        if (exactQualification.isPresent() && (mode != StagePublicationMode.EXACT_VERSIONED
+                || !exactQualification.orElseThrow().backendSha256().equals(backendSha256))) {
+            throw new IllegalStateException("Stage manifest differs from the accepted exact FILE destination");
+        }
         String mimeType = StageImportManifest.mimeType(source.relativePath());
         return workers.stream()
                 .filter(w -> w.healthState() == HealthState.ACTIVE
                         && w.copyTaskTlsPort() > 0 && w.availableMemoryBytes() >= heapBytes
                         && w.stagePreparation() != null && w.stagePreparation().matches(mode, backendSha256)
                         && (cleanupOnly || w.stagePreparation().supportsSource(source.sizeBytes(), mimeType)))
+                .filter(w -> exactQualification.isEmpty()
+                        || exactQualification.orElseThrow().matchesInventory(w.capabilityInventory()))
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(() -> new IllegalStateException("No matching private Stage preparation Worker available"));
     }

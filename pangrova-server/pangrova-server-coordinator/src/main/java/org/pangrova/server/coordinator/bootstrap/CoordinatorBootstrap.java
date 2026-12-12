@@ -1,5 +1,10 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.security.api.exception.AuthenticationRequiredException;
+import org.pangrova.security.api.exception.AuthorizationDeniedException;
+import org.pangrova.security.api.tenant.ResolvedTenantContext;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
@@ -163,6 +168,7 @@ public final class CoordinatorBootstrap {
         this.originalIcebergWriteDeployment = icebergWrites;
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         releasePolicies.externalMetadata().requireDeployment(config);
+        releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
@@ -795,6 +801,43 @@ public final class CoordinatorBootstrap {
 
     // -- Accessors for testing and health checks --
     public boolean isStarted() { return lifecycle.isRunning(); }
+
+    /** Submit on the running deployment's authenticated, exact-only preparation owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public void submitExactStagePreparation(TrustedExactStageRelease owner, AuthenticationRequest authentication,
+            StageImportRequest request) {
+        var admission = exactStageAdmission(owner, authentication);
+        admission.runtime().submitPrivateExact(admission.tenant(), admission.identity(), request);
+    }
+
+    /** Cancellation preserves the original durable drain and frozen-intent rules. */
+    @org.pangrova.common.api.annotation.Internal
+    public void cancelExactStagePreparation(TrustedExactStageRelease owner, AuthenticationRequest authentication,
+            java.util.UUID importId) {
+        var admission = exactStageAdmission(owner, authentication);
+        admission.runtime().cancelPrivateExact(importId, admission.tenant(), admission.identity());
+    }
+
+    private record StageAdmission(StageImportRuntime runtime, String tenant,
+            org.pangrova.security.api.identity.UserIdentity identity) {}
+
+    private StageAdmission exactStageAdmission(TrustedExactStageRelease owner, AuthenticationRequest authentication) {
+        try (authentication) {
+            if (!lifecycle.isRunning() || query == null) {
+                throw new IllegalStateException("Exact FILE preparation requires a running query owner");
+            }
+            var runtime = query.exactStage(owner);
+            var result = security.authenticationManager().authenticate(authentication);
+            var identity = result.userIdentity();
+            if (!result.success() || identity == null
+                    || identity.principal() == null || identity.principal().isBlank()) {
+                throw new AuthenticationRequiredException("Stage import requires an authenticated principal");
+            }
+            var tenant = query.tenantResolver().resolve(identity).filter(ResolvedTenantContext::isActive)
+                    .orElseThrow(() -> new AuthorizationDeniedException("Active tenant membership is required"));
+            return new StageAdmission(runtime, tenant.tenantId(), identity);
+        }
+    }
     public int getHttpPort() { return http != null && http.httpServer() != null ? http.httpServer().getPort() : -1; }
     public QueryManager getQueryManager() { return query != null ? query.queryManager() : null; }
     public WorkerManager getWorkerManager() { return query != null ? query.workerManager() : null; }

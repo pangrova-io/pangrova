@@ -139,7 +139,8 @@ public final class PangrovaCoordinatorMain {
                 synchronous.map(PangrovaCoordinatorMain::synchronousPolicy), datasets.policy(synchronous),
                 history.map(proof -> retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())),
                 release.realtimeEvents().resolve(synchronous, datasets, history), generated,
-                release.externalRegistration().resolveRoles(release), externalMetadataRoles(release));
+                release.externalRegistration().resolveRoles(release), externalMetadataRoles(release),
+                release.exactStage());
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
@@ -173,13 +174,16 @@ public final class PangrovaCoordinatorMain {
     private static TrustedExternalTableMetadataRelease.Roles externalMetadataRoles(TrustedCoordinatorRelease release) {
         var datasets = release.datasets();
         var events = release.realtimeEvents();
-        return release.externalMetadata().resolve(java.util.stream.Stream.of(
+        var original = java.util.stream.Stream.of(
                 release.synchronous(), release.retainedHistory(), release.generatedSource(),
                 release.externalRegistration().acceptance(),
                 release.externalRegistration().oss().map(TrustedExternalLanceRegistration.OssEvidence::acceptance),
                 datasets.physicalVector(), datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized(), events.initializeS3(), events.initializeOss(),
-                events.publishS3()).flatMap(java.util.Optional::stream));
+                events.publishS3()).flatMap(java.util.Optional::stream).toList();
+        release.exactStage().ifPresent(stage -> stage.requireSameCoordinator(original.stream()));
+        return release.externalMetadata().resolve(java.util.stream.Stream.concat(original.stream(),
+                release.exactStage().stream().map(TrustedExactStageRelease::verified)));
     }
 
     private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,

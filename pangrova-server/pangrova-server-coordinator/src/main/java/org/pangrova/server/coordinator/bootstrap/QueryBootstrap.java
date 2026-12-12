@@ -444,7 +444,8 @@ final class QueryBootstrap {
         auditEmitter = runtimeFactory.createAuditEmitter();
         stageImports = StageImportRuntime.create(new StageImportRuntime.Dependencies(
                 metadataDataSource, catalog, accessControl, config, workerManager, auditEmitter,
-                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService));
+                moduleBootstrap == null ? null : moduleBootstrap.getTenantResolver(), coordinationService),
+                releasePolicies.exactStage(), secretResolver);
         wireExecutionContext(compiler, createIndexedReads(moduleBootstrap, catalog, skipRatios), catalog);
         var queryManagerResult = runtimeFactory.buildQueryManager(
                 queryDispatcher, stateJournal, auditEmitter,
@@ -546,7 +547,10 @@ final class QueryBootstrap {
                 durableRecovery::resolveShuffleOwner, metadataDataSource, auditEmitter, modelAuthority, sqlSessions);
         queryExecutionBootstrap.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         queryExecutionBootstrap.setOriginalSdkWrites(originalSdkWrites);
-        if (stageImports != null) queryExecutionBootstrap.setStageImportWrites(stageImports.writeAdmission());
+        if (stageImports != null) {
+            var writes = stageImports.writeAdmission();
+            if (writes != null) queryExecutionBootstrap.setStageImportWrites(writes);
+        }
         queryDispatcher = queryExecutionBootstrap.buildQueryDispatcher(workerManager, taskTracker,
                 compiler, taskScheduler, indexedReads, resolveCircuitBreaker(),
                         controlPlaneResultService,
@@ -1075,6 +1079,13 @@ final class QueryBootstrap {
 
     org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource stageImportSourceResource() {
         return stageImports == null ? null : stageImports.privateResource();
+    }
+
+    StageImportRuntime exactStage(TrustedExactStageRelease owner) {
+        if (stageImports == null || releasePolicies.exactStage().filter(installed -> installed == owner).isEmpty()) {
+            throw new IllegalStateException("Exact FILE preparation requires the original deployment owner");
+        }
+        return stageImports;
     }
 
     void recoverStageImport(org.pangrova.execution.api.ownership.ExecutionAnchor anchor) {
