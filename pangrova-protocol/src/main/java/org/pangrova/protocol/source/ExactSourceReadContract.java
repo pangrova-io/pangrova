@@ -302,7 +302,8 @@ public final class ExactSourceReadContract {
 
     private static PhysicalLocatorDomain requireMatchingCatalog(DataSplit split) {
         var catalog = split.getCatalog();
-        if (!split.hasCatalog() || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+        if (!split.hasCatalog() || !split.getConnectorId().equals(catalog.getConnectorProvider())
+                || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32
