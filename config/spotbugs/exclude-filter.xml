@@ -1234,7 +1234,7 @@
     </Match>
     <Match>
         <Class name="org.pangrova.connector.paimon.PaimonSplitManager"/>
-        <Method name="&lt;init&gt;" params="org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
+        <Method name="&lt;init&gt;" params="java.lang.String,org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
         <Field name="catalog" type="org.apache.paimon.catalog.Catalog"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
@@ -1256,7 +1256,7 @@
     </Match>
     <Match>
         <Class name="org.pangrova.connector.paimon.PaimonSplitManager"/>
-        <Method name="&lt;init&gt;" params="org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
+        <Method name="&lt;init&gt;" params="java.lang.String,org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
         <Field name="splitRegistry" type="org.pangrova.connector.paimon.PaimonSplitRegistry"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
