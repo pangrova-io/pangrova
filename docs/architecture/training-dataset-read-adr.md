@@ -18,7 +18,8 @@ its projected rows into Arrow IPC.
 
 For a receipt-backed Iceberg table, retention records the Dataset owner against the accepted
 publication. The connector verifies the exact snapshot, table identity, and catalog session before
-pinning or releasing it. For Paimon, both the independently inspected and planned selections must
+pinning or releasing it. The Dataset lifecycle selects the Dataset source-hold provider after
+checking enrollment. General snapshot pins retain their separate contract. For Paimon, both the independently inspected and planned selections must
 identify the same physical owner, schema and snapshot, including when planning wraps a read handle.
 
 Snapshot reads pin the physical source incarnation and exact version. Managed Lance

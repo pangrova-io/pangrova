@@ -347,7 +347,7 @@ final class IcebergServingReadFixture {
     private static void verifyDatasetOwners(DataSource db, ConnectorMetadata metadata, ConnectorSession session,
             long snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity, String fingerprint) {
         var ordinary = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
-        var pins = metadata.getRetainedSnapshotQualificationPinProvider(session).orElseThrow();
+        var pins = metadata.getDatasetSourceHoldPinProvider(session).orElseThrow();
         String token = Long.toString(snapshot);
         var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
         var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));

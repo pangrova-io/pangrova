@@ -515,7 +515,7 @@ final class TrainingDatasetSourceRetention {
     }
 
     private static SnapshotPinProvider provider(ConnectorMetadata metadata, ConnectorSession session) {
-        return metadata.getRetainedSnapshotPinProvider(session)
+        return metadata.getDatasetSourceHoldPinProvider(session)
                 .orElseThrow(() -> new IllegalStateException("Connector does not provide durable snapshot holds"));
     }
 

@@ -450,12 +450,12 @@ public interface ConnectorMetadata
     }
 
     /**
-     * Trusted metadata-only Dataset qualification may require a different retained owner authority.
-     * This SPI does not admit a public read, publication, dispatch or physical reclamation.
+     * The Dataset lifecycle uses this authority to retain the physical source selected for its enrolled hold.
+     * Dataset publication, source access and read admission are checked independently.
      * Ordinary connectors preserve their existing incarnation-fenced retention behavior.
      */
     default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
-            getRetainedSnapshotQualificationPinProvider(ConnectorSession session) {
+            getDatasetSourceHoldPinProvider(ConnectorSession session) {
         return getRetainedSnapshotPinProvider(session);
     }
 

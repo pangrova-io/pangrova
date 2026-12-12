@@ -202,8 +202,8 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
         return new IcebergSnapshotPinProvider(catalog, reads, session);
     }
 
-    SnapshotPinProvider qualificationSnapshotPinProvider(ConnectorSession session) {
-        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session));
+    SnapshotPinProvider datasetSourceHoldPinProvider(ConnectorSession session) {
+        return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session), true);
     }
 
     @Override
