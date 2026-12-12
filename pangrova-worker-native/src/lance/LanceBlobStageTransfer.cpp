@@ -407,7 +407,8 @@ std::unique_ptr<LanceBlobStageTransfer> LanceBlobStageTransfer::fromElectedArrow
   }
   // Preflight all independently admitted scopes before the first object
   // read. Resolve credentials only from the actual local catalog deployment.
-  const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, "");
+  const std::string noObjectUri;
+  const auto& local = resource::requireWorkerLocalStorage(workerStorage, catalog, tenant, noObjectUri);
   const bool oss = datasetUri.starts_with("oss://");
   for (const auto& winner : request.winners()) {
     const auto& authority = winner.issued_task().storage_authority();

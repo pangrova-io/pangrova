@@ -168,7 +168,8 @@ FROM builder AS native-build
 ENV RUSTUP_TOOLCHAIN=1.98.1
 # Install only the Linux host toolchain. The repository toolchain file also
 # lists macOS targets for developer builds, which this image does not need.
-RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+# The FFI seal must inspect bitcode with llvm-nm from this exact compiler.
+RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update --component llvm-tools-preview
 WORKDIR /workspace/pangrova-worker-native
 COPY pangrova-worker-native/bin/build-lance-ffi.sh /workspace/pangrova-worker-native/bin/build-lance-ffi.sh
 COPY pangrova-worker-native/bin/lance-ffi-provenance.py /workspace/pangrova-worker-native/bin/
