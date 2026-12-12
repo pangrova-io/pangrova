@@ -562,7 +562,7 @@ public final class CoordinatorBootstrap {
                         deployment -> nativeDatasetControl.catalogAuthority(deployment)::openIcebergCompactionStage));
             }
             paimonFormatLease = originalSdkWriteDeployment == null
-                    ? connectorHandleFactory.acquireBundledService("paimon",
+                    ? connectorHandleFactory.acquireRequiredServiceIfInstalled("paimon",
                             org.pangrova.protocol.catalog.PaimonCatalogFormat.class).orElse(null)
                     : originalSdkWriteDeployment.acquireFormat(connectorHandleFactory);
             paimonCatalogFactory = PaimonAuthoritativeCatalogFactory.create(metadataDataSource, secretResolver,

@@ -760,6 +760,11 @@ ownership, statistics, governance binding and maintenance repositories together.
 scheduled maintenance share the same policy service and persisted run history.
 Tests select a fresh memory store set or provide a PostgreSQL authority explicitly.
 
+The Coordinator acquires the Paimon catalog format from the same artifact as
+the installed connector factory. It uses this service to observe, pin and
+restore Paimon sources for training datasets in both role layouts. The
+Coordinator holds the format lease until its consumers have drained.
+
 Catalog visibility is not ownership. The control plane adds the management state that a
 connector cannot answer: who owns a table, which format identity it has, and whether
 Pangrova may write, drop, or maintain it.

@@ -107,10 +107,13 @@ public final class PluginConnectorHandleFactory implements ConnectorHandleFactor
         return plugins.bundledService(provider, service);
     }
 
-    /** Owns the installed bundled service until the Coordinator's actual consumers have drained. */
+    /** An installed connector must supply its required service from its own artifact. */
     @Internal
-    public <T> Optional<ConnectorServiceLease<T>> acquireBundledService(String provider, Class<T> service) {
-        return plugins.acquireBundledService(provider, service);
+    public <T> Optional<ConnectorServiceLease<T>> acquireRequiredServiceIfInstalled(String provider, Class<T> service) {
+        if (plugins.registry().find(provider).isEmpty()) return Optional.empty();
+        return Optional.of(plugins.acquireService(provider, service).orElseThrow(() ->
+                new IllegalStateException("Installed connector " + provider + " requires service "
+                        + service.getName())));
     }
 
     /** Borrow from the exact Coordinator role, including a separately installed catalog plugin. */
