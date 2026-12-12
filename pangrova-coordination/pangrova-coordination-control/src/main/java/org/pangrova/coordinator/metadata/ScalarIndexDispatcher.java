@@ -7,7 +7,6 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
-import org.pangrova.protocol.catalog.LanceScalarIndexCandidate;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.LanceScalarIndexMemberPutResult;
