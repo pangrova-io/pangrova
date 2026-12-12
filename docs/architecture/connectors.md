@@ -92,6 +92,11 @@ append, managed Blob definitions and realtime initialization. The connector can
 reopen the accepted append snapshot and exact manifest receipt. The host retains
 physical slot allocation, worker issuance and publication finalization.
 
+The Worker and the connector independently match each durable Lance write
+binding to the output handle's schema profile, ordinary file plan and vector
+declarations. The connector checks this again before accepting winner
+fragments, including commits reopened after a Coordinator restart.
+
 For realtime CREATE, the Coordinator task tracker confirms when the initial
 Worker write has physically drained. Query cancellation or expiry releases
 the pending wait. Completing a caller's copy of the wait cannot authorize

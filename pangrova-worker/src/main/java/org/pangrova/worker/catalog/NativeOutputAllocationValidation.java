@@ -101,17 +101,7 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         validateSchemaAndStaging(binding, allocation);
-        var expectedProfile = org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(
-                handle.nativeDatasetSchemaProfile());
-        if (binding.getSchemaProfile() != expectedProfile
-                || binding.hasOrdinaryFile() != handle.nativeDatasetFileLimits().isPresent()) {
-            throw mismatch();
-        }
-        if (binding.hasOrdinaryFile() && !binding.getOrdinaryFileVectorsList().equals(
-                org.pangrova.protocol.write.OrdinaryDatasetVectorColumns.encode(handle))) {
-            throw mismatch();
-        }
-        if (!binding.hasOrdinaryFile() && binding.getOrdinaryFileVectorsCount() != 0) throw mismatch();
+        org.pangrova.protocol.write.LanceOrdinaryFilePlan.requireConnectorProfile(binding, handle);
     }
 
     private static void requireQualifiedInput(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {

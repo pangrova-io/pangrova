@@ -4,6 +4,7 @@ import org.pangrova.protocol.source.SourceWinnerWireShape;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
 import org.pangrova.protocol.write.NativeWriteBinder;
 import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
@@ -33,11 +34,16 @@ final class LanceCommitFragments {
             throw new IllegalArgumentException("Lance write requires bounded nonempty winner fragments");
         }
         var binding = validateHandle(output, context);
-        if (output.nativeOriginalArrowInputAllocation().isPresent()) {
+        LanceOrdinaryFilePlan.requireConnectorProfile(binding, output);
+        if (binding.hasOriginalInputAllocation() != output.nativeOriginalArrowInputAllocation().isPresent()
+                || binding.hasOriginalInputTask()) {
+            throw new IllegalArgumentException("Lance winner differs from the original input allocation");
+        }
+        if (binding.hasOriginalInputAllocation()) {
             return validateOriginalInput(output, binding, fragments, context);
         }
-        boolean ordinary = binding.hasOrdinaryFile() && output.nativeDatasetFileLimits().isPresent();
-        if (ordinary && !binding.getOrdinaryFile().equals(org.pangrova.protocol.write.LanceOrdinaryFilePlan.template(
+        boolean ordinary = binding.hasOrdinaryFile();
+        if (ordinary && !binding.getOrdinaryFile().equals(LanceOrdinaryFilePlan.template(
                 output.nativeDatasetFileLimits().orElseThrow(), binding, output.nativeDatasetFileBaseRevision()))) {
             throw new IllegalArgumentException("Original ordinary winner differs from its exact output allocation");
         }
@@ -81,8 +87,7 @@ final class LanceCommitFragments {
     private static long validateOriginalInput(LanceOutputHandle output, LanceWriteBinding binding,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
         var original = output.nativeOriginalArrowInputAllocation().orElseThrow();
-        if (binding.hasOriginalInputTask()
-                || !OriginalArrowInputAllocationCodec.matchesConnectorAllocation(original, binding)) {
+        if (!OriginalArrowInputAllocationCodec.matchesConnectorAllocation(original, binding)) {
             throw new IllegalArgumentException("Managed Blob write differs from its original retained allocation");
         }
         var input = binding.getOriginalInputAllocation();

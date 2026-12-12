@@ -6,6 +6,8 @@ import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
@@ -30,6 +32,15 @@ public final class LanceOrdinaryFilePlan {
     public static final int MAXIMUM_FILES = 256;
 
     private LanceOrdinaryFilePlan() {}
+
+    /** Both Worker admission and connector commit must use the handle's exact declared sink shape. */
+    public static void requireConnectorProfile(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
+        if (binding.getSchemaProfile() != NativeDatasetSchemaProfiles.encode(handle.nativeDatasetSchemaProfile())
+                || binding.hasOrdinaryFile() != handle.nativeDatasetFileLimits().isPresent()
+                || !binding.getOrdinaryFileVectorsList().equals(OrdinaryDatasetVectorColumns.encode(handle))) {
+            throw new IllegalArgumentException("Native output binding differs from connector allocation");
+        }
+    }
 
     /** Encode the connector-owned bounds before a dispatch attempt exists. */
     public static OrdinaryDatasetFileIssuance template(NativeDatasetFileLimits limits) {
