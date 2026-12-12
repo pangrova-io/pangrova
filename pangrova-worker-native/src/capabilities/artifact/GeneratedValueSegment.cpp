@@ -209,10 +209,16 @@ void GeneratedValueSegmentReader::validateAll(const std::function<void()>& check
           std::min<uint64_t>(payload.size(), cells - consumed)));
       readCells(input_, window);
       if (checkpoint) checkpoint();
-      for (size_t index = 0; index < window.size(); ++index) {
-        const auto row = (consumed + index) / dimension_;
+      // A payload window can start or end inside a vector. Resolve its
+      // first row once, then reuse each validity bit for that row's cells.
+      auto row = consumed / dimension_;
+      auto column = static_cast<size_t>(consumed % dimension_);
+      for (size_t index = 0; index < window.size(); ++row) {
+        const auto run = std::min(window.size() - index, dimension_ - column);
         const bool valid = ((bitmap[row / 8] >> (row % 8)) & 1U) != 0;
-        requireReadValue(window[index], valid);
+        for (float value : window.subspan(index, run)) requireReadValue(value, valid);
+        index += run;
+        column = 0;
       }
       consumed += window.size();
     }

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -78,6 +79,52 @@ void selectedRows(GeneratedValueSegmentReader& reader, uint64_t first) {
   require(marked == count, "Joined generated run omitted a selected row");
 }
 
+void validateSplitRows(const std::string& path) {
+  constexpr uint64_t rows = 131;
+  constexpr uint32_t dimension = 257;
+  constexpr uint64_t windowCells = 64 * 1024 / sizeof(float);
+  std::vector<float> values(rows * dimension);
+  std::vector<uint8_t> validity(rows);
+  for (uint64_t row = 0; row < rows; ++row) {
+    validity[row] = valid(row);
+    for (size_t column = 0; column < dimension; ++column) {
+      values[row * dimension + column] = value(row, column);
+    }
+  }
+  const auto split = path + ".split";
+  GeneratedValueSegment::write(split, values, validity, rows, dimension);
+  const auto bytes = std::filesystem::file_size(split);
+  GeneratedValueSegmentReader reader(split, rows, dimension, bytes);
+  size_t checks = 0;
+  reader.validateAll([&] { ++checks; });
+  require(checks == 9, "Cross-window validation changed checkpoint cadence");
+  std::array<float, dimension> output{};
+  // The first boundary cuts a NULL row; the second cuts a valid row.
+  for (uint64_t row : std::array<uint64_t, 6>{62, 63, 64, 126, 127, 128}) {
+    compareRow(row, reader.readRow(row, output), output);
+  }
+
+  // A damaged sign bit in the continued NULL row is not canonical +0.
+  // On-disk values are little-endian regardless of the host.
+  constexpr auto continuedNullSignByte = 32 + (rows + 7) / 8
+      + windowCells * sizeof(float) + sizeof(float) - 1;
+  {
+    std::fstream damaged(split, std::ios::binary | std::ios::in | std::ios::out);
+    damaged.seekp(continuedNullSignByte);
+    damaged.put(static_cast<char>(0x80));
+    require(static_cast<bool>(damaged), "Cannot write the local damaged-cell fixture");
+  }
+  bool rejected = false;
+  try {
+    GeneratedValueSegmentReader reopened(split, rows, dimension, bytes);
+    reopened.validateAll();
+  } catch (const std::runtime_error& failure) {
+    rejected = std::string_view(failure.what()).find("non-canonical NULL") != std::string_view::npos;
+  }
+  require(rejected, "Continued NULL row accepted a non-canonical cell");
+  std::cout << "PASS mixed NULL/valid rows across unaligned payload windows and exact checkpoint cadence\n";
+}
+
 void bounded(const std::string& path) {
   const uint64_t bytes = std::filesystem::file_size(path);
   GeneratedValueSegmentReader validator(path, kRows, kDimension, bytes);
@@ -138,6 +185,7 @@ void bounded(const std::string& path) {
   require(!wideReader.readRow(1, output) &&
       std::all_of(output.begin(), output.end(), [](float v) { return std::bit_cast<uint32_t>(v) == 0; }),
       "Naturally wider NULL vector changed");
+  validateSplitRows(path);
   std::cout << "PASS full finite/NULL validation in bounded windows, 2 independent drivers, "
             << "selected sparse rows and unaligned 64KiB runs in original order, naturally wide rows, "
             << "normal validation cancellation and retry (checks=" << completeChecks << ")\n";
