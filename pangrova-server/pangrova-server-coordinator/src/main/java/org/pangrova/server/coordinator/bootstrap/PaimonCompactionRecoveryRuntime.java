@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.server.coordinator.bootstrap.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.statement.MaintenanceLeaseGuard;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -90,7 +91,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         if (retirement.confirmUnstarted(claim)) return retireConfirmed(claim);
         if (unstartedTerminal(run)) return CompactionVisit.RETRY;
         var phase = observePhase(run.runId());
-        if (phase == Phase.PENDING) {
+        if (phase == PaimonCompactionPreparationPhase.PENDING) {
             // Collect only original Worker drain evidence; no new physical work is issued.
             return CompactionVisit.COLLECT_DRAINS;
         }
@@ -109,21 +110,22 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         var owner = factory.orElseThrow();
         var target = table.orElseThrow();
         var qualification = publication.orElseThrow();
-        var recovery = phase == Phase.UNTOUCHED ? owner.metadataPreparationRecovery(target, run, qualification)
+        var recovery = phase == PaimonCompactionPreparationPhase.UNTOUCHED
+                ? owner.metadataPreparationRecovery(target, run, qualification)
                 : owner.preparedRecovery(target, run, qualification);
         if (recovery.isEmpty()) {
             defer(claim);
             return CompactionVisit.DEFERRED;
         }
-        return recoverPublication(claim, run, recovery.orElseThrow(), phase == Phase.ABANDONED_START);
+        return recoverPublication(claim, run, recovery.orElseThrow(),
+                phase == PaimonCompactionPreparationPhase.ABANDONED_START);
     }
 
-    private enum Phase { SEALED, ABANDONED_START, UNTOUCHED, PENDING }
-
-    private Phase observePhase(UUID run) {
-        if (retirement.hasRetainedPreparation(run)) return Phase.SEALED;
-        if (retirement.hasPreparationStart(run)) return Phase.ABANDONED_START;
-        return retirement.hasCompletedUnstartedPreparation(run) ? Phase.UNTOUCHED : Phase.PENDING;
+    private PaimonCompactionPreparationPhase observePhase(UUID run) {
+        if (retirement.hasRetainedPreparation(run)) return PaimonCompactionPreparationPhase.SEALED;
+        if (retirement.hasPreparationStart(run)) return PaimonCompactionPreparationPhase.ABANDONED_START;
+        return retirement.hasCompletedUnstartedPreparation(run)
+                ? PaimonCompactionPreparationPhase.UNTOUCHED : PaimonCompactionPreparationPhase.PENDING;
     }
 
     private CompactionVisit recoverPublication(ExecutionAnchor claim, TableMaintenanceRun run,

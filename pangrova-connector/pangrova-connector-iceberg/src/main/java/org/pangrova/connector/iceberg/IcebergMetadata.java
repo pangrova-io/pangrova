@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergOriginalWriteMode;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
@@ -161,20 +162,18 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     @Override
     public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
-        return originalOutput(session, (IcebergTableHandle) table, OriginalMode.APPEND).isPresent();
+        return originalOutput(session, (IcebergTableHandle) table, IcebergOriginalWriteMode.APPEND).isPresent();
     }
 
     @Override
     public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return originalOutput(session, handle, OriginalMode.APPEND).orElseGet(
+        return originalOutput(session, handle, IcebergOriginalWriteMode.APPEND).orElseGet(
                 () -> (IcebergOutputTableHandle) IcebergOutputHandles.forInsert(handle, writeTable(session, handle)));
     }
 
-    private enum OriginalMode { APPEND, OVERWRITE, CDC }
-
     private Optional<IcebergOutputTableHandle> originalOutput(
-            ConnectorSession session, IcebergTableHandle handle, OriginalMode mode) {
+            ConnectorSession session, IcebergTableHandle handle, IcebergOriginalWriteMode mode) {
         var selected = acceptedPublications.lookup(session,
                 new SchemaTableName(handle.schemaName(), handle.tableName()), java.util.OptionalLong.empty());
         if (selected.isEmpty()) return originalInitialOutput(session, handle, mode);
@@ -186,7 +185,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
             throw new IllegalArgumentException(
                     "Original Iceberg write must target its exact current accepted snapshot");
         }
-        if (mode == OriginalMode.CDC && parent.members().size()
+        if (mode == IcebergOriginalWriteMode.CDC && parent.members().size()
                 > org.pangrova.protocol.catalog.IcebergCdcReadParent.MAX_MEMBERS) {
             return Optional.empty();
         }
@@ -201,7 +200,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 case OVERWRITE -> IcebergOutputHandles.forOverwrite(handle, table);
                 case CDC -> IcebergOutputHandles.forMerge(handle, table);
             };
-            if (mode == OriginalMode.CDC) {
+            if (mode == IcebergOriginalWriteMode.CDC) {
                 org.pangrova.connector.iceberg.write.IcebergCdcPageSink.requireSupported(table, result);
             }
             return Optional.of(result.asOriginalPublication());
@@ -209,8 +208,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     private Optional<IcebergOutputTableHandle> originalInitialOutput(
-            ConnectorSession session, IcebergTableHandle handle, OriginalMode mode) {
-        if (mode != OriginalMode.APPEND) return Optional.empty();
+            ConnectorSession session, IcebergTableHandle handle, IcebergOriginalWriteMode mode) {
+        if (mode != IcebergOriginalWriteMode.APPEND) return Optional.empty();
         var selected = acceptedPublications.initialWriteSeed(session,
                 new SchemaTableName(handle.schemaName(), handle.tableName()));
         if (selected.isEmpty()) return Optional.empty();
@@ -244,7 +243,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public ConnectorOutputTableHandle beginCdcMerge(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        var original = originalOutput(session, handle, OriginalMode.CDC);
+        var original = originalOutput(session, handle, IcebergOriginalWriteMode.CDC);
         if (original.isPresent()) return original.orElseThrow();
         Table target = writeTable(session, handle);
         IcebergOutputTableHandle output = (IcebergOutputTableHandle) IcebergOutputHandles.forMerge(handle, target);
@@ -254,13 +253,13 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     @Override
     public boolean supportsOriginalSdkOverwrite(ConnectorSession session, ConnectorTableHandle table) {
-        return originalOutput(session, (IcebergTableHandle) table, OriginalMode.OVERWRITE).isPresent();
+        return originalOutput(session, (IcebergTableHandle) table, IcebergOriginalWriteMode.OVERWRITE).isPresent();
     }
 
     @Override
     public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return originalOutput(session, handle, OriginalMode.OVERWRITE).orElseGet(
+        return originalOutput(session, handle, IcebergOriginalWriteMode.OVERWRITE).orElseGet(
                 () -> (IcebergOutputTableHandle) IcebergOutputHandles.forOverwrite(
                         handle, writeTable(session, handle)));
     }
