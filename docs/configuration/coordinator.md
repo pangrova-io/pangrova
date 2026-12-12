@@ -58,10 +58,10 @@ startup; it does not fall back silently.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. The built-in `paimon-static` provider accepts an explicit, provisioned fleet. |
+| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for the corresponding provisioned fleet. |
 | `coordinator.compaction.deployment.properties.manifest-file` | string | — | Absolute path to the static deployment's versioned JSON manifest. Only the selected provider receives these scoped properties. |
 
-The static provider is available to `QUERY` and `COMBINED` roles. Its manifest
+The static providers are available to `QUERY` and `COMBINED` roles. The Paimon manifest
 uses version `1` and requires each of the following top-level entries:
 
 | Entry | Required fields |
@@ -81,6 +81,14 @@ for recovery, list A here even if both A and B can run Worker stages. Omit the
 list or leave it empty to keep prepared publications deferred. The successor
 still needs the original durable preparation, matching catalog binding, current
 table policy and its own maintenance lease; it does not rerun the Worker.
+
+For `iceberg-static`, provide the same listener, run limits, catalog identities
+and Worker grants. Add `metadata` with an absolute spool `directory`,
+`fileBytes`, `spoolBytes`, `windowBytes` and `readStreams`. The provider
+validates these limits against the planning budget. Ordinary unsorted rewrites
+use the Worker's `iceberg-ordinary` role. The optional `nativeSort` array binds a
+sort budget to a specific Worker incarnation. The optional `deleteAware` array
+binds a Worker incarnation and catalog scope to delete-aware unsorted rewrites.
 
 TLS files and peer credential files are independently provisioned by the
 deployment owner. The manifest references their paths, not secret values.

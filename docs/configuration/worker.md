@@ -31,11 +31,12 @@ Worker deployment. The stage service has an independently provisioned credential
 and an explicit trust root; neither the normal cluster HTTP credential nor
 the JVM's global TLS trust store substitutes for them.
 
-One qualified deployment installs one stage provider per format service, and it
-installs the Paimon stage provider today. Enabling this option therefore does not
-route another format's rewrite to this Worker: a format needs its own stage
-authority endpoint and an installed provider before the Worker can accept its
-stage tasks, and an uninstalled format's maintenance simply is not offloaded.
+Set `worker.compaction.stage.roles` to the comma-separated stage roles that this
+Worker is provisioned to execute. The installed roles are `paimon`,
+`paimon-fixed-mow`, `iceberg-ordinary`, `iceberg-native-sort` and
+`iceberg-delete-aware`. The default selection is `paimon`. Each selected role
+also requires its matching Coordinator stage authority and the original catalog
+deployment. The Worker rejects unknown or duplicate selections at startup.
 
 The admitted JVM working-set grant is reserved in full from the existing node,
 global memory and tenant budgets before the stage is visible to the Worker
@@ -66,6 +67,7 @@ its output transfer instead of selecting another route.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |
+| `worker.compaction.stage.roles` | CSV | `paimon` | Exact installed roles selected for this Worker |
 | `worker.compaction.stage.control-origin` | string | — | Dedicated Coordinator HTTPS origin |
 | `worker.compaction.stage.root-ca` | string | — | Absolute path to the PEM roots for the stage HTTPS service |
 | `worker.compaction.stage.peer-credential-file` | string | — | Absolute path to the independently provisioned Worker-incarnation credential |
