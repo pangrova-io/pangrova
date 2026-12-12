@@ -461,6 +461,18 @@ A cache entry identifies the catalog, schema, table and deployment incarnation/r
 
 The Java `getStats()` and `getCatalogIndexStats()` methods expose local Caffeine statistics. Redis hit/miss metric exports and a SQL cache statistics system table are pending.
 
+For Redis, `metadata.cache.l2.properties.max-inflight-value-bytes` optionally caps
+concurrent value transfers per Coordinator store. Each borrowed connection reserves room
+for one maximum-size value. With a 4 MiB value limit and a 10 MiB budget, at most two
+connections serve commands. The default uses the Jedis pool limit of eight connections.
+Set Redis `maxmemory` and its eviction policy separately on the server. Decoded objects
+retained by application callers and JVM overhead have separate lifetimes.
+
+The memory provider serializes a group's lookup, conditional fill and invalidation
+on one of 32 locks selected by group name. Different groups can proceed concurrently.
+The entry and payload limits apply to the entire store. Closing the store waits for
+active operations before discarding generations and values.
+
 A catalog or table invalidation changes its generation. Obsolete serialized values expire under their original TTL. The Metadata subsystem closes the selected store after catalog use and event dispatch have stopped. A Coordinator closes its own Redis client pool and leaves other Coordinators' entries intact.
 
 ### 3.6 MetadataSyncService — Metadata Synchronization

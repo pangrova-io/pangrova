@@ -35,10 +35,22 @@ class RedisCacheStoreTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("max-value-bytes");
     }
 
+    @Test void limitsConcurrentTransfersToTheAggregatePayloadBudget() {
+        var defaults = RedisCacheStoreFactory.poolConfig(100, null);
+        assertThat(RedisCacheStoreFactory.poolConfig(100, "250").getMaxTotal()).isEqualTo(2);
+        assertThat(RedisCacheStoreFactory.poolConfig(100, "100").getMaxIdle()).isEqualTo(1);
+        assertThat(RedisCacheStoreFactory.poolConfig(100, Long.toString(Long.MAX_VALUE)).getMaxTotal())
+                .isEqualTo(defaults.getMaxTotal());
+        assertThatThrownBy(() -> RedisCacheStoreFactory.poolConfig(100, "99"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("max-inflight-value-bytes");
+    }
+
     @Test void independentClientsRejectStaleFillsPreserveOtherNamespacesAndPropagateFailures() throws Exception {
         var factory = ServiceLoader.load(CacheStoreFactory.class).findFirst().orElseThrow();
         assertThat(factory.id()).isEqualTo("redis");
-        try (var redis = new GenericContainer<>(DockerImageName.parse("redis:7.4-alpine")).withExposedPorts(6379)) {
+        try (var redis = new GenericContainer<>(DockerImageName.parse("redis:7.4-alpine"))
+                .withCommand("redis-server", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction")
+                .withExposedPorts(6379)) {
             redis.start();
             var options = Map.of("url", "redis://" + redis.getHost() + ':' + redis.getMappedPort(6379),
                     "namespace", "test:cluster");
@@ -65,9 +77,17 @@ class RedisCacheStoreTest {
                 assertThat(other.read(key).value()).contains("isolated");
                 raceInvalidationWithOldFill(writer, reader);
                 try (var bounded = factory.open(Map.of("url", options.get("url"),
-                        "namespace", options.get("namespace"), "max-value-bytes", "4"))) {
+                        "namespace", options.get("namespace"), "max-value-bytes", "4", "max-inflight-value-bytes", "4"))) {
                     verifyBoundedTransfers(writer, bounded, ttl);
                 }
+                var docker = redis.getDockerClient();
+                docker.pauseContainerCmd(redis.getContainerId()).exec();
+                try {
+                    assertThatThrownBy(() -> reader.read(key)).isInstanceOf(RuntimeException.class);
+                } finally {
+                    docker.unpauseContainerCmd(redis.getContainerId()).exec();
+                }
+                assertThat(reader.read(key).value()).contains("new");
                 writer.close();
                 assertThat(reader.read(key).value()).contains("new");
                 assertThatThrownBy(() -> writer.read(key)).isInstanceOf(RuntimeException.class);

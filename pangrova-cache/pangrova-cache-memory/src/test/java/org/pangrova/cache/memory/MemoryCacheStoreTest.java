@@ -6,6 +6,9 @@ import org.pangrova.cache.api.CacheKey;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -48,6 +51,38 @@ class MemoryCacheStoreTest {
             assertThat(cache.putIfCurrent(cache.read(key), "new", TTL)).isTrue();
             assertThat(cache.putIfCurrent(before, "x".repeat(33), TTL)).isFalse();
             assertThat(cache.read(key).value()).contains("new");
+        }
+    }
+
+    @Test void concurrentFillsCannotReviveInvalidatedEntriesOrGroups() throws Exception {
+        var workers = Executors.newFixedThreadPool(2);
+        try (var store = new MemoryCacheStoreFactory().open(Map.of())) {
+            var key = new CacheKey("Aa", "entry", "");
+            var sibling = new CacheKey("BB", "entry", "");
+            assertThat(store.putIfCurrent(store.read(sibling), "independent", TTL)).isTrue();
+            for (int round = 0; round < 40; round++) {
+                var observed = store.read(key);
+                var start = new CyclicBarrier(2);
+                var staleFill = workers.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    return store.putIfCurrent(observed, "obsolete", TTL);
+                });
+                boolean group = round % 2 == 0;
+                var replacement = workers.submit(() -> {
+                    start.await(5, TimeUnit.SECONDS);
+                    if (group) store.invalidateGroup(key.group());
+                    else store.invalidate(key.group(), key.entry());
+                    return store.putIfCurrent(store.read(key), "current", TTL);
+                });
+                staleFill.get(5, TimeUnit.SECONDS);
+                assertThat(replacement.get(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(store.read(key).value()).contains("current");
+                assertThat(store.putIfCurrent(observed, "late", TTL)).isFalse();
+            }
+            assertThat(store.read(sibling).value()).contains("independent");
+        } finally {
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
         }
     }
 
