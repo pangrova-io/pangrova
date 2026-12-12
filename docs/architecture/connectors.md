@@ -58,8 +58,10 @@ installation, removes only the original Lance provider JAR from the candidate
 host classpath, and uses the real NARROW inventory for both roles. A positive
 Coordinator catalog metadata callback and role creation verify the host SPI
 identity, the private Jackson dependency and the exact artifact origin. The
-Worker has no managed catalog authority; both roles initialize the real output
-codec and split manager and shut down in their original loader context. The
+Worker has no managed catalog authority. Both roles verify that file, S3 and OSS
+warehouses require the standard storage binding. For each warehouse they create
+a connector, initialize the output codec and split manager, and close the
+connector in its original loader context. The
 temporary candidate is discarded. This does not change the shipped runtime
 layout, qualify a durable catalog or Native operation, or enable isolated
 first-party serving by default.
@@ -118,6 +120,12 @@ unchanged. The candidate's copied configuration lives in
 `/opt/pangrova/lib/<role>/plugins` through the existing launcher. A custom
 configuration must supply its own explicit plugin directory. The candidate
 layout does not enable unqualified production or Native capabilities.
+
+After installing private connectors and when verifying a relocated release,
+the packager reopens the final ordered `classpath.list` for each role in a fresh JVM.
+It checks that the host still supplies both the FILE and object-store services
+for S3 and OSS. Worker and Standalone also require the local filesystem.
+These checks use service discovery and configuration without contacting a bucket.
 
 The separate test executable
 `org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`

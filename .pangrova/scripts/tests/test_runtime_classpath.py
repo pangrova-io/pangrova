@@ -7,7 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import importlib.util
 from zipfile import ZipFile
 
@@ -227,6 +227,10 @@ class RuntimeClasspathTest(unittest.TestCase):
                 application.name: "actual staged provider bytes",
                 private.name: "independently resolved dependency"})
             self.assertIn("getMetadata(session).listSchemaNames(session)", record["source"])
+            for warehouse in ("file:///release-probe/warehouse", "s3://release-probe/warehouse",
+                              "oss://release-probe/warehouse"):
+                self.assertIn(warehouse, record["source"])
+            self.assertIn("RoutePolicy.REQUIRE_STANDARD_BINDING", record["source"])
             self.assertIsNone(record["classpath"])
             self.assertEqual((role / "classpath.list").read_text(), manifest)
             self.assertFalse(Path(record["args"][3]).exists())
@@ -361,8 +365,11 @@ class RuntimeClasspathTest(unittest.TestCase):
                 self.assertFalse(Path(evidence[0][1][0]).exists())
                 if installed:
                     evidence.clear()
-                    with patch.object(stage, "probe_isolated_connector", side_effect=probe):
+                    with patch.object(stage, "probe_isolated_connector", side_effect=probe), \
+                            patch.object(stage, "verify_filesystem_roles") as filesystems:
                         stage.verify_installed_isolated_roles(self.home, library, selected)
+                    self.assertEqual(filesystems.call_args_list, [
+                        call(role, library / role, expected_hosts[role]) for role in stage.CONNECTOR_ROLES])
                     self.assertEqual([role for role, _ in evidence], ["coordinator", "worker", "standalone"])
                     self.assertFalse(Path(evidence[0][1][0]).exists())
                 for role, manifest in manifests.items():
@@ -408,8 +415,11 @@ class RuntimeClasspathTest(unittest.TestCase):
         relocated = self.home / "extracted role" / "lib"
         shutil.copytree(library, relocated)
         extracted = relocated / "coordinator" / "plugins" / "lance"
-        with patch.object(stage, "probe_isolated_lance") as probe:
+        with patch.object(stage, "probe_isolated_lance") as probe, \
+                patch.object(stage, "verify_filesystem_roles") as filesystems:
             stage.verify_installed_isolated_roles(self.home, relocated, ("lance",))
+            self.assertEqual(filesystems.call_args_list, [
+                call(role, relocated / role, ["host.jar"]) for role in stage.CONNECTOR_ROLES])
             self.assertEqual(probe.call_count, len(stage.CONNECTOR_ROLES))
             probe.reset_mock()
 
@@ -451,6 +461,29 @@ class RuntimeClasspathTest(unittest.TestCase):
         self.assertEqual([("catalogs", [(stage.ICEBERG_MODULE, "iceberg"), (stage.PAIMON_MODULE, "paimon")], True),
                           *stage.ROLES, ("final", selected)], evidence)
 
+    def test_private_lance_install_probes_filesystems_from_each_final_launcher_manifest(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        dependency = self.home / "private.jar"
+        dependency.write_bytes(b"plugin dependency")
+        application = self.package(stage.LANCE_MODULE, "pangrova-connector-lance", [dependency])
+        library = self.home / "lib"
+        expected = []
+        for role in stage.ROLES:
+            directory = library / role
+            directory.mkdir(parents=True)
+            host = [f"{role}.jar", "filesystem-s3.jar", "filesystem-oss.jar"]
+            for name in host:
+                (directory / name).touch()
+            (directory / application.name).write_bytes(application.read_bytes())
+            (directory / "classpath.list").write_text("\n".join([host[0], application.name, *host[1:]]) + "\n")
+            expected.append(call(role, directory, host))
+        with patch.object(stage, "probe_isolated_lance"), \
+                patch.object(stage, "verify_filesystem_roles") as filesystems:
+            stage.install_selected_connector_roles(self.home, library, ("lance",))
+        self.assertEqual(filesystems.call_args_list, expected)
+
     def test_installed_lance_roles_are_consumed_by_the_ordered_launcher(self):
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
         stage = importlib.util.module_from_spec(spec)
@@ -485,8 +518,11 @@ class RuntimeClasspathTest(unittest.TestCase):
                 self.assertEqual(result.stdout.strip(), str(directory / "host.jar"))
         self.assertEqual(flat.read_bytes(), application.read_bytes())
         self.assertEqual(shared_manifest.read_text(), bundled_names)
-        with patch.object(stage, "probe_isolated_lance") as replay:
+        with patch.object(stage, "probe_isolated_lance") as replay, \
+                patch.object(stage, "verify_filesystem_roles") as filesystems:
             stage.verify_installed_isolated_roles(self.home, self.home / "lib", ("lance",))
+        self.assertEqual(filesystems.call_args_list, [
+            call(role, self.home / "lib" / role, ["host.jar"]) for role in stage.CONNECTOR_ROLES])
         self.assertEqual([call.args[0] for call in replay.call_args_list], list(stage.CONNECTOR_ROLES))
 
     def test_stager_checks_binary_contents_even_under_unrelated_artifact_names(self):

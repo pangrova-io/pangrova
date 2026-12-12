@@ -326,6 +326,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.api.enums.RoutePolicy;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.plugin.ConnectorContext;
@@ -397,7 +398,6 @@ public class ReleaseIsolatedLanceProbe {
         });
         for (int i = 2; i < args.length; i++) {
             ConnectorRole role = ConnectorRole.valueOf(args[i]);
-            listed.set(0);
             var nativeCallbacks = new java.util.concurrent.atomic.AtomicInteger();
             var catalogCallbacks = new java.util.concurrent.atomic.AtomicInteger();
             var context = new ConnectorContext() {
@@ -427,32 +427,42 @@ public class ReleaseIsolatedLanceProbe {
                     });
                 }
                 var factory = inventory.registry().require("lance");
-                Map<String, String> properties = Map.of("warehouse", "file:///release-probe/warehouse");
-                require(factory.storageContract().provider().equals("lance"), "Unexpected Lance storage contract");
-                factory.validateConfiguration(properties);
-                var connector = factory.create(CATALOG, properties, context);
-                require(Thread.currentThread().getContextClassLoader() == caller, "Factory context was not restored");
-                try {
-                    require(nativeCallbacks.get() == 1 && catalogCallbacks.get() == 1,
-                            "Lance factory did not invoke both original host context ports exactly once");
-                    if (role == ConnectorRole.COORDINATOR) {
-                        require(connector.getMetadata(session).listSchemaNames(session).equals(List.of("schema_probe")),
-                                "Lance metadata did not traverse the actual SPI");
-                    } else {
-                        // A Worker has no managed catalog authority; initialize its decoding interfaces only.
-                        require(connector.getMetadata(session) != null, "Worker metadata service did not initialize");
+                var contract = factory.storageContract();
+                require(contract.provider().equals("lance"), "Unexpected Lance storage contract");
+                for (String warehouse : List.of("file:///release-probe/warehouse",
+                        "s3://release-probe/warehouse", "oss://release-probe/warehouse")) {
+                    var properties = Map.of("warehouse", warehouse);
+                    require(contract.policyFor(properties) == RoutePolicy.REQUIRE_STANDARD_BINDING,
+                            "Missing Lance storage binding for " + warehouse);
+                    listed.set(0);
+                    nativeCallbacks.set(0);
+                    catalogCallbacks.set(0);
+                    factory.validateConfiguration(properties);
+                    var connector = factory.create(CATALOG, properties, context);
+                    try {
+                        require(Thread.currentThread().getContextClassLoader() == caller, "Factory context was not restored");
+                        require(nativeCallbacks.get() == 1 && catalogCallbacks.get() == 1,
+                                "Lance factory did not invoke both original host context ports exactly once");
+                        if (role == ConnectorRole.COORDINATOR) {
+                            require(connector.getMetadata(session).listSchemaNames(session).equals(List.of("schema_probe")),
+                                    "Lance metadata did not traverse the actual SPI");
+                        } else {
+                            // A Worker has no managed catalog authority; initialize its decoding interfaces only.
+                            require(connector.getMetadata(session) != null, "Worker metadata service did not initialize");
+                        }
+                        require(listed.get() == (role == ConnectorRole.COORDINATOR ? 1 : 0),
+                                "Lance metadata host listing callback count changed");
+                        var codec = connector.getOutputHandleCodec();
+                        require(codec.codecVersion() > 0 && codec.typeUrl().contains("lance"),
+                                "Lance output codec did not initialize");
+                        require(connector.getSplitManager() != null, "Lance split manager did not initialize");
+                    } finally {
+                        connector.shutdown();
                     }
-                    require(listed.get() == (role == ConnectorRole.COORDINATOR ? 1 : 0),
-                            "Lance metadata host listing callback count changed");
-                    var codec = connector.getOutputHandleCodec();
-                    require(codec.codecVersion() > 0 && codec.typeUrl().contains("lance"),
-                            "Lance output codec did not initialize");
-                    require(connector.getSplitManager() != null, "Lance split manager did not initialize");
-                } finally {
-                    connector.shutdown();
+                    require(Thread.currentThread().getContextClassLoader() == caller,
+                            "Connector invocation did not restore host context");
+                    System.out.println("Isolated Lance warehouse verified: " + role + " " + warehouse);
                 }
-                require(Thread.currentThread().getContextClassLoader() == caller,
-                        "Connector invocation did not restore host context");
             }
             require(plugin.getResource("META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory") == null,
                     "Lance plugin loader retained resources after catalog and inventory shutdown");
@@ -1136,6 +1146,7 @@ def verify_installed_isolated_roles(project, library, selected):
                     for sdk_name, artifact in sdk_owners[name].items():
                         if not filecmp.cmp(artifact, root / name / sdk_name, shallow=False):
                             raise ValueError(f"Installed {name} SDK differs from the selected {role} layout: {sdk_name}")
+            verify_filesystem_roles(role, role_dir, names)
             if catalog_names:
                 arguments = [str(warehouse), str(role == "coordinator").lower(), str(len(catalog_names))]
                 for name in catalog_names:
@@ -1199,6 +1210,12 @@ def install_selected_connector_roles(project, library, selected):
             # all selected owners in the final role inventory, not only the
             # last installed connector's probe.
             verify_installed_isolated_roles(project, library, selected)
+            return
+    # A single installation pass already probed its connectors. Verify the
+    # remaining host providers using the launcher's rewritten inventory.
+    for role in ROLES:
+        role_dir = (library / role).resolve()
+        verify_filesystem_roles(role, role_dir, (role_dir / "classpath.list").read_text().splitlines())
 
 
 def stage(project, library, qualify_lance=False, install_lance=False, qualify_paimon=False,
