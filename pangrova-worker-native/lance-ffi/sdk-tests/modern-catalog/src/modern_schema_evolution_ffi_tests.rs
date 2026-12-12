@@ -588,9 +588,8 @@ fn official_schema_rename_drop_and_historical_reads_via_c_abi() {
             endpoint, region: REGION.into(), path_style_access: true, tls_enabled: false,
             access_key: "fixture-access".into(), secret_key: "fixture-secret".into(),
             security_token: String::new(),
-        }), oss: None,
-        ordinary_oss_write_policy: None,
-        qualified_lance_scalar_read: None,
+        }),
+        ..Default::default()
     }.encode_to_vec();
     let storage = StorageContext::decode(&binding).unwrap();
     storage.require_source_revision_scope(&uri, &scope).unwrap();

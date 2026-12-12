@@ -39,8 +39,7 @@ fn fixture_binding(listener: &TcpListener) -> Vec<u8> {
             access_key: "fixture-access".into(), secret_key: "fixture-secret".into(),
             security_token: String::new(),
         }),
-        oss: None,
-        ordinary_oss_write_policy: None,
+        ..Default::default()
     }.encode_to_vec()
 }
 

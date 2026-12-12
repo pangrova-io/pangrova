@@ -270,8 +270,7 @@ mod tests {
             }),
             tenant_id: "tenant-a".into(),
             warehouse_uri: warehouse.into(),
-            s3: None,
-            oss: None,
+            ..Default::default()
         }
     }
 

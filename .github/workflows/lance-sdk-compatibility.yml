@@ -185,7 +185,9 @@ jobs:
             -o "$work/modern-managed-abi-probe"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
             -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
-            "$fixture/modern_write_abi_probe.cc" "$archive" "${native_libs[@]}" \
+            -I pangrova-worker-native/src "$fixture/modern_write_abi_probe.cc" \
+            pangrova-worker-native/src/engine/resource/FileContentIdentity.cpp \
+            "$archive" -lcrypto "${native_libs[@]}" \
             -o "$work/modern-write-abi-probe"
           export PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT="$work/managed-abi"
           mkdir -- "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT"

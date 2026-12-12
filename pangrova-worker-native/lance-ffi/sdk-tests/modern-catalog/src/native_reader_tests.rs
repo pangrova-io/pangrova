@@ -2124,7 +2124,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
         let candidate_version = stage.frozen.version;
         let transaction_sha = stage.frozen.transaction_sha256;
         let transaction_path = source_root.clone().join("_transactions")
-            .join(&stage.frozen.transaction_file);
+            .join(stage.frozen.transaction_file.as_str());
         store.put(&transaction_path, stage.frozen.transaction_bytes.clone().into()).await.unwrap();
         let transaction = ExactObject::new(store.clone(),
             observe(store.as_ref(), &transaction_path, None).await.unwrap(), 65_536).unwrap();
@@ -2134,7 +2134,7 @@ fn official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate() {
         stage.retire().unwrap();
         drop(stage);
         let candidate = open(SnapshotReadInput {
-            membership: ReadMembership::CatalogV1 { id: grant.intent, schema_sha256: schema_sha },
+            membership: ReadMembership::CatalogV1 { id: grant.intent.clone(), schema_sha256: schema_sha },
             version: candidate_version, manifest_sha256: candidate_sha,
             manifest: ExactObject::new(store.clone(),
                 observe(store.as_ref(), &candidate_path, None).await.unwrap(), 65_536).unwrap(),
@@ -2241,7 +2241,7 @@ fn official_search_stages_reopen_original_vector_and_text_candidates() {
             let candidate_sha = stage.frozen.candidate_manifest_sha256;
             let candidate_version = stage.frozen.version;
             let transaction_sha = stage.frozen.transaction_sha256;
-            let transaction_path = source_root.clone().join("_transactions").join(&stage.frozen.transaction_file);
+            let transaction_path = source_root.clone().join("_transactions").join(stage.frozen.transaction_file.as_str());
             store.put(&transaction_path, stage.frozen.transaction_bytes.clone().into()).await.unwrap();
             let transaction = ExactObject::new(store.clone(),
                 observe(store.as_ref(), &transaction_path, None).await.unwrap(), 65_536).unwrap();

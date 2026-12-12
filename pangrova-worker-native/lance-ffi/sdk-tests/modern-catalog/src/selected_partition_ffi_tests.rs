@@ -341,7 +341,7 @@ fn actual_host_scalar_index_c_abi_projects_original_stable_rows() {
         let field = index.fields[0];
         let segment_uuid = index.uuid.as_bytes().to_vec();
         let mut original = BTreeMap::<String, Arc<[u8]>>::new();
-        for fragment in &manifest.fragments {
+        for fragment in manifest.fragments.iter() {
             for file in &fragment.files {
                 let relative = format!("data/{}", file.path);
                 assert!(original.insert(relative.clone(), fs::read(directory.join(relative)).unwrap().into()).is_none());
@@ -482,7 +482,7 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
             let segment_uuid = index.uuid.as_bytes().to_vec();
             let details = official_index_details_sha256(index).unwrap();
             let mut original = BTreeMap::<String, (Arc<[u8]>, bool)>::new();
-            for fragment in &manifest.fragments {
+            for fragment in manifest.fragments.iter() {
                 for file in &fragment.files {
                     let relative = format!("data/{}", file.path);
                     assert!(original.insert(relative.clone(), (fs::read(directory.join(relative)).unwrap().into(), true)).is_none());
