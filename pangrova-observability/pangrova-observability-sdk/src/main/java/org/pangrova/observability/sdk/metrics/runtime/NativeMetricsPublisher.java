@@ -12,6 +12,7 @@ import java.util.OptionalDouble;
 import java.util.OptionalLong;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
@@ -25,6 +26,7 @@ public final class NativeMetricsPublisher {
     private final MetricsScope metrics;
     private volatile boolean stopped;
     private boolean started;
+    private ScheduledFuture<?> nextPull;
 
     /** Registers owned gauges using the borrowed puller and metrics provider. */
     public NativeMetricsPublisher(NativeMetricsPuller puller, MetricsProvider metricsProvider) {
@@ -90,10 +92,10 @@ public final class NativeMetricsPublisher {
         scheduleNext(executor, 0);
     }
 
-    private void scheduleNext(ScheduledExecutorService executor, long delayMillis) {
+    private synchronized void scheduleNext(ScheduledExecutorService executor, long delayMillis) {
         if (stopped || executor.isShutdown()) return;
         try {
-            executor.schedule(() -> {
+            nextPull = executor.schedule(() -> {
                 pullAndPublish();
                 scheduleNext(executor, puller.getNextPullDelayMs());
             }, delayMillis, TimeUnit.MILLISECONDS);
@@ -109,8 +111,12 @@ public final class NativeMetricsPublisher {
     }
 
     /** Stops this publisher, unregistering its gauges without closing the borrowed provider or executor. */
-    public void stop() {
+    public synchronized void stop() {
         stopped = true;
+        if (nextPull != null) {
+            nextPull.cancel(false);
+            nextPull = null;
+        }
         metrics.close();
         LOG.info("NativeMetricsPublisher stopped");
     }

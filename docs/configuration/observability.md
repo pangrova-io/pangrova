@@ -8,6 +8,15 @@ description: "OpenTelemetry configuration keys"
 Coordinator and Worker accept the same OpenTelemetry settings in their respective YAML files. Configure both the service name and the OTLP endpoint to export telemetry. With neither exporter nor sampling settings configured, both roles use the local NoOp providers. Incomplete exporter settings fail at startup when observability is enabled.
 
 
+## Native measurement freshness
+
+Worker gauges under `pangrova.native.` retain the last measured values when a pull
+fails or returns an empty sample. Use `sample_available` and `sample_stale` alongside
+the values, including a measured zero. `last_success_epoch_seconds` and
+`sample_age_seconds` appear after the first successful pull. `consecutive_failures`
+resets on success. Stopping the publisher removes its gauges and cancels its next
+scheduled pull. The Worker owns the executor.
+
 ## Observability Configuration (`observability`)
 
 | Key | Type | Default | Description |

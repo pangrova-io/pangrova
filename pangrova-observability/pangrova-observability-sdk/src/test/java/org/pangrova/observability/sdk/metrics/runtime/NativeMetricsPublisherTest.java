@@ -101,6 +101,39 @@ class NativeMetricsPublisherTest {
         }
     }
 
+    @Test
+    void stopCancelsPendingPullBeforeAnotherPublisherUsesTheSameExecutor() throws Exception {
+        var reader = InMemoryMetricReader.create();
+        var executor = new ScheduledThreadPoolExecutor(1);
+        executor.setRemoveOnCancelPolicy(true);
+        try (var sdk = SdkMeterProvider.builder().registerMetricReader(reader).build()) {
+            var provider = new OtelMetricsProvider(sdk.get("native"));
+            for (int cycle = 0; cycle < 2; cycle++) {
+                var observed = new CountDownLatch(1);
+                var puller = new NativeMetricsPuller(() -> {
+                    observed.countDown();
+                    return NativeMetricsPullerTest.sample(1, 0, 0, 0);
+                }, TimeUnit.HOURS.toMillis(1));
+                var publisher = new NativeMetricsPublisher(puller, provider);
+                try {
+                    publisher.start(executor);
+                    assertThat(observed.await(5, TimeUnit.SECONDS)).isTrue();
+                    // The first pull must finish registering its delayed successor before stop.
+                    executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
+                    assertThat(executor.getQueue()).hasSize(1);
+                    assertThat(measurements(reader)).containsEntry("sample_available", 1.0);
+                } finally {
+                    publisher.stop();
+                }
+                assertThat(executor.getQueue()).isEmpty();
+                assertThat(reader.collectAllMetrics()).isEmpty();
+            }
+        } finally {
+            executor.shutdownNow();
+            assertThat(executor.awaitTermination(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
     private static Map<String, Double> measurements(InMemoryMetricReader reader) {
         return reader.collectAllMetrics().stream().collect(Collectors.toMap(
                 metric -> metric.getName().substring(PREFIX.length()),
