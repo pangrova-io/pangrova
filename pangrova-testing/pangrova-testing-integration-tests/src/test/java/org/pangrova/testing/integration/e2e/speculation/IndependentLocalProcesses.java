@@ -404,11 +404,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
         }
     }
 
-    void configureStageStorage(IndependentStageStorage storage) {
+    void configureStageStorage(IndependentStageStorage storage) throws Exception {
         if (coordinator != null || stageStorage != null) {
             throw new IllegalStateException("Configure Stage storage before starting Coordinator");
         }
-        stageStorage = Objects.requireNonNull(storage, "storage");
+        Objects.requireNonNull(storage, "storage").trustCoordinator(tls.root());
+        reports.enableWorkerTls(org.pangrova.testing.testkit.security.TestHttpsEndpoint.serverContext(
+                tls.root(), coordinatorIdentity));
+        stageStorage = storage;
     }
 
     Path runStageStoragePilot(UUID stageId, UUID destinationId) throws Exception {
@@ -1087,7 +1090,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   host: 0.0.0.0
                   advertised-host: "%s"
                   port: 0
-                  coordinator-url: "http://127.0.0.1:%d"
+                  coordinator-url: "%s"
                   internal-auth-secret: "%s"
                   transport:
                     port: 0
@@ -1124,7 +1127,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                       artifact-index-memory-bytes: 67108864
                   cdc:
                     enabled: %s
-                """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(), reports.port(), internalSecret,
+                """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(), reports.workerUrl(), internalSecret,
                 identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
                 artifactRoot == null ? 512L << 20 : 1280L << 20,

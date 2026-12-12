@@ -39,6 +39,7 @@ final class ProcessStatusReportRelay implements AutoCloseable {
             .version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(5)).build();
     private final ExecutorService threads = ManagedExecutorFactory.newFixedThreadPool("process-report-relay", 8);
     private final HttpServer server;
+    private com.sun.net.httpserver.HttpsServer workerTls;
     private final CopyOnWriteArrayList<Delivery> deliveries = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Registration> registrations = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<Heartbeat> heartbeats = new CopyOnWriteArrayList<>();
@@ -58,6 +59,21 @@ final class ProcessStatusReportRelay implements AutoCloseable {
     }
 
     int port() { return server.getAddress().getPort(); }
+
+    /** Enables the authenticated Worker control path before any Stage Worker starts. */
+    void enableWorkerTls(javax.net.ssl.SSLContext tls) throws IOException {
+        if (coordinator != null || workerTls != null) throw new IllegalStateException("Relay is already configured");
+        workerTls = com.sun.net.httpserver.HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 8);
+        workerTls.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls));
+        workerTls.createContext("/", this::forward);
+        workerTls.setExecutor(threads);
+        workerTls.start();
+    }
+
+    String workerUrl() {
+        return workerTls == null ? "http://127.0.0.1:" + port()
+                : "https://127.0.0.1:" + workerTls.getAddress().getPort();
+    }
 
     void connect(URI actualCoordinator) {
         if (coordinator != null) throw new IllegalStateException("Coordinator endpoint is already bound");
@@ -211,6 +227,7 @@ final class ProcessStatusReportRelay implements AutoCloseable {
     public void close() throws InterruptedException {
         if (closed) return;
         releaseReports();
+        if (workerTls != null) workerTls.stop(0);
         server.stop(0);
         threads.shutdown();
         try {

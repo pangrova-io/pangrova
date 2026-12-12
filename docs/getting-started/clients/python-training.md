@@ -591,6 +591,17 @@ little-endian uint16 array views of that same bounded frame allocation. Release
 the arrays and frame after consumption; writable normalization, GPU transfer,
 tensor conversion and model training are external responsibilities.
 
+A two-camera application can store one row per camera and capture instant.
+Project the camera ID, joint readings and action from the same materialized
+version and join them to the verified frame by global ordinal. Group cameras by
+episode ID and integer nanosecond timestamp. In a local run, two independent
+Workers served a versioned MinIO Stage and an Iceberg-backed materialization.
+The SDK verified 12 byte ranges across four objects for two episodes, three
+instants per episode and two cameras. The external LeRobot 0.7.1 image dataset
+writer and reader preserved every RGB pixel, millimeter depth sample, joint
+reading, action and original timestamp. The consumer stored the uint16 depth
+planes as INT32 and checked each reopened value against its source.
+
 For restartable jobs, the example's `consume_frame_range` accepts an immutable
 `DatasetRangeRequest`, its saved `DatasetRangeCheckpoint`, and a caller-owned
 transaction context manager. The transaction receives the previous and
