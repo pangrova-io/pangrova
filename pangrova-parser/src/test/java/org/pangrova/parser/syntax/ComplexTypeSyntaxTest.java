@@ -8,6 +8,8 @@ import org.pangrova.parser.api.enums.BaseType;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.ast.type.FieldSpec;
+import org.pangrova.parser.build.type.RawSqlTypeParser;
+import org.pangrova.parser.format.AstPrinter;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -22,6 +24,27 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class ComplexTypeSyntaxTest {
 
     private final AntlrSqlParser parser = new AntlrSqlParser();
+
+    @Test
+    void nestedQuotedFieldsSurviveSqlAndStorageDeclarationRoundTrips() {
+        var original = (CreateTableStatement) parser.parse(
+                "CREATE TABLE t (payload ARRAY(STRUCT(\"a, b)\"\"雪\" INT, \"NULL\" NUMERIC(8,2))))");
+        var formatted = (CreateTableStatement) parser.parse(new AstPrinter().print(original));
+        var type = original.columns().get(0).type();
+        assertThat(formatted.columns().get(0).type()).isEqualTo(type);
+        assertThat(RawSqlTypeParser.parse(type.toCanonicalString())).isEqualTo(type);
+    }
+
+    @Test
+    void typeParserConsumesEveryParameterAndTheWholeDeclaration() {
+        for (String invalid : List.of("DECIMAL(5,2,1)", "DECIMAL(5,)", "VARCHAR(2)tail",
+                "STRUCT(a INT,)", "STRUCT(\"unterminated INT)", "MAP(INT, BIGINT)tail")) {
+            assertThatThrownBy(() -> RawSqlTypeParser.parse(invalid))
+                    .as(invalid).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(RawSqlTypeParser.parse("array( numeric ( 12 ) )"))
+                .isEqualTo(new DataTypeSpec.ArrayType(new DataTypeSpec.DecimalType(12, 0)));
+    }
 
     @Test
     void createTableWithMapColumn() {
@@ -161,7 +184,7 @@ class ComplexTypeSyntaxTest {
                 .hasMessageContaining("CAST to MAP(VARCHAR, INTEGER) is not supported");
         assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS STRUCT(name VARCHAR, age INT)) FROM t"))
                 .isInstanceOf(ParseException.class)
-                .hasMessageContaining("CAST to STRUCT(name VARCHAR, age INTEGER) is not supported");
+                .hasMessageContaining("CAST to STRUCT(\"name\" VARCHAR, \"age\" INTEGER) is not supported");
         assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS VECTOR(8)) FROM t"))
                 .isInstanceOf(ParseException.class)
                 .hasMessageContaining("CAST to VECTOR(8) is not supported");

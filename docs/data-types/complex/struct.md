@@ -18,6 +18,8 @@ constructor form.
 
 ## Declaration
 
+A field name can contain punctuation, spaces, or a SQL keyword when quoted. A double quote inside a double-quoted name is written twice. Canonical STRUCT declarations quote each field name so nested declarations retain its exact spelling.
+
 ```sql
 CREATE TABLE contacts (
   id BIGINT,

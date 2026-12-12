@@ -1,200 +1,271 @@
 package org.pangrova.parser.build.type;
 
-import java.util.Locale;
-import java.util.List;
-import java.util.Objects;
-import org.pangrova.types.enums.VectorElementType;
 import org.pangrova.parser.api.enums.BaseType;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
-import org.pangrova.parser.api.enums.DistanceMetric;
 import org.pangrova.parser.api.ast.type.FieldSpec;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.ArrayType;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.DecimalType;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.FileType;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.MapType;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.StructType;
-import org.pangrova.parser.api.ast.type.DataTypeSpec.VectorType;
 
-/** Parses legacy raw SQL column declarations; value validation belongs to AST values. */
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import org.pangrova.parser.api.enums.DistanceMetric;
+import org.pangrova.types.enums.VectorElementType;
+
+/**
+ * Recursive descent parser for canonical DataTypeSpec string representations.
+ * Parses output of {@link DataTypeSpec#toCanonicalString()} back into a structurally
+ * equal DataTypeSpec instance, enabling round-trip verification.
+ *
+ * <p>Supported formats:</p>
+ * <ul>
+ *   <li>Primitive: {@code BIGINT}, {@code VARCHAR}, etc.</li>
+ *   <li>Decimal: {@code DECIMAL(precision, scale)}</li>
+ *   <li>Array: {@code ARRAY(elementType)}</li>
+ *   <li>Map: {@code MAP(keyType, valueType)}</li>
+ *   <li>Struct: {@code STRUCT(field1 type1, field2 type2, ...)}</li>
+ *   <li>Vector: {@code VECTOR(dimension[, precision|metric[, metric]])}</li>
+ * </ul>
+ */
 public final class RawSqlTypeParser {
-    private RawSqlTypeParser() {}
-    /**
-     * Parses a raw SQL type string into a structured DataTypeSpec.
-     * Handles primitive types, DECIMAL(p,s), ARRAY(...), MAP(...,...),
-     * STRUCT(...), and VECTOR(dim[, precision|metric[, metric]]).
-     *
-     * @param rawType the uppercase SQL type string from the grammar
-     * @return the corresponding DataTypeSpec
-     * @throws IllegalArgumentException if the type string is not recognized
-     */
-    public static DataTypeSpec parse(String rawType) {
-        Objects.requireNonNull(rawType, "rawType must not be null");
-        String trimmed = rawType.trim();
-        String upper = trimmed.toUpperCase(Locale.ROOT);
 
-        if (upper.startsWith("DECIMAL(") || upper.startsWith("NUMERIC(")) {
-            return parseDecimal(upper);
-        }
-        if (upper.equals("DECIMAL") || upper.equals("NUMERIC")) {
-            return new DecimalType(DataTypeSpec.DEFAULT_DECIMAL_PRECISION, 0);
-        }
-        if (upper.startsWith("ARRAY(")) {
-            String inner = extractInnerContent(trimmed, "ARRAY");
-            return new ArrayType(parse(inner));
-        }
-        if (upper.startsWith("MAP(")) {
-            String inner = extractInnerContent(trimmed, "MAP");
-            int splitIdx = findTopLevelComma(inner);
-            String keyStr = inner.substring(0, splitIdx).trim();
-            String valStr = inner.substring(splitIdx + 1).trim();
-            return new MapType(parse(keyStr), parse(valStr));
-        }
-        if (upper.startsWith("STRUCT(")) {
-            String inner = extractInnerContent(trimmed, "STRUCT");
-            List<FieldSpec> fields = parseStructFields(inner);
-            return new StructType(fields);
-        }
-        if (upper.startsWith("VECTOR(")) {
-            return parseVector(upper);
-        }
-        if (upper.equals("FILE") || upper.equals("FILE EXTERNAL")) {
-            return FileType.INSTANCE;
-        }
-        if (upper.equals("FILE MANAGED")) {
-            return FileType.MANAGED;
-        }
-        int paren = upper.indexOf('(');
-        BaseType resolved = resolveBaseType(paren < 0 ? upper : upper.substring(0, paren));
-        if (resolved == null) {
-            throw new IllegalArgumentException("Unrecognized SQL type: " + rawType);
-        }
-        // A declared length belongs to the type, so a raw VARCHAR(64) must not widen to an unbounded string.
-        return paren < 0
-                ? PrimitiveType.of(resolved)
-                : PrimitiveType.of(resolved, Integer.parseInt(upper.substring(paren + 1, upper.lastIndexOf(')'))));
+    private static final int ERROR_CONTEXT_LENGTH = 20;
+
+    private final String input;
+    private int pos;
+
+    private RawSqlTypeParser(String input) {
+        this.input = input;
+        this.pos = 0;
     }
 
     /**
-     * Resolves a raw type name to a BaseType, handling common SQL aliases.
+     * Parses a canonical type string into a DataTypeSpec.
+     *
+     * @param canonical the canonical string produced by {@link DataTypeSpec#toCanonicalString()}
+     * @return the parsed DataTypeSpec
+     * @throws IllegalArgumentException if the input cannot be parsed
      */
-    private static BaseType resolveBaseType(String name) {
-        return switch (name) {
-            case "INT" -> BaseType.INTEGER;
-            default -> {
-                try {
-                    yield BaseType.valueOf(name);
-                } catch (IllegalArgumentException e) {
-                    yield null;
-                }
-            }
+    public static DataTypeSpec parse(String canonical) {
+        if (canonical == null || canonical.isBlank()) {
+            throw new IllegalArgumentException("canonical type string must not be null or blank");
+        }
+        RawSqlTypeParser parser = new RawSqlTypeParser(canonical.trim());
+        DataTypeSpec result = parser.parseType();
+        if (parser.pos != parser.input.length()) {
+            throw new IllegalArgumentException(
+                    "Unexpected trailing content at position " + parser.pos + ": '"
+                            + parser.input.substring(parser.pos) + "'");
+        }
+        return result;
+    }
+
+    private DataTypeSpec parseType() {
+        String token = peekToken();
+        return switch (token) {
+            case "ARRAY" -> parseArray();
+            case "MAP" -> parseMap();
+            case "STRUCT" -> parseStruct();
+            case "DECIMAL", "NUMERIC" -> parseDecimal(token);
+            case "FILE" -> parseFile();
+            case "VECTOR" -> parseVector();
+            default -> parsePrimitive(token);
         };
     }
 
-    private static DecimalType parseDecimal(String s) {
-        String prefix = s.startsWith("NUMERIC(") ? "NUMERIC" : "DECIMAL";
-        String inner = extractInnerContent(s, prefix);
-        String[] parts = inner.split(",");
-        int precision;
-        try {
-            precision = Integer.parseInt(parts[0].trim());
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(
-                    "Invalid numeric literal for precision: '" + parts[0].trim() + "' in type: " + s, e);
-        }
-        int scale;
-        try {
-            scale = parts.length > 1 ? Integer.parseInt(parts[1].trim()) : 0;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(
-                    "Invalid numeric literal for scale: '" + parts[1].trim() + "' in type: " + s, e);
-        }
-        return new DecimalType(precision, scale);
+    private DataTypeSpec.ArrayType parseArray() {
+        consumeToken("ARRAY");
+        consumeChar('(');
+        DataTypeSpec elementType = parseType();
+        consumeChar(')');
+        return new DataTypeSpec.ArrayType(elementType);
     }
 
-    private static VectorType parseVector(String s) {
-        String inner = extractInnerContent(s, "VECTOR");
-        String[] parts = inner.split(",", -1);
-        int dimension;
-        try {
-            dimension = Integer.parseInt(parts[0].trim());
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(
-                    "Invalid numeric literal for vector dimension: '" + parts[0].trim() + "' in type: " + s, e);
+    private DataTypeSpec.MapType parseMap() {
+        consumeToken("MAP");
+        consumeChar('(');
+        DataTypeSpec keyType = parseType();
+        consumeChar(',');
+        skipWhitespace();
+        DataTypeSpec valueType = parseType();
+        consumeChar(')');
+        return new DataTypeSpec.MapType(keyType, valueType);
+    }
+
+    private DataTypeSpec.StructType parseStruct() {
+        consumeToken("STRUCT");
+        consumeChar('(');
+        List<FieldSpec> fields = new ArrayList<>();
+        fields.add(parseField());
+        while (peekChar() == ',') {
+            consumeChar(',');
+            skipWhitespace();
+            fields.add(parseField());
         }
-        if (parts.length > 3) {
-            throw new IllegalArgumentException("VECTOR accepts dimension, precision and optional metric: " + s);
+        consumeChar(')');
+        return new DataTypeSpec.StructType(fields);
+    }
+
+    private FieldSpec parseField() {
+        String name = peekChar() == '"' ? parseQuotedFieldName() : parseIdentifier();
+        skipWhitespace();
+        DataTypeSpec type = parseType();
+        return new FieldSpec(name, type);
+    }
+
+    private DataTypeSpec.DecimalType parseDecimal(String token) {
+        consumeToken(token);
+        if (peekChar() != '(') return new DataTypeSpec.DecimalType(DataTypeSpec.DEFAULT_DECIMAL_PRECISION, 0);
+        consumeChar('(');
+        int precision = parseInteger();
+        int scale = 0;
+        if (peekChar() == ',') {
+            consumeChar(',');
+            scale = parseInteger();
         }
+        consumeChar(')');
+        return new DataTypeSpec.DecimalType(precision, scale);
+    }
+
+    private DataTypeSpec.VectorType parseVector() {
+        consumeToken("VECTOR");
+        consumeChar('(');
+        int dimension = parseInteger();
         VectorElementType element = VectorElementType.FLOAT;
         DistanceMetric metric = DistanceMetric.COSINE;
-        if (parts.length > 1) {
-            String parameter = parts[1].trim();
+        if (peekChar() == ',') {
+            consumeChar(',');
+            String parameter = parseIdentifier().toUpperCase(Locale.ROOT);
             if (parameter.equals("FLOAT") || parameter.equals("DOUBLE")) {
                 element = VectorElementType.valueOf(parameter);
-                if (parts.length == 3) metric = DistanceMetric.valueOf(parts[2].trim());
+                if (peekChar() == ',') {
+                    consumeChar(',');
+                    metric = DistanceMetric.valueOf(parseIdentifier().toUpperCase(Locale.ROOT));
+                }
             } else {
-                if (parts.length == 3) throw new IllegalArgumentException("Invalid VECTOR precision: " + parameter);
                 metric = DistanceMetric.valueOf(parameter);
             }
         }
-        return new VectorType(dimension, metric, element);
+        consumeChar(')');
+        return new DataTypeSpec.VectorType(dimension, metric, element);
     }
 
-    private static List<FieldSpec> parseStructFields(String inner) {
-        List<FieldSpec> fields = new java.util.ArrayList<>();
-        int depth = 0;
-        int start = 0;
-        for (int i = 0; i < inner.length(); i++) {
-            char c = inner.charAt(i);
-            if (c == '(') {
-                depth++;
-            } else if (c == ')') {
-                depth--;
-            } else if (c == ',' && depth == 0) {
-                fields.add(parseOneField(inner.substring(start, i).trim()));
-                start = i + 1;
+    private DataTypeSpec.FileType parseFile() {
+        consumeToken("FILE");
+        String modifier = peekToken();
+        if (modifier.equals("MANAGED")) {
+            consumeToken(modifier);
+            return DataTypeSpec.FileType.MANAGED;
+        }
+        if (modifier.equals("EXTERNAL")) consumeToken(modifier);
+        return DataTypeSpec.FileType.INSTANCE;
+    }
+
+    private DataTypeSpec.PrimitiveType parsePrimitive(String token) {
+        consumeToken(token);
+        BaseType baseType = token.equals("INT") ? BaseType.INTEGER : BaseType.valueOf(token);
+        if (peekChar() != '(') {
+            return DataTypeSpec.PrimitiveType.of(baseType);
+        }
+        consumeChar('(');
+        int length = parseInteger();
+        consumeChar(')');
+        return DataTypeSpec.PrimitiveType.of(baseType, length);
+    }
+
+    private String peekToken() {
+        skipWhitespace();
+        int start = pos;
+        while (pos < input.length() && isTokenChar(input.charAt(pos))) {
+            pos++;
+        }
+        String token = input.substring(start, pos);
+        pos = start;
+        return token.toUpperCase(Locale.ROOT);
+    }
+
+    private void consumeToken(String expected) {
+        skipWhitespace();
+        if (!input.regionMatches(true, pos, expected, 0, expected.length())) {
+            throw new IllegalArgumentException(
+                    "Expected '" + expected + "' at position " + pos
+                            + " but found '" + safeSubstring(pos, ERROR_CONTEXT_LENGTH) + "'");
+        }
+        pos += expected.length();
+    }
+
+    private void consumeChar(char expected) {
+        skipWhitespace();
+        if (pos >= input.length() || input.charAt(pos) != expected) {
+            char actual = pos < input.length() ? input.charAt(pos) : '\0';
+            throw new IllegalArgumentException(
+                    "Expected '" + expected + "' at position " + pos + " but found '" + actual + "'");
+        }
+        pos++;
+    }
+
+    private char peekChar() {
+        skipWhitespace();
+        return pos < input.length() ? input.charAt(pos) : '\0';
+    }
+
+    private int parseInteger() {
+        skipWhitespace();
+        int start = pos;
+        while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
+            pos++;
+        }
+        if (start == pos) {
+            throw new IllegalArgumentException("Expected integer at position " + pos);
+        }
+        String numStr = input.substring(start, pos);
+        try {
+            return Integer.parseInt(numStr);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException(
+                    "Invalid numeric literal '" + numStr + "' at position " + start, e);
+        }
+    }
+
+    private String parseQuotedFieldName() {
+        consumeChar('"');
+        StringBuilder name = new StringBuilder();
+        while (pos < input.length()) {
+            char ch = input.charAt(pos++);
+            if (ch == '"') {
+                if (pos == input.length() || input.charAt(pos) != '"') return name.toString();
+                pos++;
             }
+            name.append(ch);
         }
-        if (start < inner.length()) {
-            fields.add(parseOneField(inner.substring(start).trim()));
-        }
-        return List.copyOf(fields);
+        throw new IllegalArgumentException("Unterminated quoted STRUCT field name");
     }
 
-    private static FieldSpec parseOneField(String fieldStr) {
-        int spaceIdx = fieldStr.indexOf(' ');
-        if (spaceIdx < 0) {
-            throw new IllegalArgumentException("Invalid STRUCT field (expected 'name type'): " + fieldStr);
+    private String parseIdentifier() {
+        skipWhitespace();
+        int start = pos;
+        while (pos < input.length() && isIdentifierChar(input.charAt(pos))) {
+            pos++;
         }
-        String name = fieldStr.substring(0, spaceIdx).trim();
-        String typeStr = fieldStr.substring(spaceIdx + 1).trim();
-        return new FieldSpec(name, parse(typeStr));
+        if (start == pos) {
+            throw new IllegalArgumentException("Expected identifier at position " + pos);
+        }
+        return input.substring(start, pos);
     }
 
-    private static String extractInnerContent(String s, String prefix) {
-        int open = prefix.length();
-        if (s.charAt(open) != '(') {
-            throw new IllegalArgumentException("Expected '(' after " + prefix + " in: " + s);
+    private void skipWhitespace() {
+        while (pos < input.length() && Character.isWhitespace(input.charAt(pos))) {
+            pos++;
         }
-        if (s.charAt(s.length() - 1) != ')') {
-            throw new IllegalArgumentException("Expected closing ')' in: " + s);
-        }
-        return s.substring(open + 1, s.length() - 1);
     }
 
-    private static int findTopLevelComma(String s) {
-        int depth = 0;
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c == '(') {
-                depth++;
-            } else if (c == ')') {
-                depth--;
-            } else if (c == ',' && depth == 0) {
-                return i;
-            }
-        }
-        throw new IllegalArgumentException("No top-level comma found in MAP type: " + s);
+    private String safeSubstring(int from, int maxLen) {
+        return input.substring(from, Math.min(from + maxLen, input.length()));
     }
 
+    private static boolean isTokenChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
+
+    private static boolean isIdentifierChar(char c) {
+        return Character.isLetterOrDigit(c) || c == '_';
+    }
 }
