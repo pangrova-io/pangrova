@@ -876,27 +876,29 @@ TEST_F(ArtifactBuildExecutionTest, ImmutableLocalArtifactsCheckTaskLivenessAcros
     output.close();
     ASSERT_TRUE(output);
   }
+  auto root = pangrova::test::testRootPool("immutable_file_task");
+  auto task_pool = root->addLeafChild("writer");
   uint64_t checks = 0;
-  const auto baseline = pool_->usedBytes();
+  const auto baseline = task_pool->usedBytes();
   uint64_t peakScratch = 0;
   const auto observe = [&] {
     ++checks;
-    peakScratch = std::max<uint64_t>(peakScratch, pool_->usedBytes() - baseline);
+    peakScratch = std::max<uint64_t>(peakScratch, task_pool->usedBytes() - baseline);
   };
-  const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, pool_.get(),
+  const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, task_pool.get(),
       observe);
   EXPECT_EQ(peakScratch, kWindow);
-  EXPECT_EQ(pool_->usedBytes(), baseline);
+  EXPECT_EQ(task_pool->usedBytes(), baseline);
   EXPECT_GE(checks, 20U);
   EXPECT_EQ(stored.sizeBytes(), kBytes);
   EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
 
   checks = 0;
   peakScratch = 0;
-  const auto reopened = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, pool_.get(),
+  const auto reopened = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, task_pool.get(),
       observe);
   EXPECT_EQ(peakScratch, kWindow);
-  EXPECT_EQ(pool_->usedBytes(), baseline);
+  EXPECT_EQ(task_pool->usedBytes(), baseline);
   EXPECT_GE(checks, 20U);
   EXPECT_EQ(reopened.uri(), stored.uri());
   EXPECT_EQ(reopened.sha256(), stored.sha256());
@@ -908,7 +910,7 @@ TEST_F(ArtifactBuildExecutionTest, ImmutableLocalArtifactsCheckTaskLivenessAcros
   };
   for (const auto& target : {staging, (directory.path() / "stopped-objects").string()}) {
     checks = 0;
-    EXPECT_THROW((void)artifact::ImmutableArtifactWriter::putFile(path, target, "RAW_VECTORS", {}, pool_.get(),
+    EXPECT_THROW((void)artifact::ImmutableArtifactWriter::putFile(path, target, "RAW_VECTORS", {}, task_pool.get(),
         [&] {
           if (++checks == 13) throw OrdinaryTaskStop{};
         }), OrdinaryTaskStop);
