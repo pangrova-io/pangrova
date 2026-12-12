@@ -848,12 +848,6 @@ impl SnapshotReadSession {
             }
         }
         let mut scanner = scope.dataset.scan();
-        // Return the actual searched field for independent score/value
-        // confirmation. A later Native projection reuses these exact IDs,
-        // not a separate current-snapshot fetch.
-        scanner.project(&[scope.field_name.as_str()])?.with_row_id().with_row_address()
-            .with_fragments(self.manifest.fragments.iter().cloned().collect())
-            .batch_size(128).batch_size_bytes(SDK_IO_BYTES);
         let score_name = match query {
             OfficialSearchQuery::VectorL2 { values, k } => {
                 let vector = arrow_array::Float32Array::from(values.clone());
@@ -871,6 +865,12 @@ impl SnapshotReadSession {
                 "_score"
             }
         };
+        // Select the SDK score explicitly alongside the original field. The
+        // Native projection reuses the same stable IDs and row addresses.
+        scanner.project(&[scope.field_name.as_str(), score_name])?
+            .disable_scoring_autoprojection().with_row_id().with_row_address()
+            .with_fragments(self.manifest.fragments.iter().cloned().collect())
+            .batch_size(128).batch_size_bytes(SDK_IO_BYTES);
         let batch = scanner.try_into_batch().await?;
         scope.require_index_consumption()?;
         let ids = batch.column_by_name(lance_core::ROW_ID)

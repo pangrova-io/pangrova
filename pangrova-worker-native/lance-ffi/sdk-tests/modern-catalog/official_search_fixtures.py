@@ -86,19 +86,25 @@ def index_evidence(dataset, directory: Path, name: str, *, complete: bool) -> di
 
 def vector_search(dataset, *, segment: str | None = None):
     scanner = dataset.scanner(
-        columns=["id", "embedding"],
+        columns=["id", "embedding", "_distance"], disable_scoring_autoprojection=True,
         nearest={"column": "embedding", "q": QUERY, "k": TOP_K,
                  "metric": "l2", "nprobes": 1, "use_index": segment is not None},
         index_segments=None if segment is None else [segment],
         fragments=dataset.get_fragments(), with_row_id=True,
         with_row_address=True, batch_size=64)
-    return scanner.to_table().to_pylist(), scanner.explain_plan()
+    table = scanner.to_table()
+    assert table.column_names == ["id", "embedding", "_distance", "_rowid", "_rowaddr"]
+    return table.to_pylist(), scanner.explain_plan()
+
 
 def text_search(dataset):
     scanner = dataset.scanner(
-        columns=["id", "body"], full_text_query=TERM, limit=ROWS,
+        columns=["id", "body", "_score"], disable_scoring_autoprojection=True,
+        full_text_query=TERM, limit=ROWS,
         with_row_id=True, with_row_address=True, batch_size=64)
-    return scanner.to_table().to_pylist(), scanner.explain_plan()
+    table = scanner.to_table()
+    assert table.column_names == ["id", "body", "_score", "_rowid", "_rowaddr"]
+    return table.to_pylist(), scanner.explain_plan()
 
 
 def require_vector(rows: list, originals: dict) -> None:
