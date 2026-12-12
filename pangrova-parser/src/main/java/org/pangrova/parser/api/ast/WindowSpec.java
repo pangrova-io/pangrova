@@ -21,11 +21,6 @@ public record WindowSpec(
         orderBy = List.copyOf(orderBy);
     }
 
-    /** Inline window spec (no named reference). */
-    public WindowSpec(List<Expression> partitionBy, List<SortItem> orderBy, Optional<WindowFrame> frame) {
-        this(Optional.empty(), partitionBy, orderBy, frame);
-    }
-
     /** Named window reference (OVER window_name). */
     public static WindowSpec ofNamedReference(String windowName) {
         return new WindowSpec(Optional.of(windowName), List.of(), List.of(), Optional.empty());
@@ -41,10 +36,6 @@ public record WindowSpec(
      * Represents a single frame bound (e.g., UNBOUNDED PRECEDING, CURRENT ROW).
      */
     public record FrameBound(WindowFrameBoundType type, Optional<Expression> offset) {
-
-        public FrameBound(WindowFrameBoundType type) {
-            this(type, Optional.empty());
-        }
     }
 
 }

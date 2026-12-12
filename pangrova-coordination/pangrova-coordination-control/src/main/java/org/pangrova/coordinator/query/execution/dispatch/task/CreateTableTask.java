@@ -87,8 +87,9 @@ public final class CreateTableTask implements MetadataTask<CreateTableStatement>
     static InsertSelectStatement emptyEventInsert(CreateTableStatement statement) {
         List<SelectItem> columns = statement.columns().stream().map(column -> (SelectItem) new ExpressionItem(
                 new CastExpression(Literal.ofNull(), column.type()), Optional.of(column.name()))).toList();
-        var empty = new Query(false, columns, List.of(), Optional.of(Literal.ofBoolean(false)),
-                List.of(), Optional.empty(), List.of(), Optional.empty());
+        var empty = new Query(false, columns, List.of(), List.of(), Optional.of(Literal.ofBoolean(false)),
+                List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(), Optional.empty(), Optional.empty(),
+                Optional.empty());
         return new InsertSelectStatement(statement.tableName(), Optional.empty(), false, new SetQuery(List.of(empty)));
     }
 }

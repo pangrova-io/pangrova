@@ -148,8 +148,9 @@ class AstToSqlNodeConverterTest {
     void convertAllColumns() {
         Query query = new Query(false,
                 List.of(new AllColumns()),
-                List.of(new TableRef(Identifier.of("t"))),
-                Optional.empty(), List.of(), Optional.empty(), List.of(), Optional.empty());
+                List.of(new TableRef(Identifier.of("t"))), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(), Optional.empty(),
+                Optional.empty(), Optional.empty());
         SqlNode node = converter.convert(query);
         assertThat(node.toString()).contains("*");
     }
@@ -158,8 +159,9 @@ class AstToSqlNodeConverterTest {
     void convertExpressionItemWithAlias() {
         ExpressionItem item = new ExpressionItem(Literal.ofInteger(1), Optional.of("x"));
         Query query = new Query(false,
-                List.of(item), List.of(),
-                Optional.empty(), List.of(), Optional.empty(), List.of(), Optional.empty());
+                List.of(item), List.of(), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(), Optional.empty(),
+                Optional.empty(), Optional.empty());
         SqlNode node = converter.convert(query);
         String sql = node.toString();
         assertThat(sql).contains("1");
@@ -434,7 +436,8 @@ class AstToSqlNodeConverterTest {
     private Query selectExpr(Expression expr) {
         return new Query(false,
                 List.of(new ExpressionItem(expr)),
-                List.of(),
-                Optional.empty(), List.of(), Optional.empty(), List.of(), Optional.empty());
+                List.of(), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(), Optional.empty(),
+                Optional.empty(), Optional.empty());
     }
 }

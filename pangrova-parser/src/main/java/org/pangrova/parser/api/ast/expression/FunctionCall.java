@@ -20,11 +20,6 @@ public record FunctionCall(Identifier name, List<Expression> arguments, boolean 
         arguments = List.copyOf(arguments);
     }
 
-    /** Convenience constructor without a FILTER clause. */
-    public FunctionCall(Identifier name, List<Expression> arguments, boolean distinct) {
-        this(name, arguments, distinct, Optional.empty());
-    }
-
     @Override
     public ExpressionType type() {
         return ExpressionType.FUNCTION_CALL;

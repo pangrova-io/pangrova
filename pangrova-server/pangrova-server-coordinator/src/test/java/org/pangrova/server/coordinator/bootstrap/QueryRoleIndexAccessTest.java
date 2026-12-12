@@ -55,7 +55,7 @@ class QueryRoleIndexAccessTest {
 
     private static StatementCompletionEvent event(StatementCategory category, String table) {
         var statement = new CreateTableStatement(Identifier.of("c", "s", "t"), List.of(), false,
-                List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         return new StatementCompletionEvent("query", statement,
                 new StatementResult(List.of(), List.of(), table, category), null);
     }

@@ -22,31 +22,16 @@ public record TableRef(
         Optional<UnpivotClause> unpivotClause,
         Optional<ValuesTable> valuesTable) {
 
-    /** Backward-compatible constructor without a VALUES table. */
-    public TableRef(Identifier name,
-                    Optional<TimeTravelSpec> timeTravelSpec,
-                    Optional<String> alias,
-                    Optional<Statement> subquery,
-                    boolean lateral,
-                    Optional<TableFunctionRef> tableFunctionRef,
-                    Optional<SystemTableReference> systemTableRef,
-                    Optional<TableSample> tableSample,
-                    Optional<PivotClause> pivotClause,
-                    Optional<UnpivotClause> unpivotClause) {
-        this(name, timeTravelSpec, alias, subquery, lateral, tableFunctionRef,
-                systemTableRef, tableSample, pivotClause, unpivotClause, Optional.empty());
-    }
-
     public TableRef(Identifier name) {
         this(name, Optional.empty(), Optional.empty(), Optional.empty(), false,
                 Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     public TableRef(Identifier name, Optional<TimeTravelSpec> timeTravelSpec, Optional<String> alias) {
         this(name, timeTravelSpec, alias, Optional.empty(), false,
                 Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Creates a named table reference with TABLESAMPLE clause. */
@@ -56,7 +41,7 @@ public record TableRef(
                                    TableSample tableSample) {
         return new TableRef(name, timeTravelSpec, alias, Optional.empty(), false,
                 Optional.empty(), Optional.empty(), Optional.of(tableSample),
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Creates a system table reference (e.g., {@code catalog.schema.table$snapshots}). */
@@ -65,14 +50,14 @@ public record TableRef(
                                         Optional<String> alias) {
         return new TableRef(sysRef.baseTable(), timeTravelSpec, alias, Optional.empty(), false,
                 Optional.empty(), Optional.of(sysRef), Optional.empty(),
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Creates a derived table reference (subquery in FROM clause). */
     public static TableRef derived(Statement subquery, Optional<String> alias) {
         return new TableRef(new Identifier(List.of("__derived__")), Optional.empty(), alias,
                 Optional.of(subquery), false, Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Creates a direct VALUES source, preserving its row multiset and column aliases. */
@@ -86,14 +71,14 @@ public record TableRef(
     public static TableRef lateralDerived(Statement subquery, Optional<String> alias) {
         return new TableRef(new Identifier(List.of("__lateral_derived__")), Optional.empty(), alias,
                 Optional.of(subquery), true, Optional.empty(), Optional.empty(), Optional.empty(),
-                Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Creates a LATERAL TABLE(EXPLODE/POSEXPLODE) reference. */
     public static TableRef lateralTableFunction(TableFunctionRef funcRef) {
         return new TableRef(new Identifier(List.of("__lateral_func__")), Optional.empty(),
                 funcRef.alias(), Optional.empty(), true, Optional.of(funcRef), Optional.empty(),
-                Optional.empty(), Optional.empty(), Optional.empty());
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
     /** Creates a PIVOT table reference wrapping a source table. */

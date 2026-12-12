@@ -121,8 +121,10 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateTableStatement(
                         name,
-                        List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
-                        false, List.of(), List.of(), Optional.empty(), Map.of()),
+                        List.of(new CreateTableStatement.ColumnDefinition("id",
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"), true,
+                                Optional.empty(), Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
                 new DropTableStatement(name, false),
                 new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
                         Optional.empty(), Optional.empty()),
@@ -410,9 +412,9 @@ class StatementDispatcherPropertyTest {
     @Tag("Feature: statement-routing-unification, Property 1: Classification delegation preserves semantics")
     void plainQueryCategorizesToQuery(@ForAll("qualifiedNames") Identifier name) {
         Query query = new Query(false, List.of(new AllColumns()),
-                List.of(new TableRef(name)),
-                Optional.empty(), List.of(), Optional.empty(),
-                List.of(), Optional.empty());
+                List.of(new TableRef(name)), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
         assertThat(StatementClassifier.categorize(query))
                 .as("Plain SELECT must categorize to QUERY")
                 .isEqualTo(StatementCategory.QUERY);
@@ -488,8 +490,10 @@ class StatementDispatcherPropertyTest {
         return qualifiedNames().flatMap(name -> Arbitraries.of(
                 new CreateTableStatement(
                         name,
-                        List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
-                        false, List.of(), List.of(), Optional.empty(), Map.of()),
+                        List.of(new CreateTableStatement.ColumnDefinition("id",
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"), true,
+                                Optional.empty(), Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
                 new AlterTableStatement.AddColumn(name, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
                         Optional.empty(), Optional.empty()),
                 new AlterTableStatement.DropColumn(name, "col"),
@@ -781,9 +785,9 @@ class StatementDispatcherPropertyTest {
     @Tag("Feature: statement-routing-unification, Property 4: Routing completeness")
     void queryStatementsAreNotRoutable(@ForAll("qualifiedNames") Identifier name) {
         Query query = new Query(false, List.of(new AllColumns()),
-                List.of(new TableRef(name)),
-                Optional.empty(), List.of(), Optional.empty(),
-                List.of(), Optional.empty());
+                List.of(new TableRef(name)), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
         assertThat(allTypesDispatcher.isRoutable(query))
                 .as("Plain SELECT must NOT be routable")
                 .isFalse();
@@ -1210,8 +1214,8 @@ class StatementDispatcherPropertyTest {
 
     private static Query minimalQuery() {
         return new Query(false, List.of(new AllColumns()),
-                List.of(new TableRef(Identifier.of("src"))),
-                Optional.empty(), List.of(), Optional.empty(),
-                List.of(), Optional.empty());
+                List.of(new TableRef(Identifier.of("src"))), List.of(),
+                Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(),
+                List.of(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 }

@@ -260,7 +260,8 @@ class DdlLeadershipGuardTest {
         return new CreateTableStatement(
                 new Identifier(List.of("db", "orders")),
                 List.of(new CreateTableStatement.ColumnDefinition(
-                        "id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
-                false, List.of(), List.of(), Optional.empty(), Map.of());
+                        "id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"), true, Optional.empty(),
+                        Optional.empty())),
+                false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
     }
 }

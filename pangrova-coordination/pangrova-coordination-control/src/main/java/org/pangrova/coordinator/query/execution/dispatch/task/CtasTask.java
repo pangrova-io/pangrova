@@ -86,7 +86,7 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
         // 3. Create the target table
         CreateTableStatement createStmt = new CreateTableStatement(
                 statement.tableName(), columns, statement.ifNotExists(),
-                List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         if (!ddlExecutor.executeCreateTable(createStmt, context.session())) {
             return CompletableFuture.completedFuture(StatementResult.fromRows(List.of(), null, StatementCategory.DDL));
         }
@@ -125,7 +125,8 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
         }
         return java.util.stream.IntStream.range(0, names.size())
                 .mapToObj(i -> new CreateTableStatement.ColumnDefinition(
-                        names.get(i), org.pangrova.parser.build.type.RawSqlTypeParser.parse(types.get(i))))
+                        names.get(i), org.pangrova.parser.build.type.RawSqlTypeParser.parse(types.get(i)), true,
+                        Optional.empty(), Optional.empty()))
                 .toList();
     }
 

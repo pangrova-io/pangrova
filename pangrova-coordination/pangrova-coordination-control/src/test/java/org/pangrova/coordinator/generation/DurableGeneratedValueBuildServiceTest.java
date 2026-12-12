@@ -663,9 +663,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 Identifier.of("lake", "sales", "documents"), Optional.empty(),
                 false, new SetQuery(List.of(new Query(false,
                         List.of(new AllColumns()),
-                        List.of(new TableRef(Identifier.of("lake", "sales", "documents"))),
-                        Optional.empty(), List.of(), Optional.empty(), List.of(),
-                        Optional.empty()))));
+                        List.of(new TableRef(Identifier.of("lake", "sales", "documents"))), List.of(),
+                        Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(),
+                        Optional.empty(),
+                        Optional.empty(), Optional.empty()))));
         Instant authenticatedAt = Instant.parse("2026-01-01T00:00:00Z");
         var user = new UserIdentity("alice", Set.of("model-users"),
                 Map.of("tenant_id", "untrusted-tenant", "department", "search"),

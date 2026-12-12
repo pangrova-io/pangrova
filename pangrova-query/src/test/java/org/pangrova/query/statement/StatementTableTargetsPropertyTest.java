@@ -63,7 +63,7 @@ class StatementTableTargetsPropertyTest {
     @Provide
     Arbitrary<TargetedStatement> targetedStatements() {
         return qualifiedTableIdentifiers().flatMap(id -> Arbitraries.of(List.<Statement>of(
-                new CreateTableStatement(id, List.of(), false, List.of(), List.of(),
+                new CreateTableStatement(id, List.of(), false, List.of(), List.of(), List.of(), false,
                         Optional.empty(), java.util.Map.of()),
                 new DropTableStatement(id, false),
                 new AlterTableStatement.AddColumn(id, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"),

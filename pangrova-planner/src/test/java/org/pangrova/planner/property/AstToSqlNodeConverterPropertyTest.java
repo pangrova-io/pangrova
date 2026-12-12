@@ -166,7 +166,7 @@ class AstToSqlNodeConverterPropertyTest {
                                 .map(n -> Identifier.of(n)),
                         leafExpressions().list().ofMinSize(1).ofMaxSize(3),
                         Arbitraries.of(true, false))
-                .as(FunctionCall::new);
+                .as((name, arguments, distinct) -> new FunctionCall(name, arguments, distinct, Optional.empty()));
     }
 
     private Arbitrary<Expression> starFunctionCallExpressions() {
@@ -310,8 +310,10 @@ class AstToSqlNodeConverterPropertyTest {
     private Arbitrary<Statement> ddlStatements() {
         return Arbitraries.oneOf(
                 identifiers().map(id -> new CreateTableStatement(id,
-                        List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
-                        false, List.of(), List.of(), Optional.empty(), Map.of())),
+                        List.of(new CreateTableStatement.ColumnDefinition("id",
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"), true, Optional.empty(),
+                        Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of())),
                 identifiers().map(id -> new DropTableStatement(id, false)),
                 identifiers().map(id -> new AlterTableStatement.AddColumn(id, "col",
                         org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
@@ -399,9 +401,9 @@ class AstToSqlNodeConverterPropertyTest {
                         leafExpressions().map(e -> (SelectItem) new ExpressionItem(e))
                                 .list().ofMinSize(1).ofMaxSize(3))
                 .as((distinct, items) -> new Query(distinct, items,
-                        List.of(new TableRef(Identifier.of("t"))),
-                        Optional.empty(), List.of(), Optional.empty(),
-                        List.of(), Optional.empty()));
+                        List.of(new TableRef(Identifier.of("t"))), List.of(),
+                        Optional.empty(), List.of(), Optional.empty(), Optional.empty(),
+                        List.of(), List.of(), Optional.empty(), Optional.empty(), Optional.empty()));
     }
 
     private Arbitrary<WindowSpec> windowSpecs() {

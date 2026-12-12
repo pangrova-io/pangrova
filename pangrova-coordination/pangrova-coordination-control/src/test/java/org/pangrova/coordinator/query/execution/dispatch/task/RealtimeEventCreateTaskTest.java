@@ -25,7 +25,7 @@ class RealtimeEventCreateTaskTest {
                         Optional.empty(), Optional.empty())).toList();
         var table = Identifier.of("lake", "events", "orders");
         var create = new CreateTableStatement(table, columns, false, List.of("event_id"),
-                List.of(), Optional.empty(), Map.of(CdcTargetKind.PROPERTY, "EVENT_TABLE"));
+                List.of(), List.of(), false, Optional.empty(), Map.of(CdcTargetKind.PROPERTY, "EVENT_TABLE"));
         var insert = CreateTableTask.emptyEventInsert(create);
         assertThat(insert.tableName()).isEqualTo(table);
         assertThat(insert.overwrite()).isFalse();

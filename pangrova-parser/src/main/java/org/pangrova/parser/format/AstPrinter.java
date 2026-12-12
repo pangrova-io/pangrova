@@ -434,7 +434,8 @@ public final class AstPrinter {
 
     private String joinWindowDefinitions(List<NamedWindow> definitions) {
         return definitions.stream().map(window -> quote(window.name()) + " AS ("
-                + printWindowSpec(new WindowSpec(window.partitionBy(), window.orderBy(), window.frame())) + ")")
+                + printWindowSpec(new WindowSpec(Optional.empty(), window.partitionBy(), window.orderBy(),
+                        window.frame())) + ")")
                 .collect(Collectors.joining(", "));
     }
 

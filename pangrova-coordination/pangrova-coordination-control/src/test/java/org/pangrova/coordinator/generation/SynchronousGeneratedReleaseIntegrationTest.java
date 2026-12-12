@@ -118,8 +118,10 @@ class SynchronousGeneratedReleaseIntegrationTest extends org.pangrova.testing.te
                 new OtelExecutionTraceContextFactory().capture());
         var ddl = new DdlExecutor(registry, null, null, coordinator);
         ddl.executeCreateTable(new CreateTableStatement(Identifier.of("lake", "sales", "documents"), List.of(
-                new CreateTableStatement.ColumnDefinition("title", RawSqlTypeParser.parse("VARCHAR")),
-                new CreateTableStatement.ColumnDefinition("body", RawSqlTypeParser.parse("VARCHAR")),
+                new CreateTableStatement.ColumnDefinition("title", RawSqlTypeParser.parse("VARCHAR"), true,
+                        Optional.empty(), Optional.empty()),
+                new CreateTableStatement.ColumnDefinition("body", RawSqlTypeParser.parse("VARCHAR"), true,
+                        Optional.empty(), Optional.empty()),
                 new CreateTableStatement.ColumnDefinition("embedding", RawSqlTypeParser.parse("VECTOR(768)"), true,
                         Optional.empty(), Optional.of(new AutoEmbeddingColumnSpec("catalog.embed",
                                 List.of("title", "body"), EmbeddingMode.SYNC)))),

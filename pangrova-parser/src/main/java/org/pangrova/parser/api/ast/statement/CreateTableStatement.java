@@ -33,15 +33,6 @@ public record CreateTableStatement(
         properties = Map.copyOf(properties);
     }
 
-    /** Backward-compatible constructor without sort order. */
-    public CreateTableStatement(Identifier tableName, List<ColumnDefinition> columns,
-                                boolean ifNotExists, List<String> primaryKeyColumns,
-                                List<String> partitionColumns, Optional<String> comment,
-                                Map<String, String> properties) {
-        this(tableName, columns, ifNotExists, primaryKeyColumns, partitionColumns,
-                List.of(), false, comment, properties);
-    }
-
     /**
      * Column name + structured type with optional auto-embedding specification.
      *
@@ -54,11 +45,6 @@ public record CreateTableStatement(
     public record ColumnDefinition(String name, DataTypeSpec type, boolean nullable,
                                    Optional<Literal> defaultValue,
                                    Optional<AutoEmbeddingColumnSpec> embeddingSpec) {
-
-        /** Backward-compatible constructor for columns without auto-embedding. */
-        public ColumnDefinition(String name, DataTypeSpec type) {
-            this(name, type, true, Optional.empty(), Optional.empty());
-        }
 
         /**
          * Returns the canonical string representation of the column type,

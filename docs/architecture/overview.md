@@ -219,6 +219,10 @@ dialect, diagnostic/recovery values and the parsing/statement-extension contract
 Core owns ANTLR, cache, builders, formatting, type syntax parsing and mutable
 source locations. Generated grammar sources are not hand-edited. API recovery returns a partial AST and errors, while explicit
 Core tooling may inspect `RecoveryParseDetails` and its invocation-local ANTLR tree.
+When constructing a SELECT in Java, supply all `Query` record components, including joins,
+window definitions, ordering, row limit and offset. An absent clause uses an empty list or
+`Optional.empty()` according to its component type. `FunctionCall` also requires an explicit
+aggregate filter, so a planner rewrite can carry the original predicate forward.
 The extension registry publishes one immutable sorted snapshot per change. Default
 parser construction creates an empty registry; service discovery remains explicit,
 and no production custom-statement provider is currently registered. Registration

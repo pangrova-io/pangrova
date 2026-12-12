@@ -99,7 +99,8 @@ class DdlExecutorGeneratedColumnTest {
 
         assertThatThrownBy(() -> executor.executeCreateTable(tableWithSource(
                 new CreateTableStatement.ColumnDefinition(
-                        "payload", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARBINARY")),
+                        "payload", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARBINARY"), true,
+                        Optional.empty(), Optional.empty()),
                 generated("embedding", List.of("payload"), true)), statementSession()))
                 .hasMessageContaining("must be VARCHAR, CHAR, or STRING");
 
@@ -127,7 +128,8 @@ class DdlExecutorGeneratedColumnTest {
         CreateTableStatement statement = new CreateTableStatement(
                 Identifier.of("test_cat", "default", "docs"),
                 List.of(new CreateTableStatement.ColumnDefinition(
-                        "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"))),
+                        "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"), true,
+                        Optional.empty(), Optional.empty())),
                 false, List.of(), List.of(), List.of(), false,
                 Optional.empty(), Map.of(
                         GeneratedColumnMetadataCodec.PAYLOAD_PROPERTY, "spoofed"));
@@ -162,7 +164,8 @@ class DdlExecutorGeneratedColumnTest {
     private static CreateTableStatement table(
             CreateTableStatement.ColumnDefinition generated) {
         return tableWithSource(new CreateTableStatement.ColumnDefinition(
-                "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR")), generated);
+                "title", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"), true, Optional.empty(),
+                Optional.empty()), generated);
     }
 
     private static CreateTableStatement tableWithSource(
@@ -172,7 +175,8 @@ class DdlExecutorGeneratedColumnTest {
                 Identifier.of("test_cat", "default", "docs"),
                 List.of(source,
                         new CreateTableStatement.ColumnDefinition(
-                                "body", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING")),
+                                "body", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"), true,
+                                Optional.empty(), Optional.empty()),
                         generated),
                 false, List.of(), List.of(), List.of(), false,
                 Optional.empty(), Map.of());

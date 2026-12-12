@@ -102,8 +102,9 @@ class StatementDispatcherRoutingPropertyTest {
                 new CreateTableStatement(
                         Identifier.of("cat", "sch", "tbl"),
                         List.of(new CreateTableStatement.ColumnDefinition("id",
-                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"))),
-                        false, List.of(), List.of(), Optional.empty(),
+                                org.pangrova.parser.build.type.RawSqlTypeParser.parse("INTEGER"), true,
+                                Optional.empty(), Optional.empty())),
+                        false, List.of(), List.of(), List.of(), false, Optional.empty(),
                         java.util.Map.of()),
                 new DropTableStatement(Identifier.of("cat", "sch", "tbl"), false),
                 new AlterTableStatement.DropColumn(Identifier.of("cat", "sch", "tbl"), "col1"),
@@ -171,9 +172,9 @@ class StatementDispatcherRoutingPropertyTest {
                 new CreateDynamicTableStatement(
                         Identifier.of("dt_test"),
                         new Query(false, List.of(new AllColumns()),
-                                List.of(new TableRef(Identifier.of("src"))),
-                                Optional.empty(), List.of(), Optional.empty(),
-                                List.of(), Optional.empty()),
+                                List.of(new TableRef(Identifier.of("src"))), List.of(),
+                                Optional.empty(), List.of(), Optional.empty(), Optional.empty(),
+                                List.of(), List.of(), Optional.empty(), Optional.empty(), Optional.empty()),
                         java.time.Duration.ofMinutes(5), Optional.empty(), Optional.empty(), Map.of()),
                 new AlterDynamicTableStatement(
                         Identifier.of("dt_test"),

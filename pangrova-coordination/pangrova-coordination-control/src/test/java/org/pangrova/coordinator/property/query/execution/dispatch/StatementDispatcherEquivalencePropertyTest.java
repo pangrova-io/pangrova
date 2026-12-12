@@ -87,7 +87,7 @@ class StatementDispatcherEquivalencePropertyTest {
         return Arbitraries.of(
                 new StatementWithExpected(
                         new CreateTableStatement(TABLE_ID, List.of(), false,
-                                List.of(), List.of(), Optional.empty(), Map.of()),
+                                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
                         StatementCategory.DDL),
                 new StatementWithExpected(
                         new DropTableStatement(TABLE_ID, false),

@@ -38,7 +38,7 @@ class CtasDecimalDeclarationTest {
                 .containsExactly("DECIMAL(30,8)", "DECIMAL(38,0)", "DECIMAL(12,6)");
         var columns = CtasTask.deriveColumnDefinitions(query);
         var target = new CreateTableStatement(ctas.tableName(), columns, false,
-                List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         var copied = TableDeclarationCompiler.compile(new SchemaTableName("default", "copied"), target);
         assertThat(copied.typedColumns()).extracting(column -> column.parameterizedType())
                 .containsExactly(new DecimalType(30, 8), new DecimalType(38, 0), new DecimalType(12, 6));

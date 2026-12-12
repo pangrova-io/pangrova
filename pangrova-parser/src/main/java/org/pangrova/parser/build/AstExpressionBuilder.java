@@ -417,7 +417,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
         Optional<WindowSpec.WindowFrame> frame = iws.windowFrame() != null
                 ? Optional.of(visitWindowFrameNode(iws.windowFrame()))
                 : Optional.empty();
-        return new WindowSpec(partitionBy, orderBy, frame);
+        return new WindowSpec(Optional.empty(), partitionBy, orderBy, frame);
     }
 
     WindowSpec.WindowFrame visitWindowFrameNode(PangrovaSqlParser.WindowFrameContext ctx) {
@@ -429,7 +429,7 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
         if (ctx instanceof PangrovaSqlParser.RowsFrameContext rf) {
             return new WindowSpec.WindowFrame(WindowFrameType.ROWS,
                     visitFrameBoundNode(rf.frameBound()),
-                    new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW));
+                    new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW, Optional.empty()));
         }
         if (ctx instanceof PangrovaSqlParser.RangeBetweenFrameContext rangeBetween) {
             return new WindowSpec.WindowFrame(WindowFrameType.RANGE,
@@ -439,18 +439,18 @@ class AstExpressionBuilder extends PangrovaSqlBaseVisitor<Object> {
         PangrovaSqlParser.RangeFrameContext rangeFrame = (PangrovaSqlParser.RangeFrameContext) ctx;
         return new WindowSpec.WindowFrame(WindowFrameType.RANGE,
                 visitFrameBoundNode(rangeFrame.frameBound()),
-                new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW));
+                new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW, Optional.empty()));
     }
 
     private WindowSpec.FrameBound visitFrameBoundNode(PangrovaSqlParser.FrameBoundContext ctx) {
         if (ctx instanceof PangrovaSqlParser.UnboundedPrecedingContext) {
-            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_PRECEDING);
+            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_PRECEDING, Optional.empty());
         }
         if (ctx instanceof PangrovaSqlParser.UnboundedFollowingContext) {
-            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_FOLLOWING);
+            return new WindowSpec.FrameBound(WindowFrameBoundType.UNBOUNDED_FOLLOWING, Optional.empty());
         }
         if (ctx instanceof PangrovaSqlParser.CurrentRowContext) {
-            return new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW);
+            return new WindowSpec.FrameBound(WindowFrameBoundType.CURRENT_ROW, Optional.empty());
         }
         if (ctx instanceof PangrovaSqlParser.ExprPrecedingContext ep) {
             Expression offset = (Expression) visit(ep.expression());

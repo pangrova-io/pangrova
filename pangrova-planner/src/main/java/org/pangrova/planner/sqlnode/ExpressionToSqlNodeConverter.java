@@ -205,7 +205,7 @@ final class ExpressionToSqlNodeConverter {
     }
 
     private SqlNode convertWindowedFunctionCall(WindowedFunctionCall wf) {
-        SqlNode fn = convertFunctionCall(new FunctionCall(wf.name(), wf.arguments(), wf.distinct()));
+        SqlNode fn = convertFunctionCall(new FunctionCall(wf.name(), wf.arguments(), wf.distinct(), Optional.empty()));
         return buildOverCall(fn, wf.window());
     }
 

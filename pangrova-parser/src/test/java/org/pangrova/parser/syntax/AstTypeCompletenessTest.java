@@ -71,7 +71,7 @@ class AstTypeCompletenessTest {
                         org.pangrova.parser.api.enums.BaseType.INTEGER)),
                 new ExistsExpression(DUMMY_QUERY),
                 new ExtractExpression("YEAR", DUMMY_LIT),
-                new FunctionCall(DUMMY_ID, List.of(), false),
+                new FunctionCall(DUMMY_ID, List.of(), false, java.util.Optional.empty()),
                 new InExpression(DUMMY_LIT, List.of()),
                 new InSubqueryExpression(DUMMY_LIT, DUMMY_QUERY),
                 new IsNullExpression(DUMMY_LIT, false),
@@ -85,7 +85,8 @@ class AstTypeCompletenessTest {
                 new SubqueryExpression(DUMMY_QUERY),
                 new SubstringExpression(DUMMY_LIT, DUMMY_LIT, DUMMY_LIT),
                 new UnaryMinusExpression(DUMMY_LIT),
-                new WindowedFunctionCall(DUMMY_ID, List.of(), false, new WindowSpec(List.of(), List.of(), null)),
+                new WindowedFunctionCall(DUMMY_ID, List.of(), false, new WindowSpec(java.util.Optional.empty(),
+                        List.of(), List.of(), java.util.Optional.empty())),
                 new org.pangrova.parser.api.ast.expression.ParameterMarker(),
                 new org.pangrova.parser.api.ast.expression.DefaultValueExpression(),
                 new org.pangrova.parser.api.ast.expression.SubscriptExpression(DUMMY_ID, DUMMY_LIT)

@@ -80,7 +80,7 @@ class ExecutionFactoryPropertyTest {
     Arbitrary<Statement> ddlStatements() {
         return Arbitraries.of(
                 new CreateTableStatement(TABLE_ID, List.of(), false,
-                        List.of(), List.of(), Optional.empty(), Map.of()),
+                        List.of(), List.of(), List.of(), false, Optional.empty(), Map.of()),
                 new DropTableStatement(TABLE_ID, false),
                 new AlterTableStatement.AddColumn(TABLE_ID, "col", org.pangrova.parser.build.type.RawSqlTypeParser.parse("STRING"),
                         Optional.empty(), Optional.empty()),
