@@ -749,6 +749,24 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Materialized local output and range reads borrow only the original catalog's artifact warehouse. */
+    CatalogControlLease leaseLocalArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
+        ArtifactStorageAuthorityContract.validate(authority);
+        if (authority.getRequireS3Version() || security.getTenantId().isBlank() || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Local artifact requires tenant, principal and a local generation root");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(authority.getCatalog(), security.getTenantId());
+        try {
+            var storage = NativeStorageScopeResolver.create(authority.getCatalog(), security.getTenantId(),
+                    lease.declaration().resolved());
+            NativeStorageScopeResolver.requireLocation(storage, authority.getRootUri());
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Artifact-only lease, not an ordinary source, connector write or storage capability grant. */
     CatalogControlLease leaseQualifiedTrainingArtifact(ArtifactStorageAuthority authority, SecurityContext security) {
         if (!trainingArtifactQualification || !ArtifactStorageAuthorityContract.isOssCandidate(authority)

@@ -44,7 +44,18 @@ public final class WorkerNativeStorageTasks {
         boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
         var trainingRead = directTrainingRead(request, qualification);
         var candidates = qualifiedArtifactBindings(request, trainingRead, qualification);
-        var bindings = bindings(request, trainingRead, qualification);
+        var bindings = connectorBindings(request);
+        var connectorCatalogs = java.util.Set.copyOf(bindings.keySet());
+        var localArtifacts = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
+        for (var operator : request.getOperatorBindingsList()) {
+            var artifact = operator.getOutputArtifact();
+            if (artifact.hasStorageAuthority()) {
+                addArtifactBinding(artifact.getStorageAuthority(), qualification, bindings, localArtifacts);
+            }
+        }
+        trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read ->
+                addArtifactBinding(read.getStorageAuthority(), qualification, bindings, localArtifacts));
+        localArtifacts.keySet().removeAll(connectorCatalogs);
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
@@ -58,9 +69,16 @@ public final class WorkerNativeStorageTasks {
         }) ? selectedProjection(request) : null;
         for (var entry : bindings.entrySet()) {
             var candidate = candidates.get(entry.getKey());
-            try (var lease = candidate == null
-                    ? catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue())
-                    : catalogs.leaseQualifiedTrainingArtifact(candidate, request.getSecurity())) {
+            var localArtifact = localArtifacts.get(entry.getKey());
+            CatalogControlLease lease;
+            if (candidate != null) {
+                lease = catalogs.leaseQualifiedTrainingArtifact(candidate, request.getSecurity());
+            } else if (localArtifact != null) {
+                lease = catalogs.leaseLocalArtifact(localArtifact, request.getSecurity());
+            } else {
+                lease = catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue());
+            }
+            try (lease) {
                 requireLocations(request, trainingRead, entry.getKey(), lease, qualification, projection);
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
@@ -77,8 +95,8 @@ public final class WorkerNativeStorageTasks {
         }
     }
 
-    private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings(
-            TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification) {
+    private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> connectorBindings(
+            TaskRequest request) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         var bindings = new LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>>();
         if (output.hasLance()) bindings.put(output.getLance().getCatalog(), Optional.of(output));
@@ -86,18 +104,17 @@ public final class WorkerNativeStorageTasks {
         for (var split : request.getSplitsList()) {
             if (split.hasCatalog()) bindings.putIfAbsent(split.getCatalog(), Optional.empty());
         }
-        for (var operator : request.getOperatorBindingsList()) {
-            if (operator.getOutputArtifact().hasStorageAuthority()) {
-                var authority = operator.getOutputArtifact().getStorageAuthority();
-                validateArtifactAuthority(authority, qualification);
-                bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
-            }
-        }
-        trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read -> {
-            validateArtifactAuthority(read.getStorageAuthority(), qualification);
-            bindings.putIfAbsent(read.getStorageAuthority().getCatalog(), Optional.empty());
-        });
         return bindings;
+    }
+
+    private static void addArtifactBinding(ArtifactStorageAuthority authority, boolean qualification,
+            LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings,
+            LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority> localArtifacts) {
+        validateArtifactAuthority(authority, qualification);
+        bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
+        if (!authority.getRequireS3Version() && !ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+            localArtifacts.putIfAbsent(authority.getCatalog(), authority);
+        }
     }
 
     private static void validateArtifactAuthority(ArtifactStorageAuthority authority, boolean qualification) {

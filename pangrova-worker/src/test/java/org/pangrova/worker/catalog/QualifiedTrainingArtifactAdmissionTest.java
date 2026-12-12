@@ -105,6 +105,35 @@ class QualifiedTrainingArtifactAdmissionTest {
         }
     }
 
+    @Test
+    void localExportAndRangeReadUseOnlyTheOriginalCatalogWarehouse() throws Exception {
+        var declaration = new CatalogDeploymentResponse("lake", "lance", "deployment", 1,
+                Map.of("warehouse", "/datasets/lake"), Set.of("tenant"));
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
+                .setCatalogRevision(1).setCatalogIncarnationId("deployment")
+                .setConfigurationFingerprint(CatalogDeploymentFingerprint.checksum(declaration));
+        var authority = ArtifactStorageAuthority.newBuilder().setCatalog(catalog)
+                .setRootUri("/datasets/lake/generation").build();
+        var server = deploymentServer(declaration);
+        try (var runtime = WorkerCatalogRuntime.discover("http://127.0.0.1:" + server.getAddress().getPort(),
+                AUTH, getClass().getClassLoader(), Optional.empty())) {
+            var write = WorkerNativeStorageTasks.prepare(export(authority), runtime);
+            var direct = WorkerNativeStorageTasks.prepare(read(authority), runtime);
+            assertEquals(1, write.getWorkerLocalStorageBindingsCount());
+            assertEquals(write.getWorkerLocalStorageBindingsList(), direct.getWorkerLocalStorageBindingsList());
+            var storage = direct.getWorkerLocalStorageBindings(0);
+            assertEquals(catalog.build(), storage.getCatalog());
+            assertEquals("tenant", storage.getTenantId());
+            assertEquals("/datasets/lake", storage.getWarehouseUri());
+            assertFalse(storage.hasS3() || storage.hasOss());
+            var sibling = authority.toBuilder().setRootUri("/datasets/lake-other/generation").build();
+            assertThrows(SecurityException.class, () -> WorkerNativeStorageTasks.prepare(export(sibling), runtime));
+            assertThrows(SecurityException.class, () -> WorkerNativeStorageTasks.prepare(read(sibling), runtime));
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static SecurityContext security() {
         return SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("trainer").build();
     }
@@ -120,7 +149,7 @@ class QualifiedTrainingArtifactAdmissionTest {
         return TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
                 .setSecurity(security()).addOperatorBindings(OperatorBinding.newBuilder()
                         .setOutputArtifact(ArtifactWriteBinding.newBuilder().setArtifactType("TABULAR_EXPORT")
-                                .setStagingUri(ROOT).setStorageAuthority(authority)
+                                .setStagingUri(authority.getRootUri()).setStorageAuthority(authority)
                                 .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
                                 .setTabularOutputSchema(schema()))).build();
     }
@@ -131,9 +160,10 @@ class QualifiedTrainingArtifactAdmissionTest {
                 .setScopeSha256(authority.getExactRevisionScopeSha256())
                 .setObjectKey("warehouse/generation/artifact.arrow").setVersionId("original-version").setSizeBytes(64);
         var object = ArtifactObject.newBuilder().setObjectId("artifact").setSourceObjectId("unit")
-                .setOpaqueUri(ROOT + "/artifact.arrow").setSizeBytes(64).setRowCount(2).setObjectRole("TABULAR_DATA")
-                .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setExactRevision(original)
+                .setOpaqueUri(authority.getRootUri() + "/artifact.arrow").setSizeBytes(64).setRowCount(2).setObjectRole("TABULAR_DATA")
+                .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT)
                 .setChecksum(ProtocolChecksums.sha256(ByteString.copyFromUtf8("fixture")));
+        if (ArtifactStorageAuthorityContract.isOssCandidate(authority)) object.setExactRevision(original);
         var detail = TrainingReadDetail.newBuilder().setReadId("read").setPlanNodeId("node").setGeneration("g")
                 .setManifestSha256(ByteString.copyFrom(new byte[32]))
                 .setSchemaSha256(ProtocolChecksums.sha256(source.toByteString()).getDigest())

@@ -461,8 +461,6 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 artifacts.coordinatorPlugins(), coordinatorYaml(cdcKafkaBootstrap != null || indexing ? "COMBINED" : "QUERY"),
                 "-Xms128m", "-Xmx512m",
                 "-XX:MaxDirectMemorySize=128m",
-                "-Dpangrova.index.basePath=" + (artifactRoot == null
-                        ? workspace.resolve("indexes").toString() : artifactRoot),
                 // CLI status polling and multi-file seeding exceed the public default of 100/min.
                 // Rate-limit behavior is covered by dedicated HTTP integration tests.
                 "-Dpangrova.http.max-requests-per-minute=100000",
@@ -1056,13 +1054,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
                   enabled: true
                 indexing:
                   enabled: %s
+                  base-path: "%s"
                 """.formatted(coordinatorId(), COORDINATOR_HOST, coordinatorPort, role,
                 ordinaryReceiptPort != 0 ? "  task:\n    spill:\n      max-bytes: 268435456\n" : "",
                 workspace.resolve("coordinator-admission"), internalSecret, security.queryPeerKey(),
                 speculation, COORDINATOR_HOST,
                 coordinatorIdentity.certificateChain(), coordinatorIdentity.privateKey(),
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
-                coordinatorJdbcUrl(), security.hostLdapUrl(), indexing)
+                coordinatorJdbcUrl(), security.hostLdapUrl(), indexing,
+                artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");
@@ -1098,9 +1098,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                       root-ca-path: "%s"
                       identity: "%s"
                   memory:
-                    budget-bytes: 536870912
+                    budget-bytes: %d
                     system-reserved-bytes: 67108864
-                    node-bytes: 1073741824
+                    node-bytes: %d
                   threads:
                     query: 2
                     io: 2
@@ -1127,6 +1127,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 """.formatted(workspace.resolve("admission-" + id), id, advertisedAddress.getHostAddress(), reports.port(), internalSecret,
                 identity.certificateChain(), identity.privateKey(), tls.root(),
                 advertisedAddress.getHostAddress(),
+                artifactRoot == null ? 512L << 20 : 1280L << 20,
+                artifactRoot == null ? 1024L << 20 : 1280L << 20,
                 spill, shuffleMode, shuffleSpill, indexing,
                 workspace.resolve(id + "-artifact-cache"), cdcKafkaBootstrap != null)
                 + aiWorkerYaml() + stageStorageYaml(id)

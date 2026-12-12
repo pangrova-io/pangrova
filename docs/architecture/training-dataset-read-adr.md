@@ -106,6 +106,7 @@ snapshot pins remain bound to the independent source deployments. Existing
 issued authorities can only reopen the exact recorded catalog, not adopt a
 new destination. The ordinary public materialized path keeps its existing
 source-warehouse contract; no new source or public capability is admitted.
+For a local warehouse, the Worker resolves the original tenant and catalog revision for artifact output and direct range reads. It checks each generation root against that warehouse and each object against the generation root before JNI. Source scans and connector writes still acquire their own catalog binding.
 Its durable report sink reopens the exact terminal binding before
 projecting the original receipt; its range plan preserves the same typed
 version through the direct-read carrier. The private Worker owner must be
