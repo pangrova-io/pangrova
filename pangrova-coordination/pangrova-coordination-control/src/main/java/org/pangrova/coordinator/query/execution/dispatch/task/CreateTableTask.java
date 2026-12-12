@@ -62,23 +62,27 @@ public final class CreateTableTask implements MetadataTask<CreateTableStatement>
     @Override
     public CompletionStage<StatementResult> start(CreateTableStatement statement, StatementExecutionContext context) {
         boolean events = CdcTargetKind.fromProperties(statement.properties()) == CdcTargetKind.EVENT_TABLE;
-        if (events && nativeWrites == null) {
-            throw new UnsupportedOperationException("Realtime event CREATE requires its original Native task host");
-        }
-        if (!executor.executeCreateTable(statement, context, original)) {
-            return CompletableFuture.completedFuture(StatementResult.fromRows(List.of(), null, StatementCategory.DDL));
-        }
-        String mutatedTable = StatementTableTargets.resolve(statement, context.session()).toString();
-        var complete = StatementResult.fromRows(List.of(), mutatedTable, StatementCategory.DDL);
-        if (!events) return CompletableFuture.completedFuture(complete);
-        long version = executor.realtimeEventBaseVersion(statement, context.session());
-        if (version == 0) {
+        if (events) {
+            if (nativeWrites == null) {
+                throw new UnsupportedOperationException("Realtime event CREATE requires its original Native task host");
+            }
+            var initialize = executor.executeRealtimeEventCreate(statement, context, original);
+            if (initialize.isEmpty()) return skipped();
             return initializeAfterEmptyWrite(context.stateMachine(),
                     () -> nativeWrites.apply(context.stateMachine(), context.session(), emptyEventInsert(statement)),
-                    () -> executor.initializeRealtimeEventTable(statement, context.session()), complete);
+                    initialize.orElseThrow(), completed(statement, context));
         }
-        executor.initializeRealtimeEventTable(statement, context.session());
-        return CompletableFuture.completedFuture(complete);
+        return executor.executeCreateTable(statement, context, original)
+                ? CompletableFuture.completedFuture(completed(statement, context)) : skipped();
+    }
+
+    private static CompletionStage<StatementResult> skipped() {
+        return CompletableFuture.completedFuture(StatementResult.fromRows(List.of(), null, StatementCategory.DDL));
+    }
+
+    private static StatementResult completed(CreateTableStatement statement, StatementExecutionContext context) {
+        String mutatedTable = StatementTableTargets.resolve(statement, context.session()).toString();
+        return StatementResult.fromRows(List.of(), mutatedTable, StatementCategory.DDL);
     }
 
     /** The Native v1 signal releases the write future, not the parent CREATE result. */
