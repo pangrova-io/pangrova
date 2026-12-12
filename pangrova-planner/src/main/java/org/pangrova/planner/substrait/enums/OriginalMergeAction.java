@@ -1,4 +1,4 @@
-package org.pangrova.planner.substrait;
+package org.pangrova.planner.substrait.enums;
 
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.apache.calcite.plan.RelOptPlanner;

@@ -1,5 +1,6 @@
 package org.pangrova.planner.substrait;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
 import org.apache.calcite.plan.RelOptUtil;
 import org.apache.calcite.rel.RelCollations;
 import org.apache.calcite.rel.RelFieldCollation;

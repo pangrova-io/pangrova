@@ -1,5 +1,6 @@
 package org.pangrova.planner.substrait;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
 import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.apache.calcite.jdbc.CalciteSchema;

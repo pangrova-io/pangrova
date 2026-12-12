@@ -1,5 +1,6 @@
 package org.pangrova.planner.substrait;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
 import org.pangrova.planner.exception.SubstraitConversionException;
 
 import org.pangrova.planner.metadata.PlanTable;

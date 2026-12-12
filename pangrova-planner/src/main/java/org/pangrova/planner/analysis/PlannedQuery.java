@@ -13,6 +13,7 @@
  */
 package org.pangrova.planner.analysis;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
 import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.enums.PlannedDmlOperation;
@@ -395,8 +396,8 @@ public final class PlannedQuery {
     private static MergeMutationMode
             mergeMutationMode(TableModify modify) {
         return modify instanceof org.apache.calcite.rel.logical.LogicalTableModify logical
-                && org.pangrova.planner.substrait.OriginalMergeAction.selected(logical)
-                        != org.pangrova.planner.substrait.OriginalMergeAction.NONE
+                && OriginalMergeAction.selected(logical)
+                        != OriginalMergeAction.NONE
                 ? MergeMutationMode.ORDERED_ACTIONS
                 : MergeMutationMode.COPY_ON_WRITE;
     }
@@ -407,7 +408,7 @@ public final class PlannedQuery {
                 || modify.getOperation() != TableModify.Operation.MERGE) {
             throw new IllegalArgumentException("Original MERGE requires one protected root modification");
         }
-        var selected = org.pangrova.planner.substrait.OriginalMergeAction.attach(modify, statement);
+        var selected = OriginalMergeAction.attach(modify, statement);
         if (selected == plan) {
             return this;
         }
