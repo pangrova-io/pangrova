@@ -9,7 +9,9 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
 import gc
+import json
 import os
+import subprocess
 import sys
 import unittest
 
@@ -71,6 +73,25 @@ class ExternalTrainingFrameworkExamplesTest(unittest.TestCase):
             self.exact_reads_closed()
         finally:
             jax.config.update("jax_enable_x64", previous)
+
+    def test_spawned_pytorch_worker_finishes_and_rank_exits_with_confirmed_rows(self):
+        from pangrova.dataset import DatasetRangeCheckpoint
+
+        cert, _ = self.rest.tls
+        env = {key: value for key, value in os.environ.items()
+               if not key.startswith("PANGROVA_") and key not in {"RANK", "WORLD_SIZE", "LOCAL_RANK"}}
+        env.update(PANGROVA_URL=f"https://localhost:{self.rest.http.server_port}",
+                   PANGROVA_REST_CA=cert, PANGROVA_FLIGHT_CA=cert, PANGROVA_TOKEN="framework-token")
+        with TemporaryDirectory() as folder:
+            subprocess.run([sys.executable, str(EXAMPLES / "pytorch_arrow.py"),
+                            "--dataset", "lake.training.samples", "--version", "7", "--column", "id",
+                            "--workers", "1", "--checkpoint-dir", folder],
+                           env=env, check=True, timeout=60)
+            state = json.loads((Path(folder) / "rank-0.json").read_text())
+            cursor = DatasetRangeCheckpoint.from_dict(state["cursors"][0])
+            self.assertEqual(cursor.next_position, len(self.flight.rows))
+            self.assertTrue(cursor.complete)
+            self.exact_reads_closed()
 
     def test_pytorch_dataloader_resumes_the_application_checkpoint_after_early_close(self):
         import torch

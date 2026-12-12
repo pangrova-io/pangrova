@@ -444,6 +444,10 @@ example. Increasing worker count requires explicitly disjoint caller queries
 and appropriate cluster memory/concurrency allocation; the SDK does not
 infer sharding or create identical readers on every worker.
 
+On macOS the example keeps each spawned DataLoader worker's multiprocessing tracker pipe
+local to Python. This lets the rank exit after its last tensor even while PyTorch's
+shared-memory manager finishes cleaning up.
+
 Other external consumers can use the same read-only NumPy minibatch view.
 For example, run the following application loop from the repository's
 `examples/python` directory with scikit-learn installed separately. Open the
@@ -552,10 +556,12 @@ output is not global delivery order. The independent high-volume real Arrow
 and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
 validates every row and exact per-range projection against the retained
 materialization; running the example alone does not qualify production.
-The SDK has component-level source and installed-wheel Arrow fixture evidence,
-but a successful independent deployed high-volume external PyTorch run has
-not yet been established. The live gate requires the exact approved Torch
-wheelhouse, retained source, published Dataset and an authenticated deployment.
+A local independent-process run used the installed SDK wheel, PyTorch 2.5.1,
+two ranks and two spawned workers per rank. Each slot confirmed one row before
+restart. The resumed readers returned the remaining 12 of 16 rows with their
+original INT64 and INT32 values. Restarting from the completed cursors returned
+zero rows. The separate high-volume gate requires its approved Torch wheelhouse,
+retained source, published Dataset and authenticated deployment.
 
 A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
 bytes should be streamed through the authorized FILE chunk reader into a

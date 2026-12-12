@@ -7,6 +7,7 @@ worker owns its own Client and one caller-assigned query or Dataset range.
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
 import torch
@@ -33,6 +34,11 @@ def _connect(max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024):
 
 def _worker_index(layout):
     worker = get_worker_info()
+    if worker is not None and sys.platform == "darwin":
+        # Spawn passes the rank's tracker pipe to this worker. The native
+        # torch_shm_manager executable must not keep it alive after rank exit.
+        from multiprocessing import resource_tracker
+        os.set_inheritable(resource_tracker.getfd(), False)
     return layout.global_slot(0, 1) if worker is None else layout.global_slot(worker.id, worker.num_workers)
 
 
