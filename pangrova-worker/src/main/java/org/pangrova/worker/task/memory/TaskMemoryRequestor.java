@@ -241,8 +241,7 @@ public final class TaskMemoryRequestor {
     public void releaseTaskMemory(TaskMemoryAccount info) {
         long heap = info.takeReservedJvmHeap();
         if (heap > 0) {
-            arbitrator.release(info.jvmReservationKey(), heap);
-            releaseNodePool(this.nodeMemoryPool, heap);
+            releaseOwnedGrant(info.jvmReservationKey(), heap);
         }
         long allocated = info.allocatedMemory();
         if (allocated > 0) {
@@ -258,15 +257,19 @@ public final class TaskMemoryRequestor {
     public void releaseBufferMemory(TaskMemoryAccount info) {
         long bufferMemory = info.takeAllocatedBufferMemory();
         if (bufferMemory > 0) {
-            try {
-                arbitrator.release("buffer:" + info.taskId(), bufferMemory);
-            } catch (RuntimeException | Error failure) {
-                rollbackNodeReservation(nodeMemoryPool, bufferMemory, failure);
-                throw failure;
-            }
-            releaseNodePool(nodeMemoryPool, bufferMemory);
+            releaseOwnedGrant("buffer:" + info.taskId(), bufferMemory);
             LOG.debug("event=buffer_memory_released taskId={} bytes={}", info.taskId(), bufferMemory);
         }
+    }
+
+    private void releaseOwnedGrant(String key, long bytes) {
+        try {
+            arbitrator.release(key, bytes);
+        } catch (RuntimeException | Error failure) {
+            rollbackNodeReservation(nodeMemoryPool, bytes, failure);
+            throw failure;
+        }
+        releaseNodePool(nodeMemoryPool, bytes);
     }
 
     private void rejectIfBelowThreshold(

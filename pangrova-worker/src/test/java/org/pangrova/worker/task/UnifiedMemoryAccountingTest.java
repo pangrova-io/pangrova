@@ -220,6 +220,32 @@ class UnifiedMemoryAccountingTest {
 
     // --- Helpers ---
 
+    @Test
+    void compactionCleanupReturnsBothGrantsWhenReleaseReportingFails() {
+        long bytes = 4096;
+        var failure = new IllegalStateException("grant release reporting failed");
+        var arbitrator = new MemoryArbitrator(2 * bytes, 0) {
+            @Override
+            public void release(String owner, long released) {
+                super.release(owner, released);
+                throw failure;
+            }
+        };
+        var node = new org.pangrova.worker.resource.memory.RootMemoryPool("root", 2 * bytes)
+                .createNodePool("node", 2 * bytes);
+        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        requestor.setNodeMemoryPool(node);
+        var account = buildCompactionTaskInfo(bytes).memoryAccount();
+        requestor.requestMemoryForTask(account);
+        assertThat(node.getUsedBytes()).isEqualTo(bytes);
+        assertThatThrownBy(() -> requestor.releaseTaskMemory(account)).isSameAs(failure);
+        requestor.releaseTaskMemory(account);
+        assertThat(node.getUsedBytes()).isZero();
+        assertThat(node.getDoubleReleaseCount()).isZero();
+        assertThat(arbitrator.getUsedMemory()).isZero();
+        assertThat(account.reservedJvmHeap()).isZero();
+    }
+
     private TaskInfo buildTaskInfo(long memoryBytes) {
         return buildTaskInfo("test-query", "test-task", memoryBytes);
     }
