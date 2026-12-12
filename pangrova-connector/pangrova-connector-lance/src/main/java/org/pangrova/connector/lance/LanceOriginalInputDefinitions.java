@@ -12,6 +12,12 @@ import java.util.Optional;
 final class LanceOriginalInputDefinitions {
     private LanceOriginalInputDefinitions() {}
 
+    static OriginalInputDefinitionScope require(ConnectorSession session, String catalog,
+            String tenant, SchemaTableName table) {
+        return scope(session, catalog, tenant, table).orElseThrow(() ->
+                new IllegalStateException("Private OSS Blob requires the admitted query's original definition scope"));
+    }
+
     static Optional<OriginalInputDefinitionScope> scope(ConnectorSession session, String catalog,
             String tenant, SchemaTableName table) {
         return session.getQueryAuthority().filter(authority -> !authority.isClosed())

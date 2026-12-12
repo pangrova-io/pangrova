@@ -30,6 +30,10 @@ import org.pangrova.protocol.write.NativeWriteBinder;
 import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
+import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
+import org.pangrova.connector.api.metadata.OriginalInputDefinitionScope;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
@@ -118,20 +122,31 @@ class LanceManagedBlobDeclarationTest {
         var observed = new NativeDatasetInputSchema(table.schemaFence(), logicalMetadata.logicalSchemaIpc());
         var created = new java.util.concurrent.atomic.AtomicReference<
                 org.pangrova.connector.api.metadata.SourceTableState>();
+        var scope = new OriginalInputDefinitionScope("fixture-write", table.tenantId(),
+                new QualifiedTableName(table.catalog(), table.table().schema(), table.table().table()));
         var authority = (ManagedSourceCatalog) Proxy.newProxyInstance(
-                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[] {ManagedSourceCatalog.class},
+                ManagedSourceCatalog.class.getClassLoader(), new Class<?>[] {ManagedSourceCatalog.class, LanceBlobStageAuthority.class},
                 (proxy, method, arguments) -> switch (method.getName()) {
                     case "deployment" -> new SourceCatalogDeployment("lance", "incarnation", 1);
                     case "load" -> Optional.of(durableState);
+                    case "createInitialOssBlobDefinition" -> {
+                        assertThat(arguments[0]).isEqualTo(scope);
+                        created.set((org.pangrova.connector.api.metadata.SourceTableState) arguments[1]);
+                        assertThat(arguments[2]).isInstanceOf(
+                                org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation.class);
+                        yield null;
+                    }
                     case "create" -> {
                         created.set((org.pangrova.connector.api.metadata.SourceTableState) arguments[0]);
                         yield null;
                     }
                     default -> throw new AssertionError("Unexpected metadata operation " + method.getName());
                 });
+        var nativeSchemaRequests = new java.util.concurrent.atomic.AtomicInteger();
         var nativePort = (NativeDatasetControlPlane) Proxy.newProxyInstance(
                 NativeDatasetControlPlane.class.getClassLoader(), new Class<?>[] {NativeDatasetControlPlane.class},
                 (proxy, method, arguments) -> {
+                    nativeSchemaRequests.incrementAndGet();
                     assertThat(method.getName()).isEqualTo("managedBlobInputSchema");
                     assertThat(arguments[1]).isEqualTo(columns.stream().map(LanceColumn::metadata).toList());
                     assertThat(arguments[2]).isEqualTo(List.of("payload"));
@@ -171,9 +186,23 @@ class LanceManagedBlobDeclarationTest {
         // Private Blob declaration remains a different original-input owner on either provider.
         var ossMetadata = new LanceMetadata("lance", "oss://warehouse",
                 () -> new LanceCatalogStore(authority), Optional.of(nativePort));
-        var ossPrivate = ossMetadata.createPrivateBlobDefinition(session(),
-                new ConnectorTableMetadata(table.table(), List.of("id", "payload"),
-                        columns.stream().map(LanceColumn::metadata).toList(), properties), 1, 8192, 16384, 2);
+        var declaration = new ConnectorTableMetadata(table.table(), List.of("id", "payload"),
+                columns.stream().map(LanceColumn::metadata).toList(), properties);
+        int before = nativeSchemaRequests.get();
+        assertThatThrownBy(() -> ossMetadata.createPrivateBlobDefinition(session(), declaration, 1, 8192, 16384, 2))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("original definition scope");
+        assertThat(nativeSchemaRequests).hasValue(before);
+        var privateScope = (ConnectorMetadataScope) Proxy.newProxyInstance(
+                ConnectorMetadataScope.class.getClassLoader(), new Class<?>[] {ConnectorMetadataScope.class},
+                (proxy, method, arguments) -> switch (method.getName()) {
+                    case "isClosed" -> false;
+                    case "queryId" -> scope.executionId();
+                    case "originalInputDefinition" -> Optional.of(scope);
+                    default -> throw new AssertionError("Unexpected definition scope operation " + method.getName());
+                });
+        var ossPrivate = ossMetadata.createPrivateBlobDefinition(session(Optional.of(privateScope)),
+                declaration, 1, 8192, 16384, 2);
+        assertThat(created.get().tableId()).isEqualTo(ossPrivate.table().tableId());
         assertThat(ossPrivate.nativeOriginalArrowInputAllocation()).isPresent();
         assertThat(ossPrivate.nativeDatasetFileLimits()).isEmpty();
         assertThat(ossPrivate.table().datasetUri()).startsWith("oss://warehouse/");
@@ -240,12 +269,16 @@ class LanceManagedBlobDeclarationTest {
     }
 
     private static ConnectorSession session() {
+        return session(Optional.empty());
+    }
+
+    private static ConnectorSession session(Optional<ConnectorQueryAuthority> authority) {
         return new ConnectorSession() {
             @Override public String getUser() { return "fixture"; }
             @Override public Optional<String> getCatalog() { return Optional.of("lance"); }
             @Override public Optional<String> getSchema() { return Optional.of("db"); }
             @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
-            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return authority; }
         };
     }
 }

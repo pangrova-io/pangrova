@@ -128,5 +128,9 @@ options unset for deployments that do not use the original-task receipt route.
   from a task request. A receipt requires a live registration **and** an already-issued task;
   neither an enrollment nor a successful TLS handshake substitutes for those authorities.
 
+For a private OSS managed Blob definition, the Coordinator binds the execution ID, tenant and
+qualified table name to the live query. The Lance connector checks that scope before asking
+Native to inspect the input schema or persisting the definition.
+
 **See Also:** [Coordinator](coordinator.md), [Worker](worker.md),
 [Configuration model](index.md)

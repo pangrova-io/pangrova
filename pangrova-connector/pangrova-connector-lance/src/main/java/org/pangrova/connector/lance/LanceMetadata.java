@@ -275,8 +275,7 @@ public final class LanceMetadata implements ConnectorMetadata,
             ConnectorSession session, ConnectorTableHandle handle) {
         var table = requireTable(session, handle);
         if (!table.datasetUri().startsWith("oss://") || table.version() <= 0) return Optional.empty();
-        var scope = LanceOriginalInputDefinitions.scope(session, table.catalog(), table.tenantId(), table.table())
-                .orElseThrow();
+        var scope = LanceOriginalInputDefinitions.require(session, table.catalog(), table.tenantId(), table.table());
         var original = store.get().originalOssBlobAppendDefinition(scope, table);
         var selected = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(
                 original.table(), Optional.of(original.reference())));
@@ -355,10 +354,9 @@ public final class LanceMetadata implements ConnectorMetadata,
             ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
         var requested = requireTable(session, table);
         boolean oss = requested.datasetUri().startsWith("oss://");
-        var originalScope = oss ? LanceOriginalInputDefinitions.scope(session,
-                requested.catalog(), requested.tenantId(), requested.table()) : Optional
-                        .<org.pangrova.connector.api.metadata.OriginalInputDefinitionScope>empty();
-        var current = oss ? store.get().loadOriginalOssBlobDefinition(originalScope.orElseThrow())
+        var originalScope = oss ? LanceOriginalInputDefinitions.require(session,
+                requested.catalog(), requested.tenantId(), requested.table()) : null;
+        var current = oss ? store.get().loadOriginalOssBlobDefinition(originalScope)
                 : store.get().load(requested.catalog(), requested.tenantId(), requested.table());
         NativeWriteOperation operation;
         if (requested.version() == 0) {
@@ -382,7 +380,7 @@ public final class LanceMetadata implements ConnectorMetadata,
         var observed = nativeControl().managedBlobInputSchema(session,
                 current.columns().stream().map(LanceColumn::metadata).toList(), declared);
         var output = oss && operation == NativeWriteOperation.APPEND
-                ? newOriginalOssBlobAppendOutput(current, originalScope.orElseThrow())
+                ? newOriginalOssBlobAppendOutput(current, originalScope)
                 : newOutput(current, operation, "INSERT");
         return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
                 limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
@@ -396,6 +394,8 @@ public final class LanceMetadata implements ConnectorMetadata,
         }
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedLocation(metadata);
+        var originalScope = warehouse.startsWith("oss://")
+                ? LanceOriginalInputDefinitions.require(session, catalog, tenant, metadata.table()) : null;
         List<LanceColumn> columns = createColumns(metadata);
         var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(metadata.properties(), columns);
         var observed = nativeControl().managedBlobInputSchema(session, metadata.typedColumns(), declared);
@@ -407,9 +407,8 @@ public final class LanceMetadata implements ConnectorMetadata,
         var frozen = LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
         var original = output.withOriginalInput(frozen);
         // Validate both original declaration and exact input before persisting the definition.
-        if (table.datasetUri().startsWith("oss://")) {
-            var scope = LanceOriginalInputDefinitions.scope(session, catalog, tenant, table.table()).orElseThrow();
-            store.get().createOriginalBlob(table, frozen, scope);
+        if (originalScope != null) {
+            store.get().createOriginalBlob(table, frozen, originalScope);
         } else {
             store.get().create(table);
         }
