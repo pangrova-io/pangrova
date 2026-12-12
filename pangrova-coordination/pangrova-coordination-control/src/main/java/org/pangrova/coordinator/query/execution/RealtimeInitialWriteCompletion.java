@@ -29,7 +29,10 @@ final class RealtimeInitialWriteCompletion {
         var terminal = parent.terminalStateReady();
         terminal.thenAccept(state -> completion.completeExceptionally(
                 new CancellationException("Original realtime CREATE terminated before its initial Worker drain")));
-        completion.whenComplete((ignored, failure) -> terminal.cancel(false));
+        completion.whenComplete((ignored, failure) -> {
+            if (failure != null) drain.abandon(failure);
+            terminal.cancel(false);
+        });
         try {
             long remaining = drain.deadlineEpochMs() - clock.getAsLong();
             if (remaining <= 0) completion.completeExceptionally(expired());

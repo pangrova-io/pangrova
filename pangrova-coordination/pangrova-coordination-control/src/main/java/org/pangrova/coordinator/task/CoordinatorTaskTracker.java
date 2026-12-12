@@ -486,7 +486,7 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
     @org.pangrova.common.api.annotation.Internal
     public void closeRealtimeInitialWrites() {
         for (var wait : taskIdentityStore.closeRealtimeInitialWrites()) {
-            wait.completion().completeExceptionally(
+            wait.completion.completeExceptionally(
                     new IllegalStateException("Original realtime CREATE continuation is closed"));
         }
     }
@@ -501,12 +501,33 @@ public class CoordinatorTaskTracker implements CompactionTaskDispatch, Compactio
         var wait = taskIdentityStore.settledRealtimeInitialWrite(queryId);
         // No continuation runs under the identity lock. The production caller schedules
         // its already-admitted control work outside this report/notification call stack.
-        if (wait != null) wait.completion().complete(null);
+        if (wait != null) wait.completion.complete(null);
     }
 
     /** Process-local wait, never durable proof or a new admission. */
     @org.pangrova.common.api.annotation.Internal
-    public record RealtimeInitialWriteDrain(long deadlineEpochMs, CompletableFuture<Void> completion) {}
+    public static final class RealtimeInitialWriteDrain {
+        private final long deadlineEpochMs;
+        private final CompletableFuture<Void> completion = new CompletableFuture<>();
+
+        RealtimeInitialWriteDrain(long deadlineEpochMs) {
+            this.deadlineEpochMs = deadlineEpochMs;
+        }
+
+        public long deadlineEpochMs() {
+            return deadlineEpochMs;
+        }
+
+        /** Releases the original wait on terminal query, deadline or rejected continuation. */
+        public void abandon(Throwable failure) {
+            completion.completeExceptionally(failure);
+        }
+
+        /** Only the tracker can confirm physical drain. */
+        public CompletableFuture<Void> completion() {
+            return completion.copy();
+        }
+    }
 
     /** Retains the listener's original host context until the actual query operations drain. */
     public void addQueryDrainProgressListener(java.util.function.Consumer<String> listener) {

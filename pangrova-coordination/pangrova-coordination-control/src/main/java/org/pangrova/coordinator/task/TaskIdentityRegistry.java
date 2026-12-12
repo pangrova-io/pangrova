@@ -510,8 +510,7 @@ final class TaskIdentityRegistry {
         // The already successful private native write cannot issue again. The original parent
         // statement/connector fence remains active for its independent control-plane continuation.
         scope.realtimeInitialWriteSealed = true;
-        var wait = new CoordinatorTaskTracker.RealtimeInitialWriteDrain(sink.deadline(),
-                new java.util.concurrent.CompletableFuture<>());
+        var wait = new CoordinatorTaskTracker.RealtimeInitialWriteDrain(sink.deadline());
         realtimeInitialWrites.put(queryId, wait);
         return wait;
     }

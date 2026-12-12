@@ -92,6 +92,11 @@ append, managed Blob definitions and realtime initialization. The connector can
 reopen the accepted append snapshot and exact manifest receipt. The host retains
 physical slot allocation, worker issuance and publication finalization.
 
+For realtime CREATE, the Coordinator task tracker confirms when the initial
+Worker write has physically drained. Query cancellation or expiry releases
+the pending wait. Completing a caller's copy of the wait cannot authorize
+the next publication step.
+
 For an admitted original-input INSERT, Calcite validates the target columns
 against the definition held by that query, tenant and table. If the statement
 also scans the table as a source, the planner must independently bind the
