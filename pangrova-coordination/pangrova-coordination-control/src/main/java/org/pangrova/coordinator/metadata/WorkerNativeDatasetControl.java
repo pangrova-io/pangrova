@@ -2170,7 +2170,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var budget = intent.budget();
         return new LanceScalarIndexProposal(intent.executionId(), principal,
                 intent.base(), intent.target(), closure, members, intent.fieldId(), intent.fieldName(),
-                intent.indexName(), new LanceScalarIndexProposal.Budget(
+                intent.indexName(), intent.kind(), new LanceScalarIndexProposal.Budget(
                         budget.sourceReadBytes(), budget.indexWriteBytes(), budget.maximumIndexMembers(),
                         budget.metadataBytes()));
     }

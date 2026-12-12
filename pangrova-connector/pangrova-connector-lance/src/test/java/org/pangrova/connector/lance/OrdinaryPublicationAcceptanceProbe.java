@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -29,7 +30,7 @@ public final class OrdinaryPublicationAcceptanceProbe {
         var members = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
         exact.visitAcceptedExactMembers(source.reference(), members::add);
         return new org.pangrova.protocol.catalog.LanceScalarIndexProposal(executionId, "alice", source,
-                LanceCatalogStore.state(target), closure, members, fieldId, "id", "scalar_id", budget);
+                LanceCatalogStore.state(target), closure, members, fieldId, "id", "scalar_id", SourceScalarIndexKind.BTREE, budget);
     }
 
     /** Actual format-owned typed column reconstruction, including declared vector dimensions. */

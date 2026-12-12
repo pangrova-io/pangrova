@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import com.google.protobuf.Any;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -92,6 +93,7 @@ public final class LanceScalarIndexCommandProof {
     public LanceIndexCommandOperation operation() { return operation; }
     public Lease lease() { return lease; }
     public Worker worker() { return worker; }
+    public SourceScalarIndexKind kind() { return LanceScalarIndexEvidence.sourceKind(original.getKind()); }
     public String executionId() { return original.getExecutionId(); }
     public String fingerprint() { return original.getProposalFingerprint(); }
     public String principal() { return original.getSecurity().getPrincipal(); }

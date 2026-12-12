@@ -1659,7 +1659,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var inventory = completeCompactionInventory(connection, source.reference());
             var proposal = new LanceScalarIndexProposal(proof.executionId(), proof.principal(), source,
                     target, inventory.closure(), inventory.data(), intent.fieldId(), intent.fieldName(),
-                    intent.indexName(), proof.budget());
+                    intent.indexName(), proof.kind(), proof.budget());
             var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
             proof.requireOriginal(original);
             if (proof.operation() != LanceIndexCommandOperation.RETIRE) {

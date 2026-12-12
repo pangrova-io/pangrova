@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
@@ -584,7 +585,7 @@ public final class LanceMetadata implements ConnectorMetadata,
             var intent = new SourceScalarIndexIntent(
                     owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
                     LanceCatalogStore.state(next), stableFieldId, field, index,
-                    SourceScalarIndexIntent.Kind.BTREE, budget);
+                    SourceScalarIndexKind.BTREE, budget);
             return nativeControl().publishScalarIndex(session, intent, originalAuthorizationScope);
         }
     }

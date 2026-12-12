@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
@@ -61,7 +62,7 @@ class LanceOfficialIndexProposalTest {
         assertThat(vector.reservation().baseSnapshot()).contains(fixture.source().reference());
         assertThat(vector.reservation().fingerprint()).isEqualTo(vector.fingerprint());
         var scalar = new LanceScalarIndexProposal("query", "alice", fixture.source(), fixture.target(),
-                fixture.closure(), fixture.data(), 17, "field", "field_idx",
+                fixture.closure(), fixture.data(), 17, "field", "field_idx", SourceScalarIndexKind.BTREE,
                 new LanceScalarIndexProposal.Budget(256, 512, 4, 4096));
         assertThat(vector.fingerprint()).isNotEqualTo(scalar.fingerprint());
         assertThat(text.fingerprint()).isNotEqualTo(scalar.fingerprint());

@@ -1,5 +1,6 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.security.MessageDigest;
@@ -11,8 +12,7 @@ import java.util.Objects;
  */
 @Experimental
 public record SourceScalarIndexIntent(String executionId, SourceSnapshot base, SourceTableState target,
-        int fieldId, String fieldName, String indexName, Kind kind, Budget budget) {
-    public enum Kind { BTREE }
+        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget) {
 
     /** Explicit bounds of the original admitted operation; workers must still reserve their actual resources. */
     public record Budget(long sourceReadBytes, long indexWriteBytes, int maximumIndexMembers,

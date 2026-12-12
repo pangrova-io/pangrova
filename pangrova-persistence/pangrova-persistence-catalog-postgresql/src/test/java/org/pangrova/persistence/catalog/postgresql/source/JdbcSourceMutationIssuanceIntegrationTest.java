@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import com.google.protobuf.ByteString;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
@@ -334,7 +335,7 @@ class JdbcSourceMutationIssuanceIntegrationTest {
                 table.version() + 1, table.rows(), table.schemaSha256(), new byte[]{2});
         var closure = catalog.acceptedExactClosure(base.reference()).orElseThrow();
         var proposal = new LanceScalarIndexProposal(fixture.owner().get().executionId(), "writer", base, target,
-                closure, members(catalog, base.reference()), 7, "label", "by_label",
+                closure, members(catalog, base.reference()), 7, "label", "by_label", SourceScalarIndexKind.BTREE,
                 new LanceScalarIndexProposal.Budget(1024, 1024 * 1024, 8, 1024 * 1024));
         var owner = fixture.owner().get();
         var lease = new LanceScalarIndexEvidence.Lease(owner.ownerId(), owner.ownerIncarnation(),

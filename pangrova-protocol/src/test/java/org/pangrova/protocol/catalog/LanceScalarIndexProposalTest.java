@@ -1,6 +1,8 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.protocol.catalog.enums.LanceIndexObjectRole;
+import org.pangrova.protocol.v2.LanceScalarIndexKind;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
@@ -18,10 +20,22 @@ import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 
 class LanceScalarIndexProposalTest {
     private static final String ROOT = "s3://bucket/warehouse/table.lance";
     private static final String SCOPE = "a".repeat(64);
+
+    @Test
+    void wireKindRoundTripsOnlyAdmittedSourceAlgorithms() {
+        for (var kind : SourceScalarIndexKind.values()) {
+            assertThat(LanceScalarIndexEvidence.sourceKind(LanceScalarIndexEvidence.wireKind(kind))).isEqualTo(kind);
+        }
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.sourceKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_UNSPECIFIED));
+        assertThatIllegalArgumentException().isThrownBy(() ->
+                LanceScalarIndexEvidence.sourceKind(LanceScalarIndexKind.UNRECOGNIZED));
+    }
 
     @Test
     void retainedExactSourceAndOriginalTypedMemberFactsShareOneDeterministicProposal() {
@@ -47,10 +61,11 @@ class LanceScalarIndexProposalTest {
                 membership.digest(scope));
         var budget = new LanceScalarIndexProposal.Budget(256, 512, 4, 4096);
         var proposal = new LanceScalarIndexProposal("query", "alice", source, target, closure, data,
-                17, "id", "id_idx", budget);
+                17, "id", "id_idx", SourceScalarIndexKind.BTREE, budget);
         var reopened = new LanceScalarIndexProposal("query", "alice", source, target, closure, List.of(second, first),
-                17, "id", "id_idx", budget);
+                17, "id", "id_idx", SourceScalarIndexKind.BTREE, budget);
 
+        assertThat(reopened.kind()).isEqualTo(proposal.kind());
         assertThat(reopened.fingerprint()).isEqualTo(proposal.fingerprint());
         assertThat(reopened.indexId()).isEqualTo(proposal.indexId());
         assertThat(reopened.transactionId()).isEqualTo(proposal.transactionId()).isNotEqualTo(proposal.indexId());

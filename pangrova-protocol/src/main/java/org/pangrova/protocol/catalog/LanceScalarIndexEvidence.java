@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
@@ -126,7 +127,7 @@ public final class LanceScalarIndexEvidence {
                 .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
                 .setTimestampEpochNanos(timestamp).setStableFieldId(proposal.fieldId())
                 .setFieldName(proposal.fieldName())
-                .setIndexName(proposal.indexName()).setKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE)
+                .setIndexName(proposal.indexName()).setKind(wireKind(proposal.kind()))
                 .setSourceReadBudgetBytes(proposal.budget().sourceReadBytes())
                 .setIndexWriteBudgetBytes(proposal.budget().indexBytes())
                 .setMaximumIndexMembers(proposal.budget().indexMembers())
@@ -150,6 +151,20 @@ public final class LanceScalarIndexEvidence {
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Stored original index request is malformed", malformed);
         }
+    }
+
+    static LanceScalarIndexKind wireKind(SourceScalarIndexKind kind) {
+        return switch (kind) {
+            case BTREE -> LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE;
+        };
+    }
+
+    static SourceScalarIndexKind sourceKind(LanceScalarIndexKind kind) {
+        return switch (kind) {
+            case LANCE_SCALAR_INDEX_KIND_BTREE -> SourceScalarIndexKind.BTREE;
+            case LANCE_SCALAR_INDEX_KIND_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new IllegalArgumentException("Unsupported source scalar index kind " + kind);
+        };
     }
 
     private static void requireCatalog(LanceScalarIndexProposal proposal, CatalogExecutionBinding catalog,
@@ -412,7 +427,7 @@ public final class LanceScalarIndexEvidence {
                 .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
                 .setStableFieldId(proposal.fieldId()).setFieldName(proposal.fieldName())
                 .setIndexName(proposal.indexName())
-                .setKind(LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE).setIndexedRows(proposal.target().rows())
+                .setKind(wireKind(proposal.kind())).setIndexedRows(proposal.target().rows())
                 .setCompleteCoverage(true).setManifestSha256(checksum(verified.manifest().sha256()))
                 .setTransactionSha256(checksum(verified.transaction().sha256()))
                 .setCompleteMembershipSha256(checksum(membership)).setSdkJoined(true);

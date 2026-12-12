@@ -9,6 +9,8 @@ This page records the compatibility contract for the managed Lance connector. It
 snapshot of the pinned repository cohort, not a claim of parity with every LanceDB release.
 The [Lance connector guide](lance.md) describes the supported SQL operations.
 
+The private scalar index publication API admits BTree. The connector records the selected algorithm in the proposal fingerprint. The Coordinator uses that algorithm in the Worker prepare command and checks it again when reopening the request and verifying the observation.
+
 ## Pinned cohort
 
 | Component | Pinned version | Evidence |

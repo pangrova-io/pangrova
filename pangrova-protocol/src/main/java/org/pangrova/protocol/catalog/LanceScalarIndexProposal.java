@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -24,7 +25,7 @@ import java.util.UUID;
 @Internal
 public record LanceScalarIndexProposal(String executionId, String principal, SourceSnapshot source,
         SourceTableState target, AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> sourceData,
-        int fieldId, String fieldName, String indexName, Budget budget) {
+        int fieldId, String fieldName, String indexName, SourceScalarIndexKind kind, Budget budget) {
     public static final int MAX_MEMBERS = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     public static final long MAX_INDEX_BYTES = 64L * 1024 * 1024;
@@ -32,8 +33,6 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
     private static final long UUID_VERSION = 0x4000L;
     private static final long UUID_VARIANT_MASK = 0x3fffffffffffffffL;
     private static final long UUID_VARIANT = 0x8000000000000000L;
-
-    public enum Kind { BTREE }
 
     /**
      * The first cohort uses the actual original source-read grant and bounds its new physical outputs.
@@ -57,6 +56,7 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         Objects.requireNonNull(source);
         Objects.requireNonNull(target);
         Objects.requireNonNull(closure);
+        Objects.requireNonNull(kind);
         Objects.requireNonNull(budget);
         if (fieldId < 0 || "_pangrova_logical_row_id".equalsIgnoreCase(fieldName)) {
             throw new IllegalArgumentException("Original scalar index requires one user field identity");
@@ -136,9 +136,6 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         }
     }
 
-    /** This first official cohort is deliberately one BTree on the original stable field. */
-    public Kind kind() { return Kind.BTREE; }
-
     /** The original reservation identity is derived from the exact source, field, kind and immutable grants. */
     public String fingerprint() {
         var base = source.table();
@@ -155,7 +152,7 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
                 closure.dataMembershipSha256(), Long.toString(closure.dataObjects()),
                 Sha256Digests.sha256Hex(base.payload()), Sha256Digests.sha256Hex(target.payload()),
                 HexFormat.of().formatHex(base.schemaSha256()), Integer.toString(fieldId), fieldName, indexName,
-                kind().name(), Long.toString(budget.sourceReadBytes()), Long.toString(budget.indexBytes()),
+                kind.name(), Long.toString(budget.sourceReadBytes()), Long.toString(budget.indexBytes()),
                 Integer.toString(budget.indexMembers()), Long.toString(budget.metadataBytes())}) {
             Sha256Digests.updateUtf8Frame(digest, value);
         }
