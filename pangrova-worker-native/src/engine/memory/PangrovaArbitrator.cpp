@@ -241,7 +241,7 @@ void PangrovaArbitrator::growCapacity(
   grow_requests_.fetch_add(1, std::memory_order_relaxed);
   if (targetBytes == 0) return;
   if (targetBytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
-      || targetBytes > pool->maxCapacity()) {
+      || static_cast<int64_t>(targetBytes) > pool->maxCapacity()) {
     grow_failures_.fetch_add(1, std::memory_order_relaxed);
     VELOX_MEM_POOL_CAP_EXCEEDED("Capacity request exceeds its original task or accounting domain");
   }

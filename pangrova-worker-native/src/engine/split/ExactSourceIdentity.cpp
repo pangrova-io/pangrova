@@ -401,7 +401,7 @@ std::vector<ExactSourceIdentity> requirePaimonMorMembers(const DataSplit& split)
   }
   requirePaimonMorDetail(split, primary);
   const auto& detail = split.file_detail();
-  if (detail.paimon().lsm_levels_size() > kMaximumGroupMembers) unsupportedPaimonMor();
+  if (static_cast<size_t>(detail.paimon().lsm_levels_size()) > kMaximumGroupMembers) unsupportedPaimonMor();
   const auto& first = detail.paimon().lsm_levels(0);
   if (first.files().empty()) unsupportedPaimonMor();
   const auto& primaryFile = first.files(0);
