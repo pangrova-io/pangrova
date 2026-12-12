@@ -93,43 +93,64 @@ public final class ProcessIncarnationStore {
         if (!Files.exists(ledger, LinkOption.NOFOLLOW_LINKS)) createLedger(root, ledger);
         try (FileChannel data = FileChannel.open(ledger, StandardOpenOption.READ,
                 StandardOpenOption.WRITE, LinkOption.NOFOLLOW_LINKS)) {
-            ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
-            readFully(data, header);
-            byte[] encoded = header.array();
-            byte[] previous = Sha256Digests.sha256()
-                    .digest(java.util.Arrays.copyOf(encoded, Integer.BYTES + UUID_BYTES));
-            header.flip();
-            if (header.getInt() != MAGIC) throw new IOException("Unknown Process incarnation ledger format");
-            UUID domain = readUuid(header);
-            byte[] stored = new byte[HASH_BYTES];
-            header.get(stored);
-            if (!MessageDigest.isEqual(previous, stored)) {
-                throw new IOException("Corrupt Process incarnation ledger header");
-            }
-            Set<String> retired = new HashSet<>();
-            while (data.size() - data.position() >= RECORD_BYTES) {
-                ByteBuffer record = ByteBuffer.allocate(RECORD_BYTES);
-                readFully(data, record);
-                record.flip();
-                UUID incarnation = readUuid(record);
-                record.get(stored);
-                previous = recordHash(previous, incarnation);
-                if (!MessageDigest.isEqual(previous, stored) || !retired.add(incarnation.toString())) {
-                    throw new IOException("Corrupt Process incarnation ledger record");
-                }
-            }
+            LedgerHistory history = readHistory(data);
             // A torn final startup record was never durably published to an admission caller.
             // Complete records with a bad checksum are corruption, never a recoverable tail.
             if (data.position() != data.size()) data.truncate(data.position());
             UUID incarnation = UUID.randomUUID();
             ByteBuffer record = ByteBuffer.allocate(RECORD_BYTES);
             putUuid(record, incarnation);
-            record.put(recordHash(previous, incarnation)).flip();
+            record.put(recordHash(history.lastHash(), incarnation)).flip();
             writeFully(data, record);
             data.force(true);
             return new ProcessIncarnationStore(root, channel, lock,
-                    new Identity(domain.toString(), incarnation.toString()), retired);
+                    new Identity(history.domain().toString(), incarnation.toString()), history.incarnations());
         }
+    }
+
+    /** Reads the last complete identity from an operator-owned directory without acquiring Process ownership. */
+    public static Identity readPublishedIdentity(Path directory) throws IOException {
+        try (var data = FileChannel.open(directory.resolve(LEDGER), StandardOpenOption.READ,
+                LinkOption.NOFOLLOW_LINKS)) {
+            LedgerHistory history = readHistory(data);
+            if (history.latest() == null || data.position() != data.size()) {
+                throw new IOException("Incomplete Process incarnation publication");
+            }
+            return new Identity(history.domain().toString(), history.latest().toString());
+        }
+    }
+
+    private record LedgerHistory(UUID domain, UUID latest, Set<String> incarnations, byte[] lastHash) {}
+
+    private static LedgerHistory readHistory(FileChannel data) throws IOException {
+        ByteBuffer header = ByteBuffer.allocate(HEADER_BYTES);
+        readFully(data, header);
+        byte[] encoded = header.array();
+        byte[] previous = Sha256Digests.sha256()
+                .digest(java.util.Arrays.copyOf(encoded, Integer.BYTES + UUID_BYTES));
+        header.flip();
+        if (header.getInt() != MAGIC) throw new IOException("Unknown Process incarnation ledger format");
+        UUID domain = readUuid(header);
+        byte[] stored = new byte[HASH_BYTES];
+        header.get(stored);
+        if (!MessageDigest.isEqual(previous, stored)) {
+            throw new IOException("Corrupt Process incarnation ledger header");
+        }
+        Set<String> incarnations = new HashSet<>();
+        UUID latest = null;
+        while (data.size() - data.position() >= RECORD_BYTES) {
+            ByteBuffer record = ByteBuffer.allocate(RECORD_BYTES);
+            readFully(data, record);
+            record.flip();
+            UUID incarnation = readUuid(record);
+            record.get(stored);
+            previous = recordHash(previous, incarnation);
+            if (!MessageDigest.isEqual(previous, stored) || !incarnations.add(incarnation.toString())) {
+                throw new IOException("Corrupt Process incarnation ledger record");
+            }
+            latest = incarnation;
+        }
+        return new LedgerHistory(domain, latest, incarnations, previous);
     }
 
     private static void createLedger(Path root, Path ledger) throws IOException {

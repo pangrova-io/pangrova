@@ -18,7 +18,7 @@ class ProcessIncarnationStoreTest {
     @TempDir Path directory;
 
     @Test
-    void joinedShutdownRetiresOnlyKnownIncarnations() {
+    void joinedShutdownRetiresOnlyKnownIncarnations() throws Exception {
         var first = ProcessIncarnationStore.open(directory);
         var old = first.identity();
         assertThat(first.isRetired(old)).isFalse();
@@ -27,6 +27,7 @@ class ProcessIncarnationStoreTest {
         try {
             assertThat(next.identity().ownershipDomainId()).isEqualTo(old.ownershipDomainId());
             assertThat(next.identity().incarnationId()).isNotEqualTo(old.incarnationId());
+            assertThat(ProcessIncarnationStore.readPublishedIdentity(directory)).isEqualTo(next.identity());
             assertThat(next.isRetired(old)).isTrue();
             assertThat(next.isRetired(next.identity())).isFalse();
             assertThat(next.isRetired(new ProcessIncarnationStore.Identity(
@@ -36,6 +37,22 @@ class ProcessIncarnationStoreTest {
         } finally {
             next.closeAfterDrain(() -> {});
         }
+    }
+
+    @Test
+    void observingTheLedgerNeverRepairsAnIncompletePublication() throws Exception {
+        var owner = ProcessIncarnationStore.open(directory);
+        try {
+            assertThat(ProcessIncarnationStore.readPublishedIdentity(directory)).isEqualTo(owner.identity());
+        } finally {
+            owner.closeAfterDrain(() -> {});
+        }
+        var ledger = directory.resolve("incarnations.bin");
+        Files.write(ledger, new byte[] {1}, StandardOpenOption.APPEND);
+        long incompleteLength = Files.size(ledger);
+        assertThatThrownBy(() -> ProcessIncarnationStore.readPublishedIdentity(directory))
+                .isInstanceOf(java.io.IOException.class).hasMessageContaining("Incomplete");
+        assertThat(Files.size(ledger)).isEqualTo(incompleteLength);
     }
 
     @Test

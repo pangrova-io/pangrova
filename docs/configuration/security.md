@@ -122,7 +122,9 @@ options unset for deployments that do not use the original-task receipt route.
   certificate must cover that hostname. Only the original task's file receipt operation is served
   on this listener.
 - Keep the roster writable only by deployment administrators. On certificate or Worker incarnation
-  rotation, re-enroll the new pair and restart the Coordinator to load it. Do not copy enrollment
+  rotation, deployment tooling can read the last checksummed identity from the locally owned admission
+  directory with `ProcessIncarnationStore.readPublishedIdentity` and match both UUIDs against live
+  registration. An incomplete ledger cannot supply a pin. Re-enroll the new pair and restart the Coordinator to load it. Do not copy enrollment
   from a task request. A receipt requires a live registration **and** an already-issued task;
   neither an enrollment nor a successful TLS handshake substitutes for those authorities.
 
