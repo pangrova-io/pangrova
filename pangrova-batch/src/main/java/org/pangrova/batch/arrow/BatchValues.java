@@ -115,8 +115,19 @@ final class BatchValues {
         if (type instanceof ArrowType.Date date) {
             return detachDate(date, value);
         }
-        if (type instanceof ArrowType.Time time && value instanceof Number number) {
-            return LocalTime.ofNanoOfDay(Math.multiplyExact(number.longValue(), nanosPerUnit(time.getUnit())));
+        if (type instanceof ArrowType.Time time) {
+            if (value instanceof Number number) {
+                return LocalTime.ofNanoOfDay(Math.multiplyExact(number.longValue(), nanosPerUnit(time.getUnit())));
+            }
+            // Arrow's TimeMilliVector exposes epoch-day LocalDateTime, unlike
+            // the integer-backed SECOND/MICROSECOND/NANOSECOND vectors.
+            if (time.getUnit() == org.apache.arrow.vector.types.TimeUnit.MILLISECOND
+                    && value instanceof LocalDateTime dateTime) {
+                if (!dateTime.toLocalDate().equals(LocalDate.ofEpochDay(0))) {
+                    throw new IllegalArgumentException("Arrow TIME must be within one day");
+                }
+                return dateTime.toLocalTime();
+            }
         }
         if (type instanceof ArrowType.Timestamp timestamp && value instanceof Number number) {
             long unitsPerSecond = NANOS_PER_SECOND / nanosPerUnit(timestamp.getUnit());

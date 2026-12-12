@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.http.endpoint;
 
+import org.pangrova.common.client.dataset.DatasetPhysicalRead;
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import com.fasterxml.jackson.databind.JsonNode;
 import jakarta.ws.rs.Consumes;
@@ -9,6 +10,8 @@ import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.QueryParam;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.container.AsyncResponse;
 import jakarta.ws.rs.container.ContainerRequestContext;
@@ -21,6 +24,9 @@ import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key;
 import org.pangrova.ai.control.enums.TrainingDatasetState;
 import org.pangrova.coordinator.feature.TrainingDatasetReadService;
+import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
 import org.pangrova.query.api.session.QuerySession;
@@ -41,14 +47,26 @@ import java.util.concurrent.CompletionException;
 @Consumes(MediaType.APPLICATION_JSON)
 @Produces(MediaType.APPLICATION_JSON)
 public final class TrainingDatasetsResource {
+    private static final int MAX_PHYSICAL_PROJECTION_COLUMNS = 4096;
+    private static final int MAX_PHYSICAL_COLUMN_NAME = 256;
+    private static final String RANGE_NOT_READABLE = "Training Dataset version is not readable";
+    private static final String SNAPSHOT_NOT_READABLE = "Dataset snapshot version is not readable";
     private final TrainingDatasetReadService reads;
     private final TenantResolver tenants;
     private final ExecutionTraceContextFactory traces;
     private final Clock clock;
+    private final boolean physicalQualificationEnabled;
 
     /** Binds the read service to authenticated tenant resolution and request tracing. */
     public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
             ExecutionTraceContextFactory traces, Clock clock) {
+        this(reads, tenants, traces, clock, false);
+    }
+
+    /** Binds Dataset reads and optionally enables private physical qualification. */
+    public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
+            ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled) {
+        this.physicalQualificationEnabled = physicalQualificationEnabled;
         this.reads = java.util.Objects.requireNonNull(reads);
         this.tenants = java.util.Objects.requireNonNull(tenants);
         this.traces = java.util.Objects.requireNonNull(traces);
@@ -59,7 +77,19 @@ public final class TrainingDatasetsResource {
             String generation, String manifestSha256, String schemaSha256, List<String> columns,
             Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
             String jobId, String readStrategy, String readCapability,
-            List<TrainingDatasetStatementService.SourceVersion> sourceVersions) {
+            List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
+            @JsonInclude(JsonInclude.Include.NON_NULL) TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema,
+            @JsonInclude(JsonInclude.Include.NON_NULL) DatasetPhysicalRead physicalRead) {
+        public VersionMetadata(String catalog, String schema, String name, long version, String state,
+                String generation, String manifestSha256, String schemaSha256, List<String> columns,
+                Map<String, Long> splitRowCounts, String orderVersion, Integer epoch, long retentionUntilEpochMs,
+                String jobId, String readStrategy, String readCapability,
+                List<TrainingDatasetStatementService.SourceVersion> sourceVersions,
+                TrainingDatasetLifecycleStore.PublishedArrowSchema arrowSchema) {
+            this(catalog, schema, name, version, state, generation, manifestSha256, schemaSha256, columns,
+                    splitRowCounts, orderVersion, epoch, retentionUntilEpochMs, jobId, readStrategy, readCapability,
+                    sourceVersions, arrowSchema, null);
+        }
         public VersionMetadata {
             columns = List.copyOf(columns);
             splitRowCounts = splitRowCounts == null ? null : Map.copyOf(splitRowCounts);
@@ -70,14 +100,19 @@ public final class TrainingDatasetsResource {
         }
     }
 
+    /** Default discovery preserves its original shape; wire schema is explicitly requested. */
     @GET
     @Path("/{catalog}/{schema}/{name}/versions/{version}")
     public Response version(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
             @PathParam("name") String name, @PathParam("version") long version,
-            @Context ContainerRequestContext context) {
+            @QueryParam("includeArrowSchema") boolean includeArrowSchema, @Context ContainerRequestContext context) {
         var session = session(context);
-        var result = reads.describeVersion(key(session, catalog, schema, name, version), session);
-        return noStore(Response.ok(metadata(result))).build();
+        var dataset = key(session, catalog, schema, name, version);
+        var result = includeArrowSchema ? reads.describeEmptyResult(dataset, session)
+                : reads.describeVersion(dataset, session);
+        var physical = includeArrowSchema ? Optional.<DatasetPhysicalRead>empty()
+                : reads.describePhysicalRead(dataset, session, result);
+        return noStore(Response.ok(metadata(result, physical.orElse(null)))).build();
     }
 
     /** Discovers one bounded immutable range without issuing a Worker task or read lease. */
@@ -102,10 +137,8 @@ public final class TrainingDatasetsResource {
         requireReadableVersion(range, session);
         reads.open(range, session).whenComplete((result, failure) -> {
             if (failure == null) {
-                if (!response.resume(noStore(Response.ok(result)).build())) {
-                    // The sole receipt was not delivered. Persist close intent, not a false drain.
-                    reads.close(session.tenantId(), result.readId(), session.userIdentity().principal());
-                }
+                resumeRange(response, result, clock,
+                        () -> reads.close(session.tenantId(), result.readId(), session.userIdentity().principal()));
             } else {
                 response.resume(failure instanceof CompletionException && failure.getCause() != null
                         ? failure.getCause() : failure);
@@ -132,18 +165,228 @@ public final class TrainingDatasetsResource {
                 || selected.state() != TrainingDatasetState.PUBLISHED
                 || !selected.definition().retentionUntil().isAfter(clock.instant())
                 || !selected.readManifestSha256().filter(manifestSha::equals).isPresent()) {
-            throw new WebApplicationException("Dataset snapshot version is not readable", Response.Status.CONFLICT);
+            throw new WebApplicationException(SNAPSHOT_NOT_READABLE, Response.Status.CONFLICT);
         }
         reads.openSnapshot(key, manifestSha, session).whenComplete((result, failure) -> {
             if (failure == null) {
-                if (!response.resume(noStore(Response.ok(result)).build())) {
-                    reads.close(session.tenantId(), result.readId(), session.userIdentity().principal());
-                }
+                resumeSnapshot(response, result, clock,
+                        () -> reads.close(session.tenantId(), result.readId(), session.userIdentity().principal()));
             } else {
                 response.resume(failure instanceof CompletionException && failure.getCause() != null
                         ? failure.getCause() : failure);
             }
         });
+    }
+
+    static void resumeSnapshot(AsyncResponse response, TrainingDatasetReadService.OpenedSnapshot result,
+            Clock clock, Runnable close) {
+        resumeAdmittedRead(response, result, result.admissionDeadlineEpochMs(), clock, SNAPSHOT_NOT_READABLE, close);
+    }
+
+    static void resumeRange(AsyncResponse response, TrainingDatasetReadService.OpenedRange result,
+            Clock clock, Runnable close) {
+        resumeAdmittedRead(response, result, result.expiresAtEpochMs(), clock, RANGE_NOT_READABLE, close);
+    }
+
+    static void resumePhysicalPage(AsyncResponse response, TrainingDatasetReadService.OpenedPhysicalPage result,
+            Clock clock, Runnable close) {
+        resumeAdmittedRead(response, result, result.read().admissionDeadlineEpochMs(), clock,
+                SNAPSHOT_NOT_READABLE, close);
+    }
+
+    private static void resumeAdmittedRead(AsyncResponse response, Object originalReceipt, long deadlineEpochMs,
+            Clock clock, String unreadable, Runnable close) {
+        // The original issued lease can expire after activation or while its success callback waits to deliver.
+        if (deadlineEpochMs <= clock.millis()) {
+            var expired = new WebApplicationException(unreadable,
+                    noStore(Response.status(Response.Status.CONFLICT)).build());
+            ResourceCloser.closeAll(expired, close);
+            response.resume(expired);
+            return;
+        }
+        if (!response.resume(noStore(Response.ok(originalReceipt)).build())) {
+            // The exact receipt was not delivered. Persist only its original close intent, not a drain.
+            close.run();
+        }
+    }
+
+    /** Private deployment qualification, never advertised by ordinary Dataset capability metadata. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-member")
+    public void discoverPhysicalMember(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        var scope = parsePhysical(request, false);
+        var session = session(context);
+        reads.discoverPhysicalMember(key(session, catalog, schema, name, version), scope.manifestSha256(),
+                scope.checkpoint(), session).whenComplete((result, failure) -> {
+                    if (failure == null) response.resume(noStore(Response.ok(result)).build());
+                    else response.resume(failure instanceof CompletionException && failure.getCause() != null
+                            ? failure.getCause() : failure);
+                });
+    }
+
+    /** Bounded member starts for external parallel qualification; no read authority is returned. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-members")
+    public void discoverPhysicalMembers(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        physicalMembers(catalog, schema, name, version, request, context, response, false);
+    }
+
+    /** Explicit bounded public preparation/discovery, guarded by the actual release policy. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/physical-members")
+    public void discoverPublicPhysicalMembers(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        physicalMembers(catalog, schema, name, version, request, context, response, true);
+    }
+
+    private void physicalMembers(String catalog, String schema, String name, long version, JsonNode request,
+            ContainerRequestContext context, AsyncResponse response, boolean publicSupply) {
+        var scope = parsePhysicalMembers(request);
+        var session = session(context);
+        var key = key(session, catalog, schema, name, version);
+        var stage = publicSupply
+                ? reads.discoverPublicPhysicalMembers(
+                        key, scope.manifestSha256(), scope.after(), scope.limit(), session)
+                : reads.discoverPhysicalMembers(key, scope.manifestSha256(), scope.after(), scope.limit(), session);
+        stage.whenComplete((result, failure) -> {
+            if (failure == null) response.resume(noStore(Response.ok(result)).build());
+            else response.resume(failure instanceof CompletionException && failure.getCause() != null
+                    ? failure.getCause() : failure);
+        });
+    }
+
+    record PhysicalMembersRequest(String manifestSha256, Optional<DatasetPhysicalSplitPlan.MetadataCursor> after,
+            int limit) { }
+
+    static PhysicalMembersRequest parsePhysicalMembers(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 3
+                || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())
+                || !request.has("after") || !request.path("limit").isIntegralNumber()
+                || !request.path("limit").canConvertToInt()) {
+            throw new IllegalArgumentException("Invalid physical Dataset member page");
+        }
+        int limit = request.path("limit").intValue();
+        if (limit <= 0 || limit > org.pangrova.ai.control.feature.DatasetPhysicalManifest.MAX_PAGE_MEMBERS) {
+            throw new IllegalArgumentException("Invalid physical Dataset member page limit");
+        }
+        var after = request.get("after");
+        Optional<DatasetPhysicalSplitPlan.MetadataCursor> cursor = Optional.empty();
+        if (!after.isNull()) {
+            if (!after.isObject() || after.size() != 2 || !after.path("planSha256").isTextual()
+                    || !after.path("lastMemberId").isTextual()) {
+                throw new IllegalArgumentException("Invalid physical Dataset metadata cursor");
+            }
+            cursor = Optional.of(new DatasetPhysicalSplitPlan.MetadataCursor(
+                    after.path("planSha256").asText(), after.path("lastMemberId").asText()));
+        }
+        return new PhysicalMembersRequest(request.path("manifestSha256").asText(), cursor, limit);
+    }
+
+    /** Opens a bounded physical page for private deployment qualification. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/qualification/physical-page")
+    public void openPhysicalPage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        requirePhysicalQualification();
+        physicalPage(catalog, schema, name, version, request, context, response, false);
+    }
+
+    /** Public source-occurrence page: ordinary auth and current exact release policy both apply. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/physical-page")
+    public void openPublicPhysicalPage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        physicalPage(catalog, schema, name, version, request, context, response, true);
+    }
+
+    private void physicalPage(String catalog, String schema, String name, long version, JsonNode request,
+            ContainerRequestContext context, AsyncResponse response, boolean publicSupply) {
+        var scope = parsePhysical(request, true);
+        var session = session(context);
+        var key = key(session, catalog, schema, name, version);
+        var stage = publicSupply
+                ? reads.openPublicPhysicalPage(key, scope.manifestSha256(), scope.checkpoint().orElseThrow(),
+                        scope.maxRows(), scope.columns(), session)
+                : reads.openPhysicalPage(key, scope.manifestSha256(), scope.checkpoint().orElseThrow(),
+                        scope.maxRows(), scope.columns(), session);
+        stage.whenComplete((result, failure) -> {
+            if (failure == null) {
+                resumePhysicalPage(response, result, clock, () ->
+                        reads.close(session.tenantId(), result.read().readId(), session.userIdentity().principal()));
+            } else {
+                response.resume(failure instanceof CompletionException && failure.getCause() != null
+                        ? failure.getCause() : failure);
+            }
+        });
+    }
+
+    private void requirePhysicalQualification() {
+        if (!physicalQualificationEnabled) {
+            throw new jakarta.ws.rs.NotFoundException("Physical Dataset qualification is unavailable");
+        }
+    }
+
+    record PhysicalRequest(String manifestSha256, Optional<DatasetPhysicalSplitPlan.Checkpoint> checkpoint,
+            int maxRows, Optional<List<String>> columns) { }
+
+    static PhysicalRequest parsePhysical(JsonNode request, boolean page) {
+        var fields = new java.util.HashSet<String>();
+        if (request != null && request.isObject()) request.fieldNames().forEachRemaining(fields::add);
+        boolean projected = page && fields.remove("columns");
+        var expected = page ? java.util.Set.of("manifestSha256", "checkpointToken", "maxRows")
+                : java.util.Set.of("manifestSha256", "checkpointToken");
+        if (!fields.equals(expected) || !request.path("manifestSha256").isTextual()
+                || !Sha256Digests.isSha256Hex(request.path("manifestSha256").asText())) {
+            throw new IllegalArgumentException(
+                    "Physical Dataset qualification requires the exact manifest and checkpoint");
+        }
+        var checkpoint = parsePhysicalCheckpoint(request.path("checkpointToken"), page);
+        int maxRows = page ? parsePhysicalRows(request.path("maxRows"), checkpoint.orElseThrow()) : 0;
+        var columns = projected ? Optional.of(parsePhysicalProjection(request.path("columns")))
+                : Optional.<List<String>>empty();
+        return new PhysicalRequest(request.path("manifestSha256").asText(), checkpoint, maxRows, columns);
+    }
+
+    private static Optional<DatasetPhysicalSplitPlan.Checkpoint> parsePhysicalCheckpoint(JsonNode token, boolean page) {
+        if ((!token.isNull() && !token.isTextual()) || (page && token.isNull())) {
+            throw new IllegalArgumentException("Invalid physical Dataset checkpoint");
+        }
+        return token.isNull() ? Optional.empty()
+                : Optional.of(DatasetPhysicalSplitPlan.Checkpoint.fromToken(token.asText()));
+    }
+
+    private static int parsePhysicalRows(JsonNode rows, DatasetPhysicalSplitPlan.Checkpoint checkpoint) {
+        if (!rows.isIntegralNumber() || !rows.canConvertToInt() || rows.intValue() <= 0 || checkpoint.exhausted()) {
+            throw new IllegalArgumentException("Invalid physical Dataset page");
+        }
+        return rows.intValue();
+    }
+
+    private static List<String> parsePhysicalProjection(JsonNode array) {
+        if (!array.isArray() || array.isEmpty() || array.size() > MAX_PHYSICAL_PROJECTION_COLUMNS) {
+            throw new IllegalArgumentException("Invalid physical Dataset output projection");
+        }
+        var values = new java.util.ArrayList<String>(array.size());
+        for (var node : array) {
+            if (!node.isTextual() || node.asText().isBlank() || node.asText().length() > MAX_PHYSICAL_COLUMN_NAME) {
+                throw new IllegalArgumentException("Invalid physical Dataset output column");
+            }
+            values.add(node.textValue());
+        }
+        if (new java.util.HashSet<>(values).size() != values.size()) {
+            throw new IllegalArgumentException("Physical Dataset output columns must be unique");
+        }
+        return List.copyOf(values);
     }
 
     private void requireReadableVersion(TrainingDatasetReadService.Range range, QuerySession session) {
@@ -153,7 +396,7 @@ public final class TrainingDatasetsResource {
                 || version.state() != TrainingDatasetState.PUBLISHED
                     || !version.definition().retentionUntil().isAfter(clock.instant())
                 || !version.published().orElseThrow().manifestSha256().equals(range.manifestSha256())) {
-            throw new WebApplicationException("Training Dataset version is not readable", Response.Status.CONFLICT);
+            throw new WebApplicationException(RANGE_NOT_READABLE, Response.Status.CONFLICT);
         }
     }
 
@@ -220,6 +463,11 @@ public final class TrainingDatasetsResource {
     }
 
     static VersionMetadata metadata(TrainingDatasetStatementService.VersionDescription description) {
+        return metadata(description, null);
+    }
+
+    static VersionMetadata metadata(TrainingDatasetStatementService.VersionDescription description,
+            DatasetPhysicalRead physicalRead) {
         var version = description.version();
         var def = version.definition();
         var id = def.key().id();
@@ -233,7 +481,7 @@ public final class TrainingDatasetsResource {
                 reference ? null : TrainingDatasetLifecycleStore.ORDER_VERSION, reference ? null : 0,
                 def.retentionUntil().toEpochMilli(), job == null ? null : job.jobId(),
                 def.strategy().name(), reference ? "SNAPSHOT_SQL" : "MATERIALIZED_RANGE",
-                description.sourceVersions());
+                description.sourceVersions(), description.arrowSchema().orElse(null), physicalRead);
     }
 
     private static Response.ResponseBuilder noStore(Response.ResponseBuilder builder) {

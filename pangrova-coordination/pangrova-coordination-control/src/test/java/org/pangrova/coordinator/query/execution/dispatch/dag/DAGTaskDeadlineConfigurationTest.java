@@ -26,6 +26,6 @@ class DAGTaskDeadlineConfigurationTest {
         };
         return new DAGDispatchContext(uninvoked, new CoordinatorTaskTracker(), null, null,
                 timeoutSeconds, null, null, PipelineConfig.DISABLED,
-                null, null, null);
+                null, null, null, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture());
     }
 }

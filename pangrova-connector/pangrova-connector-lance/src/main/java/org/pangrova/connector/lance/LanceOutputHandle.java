@@ -1,17 +1,51 @@
 package org.pangrova.connector.lance;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import java.util.Optional;
 import java.util.OptionalLong;
 
 /** Connector allocation pinned to the table incarnation, tenant, schema and visible version. */
 public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
-        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase)
+        org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeOriginalArrowInputAllocation originalInput,
+        @JsonInclude(JsonInclude.Include.NON_NULL) ExactObjectRevision ordinaryBaseManifestRevision,
+        @JsonInclude(JsonInclude.Include.NON_NULL) NativeDatasetFileLimits ordinaryLimits)
         implements ConnectorOutputTableHandle {
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase) {
+        this(table, allocation, mode, acceptedBase, null, null, null);
+    }
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+            NativeOriginalArrowInputAllocation originalInput) {
+        this(table, allocation, mode, acceptedBase, originalInput, null, null);
+    }
+    public LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation allocation, String mode,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot acceptedBase,
+            NativeOriginalArrowInputAllocation originalInput, ExactObjectRevision ordinaryBaseManifestRevision) {
+        this(table, allocation, mode, acceptedBase, originalInput, ordinaryBaseManifestRevision, null);
+    }
+
     public LanceOutputHandle {
+        if (ordinaryLimits != null && (ordinaryLimits.maximumFileBytes() > 64L * 1024 * 1024
+                || ordinaryLimits.maximumTransactionBytes() > 1024 * 1024
+                || originalInput != null
+                    || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
+                || !"INSERT".equals(mode) || LanceManagedBlobDeclaration.declared(table.properties())
+                || (allocation.operation() != NativeWriteOperation.CREATE
+                        && allocation.operation() != NativeWriteOperation.APPEND))) {
+            throw new IllegalArgumentException("Invalid explicit ordinary file roster limit");
+        }
         if (!table.datasetUri().equals(allocation.datasetUri()) || table.version() != allocation.readVersion()
                 || !table.columns().stream().map(LanceColumn::name).toList().equals(allocation.writeColumnNames())
                 || !java.util.Arrays.equals(table.schemaFence(), allocation.schemaFenceSha256())) {
@@ -27,8 +61,82 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
                 || !java.util.Arrays.equals(acceptedBase.schemaSha256(), table.schemaFence()))) {
             throw new IllegalArgumentException("Dataset allocation accepted base differs");
         }
+        if (ordinaryBaseManifestRevision != null) {
+            if (acceptedBase == null || originalInput != null
+                    || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
+                    || allocation.operation() != NativeWriteOperation.APPEND
+                    || LanceManagedBlobDeclaration.declared(table.properties())
+                    || ordinaryBaseManifestRevision.provider()
+                            != StorageObjectScope.requireRemoteProvider(table.datasetUri())
+                    || !ordinaryBaseManifestRevision.scopeSha256().equals(acceptedBase.exactRevisionScopeSha256())
+                    || ordinaryBaseManifestRevision.sizeBytes() != acceptedBase.manifestSize()
+                    || !("/" + ordinaryBaseManifestRevision.objectKey()).equals(java.net.URI.create(
+                            table.datasetUri() + "/" + acceptedBase.manifestRelativePath()).getRawPath())) {
+                throw new IllegalArgumentException("Ordinary APPEND base receipt differs from its accepted manifest");
+            }
+        }
         validateMode(allocation, mode);
+        if (originalInput != null) {
+            LanceManagedBlobDeclaration.requireInput(table, allocation, originalInput);
+        }
     }
+    /** Only a private connector allocation already observed through Native may attach this companion. */
+    LanceOutputHandle withOriginalInput(NativeOriginalArrowInputAllocation input) {
+        return new LanceOutputHandle(table, allocation, mode, acceptedBase,
+                java.util.Objects.requireNonNull(input));
+    }
+
+    @Override public Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {
+        return Optional.ofNullable(originalInput);
+    }
+
+    /** Only the original qualified ordinary cohort allocates bounded V2.0 files, never a Blob output. */
+    @Override public Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+        var provider = StorageObjectScope.remoteProvider(table.datasetUri());
+        if (originalInput != null || LanceManagedBlobDeclaration.declared(table.properties())
+                || provider.isEmpty()
+                || (provider.orElseThrow() == StorageType.S3 && ordinaryLimits == null)
+                || (allocation.operation() != NativeWriteOperation.CREATE
+                        && allocation.operation() != NativeWriteOperation.APPEND)
+                || !"INSERT".equals(mode)
+                || (allocation.operation() == NativeWriteOperation.APPEND && ordinaryBaseManifestRevision == null)) {
+            return Optional.empty();
+        }
+        StorageObjectScope.canonical(provider.orElseThrow().name().toLowerCase(java.util.Locale.ROOT),
+                table.datasetUri());
+        return Optional.of(ordinaryLimits == null
+                ? new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024)
+                : ordinaryLimits);
+    }
+
+    /** New original ordinary output selects the same hard per-file and aggregate roster limits. */
+    static NativeDatasetFileLimits newOrdinaryLimits() {
+        return new NativeDatasetFileLimits(64L * 1024 * 1024, 1024 * 1024, 4L * 1024 * 1024, 256);
+    }
+
+    @Override public Optional<ExactObjectRevision> nativeDatasetFileBaseRevision() {
+        return Optional.ofNullable(ordinaryBaseManifestRevision);
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.SourceTableState> nativeDatasetFileSource() {
+        return nativeDatasetFileLimits().map(ignored -> LanceCatalogStore.state(table));
+    }
+
+    @Override public java.util.List<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column>
+            nativeDatasetFileColumns() {
+        return nativeDatasetFileLimits().isPresent() ? table.columns().stream().map(LanceColumn::metadata).toList()
+                : java.util.List.of();
+    }
+
+    @Override public NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
+        var profile = LanceRealtimeTableDeclaration.profile(table.properties(), table.columns());
+        return profile == NativeDatasetSchemaProfile.STANDARD && nativeDatasetFileLimits().isPresent()
+                && table.columns().stream().anyMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
+                ? NativeDatasetSchemaProfile.ORDINARY_VECTOR : profile;
+    }
+
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }
     @Override public String writeMode() { return mode; }
     @Override public OptionalLong writeBaseSnapshotId() { return OptionalLong.of(table.version()); }
@@ -39,9 +147,10 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     }
 
     private static void validateMode(NativeWriteAllocation allocation, String mode) {
-        if (!("INSERT".equals(mode) || "OVERWRITE".equals(mode))
+        if (!("INSERT".equals(mode) || "OVERWRITE".equals(mode) || "DELETE".equals(mode))
                 || (allocation.operation() == NativeWriteOperation.APPEND && !"INSERT".equals(mode))
-                || (allocation.operation() == NativeWriteOperation.OVERWRITE && !"OVERWRITE".equals(mode))) {
+                || (allocation.operation() == NativeWriteOperation.OVERWRITE && !"OVERWRITE".equals(mode))
+                || (allocation.operation() == NativeWriteOperation.DELETE && !"DELETE".equals(mode))) {
             throw new IllegalArgumentException("Lance physical operation differs from SQL mode");
         }
     }

@@ -66,7 +66,7 @@ class CoordinatorExceptionMapperTest {
     void idempotencyFingerprintConflictReturnsConflict() {
         try (var response = mapper.toResponse(new org.pangrova.query.api.exception.IdempotencyConflictException())) {
             assertThat(response.getStatus()).isEqualTo(409);
-            assertThat(((ErrorDetail) response.getEntity()).errorCode()).isEqualTo("CONFLICT");
+            assertThat(((ErrorDetail) response.getEntity()).errorCode()).isEqualTo("REST_CONFLICT");
         }
     }
 
@@ -75,7 +75,7 @@ class CoordinatorExceptionMapperTest {
         try (var response = mapper.toResponse(new IllegalStateException("storage unavailable"))) {
             assertThat(response.getStatus()).isEqualTo(500);
             assertThat(response.getEntity()).isEqualTo(
-                    new ErrorDetail("INTERNAL_ERROR", "INTERNAL_ERROR", "storage unavailable"));
+                    new ErrorDetail("REST_INTERNAL_ERROR", "INTERNAL_ERROR", "storage unavailable"));
         }
     }
 
@@ -84,7 +84,7 @@ class CoordinatorExceptionMapperTest {
         try (var response = mapper.toResponse(new jakarta.ws.rs.ForbiddenException(
                 "Authenticated internal service identity is required"))) {
             assertThat(response.getStatus()).isEqualTo(403);
-            assertThat(response.getEntity()).isEqualTo(new ErrorDetail("ACCESS_DENIED", "USER_ERROR",
+            assertThat(response.getEntity()).isEqualTo(new ErrorDetail("REST_ACCESS_DENIED", "USER_ERROR",
                     "Authenticated internal service identity is required"));
         }
     }
@@ -94,7 +94,7 @@ class CoordinatorExceptionMapperTest {
             assertThat(response.getStatus()).isEqualTo(405);
             assertThat(response.getAllowedMethods()).containsExactly("POST");
             var detail = (ErrorDetail) response.getEntity();
-            assertThat(detail.errorCode()).isEqualTo("METHOD_NOT_ALLOWED");
+            assertThat(detail.errorCode()).isEqualTo("REST_METHOD_NOT_ALLOWED");
             assertThat(detail.errorType()).isEqualTo("USER_ERROR");
         }
     }
@@ -119,12 +119,12 @@ class CoordinatorExceptionMapperTest {
             assertThat(response.getHeaderString("Retry-After")).isEqualTo("7");
             assertThat(response.getHeaderString("Content-Length")).isNull();
             assertThat(response.getHeaderString("Content-Encoding")).isNull();
-            assertThat(((ErrorDetail) response.getEntity()).errorCode()).isEqualTo("RATE_LIMITED");
+            assertThat(((ErrorDetail) response.getEntity()).errorCode()).isEqualTo("REST_RATE_LIMITED");
         }
         try (var response = mapper.toResponse(new jakarta.ws.rs.NotAuthorizedException("Bearer"))) {
             assertThat(response.getStatus()).isEqualTo(401);
             assertThat(response.getHeaderString("WWW-Authenticate")).isEqualTo("Bearer");
-            assertThat(((ErrorDetail) response.getEntity()).errorCode()).isEqualTo("AUTHENTICATION_REQUIRED");
+            assertThat(((ErrorDetail) response.getEntity()).errorCode()).isEqualTo("REST_AUTHENTICATION_REQUIRED");
         }
     }
 
@@ -143,7 +143,7 @@ class CoordinatorExceptionMapperTest {
                 assertThat(response.getHeaderString("Cache-Control")).isEqualTo("no-store");
                 assertThat(response.getHeaderString("Referrer-Policy")).isEqualTo("no-referrer");
                 assertThat(response.getEntity()).isEqualTo(new ErrorDetail(
-                        "SQL_SESSION_" + reason.name(), "USER_ERROR", failure.getMessage()));
+                        "SESSION_" + reason.name(), "USER_ERROR", failure.getMessage()));
             }
         }
     }

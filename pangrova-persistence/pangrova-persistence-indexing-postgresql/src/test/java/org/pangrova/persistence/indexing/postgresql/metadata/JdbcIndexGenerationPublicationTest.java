@@ -388,9 +388,7 @@ class JdbcIndexGenerationPublicationTest {
                 "tenant-a", "catalog", "schema", "table"))
                 .extracting(IndexDescriptor::indexId)
                 .containsExactly("index-a");
-        assertThat(store.findReadyIndexesForColumns(
-                "tenant-b", "catalog", "schema", "table",
-                List.of("embedding"), false))
+        assertThat(store.findIndexesByTable("tenant-b", "catalog", "schema", "table"))
                 .extracting(IndexDescriptor::indexId)
                 .containsExactly("index-b");
 

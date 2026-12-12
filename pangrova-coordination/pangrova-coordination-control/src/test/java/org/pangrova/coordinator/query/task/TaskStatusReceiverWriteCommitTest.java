@@ -44,6 +44,7 @@ import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -263,7 +264,7 @@ class TaskStatusReceiverWriteCommitTest {
         var report = new TaskStatusReport(attempt.getTaskId(), attempt.getQueryOrJobId(),
                 attempt.getStageId(), attempt.getPartitionId(), "CDC_INGEST", WORKER_ID,
                 "FINISHED", null, null,
-                new WriteResultDescriptor(List.of(), 2, 20, new byte[0],
+                new WriteResultDescriptor(new byte[0],
                         List.of(new byte[]{3}, new byte[]{4})),
                 sequenceCounter++, System.currentTimeMillis(), null, null,
                 TaskAttemptDescriptor.from(attempt), canonical.toByteArray());
@@ -732,8 +733,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     private TaskStatusReport finishedWithFragments(String taskId, List<byte[]> fragments) {
-        WriteResultDescriptor wr = new WriteResultDescriptor(
-                List.of(), 100, 1024, new byte[0], fragments);
+        WriteResultDescriptor wr = new WriteResultDescriptor(new byte[0], fragments);
         return new TaskStatusReport(
                 taskId, QUERY_ID, 0, 0, "WRITE", WORKER_ID, "FINISHED",
                 null, null, wr, sequenceCounter++, System.currentTimeMillis(),
@@ -741,8 +741,7 @@ class TaskStatusReceiverWriteCommitTest {
     }
 
     private TaskStatusReport finishedWithWriteResult(String taskId, byte[] commitMetadata) {
-        WriteResultDescriptor wr = new WriteResultDescriptor(
-                List.of(), 100, 1024, commitMetadata, java.util.List.of());
+        WriteResultDescriptor wr = new WriteResultDescriptor(commitMetadata, java.util.List.of());
         return new TaskStatusReport(
                 taskId, QUERY_ID, 0, 0, "WRITE", WORKER_ID, "FINISHED",
                 null, null, wr, sequenceCounter++, System.currentTimeMillis(),
@@ -848,18 +847,19 @@ class TaskStatusReceiverWriteCommitTest {
                 Collections.synchronizedList(new ArrayList<>());
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments) {
             finishCalls.add(new FinishCall(session, outputHandle, List.copyOf(fragments)));
+            return org.pangrova.connector.api.write.CommittedWrite.unproven();
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                            ConnectorOutputTableHandle outputHandle,
                                            List<byte[]> fragments,
                                            DistributedWriteCommitContext context) {
-            finishDistributedWrite(session, outputHandle, fragments);
+            return finishDistributedWrite(session, outputHandle, fragments);
         }
 
         record FinishCall(ConnectorSession session,
@@ -897,6 +897,16 @@ class TaskStatusReceiverWriteCommitTest {
         @Override
         public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of(); // not exercised in write-commit tests
+        }
+
+        @Override
+        public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("not exercised in write-commit tests");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

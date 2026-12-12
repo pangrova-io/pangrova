@@ -4,12 +4,15 @@ import org.pangrova.common.api.annotation.Internal;
 
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.SnapshotManager;
 import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.connector.paimon.handle.PaimonRetainedTag;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
+import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.api.exception.ConnectorException;
 
@@ -68,7 +71,9 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
         Snapshot snapshot = selected;
         if (snapshot == null) {
             try {
-                snapshot = readSnapshot(table, version);
+                snapshot = handle.retainedTag().isPresent()
+                        ? readRetainedTag(table, handle.retainedTag().orElseThrow())
+                        : readSnapshot(table, version);
             } catch (FileNotFoundException missing) {
                 throw missingSnapshot(table, version, "does not exist", missing);
             }
@@ -78,7 +83,7 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
         }
         long schemaId = snapshot.schemaId();
         var schemaPath = table.schemaManager().toSchemaPath(schemaId);
-        org.apache.paimon.schema.TableSchema schema;
+        TableSchema schema;
         try {
             schema = SchemaManager.tryFromPath(table.fileIO(), schemaPath);
         } catch (FileNotFoundException missing) {
@@ -87,8 +92,17 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
         if (schema.id() != schemaId) {
             throw missingSnapshot(table, version, "exact schema-id=" + schemaId + " is unavailable", null);
         }
+        requireBoundHistoricalSchema(handle, schema);
         return new PaimonReadSchema(schema.logicalRowType(), schema.options(),
-                org.pangrova.connector.paimon.handle.PaimonTableIdentity.schemaFingerprint(schema));
+                PaimonTableIdentity.schemaFingerprint(schema));
+    }
+
+    /** Reopened historical metadata and scan views must use the originally bound schema. */
+    public static void requireBoundHistoricalSchema(PaimonTableHandle handle, TableSchema selected) {
+        if (handle.properties().containsKey(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY)
+                && !handle.schemaFingerprint().equals(PaimonTableIdentity.schemaFingerprint(selected))) {
+            throw new IllegalStateException("Selected Paimon historical schema differs from the bound read");
+        }
     }
 
     private static FileStoreTable requirePinnedTable(PaimonTableHandle handle, Table current, long version) {
@@ -98,6 +112,19 @@ public record PaimonReadSchema(RowType rowType, Map<String, String> options, Str
                     "Pinned Paimon metadata belongs to a different table or invalid snapshot");
         }
         return table;
+    }
+
+    /** Reopens the exact indefinite SDK tag and validates its original physical metadata. */
+    public static Snapshot readRetainedTag(FileStoreTable table, PaimonRetainedTag retained) {
+        var tag = table.tagManager().get(retained.name()).orElseThrow(() ->
+                new ConnectorException(PangrovaErrorCode.CONNECTOR_SNAPSHOT_NOT_FOUND,
+                        "Selected Paimon materialization tag is unavailable"));
+        Snapshot snapshot = tag.trimToSnapshot();
+        if (snapshot.id() != retained.snapshotId() || tag.getTagTimeRetained() != null
+                || !retained.sourceIdentity().equals(PaimonTableIdentity.snapshotIdentity(table, snapshot))) {
+            throw new IllegalStateException("Selected Paimon materialization tag identity changed");
+        }
+        return snapshot;
     }
 
     /** Reads the current object for an exact snapshot ID in one storage operation. */

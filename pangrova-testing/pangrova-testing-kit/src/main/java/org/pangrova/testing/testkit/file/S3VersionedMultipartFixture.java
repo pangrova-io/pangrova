@@ -5,10 +5,9 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
+import org.pangrova.testing.testkit.security.TestJvmTrustStore;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
-import javax.net.ssl.TrustManager;
-import javax.net.ssl.TrustManagerFactory;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -27,6 +26,8 @@ import java.util.TreeMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.zip.CRC32;
 import java.util.zip.CheckedOutputStream;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.TrustManagerFactory;
 
 /**
  * Isolated, file-backed S3 protocol fixture for actual SDK clients and original multipart receipts.
@@ -83,12 +84,24 @@ public final class S3VersionedMultipartFixture implements AutoCloseable {
     /** Actual trusted local HTTPS origin. */
     public String endpoint() { return "https://localhost:" + server.getAddress().getPort(); }
 
+    /** Copy the actual fixture public CA for an isolated process using the official Native trust verifier. */
+    public void copyTrustAnchor(Path destination) throws IOException {
+        Files.copy(ca.root(), destination);
+    }
+
     /** Test CA trust only; callers create and own their official SDK clients. */
     public TrustManager[] trustManagers() { return managers.getTrustManagers().clone(); }
 
     /** Isolated JKS store for a test owning the actual provider factory. */
     public void writeTrustStore(Path destination, char[] password) throws Exception {
         TestHttpsEndpoint.writeTrustStore(destination, ca.root(), password);
+    }
+
+    /** Configures only this fixture's CA for the duration of an isolated test or dedicated JVM. */
+    public TestJvmTrustStore trustInIsolatedJvm() throws Exception {
+        Path trust = storage.resolve("provider-client.jks");
+        writeTrustStore(trust, "test-fixture".toCharArray());
+        return TestJvmTrustStore.install(trust, "test-fixture");
     }
 
     /** Ordinary SDK request observations, independent of the protocol method counters. */

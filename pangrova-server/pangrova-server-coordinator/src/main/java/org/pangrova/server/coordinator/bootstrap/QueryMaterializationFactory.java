@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
+import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
 
 import org.pangrova.persistence.workflow.postgresql.generation.PostgresGenerationStores;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
@@ -11,8 +12,10 @@ import javax.sql.DataSource;
 
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.feature.DurableFeatureExportService;
+import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.coordinator.feature.FeatureViewStatementService;
 import org.pangrova.coordinator.feature.FeatureSourceCompiler;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
@@ -48,6 +51,9 @@ final class QueryMaterializationFactory {
                 ? null : dependencies.moduleBootstrap().getIndexingBootstrap();
         if (catalog == null || dependencies.metadataDataSource() == null
                 || dependencies.artifactBuildStore() == null || indexing == null) {
+            if (dependencies.synchronousGeneratedWrites().isPresent()) {
+                throw new IllegalStateException("Qualified synchronous generated writes require the durable owner");
+            }
             LOG.info("event=generated_value_materialization_inactive "
                     + "reason=durable_commit_processor_unavailable");
             return null;
@@ -62,14 +68,18 @@ final class QueryMaterializationFactory {
                         dependencies.metadataDataSource()), dependencies.modelAuthority(),
                 new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
-                CoordinatorTableWriteAuthority.create());
+                CoordinatorTableWriteAuthority.create(), dependencies.synchronousGeneratedWrites()
+                        .orElseGet(SynchronousGeneratedWritePolicy::unavailable));
         var registeredCatalogs = indexing.registerDurableCommitProcessor(coordinator);
         coordinator.activateCatalogs(registeredCatalogs);
+        indexing.registerGeneratedSnapshotCleanup(service::cleanupDrainedSnapshotPins);
         LOG.info("event=generated_value_materialization_wired catalogs={}", registeredCatalogs);
         return coordinator;
     }
 
-    org.pangrova.coordinator.generation.read.GeneratedValueReadResolver createGeneratedValueReads() {
+    org.pangrova.coordinator.generation.read.GeneratedValueReadResolver createGeneratedValueReads(
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            CatalogRegistry catalog) {
         if (dependencies.artifactBuildStore() == null) {
             return null;
         }
@@ -77,7 +87,7 @@ final class QueryMaterializationFactory {
                 "Published generation reads require their configured persistence provider");
         return new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(
                 dependencies.artifactBuildStore(),
-                artifactStores.generatedPublications(dependencies.metadataDataSource()));
+                artifactStores.generatedPublications(dependencies.metadataDataSource()), sourceValidator, catalog);
     }
 
     Function<FeatureSourceCompiler, FeatureViewStatementService> createFeatureView(CatalogRegistry catalog) {
@@ -101,23 +111,31 @@ final class QueryMaterializationFactory {
                 || dependencies.dataCatalogStores() == null || dependencies.accessControl() == null
                 || dependencies.moduleBootstrap() == null
                 || dependencies.moduleBootstrap().getIndexingBootstrap() == null) {
+            if (dependencies.releasePolicies().datasetPhysicalServing().isPresent()) {
+                throw new IllegalStateException("Qualified Dataset releases require the durable owner");
+            }
             return null;
         }
         var database = dependencies.metadataDataSource();
         var lifecycle = DataCatalogStores.trainingDatasets(database, artifactStores.builds(database),
                 artifactStores.authority(),
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence());
+        var storage = new TrainingDatasetStatementService.ExportStorage(dependencies.config().baseIndexPath(),
+                new JdbcStorageProfileRegistry(database),
+                dependencies.releasePolicies().datasetPhysicalServing()
+                        .orElseGet(DatasetPhysicalServingPolicy::unavailable),
+                dependencies.config().trainingDatasetSourceReadBytesPerTask());
         return compiler -> new TrainingDatasetStatementService(dependencies.dataCatalogStores().features(),
                 lifecycle, dependencies.artifactBuildStore(), dependencies.accessControl(), compiler,
-                new SnapshotGenerationSplitPlanner(catalog), dependencies.config().baseIndexPath(), catalog,
-                dependencies.secretResolver(), dependencies.paimonSourceAuthority());
+                new SnapshotGenerationSplitPlanner(catalog), storage, catalog, dependencies.secretResolver(),
+                dependencies.paimonSourceAuthority());
     }
 
     private DefaultWorkerSelector workerSelector() {
         return new DefaultWorkerSelector(
                 dependencies.workerManager(), dependencies.taskScheduler(),
                 dependencies.cacheAffinityAssigner(), dependencies.config().spillBudget(),
-                dependencies.embeddingModelRegistry());
+                dependencies.embeddingModelRegistry(), dependencies.accessControl());
     }
 
     record Dependencies(
@@ -134,6 +152,14 @@ final class QueryMaterializationFactory {
                     embeddingModelRegistry,
             CurrentModelAuthority modelAuthority,
             org.pangrova.security.api.secret.SecretResolver secretResolver,
-            java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority) {
+            java.util.Optional<TrainingDatasetStatementService.PaimonSourceAuthority> paimonSourceAuthority,
+            CoordinatorQueryReleasePolicies releasePolicies) {
+        Dependencies {
+            java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
+        }
+
+        java.util.Optional<SynchronousGeneratedWritePolicy> synchronousGeneratedWrites() {
+            return releasePolicies.synchronousGeneratedWrites();
+        }
     }
 }

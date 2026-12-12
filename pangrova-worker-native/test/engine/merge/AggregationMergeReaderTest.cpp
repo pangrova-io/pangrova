@@ -3,6 +3,9 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -12,6 +15,7 @@
 
 #include "TestMemoryHelper.h"
 #include "engine/merge/AggregationMergeReader.h"
+#include "engine/velox/plan/OperatorMemoryResource.h"
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
 #include "velox/vector/ComplexVector.h"
@@ -54,7 +58,8 @@ class TestRowReaderWrapper : public RowReaderWrapper {
 class AggregationMergeReaderTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    pool_ = pangrova::test::testLeafPool("aggregation_test");
+    root_ = pangrova::test::testRootPool("aggregation_test");
+    pool_ = root_->addLeafChild("merge");
   }
 
   // Schema: (key: BIGINT, seq: BIGINT, amount: BIGINT, count: BIGINT)
@@ -258,6 +263,7 @@ class AggregationMergeReaderTest : public ::testing::Test {
         nullptr, total, std::move(children));
   }
 
+  std::shared_ptr<facebook::velox::memory::MemoryPool> root_;
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
 };
 
@@ -485,6 +491,72 @@ TEST_F(AggregationMergeReaderTest, ListaggSkipsEmptyInputsLikeTheSdkAccumulator)
   EXPECT_EQ(result->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), "alice,bob,charlie");
 }
 
+TEST_F(AggregationMergeReaderTest, ListaggTextScratchIsOwnedAndReleasedByLeafPool) {
+  const auto baseline = pool_->usedBytes();
+  pangrova::velox::OperatorMemoryResource owner(pool_.get());
+  ListaggAccumulator text(owner);
+  for (int i = 0; i < 4096; ++i) text.add("ordinary-frame-telemetry");
+  ASSERT_TRUE(text.value());
+  EXPECT_EQ(text.value()->size(), 4096 * std::string_view("ordinary-frame-telemetry").size() + 4095);
+  EXPECT_GT(pool_->usedBytes(), baseline);
+  text.release();
+  EXPECT_FALSE(text.value());
+  EXPECT_EQ(pool_->usedBytes(), baseline);
+}
+
+TEST_F(AggregationMergeReaderTest, ListaggLongHistoryAndRawDeleteResetKeepOrderedText) {
+  auto type = ROW({"key", "seq", "text", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), VARCHAR(), TINYINT()});
+  constexpr int64_t versions = 4096;
+  std::vector<int64_t> keys, seqs;
+  std::vector<int8_t> kinds;
+  std::vector<std::string> texts;
+  std::string expected;
+  for (int64_t seq = 1; seq <= versions; ++seq) {
+    keys.push_back(1);
+    seqs.push_back(seq);
+    const bool reset = seq == 2048;
+    kinds.push_back(reset ? 3 : 0);
+    auto text = seq % 7 == 0 ? " " : "frame-" + std::to_string(seq);
+    texts.push_back(text);
+    if (reset) {
+      expected = text;
+    } else if (text != " ") {
+      if (!expected.empty()) expected += ",";
+      expected += text;
+    }
+  }
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, versions, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>(keys), makeFlatVector<int64_t>(seqs),
+      makeStringFlatVector(texts), makeFlatVector<int8_t>(kinds)});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::LISTAGG}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 1);
+  EXPECT_EQ(result->childAt(2)->asFlatVector<StringView>()->valueAt(0).str(), expected);
+  EXPECT_EQ(merger.getStats().input_rows, versions);
+}
+
+TEST_F(AggregationMergeReaderTest, ListaggFirstBlankAndUnicodeWhitespaceMatchSdk) {
+  auto type = makeStringSchema();
+  auto batch = makeStringBatch(type, {1, 2, 2, 2, 2, 3}, {1, 1, 2, 3, 4, 1},
+      {" \xE3\x80\x80\t", "alice", "\xE2\x80\x83", " ", "bob", "\xC2\xA0"});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::LISTAGG}}, MergeDeletePolicy{});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 3);
+  auto* values = result->childAt(2)->asFlatVector<StringView>();
+  EXPECT_TRUE(values->isNullAt(0));
+  EXPECT_EQ(values->valueAt(1).str(), "alice,bob");
+  EXPECT_EQ(values->valueAt(2).str(), "\xC2\xA0");
+}
+
 // =============================================================================
 // AGGREGATION: LAST_VALUE — keeps the latest value (from winner)
 // =============================================================================
@@ -562,6 +634,48 @@ TEST_F(AggregationMergeReaderTest, LastNonNullValueAggregation) {
 // =============================================================================
 // AGGREGATION: SUM with DOUBLE type
 // =============================================================================
+
+TEST_F(AggregationMergeReaderTest, FloatingExtremaUsePaimonSdkOrderAndExactSelectedBits) {
+  auto type = ROW({"key", "seq", "fmin", "fmax", "dmin", "dmax"},
+      {BIGINT(), BIGINT(), REAL(), REAL(), DOUBLE(), DOUBLE()});
+  const auto nanF = std::bit_cast<float>(uint32_t{0x7fc00000});
+  const auto nextNanF = std::bit_cast<float>(uint32_t{0x7fc00003});
+  const auto nanD = std::bit_cast<double>(uint64_t{0x7ff8000000000000});
+  const auto nextNanD = std::bit_cast<double>(uint64_t{0x7ff8000000000003});
+  const auto infF = std::numeric_limits<float>::infinity();
+  const auto infD = std::numeric_limits<double>::infinity();
+  const std::vector<float> f{-0.0F, 0.0F, 0.0F, -0.0F, 12.0F, nanF,
+      nanF, 12.0F, nanF, nextNanF, -infF, infF};
+  const std::vector<double> d{-0.0, 0.0, 0.0, -0.0, 12.0, nanD,
+      nanD, 12.0, nanD, nextNanD, -infD, infD};
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 12, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6}),
+      makeFlatVector<int64_t>({1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2}),
+      makeFlatVector<float>(f), makeFlatVector<float>(f),
+      makeFlatVector<double>(d), makeFlatVector<double>(d)});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::MIN}, {3, AggFunction::MAX},
+      {4, AggFunction::MIN}, {5, AggFunction::MAX}}, MergeDeletePolicy{});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 6);
+  const std::vector<float> fmin{-0.0F, -0.0F, 12.0F, 12.0F, nextNanF, -infF};
+  const std::vector<float> fmax{0.0F, 0.0F, nanF, nanF, nanF, infF};
+  const std::vector<double> dmin{-0.0, -0.0, 12.0, 12.0, nextNanD, -infD};
+  const std::vector<double> dmax{0.0, 0.0, nanD, nanD, nanD, infD};
+  for (vector_size_t row = 0; row < result->size(); ++row) {
+    EXPECT_EQ(std::bit_cast<uint32_t>(result->childAt(2)->asFlatVector<float>()->valueAt(row)),
+        std::bit_cast<uint32_t>(fmin[row]));
+    EXPECT_EQ(std::bit_cast<uint32_t>(result->childAt(3)->asFlatVector<float>()->valueAt(row)),
+        std::bit_cast<uint32_t>(fmax[row]));
+    EXPECT_EQ(std::bit_cast<uint64_t>(result->childAt(4)->asFlatVector<double>()->valueAt(row)),
+        std::bit_cast<uint64_t>(dmin[row]));
+    EXPECT_EQ(std::bit_cast<uint64_t>(result->childAt(5)->asFlatVector<double>()->valueAt(row)),
+        std::bit_cast<uint64_t>(dmax[row]));
+  }
+}
 
 TEST_F(AggregationMergeReaderTest, SumDoubleAggregation) {
   auto type = makeDoubleSchema();
@@ -793,6 +907,74 @@ TEST_F(AggregationMergeReaderTest, PersistedSumRetractionAndDeleteResetAreChrono
   EXPECT_EQ(result->childAt(2)->asFlatVector<int64_t>()->valueAt(1), 7);
 }
 
+TEST_F(AggregationMergeReaderTest, FloatingSumFirstRetractionUsesExactSdkNegation) {
+  auto type = ROW({"key", "seq", "float_sum", "double_sum", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), REAL(), DOUBLE(), TINYINT()});
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 7, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 2, 3, 3, 4, 4, 5}),
+      makeFlatVector<int64_t>({1, 1, 1, 2, 1, 2, 1}),
+      makeFlatVectorNullable<float>({0.0F, -0.0F, 0.0F, 0.0F, 0.0F, 0.0F, 12.5F},
+          {false, false, false, false, true, false, false}),
+      makeFlatVectorNullable<double>({0.0, -0.0, 0.0, 0.0, 0.0, 0.0, 12.5},
+          {false, false, false, false, true, false, false}),
+      makeFlatVector<int8_t>({1, 1, 0, 1, 1, 1, 1})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::SUM}, {3, AggFunction::SUM}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 5);
+  // Paimon 2.1.1 uses unary negation only while the accumulator is NULL.
+  // Its existing +0 - +0 stays positive zero, across both floating widths.
+  const std::vector<float> expectedF{-0.0F, 0.0F, 0.0F, -0.0F, -12.5F};
+  const std::vector<double> expectedD{-0.0, 0.0, 0.0, -0.0, -12.5};
+  for (vector_size_t row = 0; row < result->size(); ++row) {
+    EXPECT_EQ(result->childAt(0)->asFlatVector<int64_t>()->valueAt(row), row + 1);
+    EXPECT_EQ(std::bit_cast<uint32_t>(result->childAt(2)->asFlatVector<float>()->valueAt(row)),
+        std::bit_cast<uint32_t>(expectedF[row]));
+    EXPECT_EQ(std::bit_cast<uint64_t>(result->childAt(3)->asFlatVector<double>()->valueAt(row)),
+        std::bit_cast<uint64_t>(expectedD[row]));
+  }
+}
+
+TEST_F(AggregationMergeReaderTest, FirstValueStatesSurviveRawDeleteResetAndResetPerKey) {
+  auto type = ROW({"key", "seq", "a", "b", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), BIGINT(), BIGINT(), TINYINT()});
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 13, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5}),
+      makeFlatVector<int64_t>({1, 2, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2}),
+      makeFlatVectorNullable<int64_t>({91, 30, 91, 0, 31, 10, 91, 30, 91, 92, 30, 0, 31},
+          {false, false, false, true, false, false, false, false, false, false, false, true, false}),
+      makeFlatVectorNullable<int64_t>({191, 130, 191, 130, 131, 110, 0, 130, 191, 192, 130, 0, 131},
+          {false, false, false, false, false, false, true, false, false, false, false, true, false}),
+      makeFlatVector<int8_t>({3, 0, 3, 0, 0, 0, 3, 0, 3, 3, 0, 0, 0})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::FIRST_VALUE}, {3, AggFunction::FIRST_NON_NULL_VALUE}},
+      MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 5);
+  auto* first = result->childAt(2)->asFlatVector<int64_t>();
+  auto* nonNull = result->childAt(3)->asFlatVector<int64_t>();
+  EXPECT_EQ(first->valueAt(0), 30);
+  EXPECT_TRUE(first->isNullAt(1));
+  EXPECT_EQ(first->valueAt(2), 91);
+  EXPECT_EQ(first->valueAt(3), 30);
+  EXPECT_TRUE(first->isNullAt(4));
+  EXPECT_EQ(nonNull->valueAt(0), 130);
+  EXPECT_EQ(nonNull->valueAt(1), 130);
+  EXPECT_TRUE(nonNull->isNullAt(2));
+  EXPECT_EQ(nonNull->valueAt(3), 130);
+  EXPECT_EQ(nonNull->valueAt(4), 131);
+  EXPECT_EQ(merger.getStats().input_rows, 13);
+  EXPECT_EQ(merger.getStats().merged_rows, 8);
+}
+
 TEST_F(AggregationMergeReaderTest, DefaultLastNonNullAndDictionarySumUseEveryVersion) {
   auto type = makeSumCountSchema();
   auto batch = makeBatch(type, {1, 1, 1}, {1, 2, 3}, {5, 6, 7}, {10, 20, 30});
@@ -835,6 +1017,304 @@ TEST_F(AggregationMergeReaderTest, MergeMapOverridesKeysAndRetractsExactKeys) {
   ASSERT_EQ(map->sizeAt(0), 1);
   EXPECT_EQ(map->mapKeys()->asFlatVector<int64_t>()->valueAt(map->offsetAt(0)), 2);
   EXPECT_EQ(map->mapValues()->asFlatVector<int64_t>()->valueAt(map->offsetAt(0)), 200);
+}
+
+TEST_F(AggregationMergeReaderTest, OrderedMapStatePreservesNullResetAndExactKeyRetraction) {
+  auto type = ROW({"key", "seq", "value", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), MAP(BIGINT(), BIGINT()), TINYINT()});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  auto sizes = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  const std::vector<vector_size_t> sourceOffsets{0, 1, 1, 3, 3, 3, 5, 7};
+  const std::vector<vector_size_t> sourceSizes{1, 0, 2, 0, 0, 2, 2, 1};
+  for (vector_size_t row = 0; row < 8; ++row) {
+    offsets->asMutable<vector_size_t>()[row] = sourceOffsets[row];
+    sizes->asMutable<vector_size_t>()[row] = sourceSizes[row];
+  }
+  auto values = std::make_shared<MapVector>(pool_.get(), type->childAt(2), nullptr, 8, offsets, sizes,
+      makeFlatVector<int64_t>({1, 1, 2, 2, 3, 2, 4, 3}),
+      makeFlatVectorNullable<int64_t>({42, 10, 0, 20, 0, 0, 40, 999},
+          {false, false, true, false, true, true, false, false}));
+  values->setNull(1, true);
+  values->setNull(3, true);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 8, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 2, 2, 3, 3, 3, 3}),
+      makeFlatVector<int64_t>({1, 2, 1, 2, 1, 2, 3, 4}), values,
+      makeFlatVector<int8_t>({1, 0, 3, 0, 0, 0, 0, 1})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::MERGE_MAP}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 3);
+  auto* output = result->childAt(2)->as<MapVector>();
+  EXPECT_TRUE(output->isNullAt(0));
+  ASSERT_EQ(output->sizeAt(1), 2);
+  ASSERT_EQ(output->sizeAt(2), 2);
+  auto* keys = output->mapKeys()->asFlatVector<int64_t>();
+  auto* actual = output->mapValues()->asFlatVector<int64_t>();
+  const auto reset = output->offsetAt(1);
+  EXPECT_EQ(keys->valueAt(reset), 1);
+  EXPECT_EQ(actual->valueAt(reset), 10);
+  EXPECT_EQ(keys->valueAt(reset + 1), 2);
+  EXPECT_TRUE(actual->isNullAt(reset + 1));
+  const auto updated = output->offsetAt(2);
+  EXPECT_EQ(keys->valueAt(updated), 2);
+  EXPECT_TRUE(actual->isNullAt(updated));
+  EXPECT_EQ(keys->valueAt(updated + 1), 4);
+  EXPECT_EQ(actual->valueAt(updated + 1), 40);
+  EXPECT_EQ(merger.getStats().input_rows, 8);
+  EXPECT_EQ(merger.getStats().output_rows, 3);
+}
+
+TEST_F(AggregationMergeReaderTest, OrderedMapScratchIsOwnedAndReleasedByLeafPool) {
+  const auto baseline = pool_->usedBytes();
+  pangrova::velox::OperatorMemoryResource owner(pool_.get());
+  OrderedMapAccumulator<int64_t> map(owner);
+  const MergeCheckpoint checkpoint = [] {};
+  const auto get = [](size_t i) {
+    return std::pair{static_cast<int64_t>(i), static_cast<int64_t>(i * 2)};
+  };
+  map.resetRaw(true, 4096, get, checkpoint);
+  ASSERT_TRUE(map.present());
+  ASSERT_EQ(map.entries().size(), 4096);
+  EXPECT_EQ(map.entries()[4095].second, 8190);
+  EXPECT_GT(pool_->usedBytes(), baseline);
+  map.release();
+  EXPECT_FALSE(map.present());
+  EXPECT_EQ(pool_->usedBytes(), baseline);
+}
+
+TEST_F(AggregationMergeReaderTest, OrderedArrayStatePreservesRawResetNullAndInitialRetract) {
+  auto elementType = ROW({"value"}, {BIGINT()});
+  auto type = ROW({"key", "seq", "collected", "nested", "_VALUE_KIND"},
+      {BIGINT(), BIGINT(), ARRAY(BIGINT()), ARRAY(elementType), TINYINT()});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  auto sizes = AlignedBuffer::allocate<vector_size_t>(8, pool_.get());
+  const std::vector<vector_size_t> sourceOffsets{0, 4, 6, 9, 11, 11, 11, 12};
+  const std::vector<vector_size_t> sourceSizes{4, 2, 3, 2, 0, 0, 1, 2};
+  for (vector_size_t row = 0; row < 8; ++row) {
+    offsets->asMutable<vector_size_t>()[row] = sourceOffsets[row];
+    sizes->asMutable<vector_size_t>()[row] = sourceSizes[row];
+  }
+  const std::vector<int64_t> values{1, 0, 1, 2, 1, 0, 0, 3, 1, 4, 0, 9, 8, 0};
+  const std::vector<bool> nulls{false, true, false, false, false, true, true, false,
+      false, false, true, false, false, true};
+  auto collected = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 8,
+      offsets, sizes, makeFlatVectorNullable<int64_t>(values, nulls));
+  auto nestedRows = std::make_shared<RowVector>(pool_.get(), elementType, nullptr, values.size(),
+      std::vector<VectorPtr>{makeFlatVector<int64_t>(values)});
+  for (vector_size_t row = 0; row < static_cast<vector_size_t>(values.size()); ++row) {
+    if (nulls[row]) nestedRows->setNull(row, true);
+  }
+  auto nested = std::make_shared<ArrayVector>(pool_.get(), type->childAt(3), nullptr, 8,
+      offsets, sizes, nestedRows);
+  collected->setNull(4, true);
+  nested->setNull(4, true);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 8, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1, 1, 1, 1, 1, 1, 2, 2}),
+      makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 1, 2}), collected, nested,
+      makeFlatVector<int8_t>({0, 1, 0, 3, 0, 0, 1, 0})});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type,
+      {{2, AggFunction::COLLECT}, {3, AggFunction::NESTED_UPDATE}}, MergeDeletePolicy{false, true});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 2);
+  auto* outputCollect = result->childAt(2)->as<ArrayVector>();
+  auto* outputNested = result->childAt(3)->as<ArrayVector>();
+  for (vector_size_t row = 0; row < 2; ++row) {
+    ASSERT_EQ(outputCollect->sizeAt(row), 2);
+    const auto start = outputCollect->offsetAt(row);
+    EXPECT_EQ(outputCollect->elements()->asFlatVector<int64_t>()->valueAt(start), row == 0 ? 4 : 8);
+    EXPECT_TRUE(outputCollect->elements()->isNullAt(start + 1));
+    ASSERT_EQ(outputNested->sizeAt(row), 1);
+    const auto nestedStart = outputNested->offsetAt(row);
+    auto* rows = outputNested->elements()->as<RowVector>();
+    EXPECT_FALSE(rows->isNullAt(nestedStart));
+    EXPECT_EQ(rows->childAt(0)->asFlatVector<int64_t>()->valueAt(nestedStart), row == 0 ? 4 : 8);
+  }
+  EXPECT_EQ(merger.getStats().input_rows, 8);
+  EXPECT_EQ(merger.getStats().output_rows, 2);
+}
+
+TEST_F(AggregationMergeReaderTest, NestedUpdateFirstArrayFiltersNullRowsLikeSdk) {
+  auto elementType = ROW({"value"}, {BIGINT()});
+  auto type = ROW({"key", "seq", "value"}, {BIGINT(), BIGINT(), ARRAY(elementType)});
+  auto offsets = AlignedBuffer::allocate<vector_size_t>(1, pool_.get());
+  auto sizes = AlignedBuffer::allocate<vector_size_t>(1, pool_.get());
+  offsets->asMutable<vector_size_t>()[0] = 0;
+  sizes->asMutable<vector_size_t>()[0] = 3;
+  auto elements = std::make_shared<RowVector>(pool_.get(), elementType, nullptr, 3,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({10, 0, 20})});
+  elements->setNull(1, true);
+  auto values = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 1,
+      offsets, sizes, elements);
+  auto batch = std::make_shared<RowVector>(pool_.get(), type, nullptr, 1, std::vector<VectorPtr>{
+      makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({1}), values});
+  std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+  readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{batch}));
+  AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::NESTED_UPDATE}}, MergeDeletePolicy{});
+  merger.initialize(std::move(readers));
+  auto result = drainAll(merger);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 1);
+  auto* array = result->childAt(2)->as<ArrayVector>();
+  ASSERT_EQ(array->sizeAt(0), 2);
+  auto* rows = array->elements()->as<RowVector>();
+  auto* data = rows->childAt(0)->asFlatVector<int64_t>();
+  EXPECT_FALSE(rows->isNullAt(array->offsetAt(0)));
+  EXPECT_FALSE(rows->isNullAt(array->offsetAt(0) + 1));
+  EXPECT_EQ(data->valueAt(array->offsetAt(0)), 10);
+  EXPECT_EQ(data->valueAt(array->offsetAt(0) + 1), 20);
+}
+
+TEST_F(AggregationMergeReaderTest, CollectAndMergeMapPreserveSignedZeroLikeTheSdk) {
+  const auto exercise = [&]<typename T>() {
+    auto scalar = CppToType<T>::create();
+    auto type = ROW({"key", "seq", "a", "m", "_VALUE_KIND"},
+        {BIGINT(), BIGINT(), ARRAY(scalar), MAP(scalar, BIGINT()), TINYINT()});
+    const auto offsets = [&](const std::vector<vector_size_t>& values) {
+      auto buffer = AlignedBuffer::allocate<vector_size_t>(values.size(), pool_.get());
+      std::copy(values.begin(), values.end(), buffer->asMutable<vector_size_t>());
+      return buffer;
+    };
+    const auto encoded = [&](const std::vector<T>& data) {
+      auto flat = makeFlatVector<T>(data);
+      auto indices = AlignedBuffer::allocate<vector_size_t>(data.size(), pool_.get());
+      for (vector_size_t row = 0; row < flat->size(); ++row) {
+        indices->template asMutable<vector_size_t>()[row] = row;
+      }
+      return BaseVector::wrapInDictionary(nullptr, indices, flat->size(), flat);
+    };
+    const T minusZero = static_cast<T>(-0.0);
+    const auto version = [&](int64_t sequence, int8_t kind, const std::vector<T>& a,
+        const std::vector<T>& keys, const std::vector<int64_t>& values) {
+      auto array = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 1,
+          offsets({0}), offsets({static_cast<vector_size_t>(a.size())}), encoded(a));
+      auto map = std::make_shared<MapVector>(pool_.get(), type->childAt(3), nullptr, 1,
+          offsets({0}), offsets({static_cast<vector_size_t>(keys.size())}), encoded(keys),
+          makeFlatVector<int64_t>(values));
+      return std::make_shared<RowVector>(pool_.get(), type, nullptr, 1, std::vector<VectorPtr>{
+          makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({sequence}), array, map,
+          makeFlatVector<int8_t>({kind})});
+    };
+    std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(0, 0, {minusZero, T{0}, T{1}, T{0}}, {minusZero, T{0}, T{1}}, {10, 20, 30})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(1, 1, {T{0}}, {T{0}}, {20})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(2, 0, {T{2}}, {T{0}, T{2}}, {21, 40})}));
+    AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::COLLECT}, {3, AggFunction::MERGE_MAP}},
+        MergeDeletePolicy{false, true});
+    merger.initialize(std::move(readers));
+    auto result = drainAll(merger);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->size(), 1);
+    auto* outArray = result->childAt(2)->as<ArrayVector>();
+    ASSERT_EQ(outArray->sizeAt(0), 4);
+    const auto start = outArray->offsetAt(0);
+    auto* elements = outArray->elements()->asFlatVector<T>();
+    EXPECT_EQ(elements->valueAt(start), T{0});
+    EXPECT_TRUE(std::signbit(elements->valueAt(start)));
+    EXPECT_EQ(elements->valueAt(start + 1), T{1});
+    EXPECT_EQ(elements->valueAt(start + 2), T{0});
+    EXPECT_FALSE(std::signbit(elements->valueAt(start + 2)));
+    EXPECT_EQ(elements->valueAt(start + 3), T{2});
+
+    auto* outMap = result->childAt(3)->as<MapVector>();
+    ASSERT_EQ(outMap->sizeAt(0), 4);
+    auto* keys = outMap->mapKeys()->asFlatVector<T>();
+    auto* values = outMap->mapValues()->asFlatVector<int64_t>();
+    std::vector<int64_t> observed(4, -1);
+    for (auto index = outMap->offsetAt(0); index < outMap->offsetAt(0) + 4; ++index) {
+      auto key = keys->valueAt(index);
+      ASSERT_TRUE(key == T{0} || key == T{1} || key == T{2});
+      const size_t position = key == T{0} ? (std::signbit(key) ? 0 : 1) : (key == T{1} ? 2 : 3);
+      ASSERT_EQ(observed[position], -1);
+      observed[position] = values->valueAt(index);
+    }
+    EXPECT_EQ(observed, (std::vector<int64_t>{10, 21, 30, 40}));
+  };
+  exercise.template operator()<float>();
+  exercise.template operator()<double>();
+}
+
+TEST_F(AggregationMergeReaderTest, RowCollectAndUnkeyedNestedUpdateRefineSdkFloatingIdentity) {
+  const auto exercise = [&]<typename T>(bool deep) {
+    auto sampleType = ROW({"sample", "channel"}, {CppToType<T>::create(), BIGINT()});
+    auto elementType = deep ? ROW({"label", "detail"}, {BIGINT(), sampleType}) : sampleType;
+    auto type = ROW({"key", "seq", "a", "b", "_VALUE_KIND"},
+        {BIGINT(), BIGINT(), ARRAY(elementType), ARRAY(elementType), TINYINT()});
+    const auto offsets = [&](vector_size_t value) {
+      auto buffer = AlignedBuffer::allocate<vector_size_t>(1, pool_.get());
+      buffer->asMutable<vector_size_t>()[0] = value;
+      return buffer;
+    };
+    const auto version = [&](int64_t seq, int8_t kind, const std::vector<T>& samples,
+        const std::vector<int64_t>& channels) {
+      const auto rows = static_cast<vector_size_t>(samples.size());
+      auto fields = std::make_shared<RowVector>(pool_.get(), sampleType, nullptr, rows,
+          std::vector<VectorPtr>{makeFlatVector<T>(samples), makeFlatVector<int64_t>(channels)});
+      VectorPtr elements = fields;
+      if (deep) {
+        elements = std::make_shared<RowVector>(pool_.get(), elementType, nullptr, rows,
+            std::vector<VectorPtr>{makeFlatVector<int64_t>(std::vector<int64_t>(rows, 7)), fields});
+      }
+      auto indices = AlignedBuffer::allocate<vector_size_t>(rows, pool_.get());
+      for (vector_size_t index = 0; index < rows; ++index) indices->asMutable<vector_size_t>()[index] = index;
+      elements = BaseVector::wrapInDictionary(nullptr, indices, rows, elements);
+      auto a = std::make_shared<ArrayVector>(pool_.get(), type->childAt(2), nullptr, 1,
+          offsets(0), offsets(rows), elements);
+      auto b = std::make_shared<ArrayVector>(pool_.get(), type->childAt(3), nullptr, 1,
+          offsets(0), offsets(rows), elements);
+      return std::make_shared<RowVector>(pool_.get(), type, nullptr, 1, std::vector<VectorPtr>{
+          makeFlatVector<int64_t>({1}), makeFlatVector<int64_t>({seq}), a, b, makeFlatVector<int8_t>({kind})});
+    };
+    const T minusZero = static_cast<T>(-0.0);
+    std::vector<std::unique_ptr<RowReaderWrapper>> readers;
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(0, 0, {minusZero, T{0}, T{1}, T{0}}, {10, 10, 20, 10})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(1, 1, {T{0}}, {10})}));
+    readers.push_back(std::make_unique<TestRowReaderWrapper>(std::vector<RowVectorPtr>{
+        version(2, 0, {T{2}}, {30})}));
+    AggregationMergeReader merger({0}, 1, type, {{2, AggFunction::COLLECT}, {3, AggFunction::NESTED_UPDATE}},
+        MergeDeletePolicy{false, true});
+    merger.initialize(std::move(readers));
+    auto result = drainAll(merger);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(result->size(), 1);
+    for (int col : {2, 3}) {
+      const auto* array = result->childAt(col)->as<ArrayVector>();
+      ASSERT_EQ(array->sizeAt(0), col == 2 ? 4 : 3);
+      const auto* rows = array->elements()->as<RowVector>();
+      if (deep) rows = rows->childAt(1)->as<RowVector>();
+      const auto* samples = rows->childAt(0)->asFlatVector<T>();
+      const auto* channels = rows->childAt(1)->asFlatVector<int64_t>();
+      auto offset = array->offsetAt(0);
+      EXPECT_EQ(samples->valueAt(offset), T{0});
+      EXPECT_TRUE(std::signbit(samples->valueAt(offset)));
+      EXPECT_EQ(channels->valueAt(offset), 10);
+      EXPECT_EQ(samples->valueAt(offset + 1), T{1});
+      EXPECT_EQ(channels->valueAt(offset + 1), 20);
+      if (col == 2) {
+        EXPECT_EQ(samples->valueAt(offset + 2), T{0});
+        EXPECT_FALSE(std::signbit(samples->valueAt(offset + 2)));
+        EXPECT_EQ(channels->valueAt(offset + 2), 10);
+      }
+      EXPECT_EQ(samples->valueAt(offset + array->sizeAt(0) - 1), T{2});
+      EXPECT_EQ(channels->valueAt(offset + array->sizeAt(0) - 1), 30);
+    }
+  };
+  for (bool deep : {false, true}) {
+    exercise.template operator()<float>(deep);
+    exercise.template operator()<double>(deep);
+  }
 }
 
 TEST_F(AggregationMergeReaderTest, CollectRetractsOneMatchingElementNotEveryDuplicate) {

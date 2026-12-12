@@ -33,7 +33,8 @@ class WorkerIncarnationRecoveryTest {
     @Test
     void retiredIncarnationClosesEvenNeverDeliveredExpiredOldEpochRequest() {
         TaskRequest old;
-        try (var first = new TaskManager(ProcessIncarnationStore.open(directory))) {
+        try (var first = new TaskManager(ProcessIncarnationStore.open(directory),
+                TaskLifecycleMetrics.disabled())) {
             first.requireControlEpochHandshake();
             first.observeControlEpoch(1);
             old = request(first).toBuilder().setDeadlineEpochMs(1).build();
@@ -50,7 +51,8 @@ class WorkerIncarnationRecoveryTest {
             assertThatThrownBy(() -> first.sealAdmission(CanonicalTaskAdmissionSeals.create(future)))
                     .isInstanceOf(ControlEpochFenceException.class);
         }
-        try (var restarted = new TaskManager(ProcessIncarnationStore.open(directory))) {
+        try (var restarted = new TaskManager(ProcessIncarnationStore.open(directory),
+                TaskLifecycleMetrics.disabled())) {
             restarted.requireControlEpochHandshake();
             restarted.observeControlEpoch(2);
             var receipt = restarted.sealAdmission(CanonicalTaskAdmissionSeals.create(old)).orElseThrow();
@@ -73,8 +75,9 @@ class WorkerIncarnationRecoveryTest {
     @Test
     void liveCurrentIncarnationStillRequiresExactAdmissionSealAndCannotBeRebuilt() {
         var store = ProcessIncarnationStore.open(directory);
-        try (var manager = new TaskManager(store)) {
-            assertThatThrownBy(() -> new TaskManager(store)).hasMessageContaining("already claimed");
+        try (var manager = new TaskManager(store, TaskLifecycleMetrics.disabled())) {
+            assertThatThrownBy(() -> new TaskManager(store, TaskLifecycleMetrics.disabled()))
+                    .hasMessageContaining("already claimed");
             var request = request(manager);
             var exact = CanonicalTaskAdmissionSeals.create(request);
             assertThat(manager.sealAdmission(exact).orElseThrow().getExecutionDrainState())

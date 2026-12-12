@@ -8,6 +8,7 @@ import java.util.Objects;
 @Experimental
 public record SnapshotPinOwner(String indexId, int generation, String attemptId) {
     private static final String DATASET_PREFIX = "training-dataset:";
+    private static final String MATERIALIZATION_PREFIX = "materialization-generation:";
 
     public SnapshotPinOwner {
         if (indexId == null || indexId.isBlank()) {
@@ -40,6 +41,61 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
             throw new IllegalArgumentException("Expected a Training Dataset snapshot owner");
         }
         return this;
+    }
+
+    /** The original materialization generation holds its accepted output until its no-reader retirement. */
+    public static SnapshotPinOwner forMaterializationGeneration(java.util.UUID generation, java.util.UUID attempt) {
+        Objects.requireNonNull(generation);
+        Objects.requireNonNull(attempt);
+        return new SnapshotPinOwner(MATERIALIZATION_PREFIX + generation, 0, attempt.toString());
+    }
+
+    /** Requires the existing neutral pin tuple in its exact independent generation namespace. */
+    public SnapshotPinOwner requireMaterializationGeneration() {
+        if (!indexId.startsWith(MATERIALIZATION_PREFIX) || !equals(forMaterializationGeneration(
+                java.util.UUID.fromString(indexId.substring(MATERIALIZATION_PREFIX.length())),
+                java.util.UUID.fromString(attemptId)))) {
+            throw new IllegalArgumentException("Expected a materialization generation snapshot owner");
+        }
+        return this;
+    }
+
+    /** Independent generated-value generation owner, never an index descriptor or integer generation. */
+    public static SnapshotPinOwner forGeneratedValueGeneration(String identityDigest) {
+        return fromId(org.pangrova.common.connector.SnapshotPinTags.generatedValueOwnerId(identityDigest));
+    }
+
+    /** Recognizes only the independently typed generated-value generation namespace. */
+    public boolean isGeneratedValueGeneration() {
+        String prefix = org.pangrova.common.connector.SnapshotPinTags.GENERATED_VALUE_OWNER_PREFIX;
+        if (!indexId.startsWith(prefix)) return false;
+        String digest = indexId.substring(prefix.length());
+        return org.pangrova.common.crypto.Sha256Digests.isSha256Hex(digest)
+                && equals(forGeneratedValueGeneration(digest));
+    }
+
+    /** Exact generated-value owner, never a Dataset or index owner alias. */
+    public SnapshotPinOwner requireGeneratedValueGeneration() {
+        if (!isGeneratedValueGeneration()) {
+            throw new IllegalArgumentException("Expected a generated-value generation snapshot owner");
+        }
+        return this;
+    }
+
+    /** Existing non-index retained source accepts its two explicitly supported independent owners. */
+    public SnapshotPinOwner requireRetainedSourceOwner() {
+        if (indexId.startsWith(org.pangrova.common.connector.SnapshotPinTags.GENERATED_VALUE_OWNER_PREFIX)) {
+            return requireGeneratedValueGeneration();
+        }
+        return requireTrainingDataset();
+    }
+
+    /** Original retained media input is held by its actual write execution until joined publication. */
+    public static SnapshotPinOwner forOriginalRetainedMedia(String executionId) {
+        if (executionId == null || executionId.isBlank()) {
+            throw new IllegalArgumentException("Original retained media requires its write execution");
+        }
+        return new SnapshotPinOwner("original-blob-write:" + executionId, 0, "retained-media");
     }
 
     /** Returns the canonical durable identity used by the pin ledger and connector tags. */

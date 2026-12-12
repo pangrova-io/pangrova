@@ -5,6 +5,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.enums.StatementType;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
@@ -32,37 +33,18 @@ public record CreateTableStatement(
         properties = Map.copyOf(properties);
     }
 
-    /** Backward-compatible constructor without sort order. */
-    public CreateTableStatement(Identifier tableName, List<ColumnDefinition> columns,
-                                boolean ifNotExists, List<String> primaryKeyColumns,
-                                List<String> partitionColumns, Optional<String> comment,
-                                Map<String, String> properties) {
-        this(tableName, columns, ifNotExists, primaryKeyColumns, partitionColumns,
-                List.of(), false, comment, properties);
-    }
-
     /**
      * Column name + structured type with optional auto-embedding specification.
      *
      * @param name          the column name
      * @param type          the structured column type
      * @param nullable      whether column allows NULLs (true = nullable, false = NOT NULL)
-     * @param defaultValue  optional default value expression as string
+     * @param defaultValue  optional typed default literal
      * @param embeddingSpec optional auto-embedding specification for GENERATED ALWAYS AS columns
      */
     public record ColumnDefinition(String name, DataTypeSpec type, boolean nullable,
-                                   Optional<String> defaultValue,
+                                   Optional<Literal> defaultValue,
                                    Optional<AutoEmbeddingColumnSpec> embeddingSpec) {
-
-        /** Backward-compatible constructor for columns without auto-embedding. */
-        public ColumnDefinition(String name, DataTypeSpec type) {
-            this(name, type, true, Optional.empty(), Optional.empty());
-        }
-
-        /** Constructor with embedding spec only (existing API). */
-        public ColumnDefinition(String name, DataTypeSpec type, Optional<AutoEmbeddingColumnSpec> embeddingSpec) {
-            this(name, type, true, Optional.empty(), embeddingSpec);
-        }
 
         /**
          * Returns the canonical string representation of the column type,

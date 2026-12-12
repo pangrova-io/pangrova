@@ -1,8 +1,8 @@
 package org.pangrova.server.worker.embedding;
 
 import org.pangrova.config.ConfigValidator;
-import org.pangrova.server.worker.bootstrap.CdcWorkerRuntimeBootstrap;
 import org.pangrova.server.worker.bootstrap.WorkerConfiguration;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -33,12 +33,103 @@ public final class EmbeddedWorker implements AutoCloseable {
      * listening on {@code coordinatorHttpPort} when no explicit URL is configured.
      */
     public static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort) {
+        return start(configuration, coordinatorHttpPort, java.util.Optional.empty(), java.util.Optional.empty());
+    }
+
+    /** Existing startup flow, with the separately verified Paimon role supplied only by its trusted host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedPaimonWrites(PangrovaConfiguration configuration,
+            int coordinatorHttpPort, org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole role) {
+        return start(configuration, coordinatorHttpPort, java.util.Optional.of(role), java.util.Optional.empty());
+    }
+
+    /** Starts the existing Worker with independent SDK roles supplied by its trusted host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedOriginalSdkWrites(PangrovaConfiguration configuration,
+            int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        return start(configuration, coordinatorHttpPort, originalPaimon, originalIceberg);
+    }
+
+    private static EmbeddedWorker start(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                java.util.Optional.empty());
+    }
+
+    /** Explicit, already verified read-only event-history evidence; no ordinary startup enrollment. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, java.util.Optional.empty());
+    }
+
+    /** Starts the original Worker using independent, already verified read-only acceptance statements. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance,
+                org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease.unavailable());
+    }
+
+    /** Starts the original Worker with separate independently signed index roles, never by default. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, java.util.Optional.empty());
+    }
+
+    /** Existing embedding path for independently verified Paimon OSS logical reads. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
+                java.util.Optional.empty());
+    }
+
+    /** The trusted deployment owner may install a separately accepted exact-only FILE preparation host. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance) {
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
-        bootstrap.installProductionCatalogRuntime();
-        CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
-        bootstrap.start();
+        try {
+            org.pangrova.server.worker.bootstrap.PangrovaWorkerMain.installConfiguredRoles(
+                    configuration, bootstrap, originalPaimon, originalIceberg,
+                    realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
+                    exactStageAcceptance);
+            bootstrap.start();
+        } catch (RuntimeException | Error failure) {
+            org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
+            throw failure;
+        }
         return new EmbeddedWorker(config, bootstrap);
     }
 

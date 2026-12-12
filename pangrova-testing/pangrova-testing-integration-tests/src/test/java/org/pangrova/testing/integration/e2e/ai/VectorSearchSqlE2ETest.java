@@ -388,6 +388,82 @@ class VectorSearchSqlE2ETest extends PangrovaE2ETestBase {
     // Utility
     // -----------------------------------------------------------------------
 
+    @Nested
+    @DisplayName("DML Keeps Indexed Vector Search Exact")
+    class DmlAgainstVectorIndex {
+
+        private void seeded() {
+            executeDdl("CREATE TABLE " + fqn() + " (id BIGINT, embedding VECTOR(4))");
+            executeDml("INSERT INTO " + fqn() + " VALUES "
+                    + "(1, ARRAY[1.0, 0.0, 0.0, 0.0]),"
+                    + "(2, ARRAY[0.0, 1.0, 0.0, 0.0]),"
+                    + "(3, ARRAY[0.0, 0.0, 1.0, 0.0]),"
+                    + "(4, ARRAY[0.0, 0.0, 0.0, 1.0])");
+            executeDdl("CREATE INDEX idx_vec_dml ON " + fqn()
+                    + "(embedding) USING VECTOR WITH ('algorithm'='HNSW', 'metric'='L2')");
+            org.awaitility.Awaitility.await("vector index published")
+                    .atMost(java.time.Duration.ofSeconds(60))
+                    .pollInterval(java.time.Duration.ofMillis(500))
+                    .untilAsserted(() -> assertThat(executeQuery(
+                            "SHOW INDEXES FROM " + fqn()).stream()
+                            .filter(row -> "idx_vec_dml".equals(row.getRaw("index_name")))
+                            .map(row -> row.getRaw("state")))
+                            .containsExactly("READY"));
+        }
+
+        private List<Object> nearestIds(double[] query, int limit) {
+            String literal = java.util.Arrays.stream(query)
+                    .mapToObj(String::valueOf)
+                    .collect(java.util.stream.Collectors.joining(
+                            ", ", "ARRAY[", "]"));
+            return executeQuery("SELECT id FROM " + fqn()
+                            + " ORDER BY l2_distance(embedding, " + literal + ") ASC LIMIT " + limit)
+                    .stream()
+                    .map(row -> row.getRaw("id"))
+                    .toList();
+        }
+
+        @Test
+        @DisplayName("DELETE removes the row from indexed KNN results")
+        void deleteIsInvisibleToIndexedSearch() {
+            seeded();
+            assertThat(nearestIds(new double[] {1.0, 0.0, 0.0, 0.0}, 1))
+                    .containsExactly(1L);
+
+            executeDml("DELETE FROM " + fqn() + " WHERE id = 1");
+
+            assertThat(nearestIds(new double[] {1.0, 0.0, 0.0, 0.0}, 3))
+                    .as("deleted vector must not be returned by an indexed search")
+                    .doesNotContain(1L)
+                    .containsExactlyInAnyOrder(2L, 3L, 4L);
+            assertThat(executeQuery("SELECT id FROM " + fqn()).stream()
+                    .map(row -> row.getRaw("id")).toList())
+                    .doesNotContain(1L);
+        }
+
+        @Test
+        @DisplayName("UPDATE moves the row to its new position in indexed KNN results")
+        void updateRepositionsIndexedSearch() {
+            seeded();
+            // Retire the exact match in this direction so the updated row is the
+            // unique nearest neighbour afterwards.
+            executeDml("DELETE FROM " + fqn() + " WHERE id = 3");
+            assertThat(nearestIds(new double[] {0.0, 0.0, 1.0, 0.0}, 1))
+                    .isNotEmpty()
+                    .doesNotContain(3L);
+
+            executeDml("UPDATE " + fqn() + " SET embedding = ARRAY[0.0, 0.0, 1.0, 0.0]"
+                    + " WHERE id = 1");
+
+            assertThat(nearestIds(new double[] {0.0, 0.0, 1.0, 0.0}, 1))
+                    .as("updated row must be nearest in its new direction")
+                    .containsExactly(1L);
+            assertThat(nearestIds(new double[] {1.0, 0.0, 0.0, 0.0}, 1))
+                    .as("the old direction must no longer match the updated row")
+                    .doesNotContain(1L);
+        }
+    }
+
     private void assertDistancesAscending(List<TypedRow> rows) {
         for (int i = 0; i < rows.size() - 1; i++) {
             double d1 = ((Number) rows.get(i).getRaw("dist")).doubleValue();

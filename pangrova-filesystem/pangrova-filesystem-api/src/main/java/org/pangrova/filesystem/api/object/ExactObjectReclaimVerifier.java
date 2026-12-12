@@ -1,14 +1,15 @@
 package org.pangrova.filesystem.api.object;
 
-import org.pangrova.filesystem.api.enums.ExactDeleteFailure;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -83,6 +84,22 @@ public final class ExactObjectReclaimVerifier {
             if (prior != null && prior != failure) failure.addSuppressed(prior);
             throw failure;
         }
+    }
+
+    /**
+     * Verifies a positive historical version through a sequence of joined bounded responses.
+     * The provider owns each exact response's version/length checks, and classifies any initial
+     * absence before opening its body. Later incomplete observations cannot become success.
+     */
+    public static boolean matchesRanges(long sizeBytes, String expectedSha256,
+            ExactObjectRangeTransfer.RangeInput reader, Runnable requireOwner) throws IOException {
+        if (sizeBytes <= 0 || !Sha256Digests.isSha256Hex(expectedSha256)) {
+            throw new IllegalArgumentException("Invalid exact object byte receipt");
+        }
+        String observed = ExactObjectRangeTransfer.streamRangesTo(sizeBytes, ExactObjectRangeTransfer.MAX_RANGE_BYTES,
+                reader, OutputStream.nullOutputStream(), ignored -> {}, ignored -> {},
+                () -> checkpoint(requireOwner));
+        return Sha256Digests.equalSha256(observed, expectedSha256);
     }
 
     /** The caller owns the already version/length-checked stream and closes it on every outcome. */

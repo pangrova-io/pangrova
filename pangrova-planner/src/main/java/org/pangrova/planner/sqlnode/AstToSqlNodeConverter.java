@@ -44,6 +44,8 @@ import org.apache.calcite.sql.SqlPivot;
 import org.apache.calcite.sql.SqlSelect;
 import org.apache.calcite.sql.SqlSelectKeyword;
 import org.apache.calcite.sql.SqlSnapshot;
+import org.apache.calcite.sql.SqlStarExclude;
+import org.apache.calcite.sql.SqlUnnestOperator;
 import org.apache.calcite.sql.SqlUnpivot;
 import org.apache.calcite.sql.SqlUnresolvedFunction;
 import org.apache.calcite.sql.SqlWith;
@@ -159,41 +161,16 @@ public final class AstToSqlNodeConverter {
         SqlNode where = query.where().map(this::convertExpression).orElse(null);
         SqlNodeList groupBy = convertGroupBy(query.groupBy());
         SqlNode having = query.having().map(this::convertExpression).orElse(null);
+        SqlNodeList windows = query.windowDefinitions().isEmpty() ? null
+                : new SqlNodeList(query.windowDefinitions().stream()
+                        .map(exprConverter::convertWindowDeclaration).toList(), POS);
         SqlNodeList orderBy = convertOrderBy(query.orderBy());
         SqlNode fetch = query.limit().map(this::convertExpression).orElse(null);
         SqlNode offset = query.offset().map(this::convertExpression).orElse(null);
 
-        if (query.qualify().isEmpty()) {
-            return new SqlSelect(POS, keywords, selectList, from, where,
-                    groupBy, having, null, orderBy, offset, fetch, null);
-        }
-
-        // QUALIFY rewrite: wrap query in a subquery that computes the qualify
-        // predicate as a hidden column, then filter on it in an outer query.
-        // Original:  SELECT <cols> FROM t WHERE ... QUALIFY <pred>
-        // Rewrite:   SELECT <cols> FROM (
-        //              SELECT *, <pred> AS __qualify__ FROM t WHERE ...
-        //            ) __qsub WHERE __qualify__
-        String qualifyAlias = "__qualify__";
-        SqlNode qualifyExpr = convertExpression(query.qualify().get());
-        SqlNode qualifyAliased = SqlStdOperatorTable.AS.createCall(POS, qualifyExpr,
-                new SqlIdentifier(qualifyAlias, POS));
-
-        // Inner select: *, <qualify_pred> AS __qualify__
-        List<SqlNode> innerItems = new ArrayList<>();
-        innerItems.add(SqlIdentifier.star(POS));
-        innerItems.add(qualifyAliased);
-        SqlNodeList innerSelectList = new SqlNodeList(innerItems, POS);
-
-        SqlSelect inner = new SqlSelect(POS, keywords, innerSelectList, from, where,
-                groupBy, having, null, null, null, null, null);
-
-        // Outer: SELECT <original_cols> FROM (inner) __qsub WHERE __qualify__
-        SqlNode outerFrom = SqlStdOperatorTable.AS.createCall(POS, inner,
-                new SqlIdentifier("__qsub", POS));
-        SqlNode outerWhere = new SqlIdentifier(qualifyAlias, POS);
-        return new SqlSelect(POS, null, selectList, outerFrom, outerWhere,
-                null, null, null, orderBy, offset, fetch, null);
+        SqlNode qualify = query.qualify().map(this::convertExpression).orElse(null);
+        return new SqlSelect(POS, keywords, selectList, from, where,
+                groupBy, having, windows, qualify, orderBy, offset, fetch, null);
     }
 
     // ── Select items ──
@@ -234,7 +211,16 @@ public final class AstToSqlNodeConverter {
         JoinType calciteJoinType = mapJoinType(join.joinType());
         SqlNode right = convertTableRef(join.right());
         SqlNode condition = join.condition().map(this::convertExpression).orElse(null);
-        JoinConditionType condType = condition != null ? JoinConditionType.ON : JoinConditionType.NONE;
+        JoinConditionType condType;
+        if (condition != null) {
+            condType = JoinConditionType.ON;
+        } else if (!join.usingColumns().isEmpty()) {
+            condType = JoinConditionType.USING;
+            condition = new SqlNodeList(join.usingColumns().stream()
+                    .map(column -> (SqlNode) new SqlIdentifier(column, POS)).toList(), POS);
+        } else {
+            condType = JoinConditionType.NONE;
+        }
         return new SqlJoin(POS, left, SqlLiteral.createBoolean(false, POS),
                 calciteJoinType.symbol(POS), right, condType.symbol(POS), condition);
     }
@@ -316,22 +302,49 @@ public final class AstToSqlNodeConverter {
         SqlNode unnest;
         if (funcRef.functionType() == TableFunctionType.POSEXPLODE
                 || funcRef.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
-            // Preserve the value column followed by the ordinality column.
-            unnest = new org.apache.calcite.sql.SqlUnnestOperator(true)
+            // Keep the standard UNNEST layout through validation and relational lowering.
+            unnest = new SqlUnnestOperator(true)
                     .createCall(POS, argument);
         } else {
             unnest = SqlStdOperatorTable.UNNEST.createCall(POS, argument);
         }
-        if (funcRef.alias().isPresent()) {
-            List<SqlNode> operands = new java.util.ArrayList<>();
-            operands.add(unnest);
-            operands.add(new SqlIdentifier(funcRef.alias().get(), POS));
-            for (String colAlias : funcRef.columnAliases()) {
-                operands.add(new SqlIdentifier(colAlias, POS));
-            }
-            return SqlStdOperatorTable.AS.createCall(POS, operands.toArray(SqlNode[]::new));
+        if (funcRef.functionType() == TableFunctionType.POSEXPLODE) {
+            return positionFirst(funcRef, unnest);
         }
-        return unnest;
+        return aliasTableFunction(unnest, funcRef, funcRef.columnAliases());
+    }
+
+    private static SqlNode aliasTableFunction(SqlNode node, TableFunctionRef funcRef, List<String> columnAliases) {
+        if (funcRef.alias().isEmpty()) {
+            return node;
+        }
+        List<SqlNode> operands = new ArrayList<>();
+        operands.add(node);
+        operands.add(new SqlIdentifier(funcRef.alias().orElseThrow(), POS));
+        for (String columnAlias : columnAliases) {
+            operands.add(new SqlIdentifier(columnAlias, POS));
+        }
+        return SqlStdOperatorTable.AS.createCall(POS, operands.toArray(SqlNode[]::new));
+    }
+
+    /** POSEXPLODE exposes the position before the collection's expanded fields. */
+    private static SqlNode positionFirst(TableFunctionRef funcRef, SqlNode unnest) {
+        // Bind aliases against the standard element(s)-then-ordinality layout first.
+        // This preserves Calcite's column count, types, and scalar table-alias behavior.
+        var columns = new ArrayList<>(funcRef.columnAliases());
+        String position = SqlUnnestOperator.ORDINALITY_COLUMN_NAME;
+        if (!columns.isEmpty()) {
+            position = columns.remove(0);
+            columns.add(position);
+        }
+        SqlNode input = aliasTableFunction(unnest, funcRef, columns);
+        var ordinal = new SqlIdentifier(position, POS);
+        // Let Calcite derive the remaining fields: ARRAY, MAP and ROW may have different widths.
+        var rest = new SqlStarExclude(POS, SqlIdentifier.star(POS),
+                new SqlNodeList(List.of(new SqlIdentifier(position, POS)), POS));
+        var projection = new SqlSelect(POS, null, new SqlNodeList(List.of(ordinal, rest), POS),
+                input, null, null, null, null, null, null, null, null, null);
+        return aliasTableFunction(SqlStdOperatorTable.LATERAL.createCall(POS, projection), funcRef, List.of());
     }
 
     private SqlNode convertGenerateSeries(TableFunctionRef funcRef) {
@@ -384,23 +397,10 @@ public final class AstToSqlNodeConverter {
             return convertExpression(gbe.expression());
         }
         if (item instanceof GroupingSets gs) {
-            List<List<Expression>> sets = gs.sets();
-            if (isRollupPattern(sets)) {
-                SqlNode[] cols = sets.get(0).stream()
-                        .map(this::convertExpression).toArray(SqlNode[]::new);
-                return SqlStdOperatorTable.ROLLUP.createCall(POS, cols);
-            }
-            if (isCubePattern(sets)) {
-                SqlNode[] cols = sets.get(0).stream()
-                        .map(this::convertExpression).toArray(SqlNode[]::new);
-                return SqlStdOperatorTable.CUBE.createCall(POS, cols);
-            }
-            return SqlStdOperatorTable.GROUPING_SETS.createCall(
-                    POS,
-                    sets.stream()
-                            .map(set -> (SqlNode) new SqlNodeList(
-                                    set.stream().map(this::convertExpression).toList(), POS))
-                            .toArray(SqlNode[]::new));
+            // Preserve explicit grouping membership. Cardinality alone cannot establish
+            // that a collection is a ROLLUP prefix sequence or a CUBE power set.
+            return SqlStdOperatorTable.GROUPING_SETS.createCall(POS,
+                    gs.sets().stream().map(this::convertGroupingSet).toArray(SqlNode[]::new));
         }
         if (item instanceof CubeGroupBy cube) {
             return SqlStdOperatorTable.CUBE.createCall(
@@ -415,22 +415,16 @@ public final class AstToSqlNodeConverter {
         throw new IllegalArgumentException("Unknown GroupByItem type: " + item.getClass().getSimpleName());
     }
 
-    private boolean isRollupPattern(List<List<Expression>> sets) {
-        if (sets.isEmpty() || !sets.get(sets.size() - 1).isEmpty()) return false;
-        int maxSize = sets.get(0).size();
-        if (maxSize == 0) return false;
-        if (sets.size() != maxSize + 1) return false;
-        for (int i = 0; i < sets.size(); i++) {
-            if (sets.get(i).size() != maxSize - i) return false;
+    /** Match Calcite's grouping syntax: empty set, scalar grouping key, or a ROW of multiple keys. */
+    private SqlNode convertGroupingSet(List<Expression> set) {
+        if (set.isEmpty()) {
+            return new SqlNodeList(List.of(), POS);
         }
-        return true;
-    }
-
-    private boolean isCubePattern(List<List<Expression>> sets) {
-        if (sets.isEmpty()) return false;
-        int n = sets.get(0).size();
-        if (n == 0) return false;
-        return sets.size() == (1 << n) && sets.stream().anyMatch(List::isEmpty);
+        if (set.size() == 1) {
+            return convertExpression(set.get(0));
+        }
+        return SqlStdOperatorTable.ROW.createCall(POS,
+                set.stream().map(this::convertExpression).toArray(SqlNode[]::new));
     }
 
     SqlNodeList convertOrderBy(List<SortItem> orderBy) {
@@ -467,14 +461,16 @@ public final class AstToSqlNodeConverter {
         // axisList: the FOR column(s)
         SqlNodeList axisList = new SqlNodeList(
                 List.of(new SqlIdentifier(unpivot.nameColumn().parts(), POS)), POS);
-        // inList: each source column as a SqlNodeList entry
+        // A source tuple and its optional axis-value tuple are distinct operands.
         List<SqlNode> inItems = unpivot.sourceColumns().stream().map(col -> {
-            SqlIdentifier colId = new SqlIdentifier(col.column().parts(), POS);
+            SqlNodeList sourceColumns = new SqlNodeList(
+                    List.of(new SqlIdentifier(col.column().parts(), POS)), POS);
             if (col.alias().isPresent()) {
-                SqlNode alias = SqlLiteral.createCharString(col.alias().get(), POS);
-                return (SqlNode) new SqlNodeList(List.of(colId, alias), POS);
+                SqlNodeList axisValues = new SqlNodeList(
+                        List.of(SqlLiteral.createCharString(col.alias().get(), POS)), POS);
+                return (SqlNode) SqlStdOperatorTable.AS.createCall(POS, sourceColumns, axisValues);
             }
-            return (SqlNode) new SqlNodeList(List.of(colId), POS);
+            return (SqlNode) sourceColumns;
         }).toList();
         SqlNodeList inList = new SqlNodeList(inItems, POS);
         return new SqlUnpivot(POS, source, includeNulls, measureList, axisList, inList);
@@ -498,14 +494,14 @@ public final class AstToSqlNodeConverter {
         // axisList: FOR column
         SqlNodeList axisList = new SqlNodeList(
                 List.of(new SqlIdentifier(pivot.forColumn().parts(), POS)), POS);
-        // inList: pivot values
+        // Match the Calcite axis-value tuple contract even for one pivot key.
         List<SqlNode> inItems = pivot.inValues().stream().map(pv -> {
-            SqlNode val = convertExpression(pv.value());
+            SqlNodeList axisValues = new SqlNodeList(List.of(convertExpression(pv.value())), POS);
             if (pv.alias().isPresent()) {
-                return (SqlNode) SqlStdOperatorTable.AS.createCall(POS, val,
+                return (SqlNode) SqlStdOperatorTable.AS.createCall(POS, axisValues,
                         new SqlIdentifier(pv.alias().get(), POS));
             }
-            return val;
+            return (SqlNode) axisValues;
         }).toList();
         SqlNodeList inList = new SqlNodeList(inItems, POS);
         return new SqlPivot(POS, source, aggList, axisList, inList);

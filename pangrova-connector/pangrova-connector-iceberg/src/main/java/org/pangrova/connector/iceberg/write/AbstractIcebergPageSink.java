@@ -2,6 +2,7 @@ package org.pangrova.connector.iceberg.write;
 
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.batch.api.reader.ReadableBatch;
+import org.pangrova.batch.api.reader.ColumnOrdinalIndex;
 import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
@@ -128,24 +129,27 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     /**
      * Converts and writes each row synchronously without retaining the caller's batch.
      *
-     * @param batch caller-owned batch, with missing target columns written as null
+     * @param batch caller-owned batch, with missing target columns using their schema write default
      */
     @Override
     public void appendColumnarBatch(ReadableBatch batch) {
         List<Types.NestedField> fields = writeSchema.columns();
         List<String> columns = batch.columns();
+        var sourceOrdinals = ColumnOrdinalIndex.firstOccurrences(columns);
         int[] ordinals = new int[fields.size()];
         for (int column = 0; column < fields.size(); column++) {
-            ordinals[column] = columns.indexOf(fields.get(column).name());
+            ordinals[column] = sourceOrdinals.ordinal(fields.get(column).name());
         }
         int rowCount = batch.rowCount();
         for (int row = 0; row < rowCount; row++) {
             GenericRecord record = GenericRecord.create(parquetSafeSchema);
             for (int column = 0; column < fields.size(); column++) {
-                Object value = ordinals[column] < 0 ? null : batch.value(row, ordinals[column]);
-                Object coerced = IcebergValueCoercion.coerceValue(value, fields.get(column).type());
-                if (fields.get(column).type().typeId() != org.apache.iceberg.types.Type.TypeID.UNKNOWN) {
-                    record.setField(fields.get(column).name(), coerced);
+                var field = fields.get(column);
+                Object coerced = ordinals[column] < 0 ? IcebergValueCoercion.omittedValue(field)
+                        : IcebergValueCoercion.coerceValue(
+                                batch.value(row, ordinals[column]), field.type(), field.name());
+                if (field.type().typeId() != org.apache.iceberg.types.Type.TypeID.UNKNOWN) {
+                    record.setField(field.name(), coerced);
                 }
             }
             writeRecord(record);
@@ -204,7 +208,8 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
 
     private DataWriter<Record> initPartitionWriter(PartitionData partition) {
         PartitionSpec spec = table.spec();
-        String filePath = table.location() + "/data/" + UUID.randomUUID() + ".parquet";
+        String filePath = IcebergOrdinaryDataLocations.newLocation(table, spec, partition,
+                UUID.randomUUID() + ".parquet");
         OutputFile outputFile = table.io().newOutputFile(filePath);
         try {
             var builder = Parquet.writeData(outputFile)
@@ -319,7 +324,7 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
 
     private DataWriter<Record> initUnpartitionedWriter() {
         String filePath = issuedObjectUri == null
-                ? table.location() + "/data/" + UUID.randomUUID() + ".parquet" : issuedObjectUri;
+                ? IcebergOrdinaryDataLocations.newLocation(table, UUID.randomUUID() + ".parquet") : issuedObjectUri;
         OutputFile outputFile = table.io().newOutputFile(filePath);
         try {
             var builder = Parquet.writeData(outputFile)
@@ -417,10 +422,10 @@ abstract sealed class AbstractIcebergPageSink implements ColumnarPageSink
     protected GenericRecord convertRow(TypedRow row) {
         GenericRecord record = GenericRecord.create(parquetSafeSchema);
         for (Types.NestedField field : writeSchema.columns()) {
-            ColumnValue cv = row.containsColumn(field.name())
-                    ? row.get(field.name()) : new ColumnValue.NullValue();
-            Object value = ColumnValue.toRaw(cv);
-            Object coerced = IcebergValueCoercion.coerceValue(value, field.type());
+            Object coerced = row.containsColumn(field.name())
+                    ? IcebergValueCoercion.coerceValue(
+                            ColumnValue.toRaw(row.get(field.name())), field.type(), field.name())
+                    : IcebergValueCoercion.omittedValue(field);
             if (field.type().typeId() != org.apache.iceberg.types.Type.TypeID.UNKNOWN) {
                 record.setField(field.name(), coerced);
             }

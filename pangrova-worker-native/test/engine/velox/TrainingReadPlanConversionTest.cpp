@@ -121,4 +121,42 @@ TEST_F(VeloxPlanConverterTest, TrainingReadRevisionScopeRequiresQualifiedExactPr
   authority->clear_exact_revision_scope_sha256();
   EXPECT_NO_THROW(converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, context));
 }
+// The private Native candidate preserves exact ordered object identity and
+// projection; public Worker/Coordinator admission and official OSS execution
+// are independent qualification gates.
+TEST_F(VeloxPlanConverterTest, TrainingReadPreservesExplicitOssCandidateProjection) {
+  using namespace protocol::v2;
+  VeloxPlanConverter converter(facebook::velox::exec::FunctionRegistrySnapshot::capture());
+  auto envelope = trainingReadEnvelope();
+  auto* read = envelope.mutable_training_read();
+  auto* authority = read->mutable_storage_authority();
+  authority->mutable_catalog()->set_catalog_name("lake");
+  authority->set_root_uri("oss://internal-artifacts/export");
+  authority->set_exact_revision_provider(ExactObjectRevisionRef::PROVIDER_OSS);
+  authority->set_exact_revision_scope_sha256(std::string(32, 'r'));
+  auto* object = read->mutable_object_ranges(0)->mutable_object();
+  object->set_opaque_uri("oss://internal-artifacts/export/object-1");
+  auto* original = object->mutable_exact_revision();
+  original->set_provider(ExactObjectRevisionRef::PROVIDER_OSS);
+  original->set_scope_sha256(authority->exact_revision_scope_sha256());
+  original->set_object_key("export/object-1");
+  original->set_version_id("original-version");
+  original->set_size_bytes(object->size_bytes());
+  auto context = admission();
+  ObjectStoreExecutionBinding scoped;
+  *scoped.mutable_catalog() = authority->catalog();
+  scoped.set_tenant_id("tenant");
+  scoped.set_warehouse_uri("oss://internal-artifacts");
+  auto* settings = scoped.mutable_oss();
+  settings->set_endpoint("https://localhost:9000");
+  settings->set_region("cn-hangzhou");
+  settings->set_path_style_access(true);
+  settings->set_tls_enabled(true);
+  context->storage_binding = scoped.SerializeAsString();
+  auto node = converter.convert(serializePlan(relation(envelope), {"text"}), {}, {}, nullptr, {}, 0, context);
+  const auto native = std::dynamic_pointer_cast<const artifact::TrainingReadNode>(node);
+  ASSERT_NE(native, nullptr);
+  EXPECT_TRUE(native->requiresSingleThread());
+  expectCanonicalOutputField(converter, native->outputType(), 0, "text");
+}
 }  // namespace pangrova::velox::test

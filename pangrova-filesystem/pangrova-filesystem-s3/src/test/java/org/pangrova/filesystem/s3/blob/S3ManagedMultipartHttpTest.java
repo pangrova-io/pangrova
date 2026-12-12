@@ -1,6 +1,5 @@
 package org.pangrova.filesystem.s3.blob;
 
-import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.Test;
@@ -8,6 +7,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;

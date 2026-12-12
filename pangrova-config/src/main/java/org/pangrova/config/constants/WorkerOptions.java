@@ -82,6 +82,12 @@ public final class WorkerOptions {
             .withDescription("Require mutual TLS for native shuffle and result transport")
             .build();
 
+    public static final ConfigOption<Integer> FILE_CUSTODY_TLS_PORT =
+            ConfigOptions.key("worker.task.file-custody.coordinator-tls-port")
+                    .intType().defaultValue(0)
+                    .withDescription("Original Coordinator private task receipt port (0 disables it)")
+                    .build();
+
     public static final ConfigOption<Integer> COPY_TASK_TLS_PORT =
             ConfigOptions.key("worker.copy.task-tls-port")
             .intType()
@@ -373,6 +379,88 @@ public final class WorkerOptions {
             .stringType()
             .withDescription("Shared secret for X-Internal-Auth header between Coordinator and Worker")
             .build();
+
+    // ---- Qualified Worker compaction stage control ----
+
+    public static final ConfigOption<Boolean> COMPACTION_STAGE_ENABLED =
+            ConfigOptions.key("worker.compaction.stage.enabled")
+                    .booleanType().defaultValue(false)
+                    .withDescription("Enable explicitly qualified Worker compaction stage resources")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_ROLES =
+            ConfigOptions.key("worker.compaction.stage.roles")
+                    .stringType().defaultValue("paimon")
+                    .withDescription("Exact Worker compaction roles selected for this already qualified deployment")
+                    .build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_HOST_ARROW_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.host-arrow-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: host-arrow-bytes").build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_VELOX_MEMORY_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.velox-memory-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: velox-memory-bytes").build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_SDK_SPOOL_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.sdk-spool-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: sdk-spool-bytes").build();
+
+    public static final ConfigOption<Long> COMPACTION_SORT_VELOX_SPILL_BYTES =
+            ConfigOptions.key("worker.compaction.stage.native-sort.velox-spill-bytes")
+                    .longType().withDescription("Explicit Native sort reservation: velox-spill-bytes").build();
+
+    public static final ConfigOption<Integer> COMPACTION_SORT_DRIVER_SLOTS =
+            ConfigOptions.key("worker.compaction.stage.native-sort.driver-slots")
+                    .intType().withDescription("Explicit Native sort reservation: driver-slots").build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_ORIGIN =
+            ConfigOptions.key("worker.compaction.stage.control-origin")
+                    .stringType()
+                    .withDescription("Authenticated HTTPS origin of the qualified Coordinator stage service")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_ROOT_CA =
+            ConfigOptions.key("worker.compaction.stage.root-ca")
+                    .stringType()
+                    .withDescription("Mounted PEM roots dedicated to the qualified stage HTTPS service")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_CREDENTIAL_FILE =
+            ConfigOptions.key("worker.compaction.stage.peer-credential-file")
+                    .stringType()
+                    .withDescription("Mounted Worker-specific stage service credential file")
+                    .build();
+
+    public static final ConfigOption<String> COMPACTION_STAGE_DIRECTORY =
+            ConfigOptions.key("worker.compaction.stage.directory")
+                    .stringType()
+                    .withDescription("Existing absolute directory for physical stage drafts")
+                    .build();
+
+    public static final ConfigOption<Long> COMPACTION_STAGE_FILE_LIMIT =
+            ConfigOptions.key("worker.compaction.stage.max-file-bytes")
+                    .longType().defaultValue(1024L * 1024 * 1024)
+                    .withDescription("Maximum bytes in one Worker compaction draft")
+                    .build();
+
+    public static final ConfigOption<Long> COMPACTION_STAGE_SPOOL_LIMIT =
+            ConfigOptions.key("worker.compaction.stage.max-spool-bytes")
+                    .longType().defaultValue(4L * 1024 * 1024 * 1024)
+                    .withDescription("Maximum total draft bytes per active compaction stage")
+                    .build();
+
+    public static final ConfigOption<Integer> COMPACTION_STAGE_CONCURRENCY =
+            ConfigOptions.key("worker.compaction.stage.max-concurrent")
+                    .intType().defaultValue(1)
+                    .withDescription("Maximum qualified physical compaction stages executing concurrently")
+                    .build();
+
+    public static final ConfigOption<Integer> COMPACTION_STAGE_QUEUE =
+            ConfigOptions.key("worker.compaction.stage.queue-capacity")
+                    .intType().defaultValue(1)
+                    .withDescription("Maximum queued physical compaction stages")
+                    .build();
 
     // ---- Feature Flags (all default true except security, per R1.3) ----
 

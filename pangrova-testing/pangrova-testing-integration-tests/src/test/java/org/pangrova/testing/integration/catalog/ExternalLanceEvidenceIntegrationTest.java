@@ -7,6 +7,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -16,7 +17,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.IntSupplier;
 import java.util.function.Supplier;
-import javax.net.ssl.SSLContext;
 import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -41,6 +41,9 @@ import org.pangrova.persistence.catalog.postgresql.source.ExternalLanceObservati
 import org.pangrova.persistence.catalog.postgresql.source.JdbcExternalLanceEvidence;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Receipt;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
@@ -91,29 +94,29 @@ class ExternalLanceEvidenceIntegrationTest {
     @Test
     @Timeout(180)
     void observedOssRegistrationUsesDistinctExternalRootAndOfficialVersionedProvider() throws Exception {
-        OssSdkWireFixture.exercise(temporary, "lance-observed", fixture ->
+        OssSdkWireFixture.exerciseMetadataDiscoveryDefaultTrust(temporary, "lance-observed", fixture ->
                 exerciseObservedOssRegistration(MigratedPostgres.create(), fixture));
     }
 
     static void exerciseObservedRegistration(DataSource db, S3SdkWireFixture.Session fixture) throws Exception {
         exerciseObservedRegistration(db, new ObservedStorage(StorageType.S3, fixture.wire().endpoint(),
-                fixture::provider, () -> fixture.wire().currentObjects().size()));
+                fixture::provider, () -> fixture.wire().currentObjects().size(), () ->
+                        fixture.wire().requests().stream().map(request ->
+                        new ObservedRequest(request.method(), request.path(), request.query())).toList()));
     }
 
     static void exerciseObservedOssRegistration(DataSource db, OssSdkWireFixture.Session fixture) throws Exception {
-        // The production SPI uses its normal system trust owner. Install only this isolated test CA.
-        var previous = SSLContext.getDefault();
-        try {
-            SSLContext.setDefault(fixture.tls());
-            exerciseObservedRegistration(db, new ObservedStorage(StorageType.OSS, fixture.wire().endpoint(),
-                    fixture::provider, () -> fixture.wire().currentObjects().size()));
-        } finally {
-            SSLContext.setDefault(previous);
-        }
+        exerciseObservedRegistration(db, new ObservedStorage(StorageType.OSS, fixture.wire().endpoint(),
+                fixture::provider, () -> fixture.wire().currentObjects().size(), () ->
+                        fixture.wire().requests().stream().map(request ->
+                        new ObservedRequest(request.method(), request.path(), request.query())).toList()));
     }
 
+    private record ObservedRequest(String method, String path, String query) {}
+
     private record ObservedStorage(StorageType type, String endpoint,
-            Supplier<ObjectStoreAccessorProvider> provider, IntSupplier objectCount) {
+            Supplier<ObjectStoreAccessorProvider> provider, IntSupplier objectCount,
+            Supplier<List<ObservedRequest>> requests) {
         String region() { return type == StorageType.S3 ? "us-east-1" : "cn-hangzhou"; }
 
         String externalRoot() {
@@ -199,6 +202,123 @@ class ExternalLanceEvidenceIntegrationTest {
         reopened.revoke(b, second);
         assertThat(registry.loadExternal(next.registration().key())).isEmpty();
         assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
+        exerciseNativeObservationJoin(db, deployment, storage, input, receipts);
+    }
+
+    /** Positive provider/DB contract using the original official SDK captured manifest/member inventory.
+     * Full execution of the official Native parser has its own Rust fixture. */
+    private static void exerciseNativeObservationJoin(DataSource db, SourceCatalogDeployment deployment,
+            ObservedStorage storage, JsonNode input, Map<String, Receipt> receipts) throws Exception {
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var owner = anchors.tryAcquire(UUID.randomUUID().toString(), "fixture-coordinator", "fixture-instance",
+                Duration.ofMinutes(2)).orElseThrow();
+        var registry = registry(db, deployment, new JdbcExecutionTransactionFence());
+        var original = observation(deployment, input, 1, storage.datasetRoot(), receipts);
+        var registration = original.registration();
+        long deadline = System.currentTimeMillis() + 60_000;
+        long observedBytes = original.objects().stream().mapToLong(Receipt::bytes).reduce(0L, Math::addExact);
+        long totalBudget = Math.multiplyExact(2L, observedBytes);
+        var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(),
+                UUID.randomUUID().toString(), registration.datasetUri(), registration.version(), storage.location(),
+                totalBudget, deadline);
+        var currentChecks = new java.util.concurrent.atomic.AtomicInteger();
+        var localChecks = new java.util.concurrent.atomic.AtomicInteger();
+        JdbcExternalLanceEvidence.ManifestObserver observer = (path, bytes, version, end) -> {
+            var selected = input.path("snapshots").path("1");
+            assertThat(path).isEqualTo(selected.path("manifest").asText());
+            try {
+                assertThat(bytes).isEqualTo(input.path("files").path(path).binaryValue());
+            } catch (IOException failure) {
+                throw new IllegalStateException(failure);
+            }
+            var digest = org.pangrova.protocol.checksum.ProtocolChecksums.sha256(bytes);
+            var request = org.pangrova.protocol.v2.LanceExternalManifestObservationRequest.newBuilder()
+                    .setCatalog(org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                            .setCatalogName(deployment.catalog()).setCatalogIncarnationId(deployment.incarnation())
+                            .setCatalogRevision(deployment.revision()))
+                    .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder()
+                            .setTenantId(TENANT).setPrincipal("observer"))
+                    .setVersion(version).setManifestRelativePath(path)
+                    .setManifestBytes(com.google.protobuf.ByteString.copyFrom(bytes)).setManifestSha256(digest)
+                    .setMetadataBudgetBytes(bytes.length).setDeadlineEpochMs(end).build();
+            var result = org.pangrova.protocol.v2.LanceExternalManifestObservationResult.newBuilder()
+                    .setVersion(version).setManifestRelativePath(path).setManifestSha256(digest)
+                    .setPhysicalSchemaSha256(org.pangrova.protocol.v2.Checksum.newBuilder()
+                            .setAlgorithm(org.pangrova.protocol.v2.Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(com.google.protobuf.ByteString.copyFrom(registration.schemaSha256())))
+                    .setRowCount(selected.path("rows").size());
+            selected.path("paths").forEach(value -> result.addRequiredRelativePaths(value.asText()));
+            return org.pangrova.protocol.catalog.LanceExternalManifestCodec.observed(request, result.build());
+        };
+        var verified = registry.externalLanceEvidence().observeAndRegister(intent, observer,
+                currentChecks::incrementAndGet,
+                new JdbcExternalLanceEvidence.OriginalRegistrationOwner(owner, localChecks::incrementAndGet));
+        assertThat(currentChecks.get()).isGreaterThan(10);
+        assertThat(localChecks.get()).isEqualTo(2);
+        assertThat(registry.loadExternal(verified.key()).orElseThrow().sameRegistration(verified)).isTrue();
+        assertThat(verified.version()).isEqualTo(registration.version());
+        assertThat(verified.manifestSha256()).isEqualTo(registration.manifestSha256());
+        assertThat(anchors.release(owner)).isTrue();
+        var replay = new ReplayFixture(storage, registry, anchors, verified, observer, totalBudget);
+        replayExactOriginalVersion(replay, input, receipts);
+        var retirement = anchors.tryAcquire(UUID.randomUUID().toString(), "fixture-coordinator", "fixture-instance",
+                Duration.ofMinutes(2)).orElseThrow();
+        var retirementChecks = new java.util.concurrent.atomic.AtomicInteger();
+        int beforeRetirement = storage.requests().get().size();
+        registry.unregisterExternal(verified, retirement, retirementChecks::incrementAndGet);
+        assertThat(storage.requests().get()).hasSize(beforeRetirement);
+        assertThat(retirementChecks.get()).isEqualTo(2);
+        assertThat(anchors.release(retirement)).isTrue();
+        assertThat(registry.loadExternal(verified.key())).isEmpty();
+        assertThat(storage.objectCount().getAsInt()).isEqualTo(receipts.size());
+    }
+
+    private record ReplayFixture(ObservedStorage storage, JdbcManagedSourceCatalog registry,
+            JdbcExecutionAnchorStore anchors, ExternalSourceRegistration registration,
+            JdbcExternalLanceEvidence.ManifestObserver observer, long totalBudget) {}
+
+    private static void replayExactOriginalVersion(ReplayFixture replay, JsonNode input, Map<String, Receipt> receipts)
+            throws Exception {
+        var storage = replay.storage();
+        var selected = input.path("snapshots").path("1").path("manifest").asText();
+        byte[] sameBytes = input.path("files").path(selected).binaryValue();
+        var firstVersion = receipts.get(selected).version();
+        try (var provider = storage.provider().get()) {
+            var stored = provider.accessor(storage.location().profile()).put(storage.location(), selected,
+                    new ByteArrayInputStream(sameBytes), sameBytes.length, "application/octet-stream");
+            assertThat(stored.immutableVersionId()).isNotEqualTo(firstVersion);
+        }
+        verifyExactReplay(replay, selected, firstVersion);
+    }
+
+    private static void verifyExactReplay(ReplayFixture replay, String manifestPath, String firstVersion)
+            throws Exception {
+        var owner = replay.anchors().tryAcquire(UUID.randomUUID().toString(), "fixture-coordinator", "fixture-instance",
+                Duration.ofMinutes(2)).orElseThrow();
+        var registration = replay.registration();
+        var storage = replay.storage();
+        var intent = new JdbcExternalLanceEvidence.ObservationIntent(registration.key(), registration.registrationId(),
+                registration.datasetUri(), registration.version(), storage.location(), replay.totalBudget(),
+                System.currentTimeMillis() + 60_000);
+        var checkpoints = new java.util.concurrent.atomic.AtomicInteger();
+        var local = new java.util.concurrent.atomic.AtomicInteger();
+        int requests = storage.requests().get().size();
+        var reopened = replay.registry().externalLanceEvidence().observeAndRegister(intent, replay.observer(),
+                checkpoints::incrementAndGet,
+                new JdbcExternalLanceEvidence.OriginalRegistrationOwner(owner, local::incrementAndGet));
+        assertThat(reopened.sameRegistration(registration)).isTrue();
+        assertThat(local.get()).isEqualTo(2);
+        assertThat(checkpoints.get()).isGreaterThan(10);
+        var recorded = storage.requests().get();
+        var exact = recorded.subList(requests, recorded.size()).stream()
+                .filter(request -> request.path().contains("/external/source.lance/")).toList();
+        assertThat(exact).isNotEmpty().allSatisfy(request -> {
+            assertThat(request.method()).isIn("HEAD", "GET");
+            assertThat(request.query()).contains("versionId=");
+        });
+        assertThat(exact.stream().filter(request -> request.path().endsWith("/" + manifestPath)).toList())
+                .isNotEmpty().allSatisfy(request -> assertThat(request.query()).contains(firstVersion));
+        assertThat(replay.anchors().release(owner)).isTrue();
     }
 
     private static JsonNode loadFixture() throws IOException {
@@ -329,8 +449,12 @@ class ExternalLanceEvidenceIntegrationTest {
     }
 
     private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment) {
-        return new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); },
-                (c, execution, owner, incarnation, fence) -> { throw new AssertionError(); },
+        return registry(db, deployment, (c, execution, owner, incarnation, fence) -> { throw new AssertionError(); });
+    }
+
+    private static JdbcManagedSourceCatalog registry(DataSource db, SourceCatalogDeployment deployment,
+            ExecutionTransactionFence fence) {
+        return new JdbcManagedSourceCatalog(db, deployment, ignored -> { throw new AssertionError(); }, fence,
                 new CurrentModelAuthority() {
                     @Override public List<ModelSnapshot> observe(Connection c, String user, Set<String> names) {
                         throw new AssertionError();

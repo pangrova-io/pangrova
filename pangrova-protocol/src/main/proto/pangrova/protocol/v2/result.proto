@@ -24,6 +24,19 @@ message ResultReadGrant {
   uint64 expires_at_epoch_ms = 4;
 }
 
+// Producer-issued authority to resume one detached result stream. The producer mints it only
+// for an attempt whose reader detached while the authority and its byte queue are still live,
+// and only while the detached retention budget still admits another retained result.
+message ResultDetachGrant {
+  SecurityContext security = 1;
+  TaskAttemptId attempt = 2;
+  ResultReadScope scope = 3;
+  uint64 expires_at_epoch_ms = 4;
+  // Detach generation of the attempt. A resume must present the generation the producer minted
+  // for this detach, so an older token can never resume a later one.
+  uint64 detach_generation = 5;
+}
+
 // Immutable, bounded control-plane reference to one task-attempt-private Lance
 // transaction. The key is relative to the connector-bound dataset root and
 // must remain within its exact staging prefix; it is never an arbitrary URI.
@@ -37,6 +50,10 @@ message LanceTransactionReference {
   TaskAttemptId task_attempt = 7;
   // Immutable S3 version returned by the original sidecar PUT. Empty when unavailable.
   string s3_version_id = 8;
+  // Original provider-neutral version acknowledgement; OSS uses only this typed
+  // field. Existing S3 receipts keep their original wire identity. This field
+  // alone does not qualify a provider or establish publication ownership.
+  ExactObjectRevisionRef exact_revision = 9;
 }
 
 // Task-attempt-private Lance transaction reference returned as commit_metadata
@@ -54,6 +71,19 @@ message LanceWriteFragment {
   reserved 9; // Removed inline transaction checksum; reference checksum owns it.
   uint64 rows_written = 10;
   uint64 input_bytes = 11;
+}
+
+// Original managed Blob producer result. Only the actual original retained
+// versions are reported. This is input evidence, never a Dataset transaction.
+message LanceOriginalArrowInputFragment {
+  uint32 contract_version = 1;
+  TaskAttemptId task_attempt = 2;
+  Checksum allocation_sha256 = 3;
+  repeated ArtifactObject objects = 4;
+  uint64 rows_written = 5;
+  uint64 input_bytes = 6;
+  // Exact metadata-only issued task, retained for V156 recovery.
+  OriginalArrowInputTaskIssuance issued_task = 7;
 }
 
 // Bounded immutable metadata from a successful Native physical-file task.
@@ -300,6 +330,11 @@ message ArtifactWorkReport {
   // SHA-256 of the exact frozen canonical NamedStruct, attested after
   // the Native writer validates physical schema and completes the cohort.
   bytes tabular_output_schema_sha256 = 11;
+  // Physical Flight wire schema, distinct from the logical NamedStruct digest above.
+  // Every ordered page attests the exact schema stream hash. Only the designated
+  // terminal partition supplies the bounded schema + EOS bytes (no record batches).
+  bytes tabular_arrow_schema_ipc_sha256 = 12;
+  bytes tabular_arrow_schema_ipc = 13;
 }
 
 // Execution-owner evidence, not publication authority or result consumption.
@@ -389,6 +424,8 @@ message TaskReport {
   // A successful Native OUTPUT reader reports this once at committed Flight close.
   NativeResultDeliveryStats native_result_delivery = 14;
   CdcEventTimeReport cdc_event_time = 15;
+  // Immutable stage-only output; neither a publication nor a physical drain receipt.
+  CompactionStageReceipt compaction_stage_receipt = 16;
 }
 
 message ExecutionEnvelope {

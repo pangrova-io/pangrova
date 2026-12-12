@@ -114,10 +114,16 @@ class QueryLifecycleResponsibilityBoundaryTest {
                 // reports are forwarded to it, but it never drives callback flow.
                 // setCdcCompletions is the same late-wiring seam for the dedicated
                 // CDC report sink; it only receives validated CDC reports.
+                // setCompactionStageReports is the same late-wiring seam for the
+                // compaction stage reporting sink; it only receives validated reports.
+                // setOriginalSdkWrites is the same late-wiring seam for the owner that
+                // publishes original row-mutation writes; it only forwards accepted
+                // task facts, so it configures the callback flow rather than driving it.
                 .containsExactlyInAnyOrder("onTaskStatus", "clearTaskSequence",
                         "supersedesResultNotice", "setWriteCommitFencer",
                         "setWriteQualityGate", "setOperatorStatsRegistry",
-                        "setCdcCompletions");
+                        "setCdcCompletions", "setCompactionStageReports",
+                        "setOriginalSdkWrites");
     }
 
     // ── QueryTimeoutScheduler boundary: timeout enforcement only ──

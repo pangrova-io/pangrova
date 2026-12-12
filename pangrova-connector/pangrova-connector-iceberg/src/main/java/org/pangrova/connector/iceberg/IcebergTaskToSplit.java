@@ -64,7 +64,7 @@ final class IcebergTaskToSplit {
                 .tableName(qualifiedTableName)
                 .dataFileSizeBytes(task.file().fileSizeInBytes())
                 .scanEstimate(task.sizeBytes(), task.estimatedRowsCount())
-                .partitionValues(extractPartitionValues(task))
+                .partitionValues(extractPartitionValues(task, tableSchema))
                 .snapshotId(snapshotId)
                 .dataSequenceNumber(dataSeqNum)
                 .specId(task.spec().specId())
@@ -108,14 +108,15 @@ final class IcebergTaskToSplit {
      * Extracts partition values from a FileScanTask, evaluating hidden partition
      * transforms (year/month/day/hour/bucket/truncate) on the Java side.
      *
-     * <p>For identity partitions, the source column name is used as the key.
+     * <p>For identity partitions the selected schema, not the original partition spec,
+     * supplies the top-level column name for the source ID.
      * For hidden transforms, the partition field name (e.g., "date_year") is used
      * as the key, and the transform-evaluated value is already available in the
      * StructLike partition data from the Iceberg SDK.</p>
      *
      * <p>Validates: Requirements R4.2, R4.3</p>
      */
-    private Map<String, String> extractPartitionValues(FileScanTask task) {
+    private Map<String, String> extractPartitionValues(FileScanTask task, Schema selected) {
         StructLike partition = task.file().partition();
         PartitionSpec spec = task.spec();
         if (partition.size() == 0) {
@@ -127,16 +128,24 @@ final class IcebergTaskToSplit {
         for (int i = 0; i < limit; i++) {
             PartitionField field = fields.get(i);
             Object value = partition.get(i, Object.class);
-            values.put(field.name(), value == null ? "null" : value.toString());
-            logHiddenTransform(field, spec.schema(), value);
+            String name = field.name();
+            if (field.transform().isIdentity()) {
+                // A dropped or nested source cannot supply a top-level constant. The string
+                // transport has no null marker, so never inject a literal "null" for SQL NULL.
+                var source = selected.asStruct().field(field.sourceId());
+                if (source == null || value == null) continue;
+                name = source.name();
+            } else {
+                logHiddenTransform(field, spec.schema(), value);
+            }
+            if (values.putIfAbsent(name, value == null ? "null" : value.toString()) != null) {
+                throw new IllegalArgumentException("Ambiguous Iceberg partition column: " + name);
+            }
         }
         return values;
     }
 
     private void logHiddenTransform(PartitionField field, Schema schema, Object value) {
-        if (field.transform().isIdentity()) {
-            return;
-        }
         Types.NestedField sourceField = schema.findField(field.sourceId());
         if (sourceField != null) {
             LOG.debug("event=hidden_partition_evaluated field={} source_column={} transform={} value={}",

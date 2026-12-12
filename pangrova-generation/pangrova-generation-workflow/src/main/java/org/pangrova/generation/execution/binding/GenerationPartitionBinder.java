@@ -28,6 +28,7 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionPolicy;
 import org.pangrova.protocol.v2.FallbackPolicy;
 import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.OperatorResourceRequirement;
 import org.pangrova.protocol.v2.RetryClass;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
@@ -95,7 +96,7 @@ public final class GenerationPartitionBinder {
             throw new IllegalArgumentException("claimed page differs from its persisted stage contract");
         }
         var templates = frozen.requireStage(stage, spec.stageGraph().modelSnapshots());
-        var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits());
+        var splits = GenerationDispatchProtocolValidator.parseSplits(job, lease.splits(), stage.sourceKeys());
         var materialized = PublishedGenerationBindingResolver.materializePrepared(templates,
                 splits, prepared.publications());
         List<OperatorBinding> bindings = bindAttempt(job, spec, lease, now,
@@ -145,6 +146,9 @@ public final class GenerationPartitionBinder {
                 .clearExpectedSourceObjectIds()
                 .addAllExpectedSourceObjectIds(lease.kind() == GenerationPageKind.RELATIONAL_PARTITION
                         ? List.of() : lease.sourceObjectIds())
+                .setIncludeTabularArrowSchemaIpc(output.getTabularOutputCohort()
+                        == TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                        && spec.stageGraph().isRepresentativeOutputPage(lease.stageId(), lease.partitionId()))
                 .setPublicationFencingToken(lease.fencingToken())
                 .setIdempotencyKey(idempotencyKey)
                 .setWorkUnitId(lease.pageId())

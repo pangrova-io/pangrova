@@ -90,6 +90,12 @@ class FileFixture:
                     self.send_header("Content-Length", "0")
                     self.end_headers()
                     return
+                if owner.size == 0:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "0")
+                    self.send_header("ETag", owner.etag)
+                    self.end_headers()
+                    return
                 first, last = self.headers["Range"].removeprefix("bytes=").split("-")
                 start, stop = int(first), int(last) + 1
                 length = stop - start

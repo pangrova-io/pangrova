@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag;
 
+import org.pangrova.coordinator.query.audit.SourceSnapshotObserver;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.UnavailableExternalShuffleLifecycle;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.scheduler.speculation.SpeculativeStageHandler;
@@ -28,13 +29,16 @@ public record DAGDispatchContext(
         PipelineConfig pipelineConfig,
         ShuffleLifecycleManager shuffleLifecycleManager,
         ResilienceRegistry resilienceRegistry,
-        QueryStateJournal stateJournal
+        QueryStateJournal stateJournal,
+        NativeReadReceiptPorts nativeReadReceiptPorts,
+        SourceSnapshotObserver sourceSnapshotObserver
 ) {
     private static final long DEFAULT_TASK_TIMEOUT_SECONDS = 300;
 
     /** Validates the sole process configuration; zero means its explicit bounded default. */
     public DAGDispatchContext {
         checkNotNull(dispatcher, "dispatcher must not be null");
+        checkNotNull(sourceSnapshotObserver, "sourceSnapshotObserver must not be null");
         // catalogRegistry: nullable — absent in minimal bootstrap without metadata module
         if (taskTimeoutSeconds < 0) {
             throw new IllegalArgumentException("Configured task timeout must not be negative");

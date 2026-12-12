@@ -24,6 +24,13 @@ public interface MetadataService {
 
     List<String> listCatalogs(MetadataSessionContext session);
 
+    /**
+     * Lists serving catalogs from the durable deployment authority, so a coordinator reports a
+     * catalog another coordinator registered even before it has loaded that deployment locally.
+     * Query planning keeps the coordinator-local view of {@link #listCatalogs(MetadataSessionContext)}.
+     */
+    List<String> listDurableCatalogs(MetadataSessionContext session);
+
     /** Reads current deployment authority. Empty means the catalog is absent. */
     Optional<CatalogDescriptor> getCatalogDescriptor(String catalogName);
 
@@ -35,6 +42,50 @@ public interface MetadataService {
             String catalogName, String incarnationId, long revision);
 
     List<String> listSchemas(MetadataSessionContext session, String catalogName);
+
+    /**
+     * Lists the tables of exactly one schema. A catalog-wide or schema-less listing is
+     * intentionally unavailable so callers cannot substitute a single-table resolution
+     * or an unbounded scan for an authoritative schema inventory.
+     */
+    List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+            MetadataSessionContext session, String catalogName, String schemaName);
+
+    /**
+     * Creates one schema through the catalog's connector with exactly the declared properties.
+     * A connector that cannot persist properties rejects a non-empty declaration.
+     */
+    void createSchema(MetadataSessionContext session, String catalogName, String schemaName,
+            Map<String, String> properties);
+
+    /**
+     * Removes one schema that owns no objects. A typed schema absence is reported before any
+     * connector mutation starts; an uncertain mutation outcome remains a failure.
+     */
+    void dropSchema(MetadataSessionContext session, String catalogName, String schemaName);
+
+    /**
+     * Reads the properties the connector published for one existing schema. Empty means the
+     * connector publishes no schema properties at all; an absent schema is a typed failure.
+     */
+    Optional<Map<String, String>> schemaProperties(
+            MetadataSessionContext session, String catalogName, String schemaName);
+
+    /**
+     * Mutates properties of one existing schema through the connector that owns it. Removals are
+     * applied by the same owner as updates; the result reports which requested removals existed.
+     */
+    org.pangrova.connector.api.metadata.SchemaPropertyMutation alterSchemaProperties(
+            MetadataSessionContext session, String catalogName, String schemaName,
+            Map<String, String> updates, List<String> removals);
+
+    /**
+     * Mutates connector properties of the caller's tenant-visible catalog deployment.
+     * Removals are applied by the same owner as updates; the result reports which
+     * requested removals actually existed.
+     */
+    CatalogPropertyMutation alterCatalogProperties(MetadataSessionContext session, String catalogName,
+            Map<String, String> updates, List<String> removals);
 
     ResolvedTable resolveTable(MetadataSessionContext session, QualifiedTableRef tableRef);
 

@@ -2,10 +2,10 @@ package org.pangrova.persistence.indexing.postgresql.metadata;
 
 import javax.sql.DataSource;
 
-import org.pangrova.persistence.indexing.api.metadata.BreakerState;
 import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.persistence.indexing.api.metadata.IndexFileMapping;
 import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.OrphanRemoval;
+import org.pangrova.persistence.indexing.api.metadata.IndexCleanup.StaleMappingPage;
 import org.pangrova.persistence.indexing.postgresql.metadata.JdbcMappedArtifactRetirementStore.RetiredPath;
 import org.pangrova.indexing.api.enums.IndexState;
 
@@ -18,7 +18,6 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -93,19 +92,60 @@ final class JdbcIndexGcStore extends JdbcIndexMetadataStoreBase {
 
     // --- Stale file mappings ---
 
-    List<IndexFileMapping> listStaleFileMappings(long olderThanMillis) {
-        String sql = "SELECT * FROM index_file_mappings WHERE last_verified_at < ?";
-        return executeQuery(sql, ps -> ps.setLong(1, olderThanMillis),
-                IndexMetadataMapper::mapMappingList);
+    StaleMappingPage loadStaleMappingPage(long olderThanMillis, Instant createdBefore, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
+        var cursor = executeQuery("""
+                SELECT revision,last_mapping_id,upper_mapping_id
+                FROM index_mapping_maintenance_cursor WHERE singleton
+                """, ps -> {}, rows -> {
+                    if (!rows.next()) throw new IllegalStateException("Index mapping maintenance cursor is missing");
+                    return new MappingCursor(rows.getLong(1), rows.getLong(2), rows.getLong(3));
+                });
+        long upper = cursor.upperMappingId() == 0
+                ? executeQuery("SELECT COALESCE(MAX(id),0) FROM index_file_mappings", ps -> {}, rows -> {
+                    rows.next();
+                    return rows.getLong(1);
+                }) : cursor.upperMappingId();
+        // Limit physical keyset rows before evaluating the existing eligibility predicates.
+        // A page with no stale candidates still advances the cursor.
+        return executeQuery("""
+                SELECT page.*, (last_verified_at < ? AND created_at < ?) AS stale_candidate
+                FROM (
+                    SELECT * FROM index_file_mappings WHERE id > ? AND id <= ? ORDER BY id LIMIT ?
+                ) page ORDER BY id
+                """, ps -> {
+                    ps.setLong(1, olderThanMillis);
+                    ps.setTimestamp(2, Timestamp.from(createdBefore));
+                    ps.setLong(3, cursor.lastMappingId());
+                    ps.setLong(4, upper);
+                    ps.setInt(5, limit);
+                }, rows -> {
+                    int visited = 0;
+                    long last = cursor.lastMappingId();
+                    List<IndexFileMapping> candidates = new ArrayList<>();
+                    while (rows.next()) {
+                        visited++;
+                        last = rows.getLong("id");
+                        if (rows.getBoolean("stale_candidate")) candidates.add(IndexMetadataMapper.mapMapping(rows));
+                    }
+                    return new StaleMappingPage(cursor.revision(), upper, last, visited, candidates,
+                            visited < limit || last == upper);
+                });
     }
 
-    List<IndexFileMapping> listStaleFileMappings(long olderThanMillis, Instant createdBefore) {
-        String sql = "SELECT * FROM index_file_mappings WHERE last_verified_at < ? AND created_at < ?";
-        return executeQuery(sql, ps -> {
-            ps.setLong(1, olderThanMillis);
-            ps.setTimestamp(2, Timestamp.from(createdBefore));
-        }, IndexMetadataMapper::mapMappingList);
+    boolean completeStaleMappingPage(StaleMappingPage page) {
+        return executeUpdateCount("""
+                UPDATE index_mapping_maintenance_cursor
+                SET revision=revision+1,last_mapping_id=?,upper_mapping_id=?
+                WHERE singleton AND revision=?
+                """, ps -> {
+                    ps.setLong(1, page.exhausted() ? 0 : page.lastVisitedId());
+                    ps.setLong(2, page.exhausted() ? 0 : page.upperMappingId());
+                    ps.setLong(3, page.revision());
+                }) == 1;
     }
+
+    private record MappingCursor(long revision, long lastMappingId, long upperMappingId) {}
 
     OrphanRemoval removeOrphanMappings(String indexId, IndexState state, int generation,
                                       List<IndexFileMapping> mappings) {
@@ -261,40 +301,4 @@ final class JdbcIndexGcStore extends JdbcIndexMetadataStoreBase {
         });
     }
 
-    // --- Circuit breaker state ---
-
-    Optional<BreakerState> getBreakerState(String indexId) {
-        String sql = "SELECT index_id, failure_count, last_failure_at, last_success_at, state "
-                + "FROM index_eval_breaker_state WHERE index_id=?";
-        return executeQuery(sql, ps -> ps.setString(1, indexId), rs -> {
-            if (!rs.next()) {
-                return Optional.empty();
-            }
-            Timestamp failTs = rs.getTimestamp("last_failure_at");
-            Timestamp succTs = rs.getTimestamp("last_success_at");
-            return Optional.of(new BreakerState(
-                    rs.getString("index_id"),
-                    rs.getInt("failure_count"),
-                    failTs != null ? failTs.toInstant() : null,
-                    succTs != null ? succTs.toInstant() : null,
-                    rs.getString("state")));
-        });
-    }
-
-    void updateBreakerState(String indexId, int failureCount,
-                            Instant lastFailureAt, Instant lastSuccessAt, String state) {
-        String sql = "INSERT INTO index_eval_breaker_state "
-                + "(index_id, failure_count, last_failure_at, last_success_at, state) "
-                + "VALUES (?,?,?,?,?) "
-                + "ON CONFLICT (index_id) DO UPDATE SET "
-                + "failure_count=EXCLUDED.failure_count, last_failure_at=EXCLUDED.last_failure_at, "
-                + "last_success_at=EXCLUDED.last_success_at, state=EXCLUDED.state";
-        executeUpdate(sql, ps -> {
-            ps.setString(1, indexId);
-            ps.setInt(2, failureCount);
-            ps.setTimestamp(3, lastFailureAt != null ? Timestamp.from(lastFailureAt) : null);
-            ps.setTimestamp(4, lastSuccessAt != null ? Timestamp.from(lastSuccessAt) : null);
-            ps.setString(5, state);
-        });
-    }
 }

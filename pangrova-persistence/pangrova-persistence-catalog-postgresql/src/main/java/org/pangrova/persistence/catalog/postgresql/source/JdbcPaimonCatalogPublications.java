@@ -32,6 +32,11 @@ final class JdbcPaimonCatalogPublications {
      */
     static void insertSuccessor(Connection connection, PaimonCatalogProposal p, long snapshot)
             throws SQLException {
+        insertSuccessorReturningRevision(connection, p, snapshot);
+    }
+
+    static UUID insertSuccessorReturningRevision(Connection connection, PaimonCatalogProposal p, long snapshot)
+            throws SQLException {
         if (connection.getAutoCommit()) {
             throw new IllegalStateException("Paimon successor requires the existing publication transaction");
         }
@@ -58,6 +63,7 @@ final class JdbcPaimonCatalogPublications {
             head.setLong(7, p.parentSnapshot());
             if (head.executeUpdate() != 1) throw new IllegalStateException("Stale Paimon catalog head");
         }
+        return next;
     }
 
     /** Restore the accepted result after the authorized caller has checked its original operation receipt. */

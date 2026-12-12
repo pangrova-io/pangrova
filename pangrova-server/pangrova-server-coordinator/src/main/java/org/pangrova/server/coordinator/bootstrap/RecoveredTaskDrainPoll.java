@@ -13,7 +13,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal;
 import org.pangrova.persistence.query.api.state.RecoveredTaskDrainJournal.DrainReceipt;
@@ -22,6 +22,8 @@ import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.server.coordinator.bootstrap.lifecycle.CoordinatorCallbackLifetime;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
+import org.pangrova.server.coordinator.bootstrap.enums.CdcVisit;
 
 /** Collects compact Worker exit evidence independently of logical query replay. */
 final class RecoveredTaskDrainPoll implements AutoCloseable {
@@ -29,6 +31,30 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
     private static final long CALLBACK_DRAIN_TIMEOUT_MS = 5_000;
     // Bound network fan-out independently of the shared cleanup executor.
     static final int MAX_IN_FLIGHT_PAGES = 4;
+
+    /** Separate format-owned terminal decision, never a generic SQL retirement inference. */
+    interface CompactionRecovery {
+        boolean owns(ExecutionAnchor claim);
+        CompactionVisit visit(ExecutionAnchor claim);
+        void defer(ExecutionAnchor claim);
+    }
+
+    private volatile java.util.function.Function<ExecutionAnchor, CdcVisit> cdcRecovery;
+    private volatile CompactionRecovery compactionRecovery;
+
+    synchronized void installCdcRecovery(java.util.function.Function<ExecutionAnchor, CdcVisit> recovery) {
+        if (closed || scheduler != null || cdcRecovery != null) {
+            throw new IllegalStateException("CDC recovery must be installed before the HA drain owner starts");
+        }
+        cdcRecovery = java.util.Objects.requireNonNull(recovery);
+    }
+
+    synchronized void installCompactionRecovery(CompactionRecovery recovery) {
+        if (closed || scheduler != null || compactionRecovery != null) {
+            throw new IllegalStateException("Compaction recovery must be installed before the HA drain owner starts");
+        }
+        compactionRecovery = java.util.Objects.requireNonNull(recovery);
+    }
 
     private final RecoveredTaskDrainJournal journal;
     private final Function<TaskStateEvent, CompletableFuture<SchedulerCancelResult>> seal;
@@ -139,6 +165,40 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
         boolean submitted = false;
         CoordinatorCallbackLifetime.Operation continuation = null;
         try {
+            var cdc = cdcRecovery;
+            if (cdc != null) {
+                switch (cdc.apply(current.claim())) {
+                    case RETIRED, DEFERRED -> {
+                        submitted = true;
+                        complete(current, null);
+                        return;
+                    }
+                    case RETRY -> {
+                        submitted = true;
+                        complete(current, current.delayed(retryNanos));
+                        return;
+                    }
+                    case OTHER -> { }
+                    default -> throw new IllegalStateException("Unknown CDC recovery disposition");
+                }
+            }
+            var compaction = compactionRecovery;
+            if (compaction != null && compaction.owns(current.claim())) {
+                switch (compaction.visit(current.claim())) {
+                    case RETIRED, DEFERRED -> {
+                        submitted = true;
+                        complete(current, null);
+                        return;
+                    }
+                    case RETRY -> {
+                        submitted = true;
+                        complete(current, current.delayed(retryNanos));
+                        return;
+                    }
+                    case OTHER, COLLECT_DRAINS -> { }
+                    default -> throw new IllegalStateException("Unknown compaction recovery disposition");
+                }
+            }
             var page = journal.pendingTaskDrains(current.claim(), current.afterRowId());
             if (page.isEmpty()) {
                 submitted = true;
@@ -225,7 +285,23 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
                 LOG.info("event=recovered_statement_exit_unproven queryId={}", current.claim().executionId());
                 yield null;
             }
-            case LOST_CLAIM, NO_SQL_EVIDENCE, PENDING_WRITE -> null;
+            case NO_SQL_EVIDENCE -> finishCompactionDrain(current);
+            case LOST_CLAIM, PENDING_WRITE -> null;
+        };
+    }
+
+    private Scan finishCompactionDrain(Scan current) {
+        var compaction = compactionRecovery;
+        if (compaction == null || !compaction.owns(current.claim())) return null;
+        return switch (compaction.visit(current.claim())) {
+            case RETIRED, DEFERRED, OTHER -> null;
+            case RETRY -> retrySweep(current);
+            case COLLECT_DRAINS -> {
+                // An incomplete original remains pending; yield rather than keeping an
+                // idle recovered anchor alive with no eligible publication decision.
+                compaction.defer(current.claim());
+                yield null;
+            }
         };
     }
 

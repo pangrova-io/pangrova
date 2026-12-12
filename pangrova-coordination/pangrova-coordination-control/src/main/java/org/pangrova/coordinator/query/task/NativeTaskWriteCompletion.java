@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
 import org.pangrova.coordinator.query.task.write.WriteCommitFencer;
@@ -37,11 +38,17 @@ final class NativeTaskWriteCompletion {
     private final WriteCommitJournal writeCommitJournal;
     private volatile WriteCommitFencer writeCommitFencer;
     private volatile WriteQualityGate writeQualityGate;
+    private volatile org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime originalSdkWrites;
 
     NativeTaskWriteCompletion(TaskStatusReceiverContext deps) {
         catalogRegistry = deps.catalogRegistry();
         writeCommitTracker = deps.writeCommitTracker();
         writeCommitJournal = deps.writeCommitJournal();
+    }
+
+    void setOriginalSdkWrites(org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime runtime) {
+        if (originalSdkWrites != null) throw new IllegalStateException("Original SDK runtime is already installed");
+        originalSdkWrites = java.util.Objects.requireNonNull(runtime);
     }
 
     void setFencer(WriteCommitFencer fencer) { writeCommitFencer = fencer; }
@@ -51,16 +58,27 @@ final class NativeTaskWriteCompletion {
     void setWriteQualityGate(WriteQualityGate gate) { writeQualityGate = gate; }
 
     void collectWriteCommitMetadata(String queryId, TaskStatusReport report) {
+        collectWriteCommitMetadata(queryId, report, null);
+    }
+
+    void collectWriteCommitMetadata(String queryId, TaskStatusReport report,
+            org.pangrova.protocol.rest.task.SubmitTaskRequest expected) {
         if (writeCommitTracker == null) {
             return;
         }
         WriteResultDescriptor writeResult = report.writeResult();
+        verifySelectedOriginalReceipt(queryId, report, expected, writeResult);
         if (writeResult == null) {
             LOG.debug("event=write_task_no_commit_metadata queryId={} taskId={}",
                     queryId, report.taskId());
             return;
         }
         List<byte[]> fragments = writeResult.commitFragments();
+        if (writeCommitTracker.addSynchronousCommitFragment(queryId,
+                expected == null ? null : expected.taskRequest(), report,
+                fragments.isEmpty() ? writeResult.commitMetadata() : null)) {
+            return;
+        }
         if (!fragments.isEmpty()) {
             if (!writeCommitTracker.hasWriteContext(queryId)) {
                 LOG.debug("event=write_commit_metadata_skipped queryId={} taskId={} reason=no_write_context",
@@ -88,6 +106,22 @@ final class NativeTaskWriteCompletion {
                 queryId, report.taskId(), commitMetadata.length);
     }
 
+    private void verifySelectedOriginalReceipt(String queryId, TaskStatusReport report,
+            org.pangrova.protocol.rest.task.SubmitTaskRequest expected, WriteResultDescriptor result) {
+        var state = writeCommitTracker.peekWriteState(queryId);
+        var runtime = originalSdkWrites;
+        if (state == null || runtime == null || !state.outputHandle().requiresOriginalSdkPublication()
+                || !"WRITE".equals(report.taskType())) return;
+        // Only this already elected attempt enters here, before the original stage is marked terminal.
+        var catalog = catalogRegistry.getCatalog(state.catalogName());
+        String tenant = state.session().getProperties().get("tenant_id");
+        if (catalog == null || tenant == null || !runtime.qualifies(catalog.getDescriptor(), tenant)) {
+            throw new IllegalStateException("Selected original SDK writer lost its admitted catalog role");
+        }
+        runtime.verifySelectedWriteReceipt(catalog.getDescriptor(), tenant, state.outputHandle(),
+                expected == null ? null : expected.taskRequest(), result);
+    }
+
     /**
      * Executes the distributed write commit when all tasks for a write query have finished.
      * Retrieves the accumulated commit metadata fragments and calls
@@ -96,25 +130,25 @@ final class NativeTaskWriteCompletion {
      * <p>Integrates with {@link WriteCommitJournal} for idempotent recovery:
      * already-committed writes (detected via journal) are skipped.</p>
      */
-    boolean commitDistributedWriteIfNeeded(String queryId, boolean readOnlyTaskExecution) {
+    WriteCommitOutcome commitDistributedWriteIfNeeded(String queryId, boolean readOnlyTaskExecution) {
         if (writeCommitTracker == null || catalogRegistry == null) {
-            return true;
+            return WriteCommitOutcome.proceed(null);
         }
 
         WriteCommitFencer fencer = this.writeCommitFencer;
         ExecutionAnchor anchor = fencer != null
                 ? fencer.currentAnchor(queryId) : null;
         if (!isCurrentExecutionOwner(queryId, fencer, anchor, "before_query_finalization")) {
-            return false;
+            return WriteCommitOutcome.fenced();
         }
         if (readOnlyTaskExecution) {
-            return true;
+            return WriteCommitOutcome.proceed(null);
         }
 
         NativeWriteCommitTracker.WriteCommitState writeState = writeCommitTracker.peekWriteState(queryId);
         if (writeState == null) {
             finishFromTerminalReceipt(queryId, null);
-            return true;
+            return WriteCommitOutcome.proceed(null);
         }
 
         List<byte[]> fragments = writeState.fragments();
@@ -124,24 +158,29 @@ final class NativeTaskWriteCompletion {
         } catch (PangrovaException qualityFailure) {
             // An already-published outcome remains authoritative if quality rules changed before a replay.
             if (finishFromTerminalReceipt(queryId, intent)) {
-                return true;
+                return WriteCommitOutcome.proceed(null);
             }
             throw qualityFailure;
         }
 
         if (writeCommitJournal.recordIntent(intent) == WriteCommitState.COMMITTED) {
+            // A commit this coordinator did not perform itself has no row evidence in this process. Reporting
+            // nothing is truthful; the journal receipt proves the commit, not its row counts.
             finishCommittedWrite(queryId, intent.commitFingerprint(), needsSpecializedReplay(intent));
-            return true;
+            return WriteCommitOutcome.proceed(null);
         }
 
         if (!isCurrentExecutionOwner(queryId, fencer, anchor, "before_catalog_commit")) {
-            return false;
+            return WriteCommitOutcome.fenced();
         }
 
-        CopyFilePublication copyPublication = commitCatalog(writeState, intent);
+        var catalogCommit = commitCatalog(writeState, intent, anchor);
+        CopyFilePublication copyPublication = catalogCommit.copyFile();
 
         if (copyPublication != null) {
-            if (!isCurrentExecutionOwner(queryId, fencer, anchor, "before_copy_publication")) return false;
+            if (!isCurrentExecutionOwner(queryId, fencer, anchor, "before_copy_publication")) {
+                return WriteCommitOutcome.fenced();
+            }
             writeCommitJournal.recordCopyFilePublication(intent, copyPublication);
         }
         if (anchor == null) {
@@ -150,13 +189,32 @@ final class NativeTaskWriteCompletion {
                 intent, anchor.fencingToken(), WriteCommitState.COMMITTED)) {
             LOG.warn("event=distributed_write_fenced queryId={} fencingToken={} phase=journal_outcome",
                     queryId, anchor.fencingToken());
-            return false;
+            return WriteCommitOutcome.fenced();
         }
         retireCommittedWrite(intent);
-        LOG.info("event=distributed_write_committed queryId={} catalog={} fragmentCount={}",
-                queryId, writeState.catalogName(), fragments.size());
-        return true;
+        LOG.info("event=distributed_write_committed queryId={} catalog={} fragmentCount={} rows_written={} "
+                        + "affected_rows={}",
+                queryId, writeState.catalogName(), fragments.size(),
+                catalogCommit.committed().rowsWritten(), catalogCommit.committed().affectedRows());
+        return WriteCommitOutcome.proceed(catalogCommit.committed());
     }
+
+    /**
+     * Whether query finalization may proceed, and the row evidence the commit this call performed published.
+     * A fenced outcome carries no evidence because this execution owner's commit never became authoritative.
+     */
+    record WriteCommitOutcome(boolean mayFinalize, CommittedWrite committed) {
+        static WriteCommitOutcome proceed(CommittedWrite committed) {
+            return new WriteCommitOutcome(true, committed);
+        }
+
+        static WriteCommitOutcome fenced() {
+            return new WriteCommitOutcome(false, null);
+        }
+    }
+
+    /** The catalog commit's own row evidence plus the COPY publication it may require. */
+    record CatalogCommit(CommittedWrite committed, CopyFilePublication copyFile) {}
 
     private boolean finishFromTerminalReceipt(String queryId, WriteCommitEntry candidate) {
         var receipt = writeCommitJournal.getReceipt(queryId).orElse(null);
@@ -204,8 +262,8 @@ final class NativeTaskWriteCompletion {
         retireCommittedWrite(committed);
     }
 
-    private CopyFilePublication commitCatalog(NativeWriteCommitTracker.WriteCommitState writeState,
-            WriteCommitEntry intent) {
+    private CatalogCommit commitCatalog(NativeWriteCommitTracker.WriteCommitState writeState,
+            WriteCommitEntry intent, ExecutionAnchor owner) {
         CatalogHandle catalogHandle = catalogRegistry.getCatalog(writeState.catalogName());
         if (!(catalogHandle instanceof ConnectorCatalogHandle connectorCatalog)) {
             throw new IllegalStateException(
@@ -214,19 +272,27 @@ final class NativeTaskWriteCompletion {
         var boundHandle = DefaultWriteCommitReconciler.decodeExactHandle(
                 intent, writeState.outputHandle().targetTable().orElseThrow(),
                 connectorCatalog);
+        if (boundHandle.requiresOriginalSdkPublication()) {
+            var runtime = originalSdkWrites;
+            if (owner == null || runtime == null || intent.copyFile() != null || intent.cdcSource() != null
+                    || !runtime.qualifies(catalogHandle.getDescriptor(), intent.tenantId())) {
+                throw new IllegalStateException("Original SDK publication lacks its qualified durable owner");
+            }
+            return new CatalogCommit(runtime.commit(owner, catalogHandle.getDescriptor(), boundHandle, intent), null);
+        }
         ConnectorMetadata metadata = catalogHandle.getMetadata(writeState.session());
         boolean required = DynamicTableRewriter.isInternalExecution(writeState.session())
                 && writeCommitJournal.requiresPublication(intent);
-        RequiredWritePublication.commit(writeCommitJournal, metadata, writeState.session(), boundHandle, intent,
-                intent.executionFencingToken(), required);
+        var committed = RequiredWritePublication.commit(writeCommitJournal, metadata, writeState.session(),
+                boundHandle, intent, intent.executionFencingToken(), required);
         if (intent.copyFile() == null) {
-            return null;
+            return new CatalogCommit(committed, null);
         }
         if (!(metadata instanceof CopyFilePublicationMetadata copyMetadata)) {
             throw new IllegalStateException("COPY target connector cannot prove snapshot publication");
         }
-        return copyMetadata.confirmCopyFilePublication(
-                writeState.session(), boundHandle, intent.commitContext());
+        return new CatalogCommit(committed, copyMetadata.confirmCopyFilePublication(
+                writeState.session(), boundHandle, intent.commitContext()));
     }
 
     /**
@@ -270,6 +336,10 @@ final class NativeTaskWriteCompletion {
     private void retireCommittedWrite(WriteCommitEntry entry) {
         if (!entry.authorizationReceipt().declaration().hasGeneratedColumns()) {
             writeCommitJournal.acknowledgeNoDeferredWork(entry.commitFingerprint());
+        } else if (org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments())) {
+            writeCommitJournal.acknowledgeSynchronousGeneratedWrite(entry.commitFingerprint());
         }
         writeCommitTracker.removeWriteState(entry.queryId());
         writeCommitJournal.purge(entry.queryId());
@@ -292,6 +362,7 @@ final class NativeTaskWriteCompletion {
         }
         long baseSnapshotId = outputHandle.writeBaseSnapshotId().orElse(-1L);
         byte[] writeOutputBinding = writeState.writeOutputBinding();
+        var commitAuthority = writeState.commitAuthorizationReceipt();
         String fingerprint = WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
                         queryId,
@@ -302,7 +373,7 @@ final class NativeTaskWriteCompletion {
                         baseSnapshotId,
                         writeOutputBinding,
                         writeState.session().getUser(),
-                        writeState.authorizationReceipt(), writeState.copyFile(),
+                        commitAuthority, writeState.copyFile(),
                         writeState.cdcSource()),
                 fragments);
         return new WriteCommitEntry(
@@ -316,7 +387,7 @@ final class NativeTaskWriteCompletion {
                 fingerprint,
                 tenantId,
                 writeState.session().getUser(),
-                writeState.authorizationReceipt(),
+                commitAuthority,
                 baseSnapshotId,
                 writeOutputBinding,
                 fingerprint,

@@ -7,6 +7,7 @@ import org.apache.iceberg.LocationProviders;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
@@ -27,7 +28,6 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
-import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.iceberg.IcebergReservedFileIO;
 import org.pangrova.connector.iceberg.IcebergPublicationProof;
@@ -52,7 +52,6 @@ import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -269,6 +268,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
 
     static Planned prepareInitial(DataSource db, StorageType provider, String endpoint,
             Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
+        return prepareInitial(db, provider, endpoint, stores, metadataCompression, SortOrder.unsorted());
+    }
+
+    static Planned prepareInitial(DataSource db, StorageType provider, String endpoint,
+            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression, SortOrder sortOrder)
+            throws SQLException {
         String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
         String warehouse = scheme + "://fixture-bucket/warehouse";
         String prefix = "native.storage." + scheme + ".";
@@ -276,11 +281,10 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 prefix + "endpoint", endpoint,
                 prefix + "region", provider == StorageType.OSS ? "cn-hangzhou" : "us-west-1",
                 prefix + "path-style-access", "true"));
-        if (provider == StorageType.S3) {
-            properties.put(prefix + "tls-enabled", Boolean.toString("https".equals(java.net.URI.create(endpoint).getScheme())));
-            properties.put(prefix + "access-key", "${ENV:ICEBERG_TEST_ACCESS_KEY}");
-            properties.put(prefix + "secret-key", "${ENV:ICEBERG_TEST_SECRET_KEY}");
-        }
+        properties.put(prefix + "tls-enabled",
+                Boolean.toString("https".equals(java.net.URI.create(endpoint).getScheme())));
+        properties.put(prefix + "access-key", "${ENV:ICEBERG_TEST_ACCESS_KEY}");
+        properties.put(prefix + "secret-key", "${ENV:ICEBERG_TEST_SECRET_KEY}");
         if (stores != null) {
             try (var c = db.getConnection()) {
                 properties.put("uri", c.getMetaData().getURL().split("\\?", 2)[0]);
@@ -295,13 +299,18 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         var desc = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 properties, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(desc);
-        var deployment = new SourceCatalogDeployment("lake", desc.incarnationId(), 1);
-        var declaration = new SourceCatalogDeclaration(deployment, "iceberg", properties, Set.of("tenant"));
-        return prepareRegistered(db, declaration, stores, metadataCompression);
+        var declaration = desc.sourceDeclaration();
+        return prepareRegistered(db, declaration, stores, metadataCompression, sortOrder);
     }
 
     static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
             Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
+        return prepareRegistered(db, declaration, stores, metadataCompression, SortOrder.unsorted());
+    }
+
+    private static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
+            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression, SortOrder sortOrder)
+            throws SQLException {
         String root = declaration.properties().get("warehouse") + "/db/docs";
         var location = IcebergReservedWritePlan.location(declaration, root);
         var tableProperties = new java.util.HashMap<>(Map.of(TableProperties.FORMAT_VERSION, "2",
@@ -309,7 +318,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         if (!TableProperties.METADATA_COMPRESSION_DEFAULT.equals(metadataCompression)) {
             tableProperties.put(TableProperties.METADATA_COMPRESSION, metadataCompression);
         }
-        var metadata = TableMetadata.newTableMetadata(SCHEMA, SPEC, root, tableProperties);
+        var metadata = TableMetadata.newTableMetadata(SCHEMA, SPEC, sortOrder, root, tableProperties);
         UUID tableId = UUID.randomUUID();
         UUID tableUuid = UUID.fromString(metadata.uuid());
         registerTable(db, declaration, tableId, tableUuid, root);
@@ -325,6 +334,18 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
     static Fixture nextOverwrite(DataSource db, Fixture previous, TableMetadata metadata,
             Supplier<ObjectStoreAccessorProvider> stores, List<byte[]> winners) throws SQLException {
         return planOverwrite(db, previous, metadata, stores).record(db, winners);
+    }
+
+    static Planned planInitialAppend(DataSource db, SourceCatalogDeclaration declaration, UUID controlTable,
+            TableMetadata metadata, Supplier<ObjectStoreAccessorProvider> stores) throws SQLException {
+        var location = IcebergReservedWritePlan.location(declaration, metadata.location());
+        return prepare(db, declaration, controlTable, metadata, location, stores);
+    }
+
+    static Planned planAppend(DataSource db, Fixture previous, TableMetadata metadata,
+            Supplier<ObjectStoreAccessorProvider> stores) throws SQLException {
+        return prepare(db, previous.declaration(), previous.plan().controlTableId(), metadata, previous.location(),
+                stores, "INSERT", IcebergOverwriteScope.NONE);
     }
 
     static Planned planOverwrite(DataSource db, Fixture previous, TableMetadata metadata,
@@ -354,7 +375,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(
                         new WriteDeclarationSnapshot(target, HASH, HASH, false), List.of()))));
         var fence = new JdbcExecutionTransactionFence();
-        var models = new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader());
+        var models = new JdbcCurrentModelAuthority();
         var tables = new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections());
         var security = stores == null
                 ? new JdbcWriteCommitObjectAuthority.Security(fence, models, tables, IcebergReservedWritePlan::verify)

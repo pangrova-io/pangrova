@@ -47,6 +47,7 @@ import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
 import org.pangrova.coordinator.indexing.lifecycle.MetadataBackedGenerationChecker;
 import org.pangrova.coordinator.task.TestConnectorQuery;
+import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.api.evaluation.IndexEvaluatedSplit;
 import org.pangrova.indexing.build.IndexBuildContext;
 import org.pangrova.indexing.build.IndexBuildCoordinator;
@@ -58,7 +59,7 @@ import org.pangrova.indexing.pruning.IndexSplitFilter;
 import org.pangrova.indexing.storage.IndexStorageManager;
 import org.pangrova.indexing.strategies.bloom.provider.BloomFilterStrategyProvider;
 import org.pangrova.indexing.strategies.btree.provider.BTreeStrategyProvider;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.indexing.strategy.IndexEngineRegistry;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
@@ -203,7 +204,7 @@ class IndexSelectedSnapshotIntegrationTest {
                 var current = selected(connector, "current-competing");
                 createIndex(indexes, registry, source, "by_id_current");
                 assertThat(old.snapshot()).isNotEqualTo(current.snapshot());
-                var fetcher = new IndexAwareSplitFetcher(registry, null, indexes);
+                var fetcher = new IndexAwareSplitFetcher(registry, null, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 assertExactCandidate(indexes, fetcher, old, "by_id_old");
                 assertExactCandidate(indexes, fetcher, current, "by_id_current");
                 assertThat(fetcher.lookupIndexesForQuery(TENANT, TABLE.toString(), "id",
@@ -261,14 +262,16 @@ class IndexSelectedSnapshotIntegrationTest {
                         new MetadataBackedGenerationChecker(indexes), new DeferredSnapshotPinProvider(indexes, null,
                         resolver), null), null);
                         var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                                new IndexBuildServices(builds, null), registry, resolver), null, null)) {
+                                new IndexBuildServices(builds, null), registry, resolver), null)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("by_id_region",
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"), List.of("id", "region"),
                             "BTREE", false, Map.of("btree.page_size", "2", "btree.store_positions", "true"), true),
                             actor());
                 }
-                var index = indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items",
-                        List.of("id", "region"), false).get(0);
+                var index = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
+                        .filter(candidate -> candidate.columnNames().containsAll(List.of("id", "region")))
+                        .filter(candidate -> candidate.state() == IndexState.READY)
+                        .findFirst().orElseThrow();
                 var mapping = indexes.getIndexFileMappings(index.indexId()).get(0);
                 byte[] bytes = Files.readAllBytes(Path.of(URI.create(mapping.indexFilePath())));
                 if (exportArtifact != null) {
@@ -282,7 +285,7 @@ class IndexSelectedSnapshotIntegrationTest {
                 var fragment = compositePredicateFragment();
                 var scan = fragment.singleScanPredicates().orElseThrow();
                 try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
-                    var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes);
+                    var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                     // The ordinary route remains disabled until the complete Native route is qualified.
                     assertNoCompositeHint(fetcher.filterSelectedSplits(scan, List.of(selected.source()), selected.splits(),
                             Map.of(), actor(), FileGranularity.WHOLE_OBJECT), selected.splits());
@@ -414,7 +417,10 @@ class IndexSelectedSnapshotIntegrationTest {
                 Map.of(), "", Set.of(TENANT)));
         try {
             createIndex(indexes, registry, dataSource);
-            var index = indexes.findReadyIndexesForColumns(TENANT, "cat", "db", "items", List.of("id"), false).get(0);
+            var index = indexes.findIndexesByTable(TENANT, "cat", "db", "items").stream()
+                    .filter(candidate -> candidate.columnNames().containsAll(List.of("id")))
+                    .filter(candidate -> candidate.state() == IndexState.READY)
+                    .findFirst().orElseThrow();
             var active = indexes.findActiveIndexGeneration(index.indexId()).orElseThrow();
             assertThat(active.sourceSnapshot()).isEqualTo(current.snapshot());
             assertThat(active.sourceId()).isEqualTo(current.source().readBinding().orElseThrow().sourceIdentity());
@@ -443,8 +449,8 @@ class IndexSelectedSnapshotIntegrationTest {
                                             "id", 999L, 999L, 0, 1, 1, 1)))));
             try (var filter = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 8));
                     var serial = new IndexSplitFilter(indexes, new IndexEvalConfig(null, 10000, 0))) {
-                var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes);
-                var serialFetcher = new IndexAwareSplitFetcher(registry, serial, indexes);
+                var fetcher = new IndexAwareSplitFetcher(registry, filter, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
+                var serialFetcher = new IndexAwareSplitFetcher(registry, serial, indexes, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
                 verifyExactSelection(fetcher, old, current, indexes.getIndexFileMappings(index.indexId()));
                 assertThat(canonicalHints(apply(fetcher, current, current.splits(), Map.of())))
                         .containsExactlyElementsOf(canonicalHints(
@@ -482,7 +488,7 @@ class IndexSelectedSnapshotIntegrationTest {
                 serializer, new JdbcIndexBuildClaimRepository(dataSource), new MetadataBackedGenerationChecker(indexes),
                 new DeferredSnapshotPinProvider(indexes, null, resolver), null), null);
                 var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                        new IndexBuildServices(builds, null), registry, resolver), null, null)) {
+                        new IndexBuildServices(builds, null), registry, resolver), null)) {
             ddl.executeCreateIndex(new CreateIndexStatement(indexName,
                     org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"), List.of("id"),
                     "BLOOM_FILTER", false, Map.of(), true), actor());

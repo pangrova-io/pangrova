@@ -28,8 +28,10 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
@@ -88,7 +90,8 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
             }
             channel.position(offset);
             InputStream stream = Channels.newInputStream(channel);
-            return new BoundedInputStream(stream, length < 0 ? size - offset : length);
+            // A local channel has no drain-on-close transport; its abort simply closes the same handle.
+            return new ExactObjectReadStream(stream, stream::close, length < 0 ? size - offset : length);
         } catch (IOException | RuntimeException | Error failure) {
             try {
                 channel.close();
@@ -186,25 +189,21 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
 
     @Override
     public FileStat completeMultipart(MultipartUpload upload, List<UploadedPart> parts) {
-        if (parts.isEmpty()) {
-            throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
-                    "Multipart upload has no parts: " + upload.uploadId());
-        }
+        // Use the same ordered, checked-size transfer manifest as the remote providers
+        // before preparing any private publication candidate.
+        var manifest = MultipartPartManifest.of(parts);
         Path target = resolveForWrite(upload.location(), upload.path());
         Path directory = partsDirectory(upload.uploadId());
         boolean completionAttempted = false;
         boolean publicationAttempted = false;
         try (var draft = LocalObjectDraft.create(parentDirectory(target))) {
-            int expected = 1;
-            for (UploadedPart part : parts.stream()
-                    .sorted(Comparator.comparingInt(UploadedPart::partNumber)).toList()) {
-                if (part.partNumber() != expected++) {
-                    throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
-                            "Multipart parts are not contiguous");
-                }
+            for (UploadedPart part : manifest.parts()) {
                 copyPart(upload, directory, draft.output(), part);
             }
             var content = draft.seal();
+            if (content.size() != manifest.sizeBytes()) {
+                throw invalidUpload("Local multipart candidate differs from the acknowledged manifest length");
+            }
             String contentType = Files.probeContentType(target);
             try (var lease = LocalMutationLocks.acquire(mutationLock(target), sessionLock(directory))) {
                 requireActive(upload, directory);
@@ -377,8 +376,15 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
                 @Override
                 public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) {
                     Path name = directory.getFileName();
-                    return name != null && reserved(name.toString())
-                            ? FileVisitResult.SKIP_SUBTREE : FileVisitResult.CONTINUE;
+                    if (name != null && reserved(name.toString())) {
+                        return FileVisitResult.SKIP_SUBTREE;
+                    }
+                    String relative = relativePath(location, directory);
+                    // Descendants occupy one contiguous lexical interval. Prune whole historical
+                    // partitions and, once the page is full, partitions beyond the lookahead.
+                    String upper = candidates.size() > pageSize ? candidates.peek() : null;
+                    return mayContainCandidate(relative, pageToken, upper)
+                            ? FileVisitResult.CONTINUE : FileVisitResult.SKIP_SUBTREE;
                 }
 
                 @Override
@@ -394,6 +400,19 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
         } catch (IOException failure) {
             throw storageFailure("Cannot list '" + directory + "'", failure);
         }
+    }
+
+    private static boolean mayContainCandidate(String directory, String pageToken, String pageUpperBound) {
+        if (directory.isEmpty()) {
+            return true;
+        }
+        String lower = directory + "/";
+        // '/' and '0' are adjacent UTF-16 code units; every descendant starts
+        // with lower and sorts strictly before directory + "0".
+        if (pageToken != null && (directory + "0").compareTo(pageToken) <= 0) {
+            return false;
+        }
+        return pageUpperBound == null || lower.compareTo(pageUpperBound) < 0;
     }
 
     private static void selectCandidate(String path, String pageToken, int pageSize,
@@ -594,45 +613,4 @@ public final class LocalObjectStoreAccessor implements ObjectStoreAccessor {
         return new PangrovaException(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE, message, cause);
     }
 
-    /** Caps a stream at a known length without trusting the underlying channel. */
-    private static final class BoundedInputStream extends InputStream {
-
-        private final InputStream delegate;
-        private long remaining;
-
-        BoundedInputStream(InputStream delegate, long limit) {
-            this.delegate = delegate;
-            this.remaining = limit;
-        }
-
-        @Override
-        public int read() throws IOException {
-            if (remaining <= 0) {
-                return -1;
-            }
-            int value = delegate.read();
-            if (value < 0) throw new java.io.EOFException("Local object ended before its declared range");
-            remaining--;
-            return value;
-        }
-
-        @Override
-        public int read(byte[] buffer, int offset, int length) throws IOException {
-            java.util.Objects.checkFromIndexSize(offset, length, buffer.length);
-            if (length == 0) return 0;
-            if (remaining <= 0) {
-                return -1;
-            }
-            int bounded = (int) Math.min(length, remaining);
-            int read = delegate.read(buffer, offset, bounded);
-            if (read < 0) throw new java.io.EOFException("Local object ended before its declared range");
-            remaining -= read;
-            return read;
-        }
-
-        @Override
-        public void close() throws IOException {
-            delegate.close();
-        }
-    }
 }

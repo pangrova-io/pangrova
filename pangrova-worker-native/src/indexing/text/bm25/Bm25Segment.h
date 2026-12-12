@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -11,6 +12,8 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+
+#include "engine/resource/OwnerMemoryResource.h"
 
 namespace pangrova::text::bm25 {
 
@@ -29,15 +32,35 @@ struct Bm25SearchResult final {
 /** Incremental builder for one immutable source-object postings segment. */
 class Bm25SegmentBuilder final {
  public:
-  void addDocument(std::string_view text);
-  void write(const std::string& path) const;
-  void writeStatistics(const std::string& path) const;
+  explicit Bm25SegmentBuilder(resource::OwnerMemoryResource& owner = resource::standaloneHeapResource());
+  Bm25SegmentBuilder(const Bm25SegmentBuilder&) = delete;
+  Bm25SegmentBuilder& operator=(const Bm25SegmentBuilder&) = delete;
+  void addDocument(std::string_view text, const std::function<void()>& checkpoint = [] {});
+  void write(const std::string& path, const std::function<void()>& checkpoint = [] {}) const;
+  void writeStatistics(const std::string& path, const std::function<void()>& checkpoint = [] {}) const;
   uint64_t documentCount() const;
   uint64_t estimatedMemoryBytes() const;
 
  private:
-  std::vector<uint32_t> document_lengths_;
-  std::unordered_map<std::string, std::vector<Bm25Posting>> postings_;
+  using Term = std::basic_string<char, std::char_traits<char>, resource::OwnerAllocator<char>>;
+  struct TermHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view term) const noexcept {
+      return std::hash<std::string_view>{}(term);
+    }
+  };
+  struct TermEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+  };
+  template <typename Value>
+  using TermMap = std::unordered_map<Term, Value, TermHash, TermEqual,
+      resource::OwnerAllocator<std::pair<const Term, Value>>>;
+  using PostingList = resource::OwnerVector<Bm25Posting>;
+
+  resource::OwnerMemoryResource& owner_;
+  resource::OwnerVector<uint32_t> document_lengths_;
+  TermMap<PostingList> postings_;
   uint64_t token_bytes_{0};
   uint64_t posting_count_{0};
 };
@@ -55,7 +78,8 @@ class Bm25PreparedQuery final {
       const std::vector<std::string>& query_tokens,
       double k1,
       double b,
-      std::shared_ptr<const Bm25CorpusStats> corpus_stats);
+      std::shared_ptr<const Bm25CorpusStats> corpus_stats,
+      const std::function<void()>& checkpoint = {});
 
   Bm25PreparedQuery(Bm25PreparedQuery&&) noexcept = default;
   Bm25PreparedQuery& operator=(Bm25PreparedQuery&&) noexcept = default;
@@ -99,58 +123,72 @@ class Bm25Segment final {
       uint64_t max_resident_bytes);
   static uint64_t residentBytesFromDisk(const std::string& path);
 
-  std::vector<Bm25SearchResult> search(
-      const std::vector<std::string>& query_tokens,
-      uint64_t limit,
-      double k1,
-      double b,
-      const Bm25CorpusStats& corpus_stats) const;
-
-  // Rank source-object candidates by score, then signed physical row position,
-  // before bounded Top-K truncation. The immutable locator order may differ
-  // from the segment's document insertion order.
-  std::vector<Bm25SearchResult> searchPhysicalRows(
+  // The query owner outlives returned results. Native operators supply their
+  // existing task resource and checkpoint; standalone scoring uses the explicit heap owner.
+  resource::OwnerVector<Bm25SearchResult> search(
       const std::vector<std::string>& query_tokens,
       uint64_t limit,
       double k1,
       double b,
       const Bm25CorpusStats& corpus_stats,
-      std::span<const uint64_t> row_positions) const;
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
+
+  // Rank source-object candidates by score, then signed physical row position,
+  // before bounded Top-K truncation. The immutable locator order may differ
+  // from the segment's document insertion order.
+  resource::OwnerVector<Bm25SearchResult> searchPhysicalRows(
+      const std::vector<std::string>& query_tokens,
+      uint64_t limit,
+      double k1,
+      double b,
+      const Bm25CorpusStats& corpus_stats,
+      std::span<const uint64_t> row_positions,
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   // Reuse the exact corpus-scoped query weights across independent source
   // objects. Every segment still verifies local corpus/postings consistency.
-  std::vector<Bm25SearchResult> searchPhysicalRows(
+  resource::OwnerVector<Bm25SearchResult> searchPhysicalRows(
       Bm25PreparedQuery& query,
       uint64_t limit,
-      std::span<const uint64_t> row_positions) const;
+      std::span<const uint64_t> row_positions,
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   // Qualified filter-before-Top-K: one explicit 0/1 membership byte for
   // every indexed document ordinal from the exact source eligibility owner.
   // Corpus weights remain those of the retained full snapshot (not the mask).
-  std::vector<Bm25SearchResult> searchEligiblePhysicalRows(
+  resource::OwnerVector<Bm25SearchResult> searchEligiblePhysicalRows(
       Bm25PreparedQuery& query,
       uint64_t limit,
       std::span<const uint64_t> row_positions,
-      std::span<const uint8_t> document_eligibility) const;
+      std::span<const uint8_t> document_eligibility,
+      resource::OwnerMemoryResource& owner = resource::standaloneHeapResource(),
+      const std::function<void()>& checkpoint = {}) const;
 
   uint64_t documentCount() const;
   uint64_t residentBytes() const;
 
  private:
   template <bool Filtered>
-  std::vector<Bm25SearchResult> searchPrepared(
+  resource::OwnerVector<Bm25SearchResult> searchPrepared(
       Bm25PreparedQuery& query,
       uint64_t limit,
       std::span<const uint64_t> row_positions,
-      std::span<const uint8_t> document_eligibility) const;
+      std::span<const uint8_t> document_eligibility,
+      resource::OwnerMemoryResource& owner,
+      const std::function<void()>& checkpoint) const;
 
-  std::vector<Bm25SearchResult> searchRanked(
+  resource::OwnerVector<Bm25SearchResult> searchRanked(
       const std::vector<std::string>& query_tokens,
       uint64_t limit,
       double k1,
       double b,
       const Bm25CorpusStats& corpus_stats,
-      std::span<const uint64_t> row_positions) const;
+      std::span<const uint64_t> row_positions,
+      resource::OwnerMemoryResource& owner,
+      const std::function<void()>& checkpoint) const;
 
   std::vector<uint32_t> document_lengths_;
   std::vector<TermEntry> terms_;

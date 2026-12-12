@@ -876,6 +876,43 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   EXPECT_THROW(parseTaskConfig(serializeRaw(request)), std::invalid_argument);
 }
 
+TEST(ParseTaskConfigTest, OfficialPaimonS3PrimaryKeyReadsPreserveOneTaskAndEveryExactMember) {
+  size_t admitted = 0;
+  for (const auto& original : resource::test::fixture::actualPaimonMorGroups()) {
+    if (original.expected_provider != "s3") continue;
+    ++admitted;
+    SCOPED_TRACE(original.capture);
+    auto request = validRequest();
+    request.mutable_security()->set_tenant_id(original.binding.tenant_id());
+    *request.add_splits() = original.source;
+    *request.add_worker_local_storage_bindings() = original.binding;
+    const auto config = parseTaskConfig(serializeRaw(request));
+    ASSERT_EQ(config.splits.size(), 1U);
+    const auto& parsed = config.splits.front();
+    EXPECT_EQ(parsed.split_id, original.expected_id);
+    EXPECT_FALSE(parsed.exact_source);
+    EXPECT_FALSE(parsed.file_system_config);
+    ASSERT_TRUE(parsed.exact_paimon_mor);
+    EXPECT_FALSE(parsed.exact_paimon_member);
+    EXPECT_EQ(parsed.exact_paimon_mor->size(), original.expected_members);
+    EXPECT_EQ(parsed.exact_paimon_mor->deadlineEpochMs(), request.deadline_epoch_ms());
+    EXPECT_EQ(parsed.exact_paimon_mor->storage().SerializeAsString(), original.binding.SerializeAsString());
+    ASSERT_TRUE(parsed.paimon);
+    EXPECT_TRUE(parsed.paimon->needs_merge);
+    size_t ordinal = 0;
+    for (const auto& level : parsed.paimon->lsm_levels) {
+      for (const auto& file : level.files) {
+        ASSERT_LT(ordinal, parsed.exact_paimon_mor->size());
+        const auto& member = parsed.exact_paimon_mor->member(ordinal++);
+        EXPECT_EQ(member.uri, file.file_path);
+        EXPECT_EQ(member.size, file.file_size);
+      }
+    }
+    EXPECT_EQ(ordinal, original.expected_members);
+  }
+  EXPECT_EQ(admitted, 6U);
+}
+
 TEST(ParseTaskConfigTest, RejectsDataSplitWithoutTypedFileDetail) {
   auto request = validRequest();
   addFileSplit(request)->clear_file_detail();
@@ -1415,6 +1452,18 @@ TEST(ParseTaskConfigTest, UnqualifiedOssCannotFallThroughToS3OrLocalStorage) {
                    std::invalid_argument);
     }
   }
+  // Even a configured provider cannot be selected against a different or missing warehouse.
+  binding->clear_s3();
+  auto* settings = binding->mutable_oss();
+  settings->set_endpoint("https://localhost:9443");
+  settings->set_region("cn-hangzhou");
+  settings->set_tls_enabled(true);
+  for (const auto* warehouse : {"/warehouse", "s3://bucket/warehouse", "oss://"}) {
+    binding->set_warehouse_uri(warehouse);
+    EXPECT_THROW(pangrova::resource::requireWorkerLocalStorage(bindings, binding->catalog(), "tenant", ""),
+                 std::invalid_argument);
+  }
+  binding->set_warehouse_uri("oss://bucket/warehouse");
   binding->clear_oss();
   EXPECT_THROW(pangrova::resource::requireWorkerLocalStorage(bindings, binding->catalog(), "tenant", ""),
                std::invalid_argument);
@@ -1609,6 +1658,67 @@ TEST(ParseTaskConfigTest, ParsesConnectorOwnedLanceWriteBinding) {
       binding.task_attempt.data(),
       static_cast<int>(binding.task_attempt.size())));
   EXPECT_EQ(decoded.SerializeAsString(), request.attempt().SerializeAsString());
+}
+
+TEST(ParseTaskConfigTest, ParsesIssuedPrivateOriginalArrowProducerWithExactScope) {
+  auto request = validRequest();
+  request.set_task_kind(proto::TASK_KIND_WRITE);
+  request.mutable_resource_grant()->set_spill_bytes(8192);
+  request.mutable_resource_grant()->set_object_store_write_bytes(8192);
+  auto* write = request.mutable_execution_options()->mutable_write();
+  write->set_target_table("lakehouse.db.vectors");
+  write->set_write_mode("INSERT");
+  write->set_file_format(proto::FILE_FORMAT_LANCE);
+  auto* output = write->mutable_output_binding()->mutable_lance();
+  output->set_dataset_uri("s3://warehouse/db/vectors.lance");
+  output->set_operation(proto::LANCE_WRITE_OPERATION_CREATE);
+  output->mutable_schema_fence_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  output->mutable_schema_fence_sha256()->set_digest(std::string(32, 'f'));
+  output->set_write_id("write-intent-123");
+  output->set_generation("generation-9");
+  addLanceCatalogFence(request);
+  output = write->mutable_output_binding()->mutable_lance();
+  output->mutable_catalog()->set_connector_provider("lance");
+  *request.mutable_worker_local_storage_bindings(0)->mutable_catalog() = output->catalog();
+  auto* input = output->mutable_original_input_allocation();
+  input->set_write_id(output->write_id());
+  input->set_generation(output->generation());
+  *input->mutable_dataset_schema_fence_sha256() = output->schema_fence_sha256();
+  input->add_write_column_names("id");
+  // Parser qualification checks canonical schema identity; the real Arrow
+  // buffer is parsed by the actual writer's frozen-schema admission.
+  input->set_logical_schema_ipc("original metadata-only IPC fixture");
+  input->mutable_logical_schema_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  input->mutable_logical_schema_sha256()->set_digest(sha256(input->logical_schema_ipc()));
+  input->set_maximum_rows(8);
+  input->set_maximum_object_bytes(4096);
+  input->set_maximum_total_bytes(8192);
+  input->set_maximum_objects(2);
+  auto* issued = output->mutable_original_input_task();
+  *issued->mutable_task_attempt() = request.attempt();
+  issued->mutable_logical_allocation_sha256()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  issued->mutable_logical_allocation_sha256()->set_digest(sha256(input->SerializeAsString()));
+  auto* authority = issued->mutable_storage_authority();
+  *authority->mutable_catalog() = output->catalog();
+  const auto root = output->dataset_uri() + "/" + output->transaction_staging_prefix() + "/original-arrow";
+  authority->set_root_uri(root);
+  authority->set_require_s3_version(true);
+  const std::string prefix = root.substr(std::string("s3://warehouse/").size());
+  std::string framed;
+  for (const auto value : std::array<std::string_view, 11>{"pangrova-object-route-v1",
+      "artifact-generation-v2", "S3", "warehouse", prefix, "https://storage.example.invalid",
+      "test-region", prefix, "true", "", ""}) {
+    const auto length = static_cast<uint32_t>(value.size());
+    for (int shift : {24, 16, 8, 0}) framed.push_back(static_cast<char>((length >> shift) & 0xff));
+    framed.append(value);
+  }
+  authority->set_exact_revision_scope_sha256(sha256(framed));
+  issued->add_object_uris(root + "/segment-0.arrow");
+  issued->add_object_uris(root + "/segment-1.arrow");
+  auto parsed = parseTaskConfig(serializeRaw(request));
+  ASSERT_TRUE(parsed.write_config.lance_output.has_value());
+  ASSERT_TRUE(parsed.write_config.lance_output->original_input.has_value());
+  EXPECT_EQ(parsed.write_config.lance_output->original_input->SerializeAsString(), output->SerializeAsString());
 }
 
 TEST(ParseTaskConfigTest, LanceWriteBindingFailsClosed) {
@@ -2287,6 +2397,60 @@ TEST(ParseTaskConfigTest, AcceptsOnlyRelationalWorkUnitTabularExports) {
   ASSERT_EQ(config.operator_bindings.size(), 1);
   EXPECT_EQ(config.operator_bindings.at("tabular-export").output_artifact().work_kind(),
             proto::ARTIFACT_WORK_KIND_RELATIONAL_PARTITION);
+
+  // An actual relational export output can consume immutable sources from
+  // more than one table. Its primary source remains the existing job anchor.
+  auto vector = request;
+  auto* second = addFileSplit(vector);
+  second->set_split_id("split-2");
+  second->set_data_object_id("object-2");
+  second->set_source_id("catalog.schema.other");
+  second->set_source_snapshot("456");
+  second->set_opaque_location("/data/part-1.parquet");
+  auto* ordered = vector.mutable_operator_bindings(0)->mutable_output_artifact();
+  ordered->set_artifact_id("training-dataset/vector");
+  ordered->set_source_id("catalog.schema.items");
+  ordered->set_source_snapshot("123");
+  ordered->set_staging_uri("/warehouse/exports/vector");
+  ordered->set_empty_partition_policy(proto::ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS);
+  ordered->set_tabular_output_cohort(proto::TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1);
+  auto* frozen = ordered->mutable_tabular_output_schema();
+  frozen->add_names("id");
+  frozen->mutable_struct_()->add_types()->mutable_i64()->set_nullability(
+      substrait::Type::NULLABILITY_REQUIRED);
+  auto* storage = vector.add_worker_local_storage_bindings();
+  auto* catalog = storage->mutable_catalog();
+  catalog->set_catalog_name("catalog");
+  catalog->set_catalog_revision(1);
+  catalog->set_catalog_incarnation_id("deployment-vector");
+  catalog->set_connector_provider("iceberg");
+  catalog->mutable_configuration_fingerprint()->set_algorithm(proto::Checksum::ALGORITHM_SHA256);
+  catalog->mutable_configuration_fingerprint()->set_digest(std::string(32, 'c'));
+  storage->set_tenant_id(vector.security().tenant_id());
+  storage->set_warehouse_uri("/warehouse");
+  auto* authority = ordered->mutable_storage_authority();
+  *authority->mutable_catalog() = *catalog;
+  authority->set_root_uri(ordered->staging_uri());
+  ordered->clear_dependencies();
+  auto* left = ordered->add_dependencies();
+  left->set_kind("SOURCE_SNAPSHOT");
+  left->set_id("catalog.schema.items");
+  left->set_version("123");
+  auto* right = ordered->add_dependencies();
+  right->set_kind("SOURCE_SNAPSHOT");
+  right->set_id("catalog.schema.other");
+  right->set_version("456");
+  auto* output_schema = ordered->add_dependencies();
+  output_schema->set_kind("TABULAR_OUTPUT_SCHEMA");
+  output_schema->set_id("named-struct-v1");
+  output_schema->set_version(toHex(sha256(frozen->SerializeAsString())));
+  signDependencySet(ordered);
+
+  const auto vector_config = parseTaskConfig(serializeRaw(vector));
+  const auto& vector_output = vector_config.operator_bindings.at("tabular-export").output_artifact();
+  ASSERT_EQ(vector_output.dependencies_size(), 3);
+  EXPECT_EQ(vector_output.dependencies(0).version(), "123");
+  EXPECT_EQ(vector_output.dependencies(1).version(), "456");
 
   auto physical_locator = request;
   *physical_locator.mutable_operator_bindings(0)->mutable_output_artifact()->mutable_row_locator() =

@@ -1,12 +1,13 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectReader;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -108,7 +109,8 @@ final class DatasetReadWire {
     }
 
     static PangrovaProtocolException invalid(String message) {
-        return new PangrovaProtocolException("INVALID_DATASET_READ_RESPONSE", message, HttpStatusCodes.OK);
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_DATASET_READ_RESPONSE.code(),
+                message, HttpStatusCodes.OK);
     }
 
     static PangrovaClientException expired() {

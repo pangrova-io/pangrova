@@ -7,5 +7,6 @@ import org.pangrova.common.api.annotation.Experimental;
 public enum NativeWriteOperation {
     CREATE,
     APPEND,
-    OVERWRITE
+    OVERWRITE,
+    DELETE
 }

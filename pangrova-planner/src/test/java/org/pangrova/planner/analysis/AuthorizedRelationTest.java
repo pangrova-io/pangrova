@@ -41,6 +41,13 @@ class AuthorizedRelationTest {
         observations.clear();
         relation.planBytes()[0] = 5;
         relation.sourceSchemas().get("catalog.schema.orders")[0] = 6;
+        relation.requireSourceSchema("catalog.schema.orders")[0] = 7;
+        assertThat(relation.requireSourceSchema("catalog.schema.orders")).containsExactly((byte) 2);
+        assertThat(relation.sourceSchemaNames()).containsExactly("catalog.schema.orders");
+        assertThatThrownBy(() -> relation.sourceSchemaNames().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> relation.requireSourceSchema("catalog.schema.other"))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("Missing authorized source schema");
         assertThat(relation.planBytes()).containsExactly((byte) 1);
         assertThat(relation.sourceSchemas().get("catalog.schema.orders")).containsExactly((byte) 2);
         assertThat(relation.outputNames()).containsExactly("id");
@@ -106,7 +113,7 @@ class AuthorizedRelationTest {
                 .setRoot(RelRoot.newBuilder().setInput(read).addNames("id"))).build();
         return new AuthorizedStageGraph(StageTerminalPurpose.RELATIONAL_EXPORT,
                 List.of(new AuthorizedStageGraph.SerializedStage(
-                0, 1, "OUTPUT", new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
+                    0, 1, "OUTPUT", new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of()),
                 List.of(), List.of("id"), List.of(), List.of(), 0, 0)), List.of());
     }
 }

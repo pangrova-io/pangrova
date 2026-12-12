@@ -6,10 +6,8 @@ import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
 
 /** Parameters for one SDK writer and its durable output binding. */
 record PaimonPageSinkContext(FileStoreTable table, PaimonOutputTableHandle output, BatchWriteBuilder writeBuilder,
-                            String tempDir, boolean dynamicBucket) {
-
-    PaimonPageSinkContext(FileStoreTable table, PaimonOutputTableHandle output, BatchWriteBuilder writeBuilder,
-                          String tempDir) {
-        this(table, output, writeBuilder, tempDir, false);
+                            String tempDir) {
+    PaimonPageSinkContext {
+        PaimonOrdinaryBucketWriteLayout.require(table);
     }
 }

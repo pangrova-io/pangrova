@@ -3,6 +3,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
@@ -58,7 +59,7 @@ final class JdbcCatalogWriteGuard {
     static SourceCatalogDeclaration currentDeclaration(Connection connection, SourceCatalogDeployment deployment)
             throws SQLException {
         try (var read = connection.prepareStatement(
-                "SELECT provider,properties,allowed_tenants FROM catalog_definitions "
+                "SELECT provider,properties,allowed_tenants,storage_contract FROM catalog_definitions "
                     + "WHERE name=? AND incarnation_id=? AND revision=?")) {
             read.setString(1, deployment.catalog());
             read.setString(2, deployment.incarnation());
@@ -71,7 +72,10 @@ final class JdbcCatalogWriteGuard {
                 var tenants = allowed == null ? java.util.Set.<String>of()
                         : CanonicalJsonMapper.readValue(allowed,
                             new com.fasterxml.jackson.core.type.TypeReference<java.util.Set<String>>() {});
-                return new SourceCatalogDeclaration(deployment, row.getString(1), properties, tenants);
+                String storageJson = row.getString(4);
+                var storage = storageJson == null ? null : CanonicalJsonMapper.readValue(storageJson,
+                        org.pangrova.connector.api.metadata.ConnectorStorageContract.class);
+                return new SourceCatalogDeclaration(deployment, row.getString(1), properties, tenants, storage);
             } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
                 throw new IllegalStateException("Invalid stored catalog deployment declaration", failure);
             }
@@ -79,25 +83,137 @@ final class JdbcCatalogWriteGuard {
     }
 
     void requireWriteAuthority(Connection connection, WriteCommitEntry intent) throws SQLException {
-        DeferredAuthorizationScope scope =
-                DeferredAuthorizationScopeCodec.decode(intent.authorizationReceipt().authorizationScope());
-        if (!DeferredAuthorizationScopeCodec.decodeWriteReceipt(intent.authorizationReceipt().authorizationScope())
-            .equals(intent.authorizationReceipt())) {
-            throw new SecurityException("Noncanonical source write receipt");
-        }
-        JdbcTenantStore.requireDeferredTenant(connection, intent.principal(), intent.tenantId(), scope);
-        writeAuthority.requireCurrent(connection, intent.principal(), scope);
+        requireWriteAuthority(connection, intent.principal(), intent.tenantId(), intent.catalogName(),
+                intent.tableName(), intent.authorizationReceipt());
+    }
+
+    void requireWriteAuthority(Connection connection, String principal, String tenant, String catalog, String table,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) throws SQLException {
+        var scope = requireCanonicalWriteReceipt(receipt);
+        JdbcTenantStore.requireDeferredTenant(connection, principal, tenant, scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
         scope.definitionSnapshot().ifPresent(definition -> {
-            if (!definition.declaration().table().catalog().equals(intent.catalogName())
+            if (!definition.declaration().table().catalog().equals(catalog)
                 || !(definition.declaration().table().schema() + "." + definition.declaration().table().table())
-                .equals(intent.tableName())) {
+                .equals(table)) {
                 throw new SecurityException("Source write definition receipt targets another table");
             }
         });
         if (scope.definitionSnapshot().isPresent()) {
-            modelAuthority.requireCurrent(connection, intent.principal(),
-                scope.definitionSnapshot().orElseThrow().models());
+            modelAuthority.requireCurrent(connection, principal, scope.definitionSnapshot().orElseThrow().models());
         }
+    }
+
+    /** Original event-table output admits immutable INSERT rows only; the business CDC privileges remain separate. */
+    void requireRealtimeEventAuthority(Connection connection, String principal, String tenant, String catalog,
+            String table, org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) throws SQLException {
+        var scope = requireCanonicalWriteReceipt(receipt);
+        if (receipt.declaration().hasGeneratedColumns() || scope.permissions().stream().noneMatch(permission ->
+                permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT
+                && permission.table().equals(receipt.declaration().table()))) {
+            throw new SecurityException("Realtime event output requires the original explicit INSERT authority");
+        }
+        requireWriteAuthority(connection, principal, tenant, catalog, table, receipt);
+    }
+
+    private static DeferredAuthorizationScope requireCanonicalWriteReceipt(
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt) {
+        var scope = DeferredAuthorizationScopeCodec.decode(receipt.authorizationScope());
+        if (!DeferredAuthorizationScopeCodec.decodeWriteReceipt(receipt.authorizationScope()).equals(receipt)) {
+            throw new SecurityException("Noncanonical source write receipt");
+        }
+        return scope;
+    }
+
+    /** Revalidate the same original INSERT observation before one ordinary physical submission. */
+    void requireOrdinaryFileAuthority(Connection connection, LanceOrdinaryFileAuthority.Issued original)
+            throws SQLException {
+        var receipt = original.authority();
+        var scope = requireCanonicalWriteReceipt(receipt);
+        var definition = scope.definitionSnapshot().orElseThrow(() ->
+                new SecurityException("Ordinary file requires the original write definition"));
+        if (!definition.declaration().equals(receipt.declaration())
+                || scope.permissions().stream().noneMatch(permission ->
+                        permission.privilege() == org.pangrova.security.api.enums.Privilege.INSERT
+                        && permission.table().equals(receipt.declaration().table()))) {
+            throw new SecurityException("Ordinary file requires the exact original INSERT authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, original.principal(),
+                original.source().key().tenant(), scope);
+        writeAuthority.requireCurrent(connection, original.principal(), scope);
+        modelAuthority.requireCurrent(connection, original.principal(), definition.models());
+    }
+
+    /** Initial ordinary deletion cohort requires the canonical protected SELECT+DELETE write definition. */
+    void requireRowDeletionAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var scope = DeferredAuthorizationScopeCodec.decode(encoded);
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        var definition = scope.definitionSnapshot().orElseThrow(() ->
+                new IllegalArgumentException("Selected row deletion requires the original write definition"));
+        var permissions = scope.permissions();
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(scope))
+                || !definition.declaration().table().equals(table)
+                || definition.declaration().hasGeneratedColumns()
+                || permissions.stream().noneMatch(permission ->
+                        permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT)
+                || permissions.stream().noneMatch(permission ->
+                        permission.privilege() == org.pangrova.security.api.enums.Privilege.DELETE)
+                || permissions.stream().anyMatch(permission -> !sameOrdinaryDeletionPermission(permission, table))) {
+            throw new IllegalArgumentException("Row deletion requires exact untransformed same-table write authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
+    }
+
+    private static boolean sameOrdinaryDeletionPermission(DeferredAuthorizationScope.TablePermission permission,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table) {
+        return permission.table().equals(table)
+                && java.util.Set.of(org.pangrova.security.api.enums.Privilege.SELECT,
+                        org.pangrova.security.api.enums.Privilege.DELETE).contains(permission.privilege())
+                && permission.observedPolicy().rowFilter().isEmpty()
+                && permission.observedPolicy().columnMasks().values().stream().noneMatch(java.util.Optional::isPresent);
+    }
+
+    /** Preserve the original CREATE INDEX contract: SELECT and ALTER on the same untransformed table. */
+    void requireScalarIndexAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var scope = DeferredAuthorizationScopeCodec.decode(encoded);
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        var privileges = java.util.Set.of(org.pangrova.security.api.enums.Privilege.SELECT,
+                org.pangrova.security.api.enums.Privilege.ALTER);
+        var permissions = scope.permissions();
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(scope))
+                || scope.definitionSnapshot().isPresent()
+                || !permissions.stream().map(DeferredAuthorizationScope.TablePermission::privilege)
+                        .collect(java.util.stream.Collectors.toSet()).equals(privileges)
+                || permissions.stream().anyMatch(permission -> !permission.table().equals(table)
+                        || permission.observedPolicy().rowFilter().isPresent()
+                        || permission.observedPolicy().columnMasks().values().stream()
+                                .anyMatch(java.util.Optional::isPresent))) {
+            throw new IllegalArgumentException("Scalar index requires exact untransformed SELECT and ALTER authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
+    }
+
+    /** Reuse current deferred authority for private metadata-only schema preparation and adoption. */
+    void requireSchemaMutationAuthority(Connection connection, String principal,
+            org.pangrova.connector.api.metadata.SourceTableKey key, byte[] encoded) throws SQLException {
+        var scope = DeferredAuthorizationScopeCodec.decode(encoded);
+        var table = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                deployment.catalog(), key.table().schema(), key.table().table());
+        if (!java.util.Arrays.equals(encoded, DeferredAuthorizationScopeCodec.encode(scope))
+                || scope.definitionSnapshot().isPresent()
+                || scope.permissions().stream().anyMatch(permission -> !permission.table().equals(table)
+                    || !java.util.Set.of(org.pangrova.security.api.enums.Privilege.SELECT,
+                        org.pangrova.security.api.enums.Privilege.ALTER).contains(permission.privilege()))) {
+            throw new IllegalArgumentException("Schema mutation requires exact same-table deferred authority");
+        }
+        JdbcTenantStore.requireDeferredTenant(connection, principal, key.tenant(), scope);
+        writeAuthority.requireCurrent(connection, principal, scope);
     }
 
 }

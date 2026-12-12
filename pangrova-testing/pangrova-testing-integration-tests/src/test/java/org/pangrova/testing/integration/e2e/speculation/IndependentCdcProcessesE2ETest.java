@@ -185,9 +185,9 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
                     + "\"before\":{\"id\":42,\"payload\":\"cdc-visible\"},"
                     + "\"after\":{\"id\":42,\"payload\":\"cdc-updated\"}}")).get(30, TimeUnit.SECONDS);
             await("Iceberg snapshot published with the write journal still pending").atMost(Duration.ofSeconds(60))
-                    .until(() -> journalFingerprint(processes, "PENDING", 1) != null
+                    .until(() -> receiptFingerprint(processes, "PENDING", 2, 1) != null
                             && icebergSnapshotCount(processes) == before + 1);
-            String fingerprint = journalFingerprint(processes, "PENDING", 1);
+            String fingerprint = receiptFingerprint(processes, "PENDING", 2, 1);
             var read = processes.query("SELECT payload FROM spec_catalog.default.orders WHERE id = 42",
                     ResultProtocol.GRPC_TLS);
             assertThat(hasPositionDeleteRead(workerHttp, read.queryId()))
@@ -200,7 +200,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             processes.switchToMaintenanceOnly();
             dropCompletionTrigger(processes);
             awaitPublication(processes, 2);
-            assertThat(journalFingerprint(processes, "COMMITTED", 2)).isEqualTo(fingerprint);
+            assertThat(receiptFingerprint(processes, "COMMITTED", 2, 2)).isEqualTo(fingerprint);
 
             rejectOffsetAcknowledgement(processes);
             producer.send(new ProducerRecord<>(topic, null,
@@ -240,7 +240,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
         await("recovery acknowledges the interrupted Iceberg catalog commit").atMost(Duration.ofMinutes(2))
                 .until(() -> confirmed(processes, 1));
-        assertThat(journalFingerprint(processes, "COMMITTED", 1)).isEqualTo(fingerprint);
+        assertThat(receiptFingerprint(processes, "COMMITTED", 1, 1)).isEqualTo(fingerprint);
         assertThat(icebergSnapshotCount(processes)).isEqualTo(2);
     }
 
@@ -337,11 +337,11 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             throws Exception {
         await("DELETE is committed while the source checkpoint is still at offset two").atMost(Duration.ofSeconds(45))
                 .until(() -> {
-                    String actual = journalFingerprint(processes, "COMMITTED", 2);
+                    String actual = receiptFingerprint(processes, "COMMITTED", 3, 2);
                     return actual != null && !actual.equals(priorFingerprint);
                 });
         processes.stopCoordinator();
-        String fingerprint = journalFingerprint(processes, "COMMITTED", 2);
+        String fingerprint = receiptFingerprint(processes, "COMMITTED", 3, 2);
         assertThat(fingerprint).isNotBlank().isNotEqualTo(priorFingerprint);
         var writes = new JdbcWriteCommitJournal(processes.metadataDataSource());
         var offsets = new JdbcStreamOffsetStore(processes.metadataDataSource());
@@ -410,7 +410,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
                     await("the first CDC task is intercepted before Worker delivery").atMost(Duration.ofSeconds(45))
                             .until(() -> interrupted.get() != null);
                     var delivery = interrupted.get();
-                    assertThat(unpublished(owner)).isTrue();
+                    assertThat(atOriginalPosition(owner, change.topic())).isTrue();
                     owner.crashWorker(delivery.workerId());
                     workerExited.countDown();
                     await("a surviving Worker stages and commits the original CDC range").atMost(Duration.ofMinutes(7))
@@ -549,7 +549,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             }
 
             long updatedSnapshot = streamingOnly ? paimonSnapshot(processes) : 0;
-            String updateFingerprint = streamingOnly ? journalFingerprint(processes, "COMMITTED", 2) : null;
+            String updateFingerprint = streamingOnly ? receiptFingerprint(processes, "COMMITTED", 2, 2) : null;
             if (streamingOnly) rejectOffsetAcknowledgement(processes);
             producer.send(new ProducerRecord<>(topic, null,
                     "{\"op\":\"d\",\"before\":{\"id\":42,\"payload\":\"cdc-updated\"}}")).get(30, TimeUnit.SECONDS);
@@ -580,7 +580,9 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
     private static void createRunningStream(IndependentLocalProcesses processes, String broker, String topic)
             throws Exception {
         String insert = "INSERT INTO ingestion_stream_state%";
-        String update = "UPDATE ingestion_stream_state%";
+        // Kafka bootstrap can bind source_incarnation while the CLI is returning.
+        // Count definition transitions independently of that checkpoint write.
+        String update = "UPDATE ingestion_stream_state SET %lifecycle_state = %";
         long inserts = processes.metadataStatementCalls(insert);
         long updates = processes.metadataStatementCalls(update);
         processes.query("CREATE STREAM orders_stream FROM KAFKA ("
@@ -591,6 +593,10 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
                 processes.metadataStatementCalls(update) - updates))
                 .as("CREATE STREAM puts the complete definition directly in RUNNING")
                 .containsExactly(1L, 0L);
+        var state = new org.pangrova.persistence.streaming.postgresql.JdbcStreamStateStore(
+                processes.metadataDataSource()).loadState("orders_stream").orElseThrow();
+        assertThat(state.lifecycleState()).isEqualTo(
+                org.pangrova.streaming.api.enums.StreamLifecycleState.RUNNING);
     }
 
     private static void queueChangeWhileSuspended(IndependentLocalProcesses processes,
@@ -600,24 +606,30 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         producer.send(update).get(30, TimeUnit.SECONDS);
         await("the elected runtime reads the changed definition").atMost(Duration.ofSeconds(15))
                 .until(() -> processes.metadataStatementCalls(CHANGED_STREAMS_LOOKUP) > definitionChanges);
-        assertThat(journalFingerprint(processes, "COMMITTED", 1)).isNotBlank();
+        assertThat(receiptFingerprint(processes, "COMMITTED", 1, 1)).isNotBlank();
         assertThat(payload(processes)).contains("cdc-visible").doesNotContain("cdc-updated");
         processes.query("ALTER STREAM orders_stream RESUME", ResultProtocol.GRPC_TLS);
     }
 
     private static void verifyLocalStagingPointReads(IndependentLocalProcesses processes,
             KafkaProducer<String, String> producer, ProducerRecord<String, String> insert) throws Exception {
+        await("original Kafka checkpoint is durably initialized").atMost(Duration.ofSeconds(45))
+                .until(() -> atOriginalPosition(processes, insert.topic()));
+        verifyIdleCheckpointReads(processes);
         long ownerReads = processes.metadataStatementCalls(EXECUTION_OWNER_LOOKUP);
         long revisionReads = processes.metadataStatementCalls(STREAM_REVISION_LOOKUP);
         long acknowledgements = processes.metadataStatementCalls(ACKNOWLEDGE_OFFSETS);
         long separateLocks = processes.metadataStatementCalls(STANDALONE_OFFSET_LOCK);
         producer.send(insert).get(30, TimeUnit.SECONDS);
         awaitPublication(processes, 1);
+        verifyIdleCheckpointReads(processes);
+        // Admission, both sides of the external inventory read, and publication check both owners.
+        // Acknowledgement checks execution ownership. The active and following idle pass each freeze the stream.
         assertThat(List.of(
                 processes.metadataStatementCalls(EXECUTION_OWNER_LOOKUP) - ownerReads,
                 processes.metadataStatementCalls(STREAM_REVISION_LOOKUP) - revisionReads))
                 .as("point reads for execution ownership and stream revision through one complete local batch")
-                .containsExactly(4L, 3L);
+                .containsExactly(5L, 6L);
         assertThat(processes.metadataStatementCalls(ACKNOWLEDGE_OFFSETS) - acknowledgements)
                 .as("offset acknowledgements include the exact revision lock")
                 .isOne();
@@ -675,7 +687,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
         await("Paimon recovers the interrupted CDC snapshot").atMost(Duration.ofMinutes(2))
                 .until(() -> confirmed(processes, 1));
-        assertThat(journalFingerprint(processes, "COMMITTED", 1)).isEqualTo(fingerprint);
+        assertThat(receiptFingerprint(processes, "COMMITTED", 1, 1)).isEqualTo(fingerprint);
         assertThat(paimonSnapshot(processes)).isEqualTo(1);
     }
 
@@ -727,7 +739,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             }
             processes.crashWorker(lost.workerId());
             if (!iceberg) assertThat(paimonPayloads(processes)).isEmpty();
-            assertThat(unpublished(processes)).isTrue();
+            assertThat(atOriginalPosition(processes, change.topic())).isTrue();
 
             // An unresolved task times out at the production deadline. Its receipt stays blocked
             // while a different Worker stages the same source range and publishes a fresh intent.
@@ -827,14 +839,20 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static boolean unpublished(IndependentLocalProcesses processes) throws SQLException {
+    private static boolean atOriginalPosition(IndependentLocalProcesses processes, String topic) throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement();
-                var result = statement.executeQuery("""
-                        SELECT NOT EXISTS (SELECT 1 FROM write_commit_journal WHERE cdc_stream_id='orders_stream')
-                        AND NOT EXISTS (SELECT 1 FROM ingestion_stream_offsets WHERE stream_name='orders_stream')
+                var statement = connection.prepareStatement("""
+                        SELECT NOT EXISTS (SELECT 1 FROM write_commit_receipts WHERE cdc_stream_id='orders_stream')
+                            AND count(*) = 1 AND bool_and(o.topic = ? AND o.partition_id = 0
+                                AND o.committed_offset = 0 AND o.initial_position->>'nextOffset' = '0'
+                                AND o.initial_position->>'checkpointId' = s.checkpoint_id)
+                        FROM ingestion_stream_offsets o JOIN ingestion_stream_state s USING (stream_name)
+                        WHERE o.stream_name='orders_stream'
                         """)) {
-            return result.next() && result.getBoolean(1);
+            statement.setString(1, topic);
+            try (var result = statement.executeQuery()) {
+                return result.next() && result.getBoolean(1);
+            }
         }
     }
 
@@ -860,16 +878,16 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
 
     private static void verifyMaintenanceRecovery(IndependentLocalProcesses processes) throws Exception {
         await("Paimon UPDATE visible while journal completion is unavailable").atMost(Duration.ofSeconds(45))
-                .until(() -> journalFingerprint(processes, "PENDING", 1) != null
+                .until(() -> receiptFingerprint(processes, "PENDING", 2, 1) != null
                         && paimonPayloads(processes).equals(List.of("cdc-updated")));
-        String fingerprint = journalFingerprint(processes, "PENDING", 1);
+        String fingerprint = receiptFingerprint(processes, "PENDING", 2, 1);
         long snapshot = paimonSnapshot(processes);
         processes.stopCoordinator();
-        assertThat(journalFingerprint(processes, "PENDING", 1)).isEqualTo(fingerprint);
+        assertThat(receiptFingerprint(processes, "PENDING", 2, 1)).isEqualTo(fingerprint);
         dropCompletionTrigger(processes);
         processes.startMaintenanceOnly();
         awaitPublication(processes, 2);
-        assertThat(journalFingerprint(processes, "COMMITTED", 2)).isEqualTo(fingerprint);
+        assertThat(receiptFingerprint(processes, "COMMITTED", 2, 2)).isEqualTo(fingerprint);
         assertThat(paimonSnapshot(processes)).isEqualTo(snapshot);
         assertThat(paimonPayloads(processes)).containsExactly("cdc-updated");
     }
@@ -881,20 +899,27 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static String journalFingerprint(IndependentLocalProcesses processes, String state, long offset)
-            throws SQLException {
+    /** Compact receipts outlive the redo row. Verify the exact batch and its independently acknowledged offset. */
+    private static String receiptFingerprint(IndependentLocalProcesses processes, String state,
+            long endOffset, long acknowledgedOffset) throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.prepareStatement("""
-                        SELECT commit_fingerprint FROM write_commit_journal
-                        WHERE cdc_stream_id='orders_stream' AND state=?
-                        AND EXISTS (SELECT 1 FROM ingestion_stream_offsets
-                            WHERE stream_name='orders_stream' AND committed_offset=?)
-                        ORDER BY timestamp_ms DESC, query_id DESC LIMIT 1
+                        SELECT r.commit_fingerprint FROM write_commit_receipts r
+                        CROSS JOIN LATERAL jsonb_array_elements(r.cdc_offset_ranges) part
+                        JOIN ingestion_stream_offsets o ON o.topic = part->>'topic'
+                            AND o.partition_id = (part->>'partition')::integer
+                        WHERE r.cdc_write AND r.cdc_stream_id = 'orders_stream' AND r.state = ?
+                            AND (part->>'endOffset')::bigint = ?
+                            AND o.stream_name = r.cdc_stream_id AND o.committed_offset = ?
                         """)) {
             statement.setString(1, state);
-            statement.setLong(2, offset);
+            statement.setLong(2, endOffset);
+            statement.setLong(3, acknowledgedOffset);
             try (var result = statement.executeQuery()) {
-                return result.next() ? result.getString(1) : null;
+                if (!result.next()) return null;
+                String fingerprint = result.getString(1);
+                assertThat(result.next()).as("one receipt for the exact CDC range").isFalse();
+                return fingerprint;
             }
         }
     }
@@ -940,7 +965,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
 
     private static boolean confirmed(IndependentLocalProcesses processes, long endOffset) throws java.sql.SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.prepareStatement("SELECT COUNT(*) FROM write_commit_journal"
+                var statement = connection.prepareStatement("SELECT COUNT(*) FROM write_commit_receipts"
                         + " WHERE cdc_stream_id='orders_stream' AND state='COMMITTED'"
                         + " AND EXISTS (SELECT 1 FROM ingestion_stream_offsets"
                         + " WHERE stream_name='orders_stream' AND committed_offset=?)")) {

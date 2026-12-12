@@ -30,6 +30,7 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
@@ -54,7 +55,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 /**
  * Verifies that all entry points of {@link IndexCommitHandler} are leader-gated.
  *
- * <p>Two processing paths exist:
+ * <p>Two processing paths exist:</p>
  * <ol>
  *   <li>{@code pollCommitLog()} — scheduled poller reading from shared commit log</li>
  *   <li>{@code onCommit()} → local queue → {@code processLoop()} — fast-path from connector callbacks</li>
@@ -326,10 +327,6 @@ class IndexCommitHandlerLeaderGateTest {
         @Override public Optional<IndexDescriptor> findIndex(String id) {
             return Optional.empty();
         }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean b) {
-            return List.of();
-        }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
@@ -344,9 +341,6 @@ class IndexCommitHandlerLeaderGateTest {
 
         @Override public void markOrphanedByDataFiles(
                 String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) {
-            return List.of();
-        }
         @Override public void updateLastVerifiedAt(
                 String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(
@@ -397,6 +391,14 @@ class IndexCommitHandlerLeaderGateTest {
         @Override public org.pangrova.connector.api.metadata.table.TableStatistics getTableStatistics(
                 ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) {
             return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN;
+        }
+        @Override public void createSchema(
+                ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession s, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
     }
 

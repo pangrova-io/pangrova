@@ -1,6 +1,5 @@
 package org.pangrova.ai.control.feature;
 
-import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashSet;
@@ -54,7 +53,7 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
     public static List<DatasetSourceHold> validate(List<DatasetSourceHold> input, Definition definition,
             Map<String, String> snapshots) {
         if (input.isEmpty() || input.size() > MAX_SOURCES
-                || (definition.publicSnapshotVector() && input.size() < 2)
+                || (definition.publicSourceVector() && input.size() < 2)
                 || (definition.privateSingletonQualification() && input.size() != 1)) {
             throw new IllegalArgumentException("Invalid source count");
         }
@@ -62,15 +61,12 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
         var owners = new HashSet<String>();
         var selectors = new java.util.HashMap<String, String>();
         for (var member : ordered) {
-            if (definition.publicSnapshotVector() && !publicSnapshotFormat(member.source)) {
+            if (definition.publicSourceVector() && !publicSourceFormat(member.source)) {
                 throw new IllegalArgumentException("Public vector requires a qualified retained source format");
             }
             if (!owners.add(member.owner()) || selectors.put(member.source.id(), member.source.snapshot()) != null) {
                 throw new IllegalArgumentException("Dataset member source and owner must be unique");
             }
-        }
-        if (ordered.size() > 1 && definition.strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
-            throw new IllegalArgumentException("Multi-source materialized Dataset is not qualified");
         }
         var primary = ordered.get(0);
         if (!selectors.equals(snapshots) || !primary.source.equals(definition.source())
@@ -83,7 +79,7 @@ public record DatasetSourceHold(Source source, String catalogSha256, String read
 
     // The serving Paimon cohort is versioned S3 only; authoritative acceptance and exact
     // publication ownership are checked independently by the lifecycle store and source authority.
-    private static boolean publicSnapshotFormat(Source source) {
+    private static boolean publicSourceFormat(Source source) {
         return switch (source.format()) {
             case "ICEBERG", "LANCE" -> true;
             case "PAIMON" -> source.location().startsWith("s3://");

@@ -5,7 +5,6 @@ import org.pangrova.common.concurrency.ManagedExecutorFactory;
 import org.pangrova.query.api.lineage.QueryLineageFact;
 import org.pangrova.persistence.query.api.lineage.QueryLineageOutbox;
 import org.pangrova.common.concurrency.ThreadSafe;
-import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.governance.api.lineage.DatasetRef;
 import org.pangrova.governance.api.lineage.LineageBackend;
@@ -20,6 +19,7 @@ import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -34,6 +34,8 @@ import java.util.concurrent.atomic.AtomicLong;
  *   <li>{@code eventsDroppedTotal} — AtomicLong for lock-free dropped event counting</li>
  *   <li>{@code retryQueue} — ArrayBlockingQueue for thread-safe event handoff
  *       between producer (query threads) and consumer (emitter thread)</li>
+ *   <li>{@code producerGate} — closes producer admission and coordinates a coalesced work hint;
+ *       durable delivery still periodically rescans for commits made by other process owners</li>
  * </ul>
  * </p>
  */
@@ -44,8 +46,8 @@ public final class LineageEventEmitter implements AutoCloseable {
     private static final int QUEUE_CAPACITY = 1000;
     private static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
     private static final long DEFAULT_DROPPED_EVENTS_ALERT_THRESHOLD = 100;
-    private static final long EMPTY_POLL_SLEEP_MS = 500;
-    private static final long BACKOFF_SLEEP_CHUNK_MS = 500;
+    // A different Coordinator or recovery process may commit a fact without a local signal.
+    private static final long DURABLE_IDLE_RESCAN_MS = 500;
     private static final long MAX_RETRY_BACKOFF_MS = 60_000;
 
     private final LineageBackend backend;
@@ -54,6 +56,8 @@ public final class LineageEventEmitter implements AutoCloseable {
     private final Object producerGate = new Object();
     @org.pangrova.common.concurrency.GuardedBy("producerGate")
     private int enteredProducers;
+    @org.pangrova.common.concurrency.GuardedBy("producerGate")
+    private boolean workAvailable;
     private static final long DURABLE_DELIVERY_LEASE_SECONDS = 30;
     private final BlockingQueue<LineageEvent> retryQueue;
     private final AtomicLong eventsDroppedTotal = new AtomicLong(0);
@@ -174,10 +178,11 @@ public final class LineageEventEmitter implements AutoCloseable {
      */
     @Override
     public void close() {
-        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs);
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs);
         synchronized (producerGate) {
             closed.set(true);
             running = false;
+            producerGate.notifyAll();
         }
         if (Thread.currentThread() == consumerThread) {
             executor.shutdown();
@@ -185,7 +190,7 @@ public final class LineageEventEmitter implements AutoCloseable {
             return;
         }
         boolean producersExited = awaitProducers(deadline);
-        long remaining = Math.max(1, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
+        long remaining = Math.max(1, TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime()));
         ResourceCloser.shutdownExecutor(executor, Duration.ofMillis(remaining));
         shutdownTimedOut = !producersExited || !executor.isTerminated();
         LOG.info("action=lineage_emitter_shutdown durableOutbox={} remainingInMemoryQueue={} timedOut={}",
@@ -201,11 +206,23 @@ public final class LineageEventEmitter implements AutoCloseable {
         if (!namespace.equals(fact.namespace())) throw new IllegalArgumentException("Lineage namespace changed");
         enterProducer();
         try {
-            if (outbox == null) enqueue(LineageFacts.event(fact));
-            else outbox.append(fact);
+            if (outbox == null) {
+                enqueue(LineageFacts.event(fact));
+            } else {
+                outbox.append(fact);
+                committedFactAvailable();
+            }
         } finally {
             exitProducer();
         }
+    }
+
+    /**
+     * Wakes delivery after a durable fact has committed through the journal or this emitter.
+     * A wake is only a hint to rescan the authoritative outbox, not another append or claim.
+     */
+    public void committedFactAvailable() {
+        if (outbox != null) signalWork();
     }
 
     /** Returns the frozen deployment namespace used in durable event identity. */
@@ -233,6 +250,38 @@ public final class LineageEventEmitter implements AutoCloseable {
         if (!retryQueue.offer(event)) {
             long dropped = eventsDroppedTotal.incrementAndGet();
             checkDroppedEventsThreshold(dropped);
+        } else {
+            signalWork();
+        }
+    }
+
+    private void signalWork() {
+        synchronized (producerGate) {
+            if (running && !workAvailable) {
+                workAvailable = true;
+                producerGate.notifyAll();
+            }
+        }
+    }
+
+    /** Consume a coalesced local hint; durable owners also rescan for remote commits. */
+    private void awaitWork(boolean durable) {
+        long deadline = durable ? System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(DURABLE_IDLE_RESCAN_MS) : 0;
+        synchronized (producerGate) {
+            try {
+                while (running && !workAvailable) {
+                    if (durable) {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) break;
+                        TimeUnit.NANOSECONDS.timedWait(producerGate, remaining);
+                    } else {
+                        producerGate.wait();
+                    }
+                }
+                workAvailable = false;
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
@@ -256,7 +305,7 @@ public final class LineageEventEmitter implements AutoCloseable {
                 long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) return false;
                 try {
-                    java.util.concurrent.TimeUnit.NANOSECONDS.timedWait(producerGate, remaining);
+                    TimeUnit.NANOSECONDS.timedWait(producerGate, remaining);
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     return false;
@@ -290,13 +339,12 @@ public final class LineageEventEmitter implements AutoCloseable {
 
     private void processDurableUntilShutdown() {
         long backoffMs = 1000;
-        while (running) {
+        while (running && !Thread.currentThread().isInterrupted()) {
             QueryLineageOutbox.Delivery delivery = null;
             try {
                 var claimed = outbox.claim(namespace, Duration.ofSeconds(DURABLE_DELIVERY_LEASE_SECONDS));
                 if (claimed.isEmpty()) {
-                    ThreadSleeper.sleepQuietly(EMPTY_POLL_SLEEP_MS);
-                    if (Thread.currentThread().isInterrupted()) break;
+                    awaitWork(true);
                     continue;
                 }
                 delivery = claimed.orElseThrow();
@@ -321,27 +369,39 @@ public final class LineageEventEmitter implements AutoCloseable {
 
     private void processUntilShutdown() {
         long backoffMs = 1000;
-        while (running) {
+        while (running && !Thread.currentThread().isInterrupted()) {
             // BUG-G02: Peek-based head-of-line retry. The event stays at the head
             // until successfully sent, preserving FIFO order. Only poll() after
             // successful send.
             LineageEvent event = retryQueue.peek();
             if (event == null) {
-                ThreadSleeper.sleepQuietly(EMPTY_POLL_SLEEP_MS);
-                // sleepQuietly restores the interrupt flag; treat interruption as shutdown
-                if (Thread.currentThread().isInterrupted()) {
-                    break;
-                }
+                awaitWork(false);
                 continue;
             }
             backoffMs = trySend(event, backoffMs);
         }
-        drainOnConsumerThread();
+        // Admission is closed first. An already entered transient producer can still
+        // enqueue; never retire its physical transport ahead of that producer.
+        if (!running && awaitTransientProducers()) drainOnConsumerThread();
+    }
+
+    private boolean awaitTransientProducers() {
+        synchronized (producerGate) {
+            try {
+                while (enteredProducers > 0) {
+                    producerGate.wait();
+                }
+                return !Thread.currentThread().isInterrupted();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
     }
 
     private void drainOnConsumerThread() {
         LineageEvent event;
-        while ((event = retryQueue.poll()) != null) {
+        while (!Thread.currentThread().isInterrupted() && (event = retryQueue.poll()) != null) {
             try {
                 backend.send(event);
             } catch (Exception e) {
@@ -365,16 +425,19 @@ public final class LineageEventEmitter implements AutoCloseable {
         }
     }
 
-    /**
-     * Sleeps in small chunks, checking the {@code running} flag between chunks
-     * so that shutdown is not blocked by a long backoff period.
-     */
+    /** Local work hints do not reset retry backoff, but shutdown wakes it immediately. */
     private void interruptibleSleep(long ms) {
-        long remaining = ms;
-        while (remaining > 0 && running) {
-            long chunk = Math.min(remaining, BACKOFF_SLEEP_CHUNK_MS);
-            ThreadSleeper.sleepQuietly(chunk);
-            remaining -= chunk;
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms);
+        synchronized (producerGate) {
+            try {
+                while (running) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) break;
+                    TimeUnit.NANOSECONDS.timedWait(producerGate, remaining);
+                }
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 

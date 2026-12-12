@@ -38,7 +38,28 @@ public record IcebergOutputTableHandle(
         String writeMode,
         IcebergOverwriteScope overwriteScope,
         Map<String, String> staticPartitions,
-        Map<String, String> declarationProperties) implements ConnectorOutputTableHandle {
+        Map<String, String> declarationProperties,
+        boolean originalPublication) implements ConnectorOutputTableHandle {
+
+    /** Ordinary output remains distinct from an explicitly issued exact SDK publication. */
+    public IcebergOutputTableHandle(String schemaName, String tableName, String tableUuid, String tableLocation,
+            String schemaJson, String partitionSpecJson, int formatVersion, long baseSnapshotId,
+            String writeMode, IcebergOverwriteScope overwriteScope, Map<String, String> staticPartitions,
+            Map<String, String> declarationProperties) {
+        this(schemaName, tableName, tableUuid, tableLocation, schemaJson, partitionSpecJson, formatVersion,
+                baseSnapshotId, writeMode, overwriteScope, staticPartitions, declarationProperties, false);
+    }
+
+    public IcebergOutputTableHandle asOriginalPublication() {
+        return new IcebergOutputTableHandle(schemaName, tableName, tableUuid, tableLocation,
+                schemaJson, partitionSpecJson, formatVersion, baseSnapshotId, writeMode, overwriteScope,
+                staticPartitions, declarationProperties, true);
+    }
+
+    @Override
+    public boolean requiresOriginalSdkPublication() {
+        return originalPublication;
+    }
 
     /** Sentinel indicating the table had no snapshot when the write began. */
     public static final long NO_SNAPSHOT = -1L;
@@ -90,6 +111,15 @@ public record IcebergOutputTableHandle(
         }
         staticPartitions.forEach((key, value) -> requireText(key, "static partition column"));
         declarationProperties = IcebergDeclarationProperties.requireCanonical(declarationProperties);
+        // Base -1 is exclusively the first INSERT shape. The existing host and issued Worker
+        // must independently select its original committed empty CREATE seed; a handle is not authority.
+        boolean initialInsert = baseSnapshotId == -1 && MODE_INSERT.equals(writeMode);
+        if (originalPublication && (baseSnapshotId <= 0 && !initialInsert || formatVersion != 2
+                || !MODE_INSERT.equals(writeMode) && !MODE_MERGE.equals(writeMode)
+                    && !(MODE_OVERWRITE.equals(writeMode)
+                        && overwriteScope == IcebergOverwriteScope.WHOLE_TABLE))) {
+            throw new IllegalArgumentException("Original Iceberg output requires its accepted v2 operation");
+        }
     }
 
     @Override

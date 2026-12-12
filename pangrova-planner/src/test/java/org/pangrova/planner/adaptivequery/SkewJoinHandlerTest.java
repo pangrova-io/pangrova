@@ -4,7 +4,7 @@ import org.pangrova.planner.api.adaptivequery.SkewResult;
 
 import java.util.Map;
 
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 import org.junit.jupiter.api.Test;
 
 import static org.assertj.core.api.Assertions.assertThat;

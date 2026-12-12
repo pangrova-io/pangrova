@@ -1,0 +1,100 @@
+package org.pangrova.server.worker.bootstrap;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.security.audit.LoggingAuditEventWriter;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.pangrova.worker.bootstrap.WorkerBootstrap;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Signature;
+import java.util.HexFormat;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Independent read-only evidence reaches the real existing mTLS Worker composition, using test evidence only. */
+class TrustedRealtimeHistoryStartupTest {
+    @Test
+    void verifiedHistoryAcceptanceUsesOriginalRoleAndOwners(@TempDir Path root) throws Exception {
+        var verified = signedFixture(root, TrustedReleaseRole.REALTIME_HISTORY_READ, "S3");
+        var qualification = PangrovaWorkerMain.realtimeHistoryQualification(verified);
+        assertThat(qualification.acceptanceEvidenceSha256()).isEqualTo(verified.acceptance().acceptanceSha256());
+        assertThat(qualification.nativeInventorySha256()).isEqualTo(
+                verified.observedArtifacts().inventorySha256());
+        verifyComposition(root, Optional.of(verified), Optional.empty());
+    }
+
+    @Test
+    void separatelyVerifiedReadRolesUseTheSameWorkerArtifact(@TempDir Path root) throws Exception {
+        var history = signedFixture(root, TrustedReleaseRole.REALTIME_HISTORY_READ, "S3");
+        var oss = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "OSS");
+        var ossQualification = PangrovaWorkerMain.ossBlobReadQualification(oss);
+        assertThat(ossQualification.acceptanceEvidenceSha256()).isEqualTo(oss.acceptance().acceptanceSha256());
+        assertThat(ossQualification.nativeInventorySha256()).isEqualTo(oss.observedArtifacts().inventorySha256());
+        verifyComposition(root, Optional.of(history), Optional.of(oss));
+    }
+
+    private static void verifyComposition(Path root, Optional<TrustedReleaseEvidence.VerifiedRole> history,
+            Optional<TrustedReleaseEvidence.VerifiedRole> oss) throws Exception {
+        Path plugins = Files.createDirectory(root.resolve("plugins"));
+        try (var ca = new TestTlsAuthority(root)) {
+            var identity = ca.issue("worker", "worker.example.test", false);
+            var configuration = PangrovaConfiguration.fromYaml(Map.of(
+                    "worker.coordinator-url", "https://coordinator.example.test",
+                    "worker.internal-auth-secret", "fixture-internal-secret-for-catalog-control",
+                    "connector.plugin-directory", plugins.toString(),
+                    "worker.transport.tls.enabled", "true",
+                    "worker.transport.tls.certificate-chain-path", identity.certificateChain().toString(),
+                    "worker.transport.tls.private-key-path", identity.privateKey().toString(),
+                    "worker.transport.tls.root-ca-path", ca.root().toString(),
+                    "worker.transport.tls.identity", "worker.example.test",
+                    "worker.task.file-custody.coordinator-tls-port", "18443"));
+            var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(configuration),
+                    new LoggingAuditEventWriter());
+            try {
+                PangrovaWorkerMain.installConfiguredRoles(configuration, bootstrap, Optional.empty(),
+                        Optional.empty(), history, oss);
+                assertThat(bootstrap.catalogResourceResolver()).isInstanceOf(WorkerCatalogRuntime.class);
+            } finally {
+                bootstrap.shutdown();
+            }
+            assertThat(bootstrap.catalogResourceResolver()).isNull();
+        }
+    }
+
+    private static TrustedReleaseEvidence.VerifiedRole signedFixture(Path root,
+            TrustedReleaseRole role, String provider) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("c".repeat(40), "candidate-fixture",
+                "linux-x86_64", "3", "1");
+        Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator role");
+        Path worker = Files.writeString(root.resolve("worker"), "fixture worker role");
+        Path nativeArtifact = Files.writeString(root.resolve("native"), "fixture native artifact");
+        Path inventory = Files.writeString(root.resolve("inventory"), "fixture registered inventory");
+        Path report = Files.writeString(root.resolve(role.name()), "fixture independent " + provider + " read");
+        var identities = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                digest(nativeArtifact), digest(inventory));
+        var accepted = new TrustedReleaseEvidence.Acceptance(role,
+                release, identities, "fixture-" + role.name(), digest(report), Set.of(provider));
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signature = Signature.getInstance("Ed25519");
+        signature.initSign(keys.getPrivate());
+        signature.update(accepted.canonicalPayload());
+        return TrustedReleaseEvidence.verify(keys.getPublic(), accepted, signature.sign(),
+                new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact,
+                        inventory, report));
+    }
+
+    private static String digest(Path fixture) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(fixture)));
+    }
+}

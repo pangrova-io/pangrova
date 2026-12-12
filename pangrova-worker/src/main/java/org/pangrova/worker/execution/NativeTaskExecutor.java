@@ -6,13 +6,16 @@ import org.pangrova.worker.function.WorkerCallbackProviders;
 
 import org.pangrova.shuffle.api.worker.ShuffleProducerSession;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.common.concurrency.ThreadSafe;
 
 import org.pangrova.worker.jni.NativeRuntime;
+import org.pangrova.worker.jni.OrdinaryFileTransport;
+import org.pangrova.worker.jni.NativeMultipartCallbacks;
+import org.pangrova.generation.api.execution.GenerationMultipartControl;
 import org.pangrova.worker.exception.NativeRuntimeException;
 import org.pangrova.worker.exception.NativeOperationRetiredException;
 import org.slf4j.Logger;
@@ -51,12 +54,55 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private final NativeCreationOwners creationOwners = new NativeCreationOwners();
     private final NativeOperationLifetime globalOperations = new NativeOperationLifetime();
 
+    private volatile org.pangrova.worker.catalog.NativeScalarReadTaskQualification scalarReadQualification;
+    private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
+    private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
+    private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
+
+    /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void setScalarReadQualification(
+            org.pangrova.worker.catalog.NativeScalarReadTaskQualification qualification) {
+        if (scalarReadQualification != null) throw new IllegalStateException("Original scalar read already qualified");
+        scalarReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Independent original ranked-read role; never inferred from the scalar or training role. */
+    public synchronized void installOfficialReadQualification(
+            org.pangrova.worker.catalog.NativeOfficialReadTaskQualification qualification) {
+        if (officialReadQualification != null) {
+            throw new IllegalStateException("Official ranked read already qualified");
+        }
+        officialReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Independent original immutable Dataset read qualification; no ordinary default. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installHistoryReadQualification(
+            org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification qualification) {
+        if (historyReadQualification != null) {
+            throw new IllegalStateException("Original retained event read already qualified");
+        }
+        historyReadQualification = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Installs only the independently verified original Paimon OSS logical READ role. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installPaimonOssLogicalRead(
+            org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification qualification) {
+        if (paimonOssLogicalRead != null) {
+            throw new IllegalStateException("Original Paimon OSS logical read already qualified");
+        }
+        paimonOssLogicalRead = java.util.Objects.requireNonNull(qualification);
+    }
+
     /** Serializes only in-memory admission with close; never held during JNI. */
     private final ReentrantReadWriteLock lifecycleLock = new ReentrantReadWriteLock();
 
     private volatile boolean closed = false;
     private volatile org.pangrova.worker.catalog.WorkerCatalogRuntime catalogRuntime;
     private volatile org.pangrova.worker.copy.CopyStageLeases copyInputs;
+    private volatile OrdinaryFileTransport ordinaryFileTransport;
 
     /** Resolves the Native owner for COPY-specific operations outside normal task routing. */
     public static Optional<NativeTaskExecutor> ownerOf(TaskExecutor executor) {
@@ -88,6 +134,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         catalogRuntime = java.util.Objects.requireNonNull(runtime);
     }
 
+    /** Install the Worker deployment's existing, qualified ordinary-file task receipt transport. */
+    @org.pangrova.common.api.annotation.Internal
+    public void setOrdinaryFileTransport(OrdinaryFileTransport transport) {
+        if (!creationOwners.isEmpty()) {
+            throw new IllegalStateException("Cannot replace custody transport with Native owners");
+        }
+        ordinaryFileTransport = java.util.Objects.requireNonNull(transport);
+    }
+
     /** Creates an executor for the Native Worker-local data plane. */
     public NativeTaskExecutor() {
         this(null);
@@ -112,6 +167,42 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     @Override
     public long createAdmittedTask(ValidatedTaskSubmission admission) {
+        return createWithTaskControl(admission, null);
+    }
+
+    /** Uses an existing task-local control provided by the Worker runtime composition. */
+    @org.pangrova.common.api.annotation.Internal
+    public long createAdmittedTaskWithMultipartControl(ValidatedTaskSubmission admission,
+            GenerationMultipartControl control) {
+        return createWithTaskControl(admission, new NativeMultipartCallbacks(control));
+    }
+
+    private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
+            org.pangrova.protocol.v2.TaskRequest request) {
+        if (org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
+            return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
+                    new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.containsHistory(request)) {
+            return java.util.Optional.ofNullable(historyReadQualification).orElseThrow(() ->
+                    new IllegalStateException("No qualified original retained event READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeOfficialReadTaskQualification.containsOfficial(request)) {
+            return java.util.Optional.ofNullable(officialReadQualification).orElseThrow(() ->
+                    new IllegalStateException("No qualified original official ranked READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        if (org.pangrova.worker.catalog.NativeScalarReadTaskQualification.containsScalar(request)) {
+            return java.util.Optional.ofNullable(scalarReadQualification).orElseThrow(() ->
+                    new IllegalStateException("No qualified original scalar READ task owner"))
+                    .prepare(request, catalogRuntime);
+        }
+        return org.pangrova.worker.catalog.WorkerNativeStorageTasks.prepare(request, catalogRuntime);
+    }
+
+    private long createWithTaskControl(ValidatedTaskSubmission admission, NativeMultipartCallbacks multipartCallbacks) {
         var envelope = admission.submission();
         var request = envelope.taskRequest();
         boolean hasCopyInput = envelope.copySourceRead() != null;
@@ -121,8 +212,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         }
         var owner = prepareCreation(request);
         try {
-            var local = org.pangrova.worker.catalog
-                    .WorkerNativeStorageTasks.prepare(request, catalogRuntime);
+            var local = prepareLocalStorage(request);
             if (hasCopyInput) {
                 owner.copyReadBudget = new org.pangrova.worker.copy.CopyTaskReadBudget(
                         request.getResourceGrant().getObjectStoreReadBytes());
@@ -138,10 +228,32 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             }
             var trace = request.getTraceContext();
             byte[] localBytes = local.toByteArray();
-            owner.enteredNative = true;
-            owner.handle =
-                    NativeRuntime.nativeCreateTaskExecutorWithTraceContext(
-                            localBytes, trace.getTraceId(), trace.getSpanId());
+            var lance = request.getExecutionOptions().getWrite().getOutputBinding().getLance();
+            if (lance.hasOrdinaryFile()) {
+                var fileReporter = ordinaryFileTransport;
+                if (multipartCallbacks != null || fileReporter == null) {
+                    throw new IllegalStateException("Original ordinary file control is unavailable");
+                }
+                var storage = local.getWorkerLocalStorageBindingsList().stream()
+                        .filter(candidate -> candidate.getCatalog().equals(lance.getCatalog())
+                                && (candidate.hasS3() || candidate.hasOrdinaryOssWritePolicy()))
+                        .reduce((first, second) -> {
+                            throw new IllegalStateException("Ambiguous original ordinary file storage policy");
+                        }).orElseThrow(() -> new IllegalStateException("Original ordinary file lease is unavailable"));
+                var callbacks = new org.pangrova.worker.jni.NativeOrdinaryFileCallbacks(
+                        admission, org.pangrova.worker.catalog.WorkerStorageRevisionScope.ordinaryScope(
+                                lance.getDatasetUri(), storage), fileReporter);
+                owner.enteredNative = true;
+                owner.handle = NativeRuntime.nativeCreateTaskExecutorWithOrdinaryFileControl(
+                        localBytes, trace.getTraceId(), trace.getSpanId(), callbacks);
+            } else {
+                owner.enteredNative = true;
+                owner.handle = multipartCallbacks == null
+                        ? NativeRuntime.nativeCreateTaskExecutorWithTraceContext(
+                                localBytes, trace.getTraceId(), trace.getSpanId())
+                        : NativeRuntime.nativeCreateTaskExecutorWithMultipartControl(
+                                localBytes, trace.getTraceId(), trace.getSpanId(), multipartCallbacks);
+            }
             if (owner.handle <= 0) {
                 throw new IllegalStateException("JNI creation returned no positive actual handle");
             }

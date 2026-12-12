@@ -10,7 +10,7 @@ import org.pangrova.indexing.evaluation.IndexEvalMetrics;
  * the constructor within the 4-parameter governance limit.</p>
  *
  * @param evalMetrics     metrics collector for evaluation operations (nullable)
- * @param evalTimeoutMs   per-split evaluation timeout in milliseconds
+ * @param evalTimeoutMs   shared L1 evaluation deadline in milliseconds (0 = no asynchronous L1 work)
  * @param evalParallelism max concurrent split evaluations; 0 = serial only
  */
 public record IndexEvalConfig(

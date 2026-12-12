@@ -26,6 +26,11 @@ public interface ManagedSourceCatalog {
         return Optional.empty();
     }
 
+    /** The current original empty CREATE seed, only for selecting its first qualified ordinary INSERT. */
+    default Optional<IcebergInitialWriteSeed> initialIcebergWriteSeed(SourceTableKey key) {
+        return Optional.empty();
+    }
+
     /** Records an exact Dataset owner without mutating SDK metadata or granting object deletion. */
     default void pinIcebergRetainedOwner(SourceTableKey key, RetainedIcebergSnapshot.Identity publication,
             org.pangrova.connector.api.index.SnapshotPinOwner owner) {
@@ -83,9 +88,48 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Catalog cannot validate an Iceberg compaction lease");
     }
 
+    /** Largest row count one listing page may return; a larger request is rejected, never truncated. */
+    int MAX_LISTING_PAGE = 1024;
+
     void createSchema(String tenant, String schema);
-    List<String> listSchemas(String tenant);
-    List<SchemaTableName> listTables(String tenant);
+
+    /** Atomically creates the exact namespace, returning false if it already exists. */
+    default boolean createSchemaIfAbsent(String tenant, String schema) {
+        throw new UnsupportedOperationException("Atomic source schema creation is unsupported");
+    }
+
+    /**
+     * Removes only the exact empty namespace, with typed absent/not-empty outcomes.
+     * Accepted historical publications are independent; this never grants object deletion.
+     */
+    default void dropSchema(String tenant, String schema) {
+        throw new UnsupportedOperationException("Managed source schema removal is unsupported");
+    }
+
+    /**
+     * Reads one bounded page of schema names strictly after {@code afterSchema} in the authority's own
+     * stable schema order. An empty cursor starts at the first name; the authority never stores a blank
+     * name, so the empty cursor cannot skip a row.
+     */
+    List<String> listSchemas(String tenant, String afterSchema, int limit);
+
+    /** Proves one schema's existence without reading its siblings. */
+    boolean schemaExists(String tenant, String schema);
+
+    /**
+     * Reads one bounded page of table heads strictly after {@code after} in the authority's stable
+     * (schema, table) order, optionally restricted to one schema. An empty cursor starts at the first head.
+     */
+    List<SchemaTableName> listTables(String tenant, Optional<String> schema, SchemaTableName after, int limit);
+
+    /** Rejects an unbounded or non-positive listing page request. */
+    static int requireListingPage(int limit) {
+        if (limit <= 0 || limit > MAX_LISTING_PAGE) {
+            throw new IllegalArgumentException("Listing page bound must be within 1.." + MAX_LISTING_PAGE);
+        }
+        return limit;
+    }
+
     void create(SourceTableState table);
     Optional<SourceTableState> load(SourceTableKey key);
     void drop(SourceTableState expected);
@@ -101,6 +145,14 @@ public interface ManagedSourceCatalog {
         throw new UnsupportedOperationException("Managed source schema evolution intent is unsupported");
     }
 
+    /**
+     * Reopens the original requested schema transition for the current execution and exact still-current base.
+     * This is immutable proposal metadata, not a preparation receipt or publication authority.
+     */
+    default Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId, SourceSnapshot base) {
+        throw new UnsupportedOperationException("Managed source schema evolution intent recovery is unsupported");
+    }
+
     /** Metadata only; the connector must supply actual exact-version Native observation before calling. */
     default void registerExternal(ExternalSourceRegistration registration) {
         throw new UnsupportedOperationException("External source registration is unsupported");
@@ -113,6 +165,12 @@ public interface ManagedSourceCatalog {
     /** Unregisters the exact external descriptor, never deleting source objects. */
     default void unregisterExternal(ExternalSourceRegistration expected) {
         throw new UnsupportedOperationException("External source registration is unsupported");
+    }
+
+    /** Reopen only the active immutable generation owner from the existing accepted publication ledger. */
+    default Optional<SourceSnapshot> retainedGenerationOutput(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt) {
+        throw new UnsupportedOperationException("Original retained generation lookup is unsupported");
     }
 
     /** Holds a positive accepted publication, independently of the lifetime of its SQL head. */

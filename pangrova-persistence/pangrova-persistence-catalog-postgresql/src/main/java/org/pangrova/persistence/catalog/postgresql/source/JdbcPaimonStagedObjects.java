@@ -1,5 +1,6 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -17,7 +18,29 @@ final class JdbcPaimonStagedObjects {
 
     static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes, String sha)
             throws SQLException {
-        var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha);
+        return reserve(c, plan, uri, bytes, sha, null);
+    }
+
+    static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
+            String sha, UUID compactionEvent) throws SQLException {
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObjectKind.ORDINARY);
+    }
+
+    static PaimonStagedObject reservePreparation(Connection c, PaimonStagedObject.Plan plan, String uri,
+            long bytes, String sha) throws SQLException {
+        return reserve(c, plan, uri, bytes, sha, null, true, PaimonStagedObjectKind.ORDINARY);
+    }
+
+    static PaimonStagedObject reserveMowIndex(Connection c, PaimonStagedObject.Plan plan, String uri, long bytes,
+            String sha, UUID compactionEvent) throws SQLException {
+        if (compactionEvent == null) throw new IllegalArgumentException("MOW index requires its original stage");
+        return reserve(c, plan, uri, bytes, sha, compactionEvent, false, PaimonStagedObjectKind.MOW_DELETION_VECTOR);
+    }
+
+    private static PaimonStagedObject reserve(Connection c, PaimonStagedObject.Plan plan, String uri,
+            long bytes, String sha, UUID compactionEvent, boolean preparation, PaimonStagedObjectKind kind)
+            throws SQLException {
+        var slot = new PaimonStagedObject(UUID.randomUUID(), plan, uri, bytes, sha, kind);
         try (var query = c.prepareStatement("SELECT 1 FROM paimon_catalog_members WHERE md5(uri)=md5(?) AND uri=?")) {
             query.setString(1, uri);
             query.setString(2, uri);
@@ -25,11 +48,73 @@ final class JdbcPaimonStagedObjects {
                 if (row.next()) throw new IllegalStateException("Paimon name was already retained");
             }
         }
-        try (var insert = c.prepareStatement("""
+        String command = preparation ? """
                 INSERT INTO paimon_reserved_append_objects
                 (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,
-                 provider,storage_scope,uri,object_key,bytes,sha256)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                 provider,storage_scope,uri,object_key,bytes,sha256,compaction_issuance_event,compaction_preparation)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,true)
+                """ : """
+                INSERT INTO paimon_reserved_append_objects
+                (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,
+                 provider,storage_scope,uri,object_key,bytes,sha256,compaction_issuance_event)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """;
+        try (var insert = c.prepareStatement(command)) {
+            int i = 1;
+            insert.setObject(i++, slot.reservation());
+            insert.setString(i++, plan.fingerprint());
+            insert.setObject(i++, plan.root().tableUuid());
+            insert.setString(i++, plan.root().branch());
+            insert.setObject(i++, plan.parentRevision());
+            insert.setLong(i++, plan.parentSnapshot());
+            insert.setString(i++, slot.provider().name());
+            insert.setString(i++, slot.scope());
+            insert.setString(i++, slot.uri());
+            insert.setString(i++, slot.objectKey());
+            insert.setLong(i++, slot.bytes());
+            insert.setBytes(i++, HexFormat.of().parseHex(slot.sha256()));
+            insert.setObject(i, compactionEvent);
+            insert.executeUpdate();
+        }
+        return slot;
+    }
+
+    static PaimonStagedObject adopt(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
+        return adopt(c, plan, event, null, receipt);
+    }
+
+    static PaimonStagedObject adoptFixed(Connection c, PaimonStagedObject.Plan plan, UUID event, int ordinal,
+            CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
+        return adopt(c, plan, event, ordinal, receipt);
+    }
+
+    private static PaimonStagedObject adopt(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            Integer ordinal, CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
+        receipt.toMembershipReceipt(plan.root().scope());
+        try (var read = c.prepareStatement(
+                "SELECT * FROM paimon_reserved_append_objects WHERE issued_event=? "
+                        + "AND issued_slot IS NOT DISTINCT FROM ? FOR UPDATE")) {
+            read.setObject(1, event);
+            read.setObject(2, ordinal, java.sql.Types.INTEGER);
+            try (var row = read.executeQuery()) {
+                if (row.next()) {
+                    var slot = issued(row.getObject("reservation", UUID.class), plan, receipt);
+                    if (!matches(row, slot) || !receipt.revision().versionId().equals(row.getString("object_version"))
+                            || !java.util.List.of("ACKNOWLEDGED", "VERIFIED").contains(row.getString("state"))) {
+                        throw new IllegalStateException(
+                                "Original Paimon Worker adoption differs from its retained slot");
+                    }
+                    return slot;
+                }
+            }
+        }
+        var slot = issued(ordinal == null ? event : UUID.randomUUID(), plan, receipt);
+        try (var insert = c.prepareStatement("""
+                INSERT INTO paimon_reserved_append_objects
+                (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,provider,storage_scope,
+                 uri,object_key,bytes,sha256,state,object_version,issued_event,issued_slot)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?,?)
                 """)) {
             int i = 1;
             insert.setObject(i++, slot.reservation());
@@ -43,71 +128,45 @@ final class JdbcPaimonStagedObjects {
             insert.setString(i++, slot.uri());
             insert.setString(i++, slot.objectKey());
             insert.setLong(i++, slot.bytes());
-            insert.setBytes(i, HexFormat.of().parseHex(slot.sha256()));
+            insert.setBytes(i++, HexFormat.of().parseHex(slot.sha256()));
+            insert.setString(i++, receipt.revision().versionId());
+            insert.setObject(i++, event);
+            insert.setObject(i, ordinal, java.sql.Types.INTEGER);
             insert.executeUpdate();
         }
         return slot;
     }
 
-    static PaimonStagedObject adopt(Connection c, PaimonStagedObject.Plan plan, UUID event,
-            CatalogObjectMembership.ExactReceipt receipt) throws SQLException {
-        var slot = new PaimonStagedObject(event, plan, receipt.uri(), receipt.revision().sizeBytes(),
+    private static PaimonStagedObject issued(UUID reservation, PaimonStagedObject.Plan plan,
+            CatalogObjectMembership.ExactReceipt receipt) {
+        var slot = new PaimonStagedObject(reservation, plan, receipt.uri(), receipt.revision().sizeBytes(),
                 receipt.sha256());
         slot.requireRevision(receipt.revision());
-        receipt.toMembershipReceipt(plan.root().scope());
-        try (var read = c.prepareStatement(
-                "SELECT * FROM paimon_reserved_append_objects WHERE issued_event=? FOR UPDATE")) {
-            read.setObject(1, event);
-            try (var row = read.executeQuery()) {
-                if (row.next()) {
-                    if (!matches(row, slot) || !receipt.revision().versionId().equals(row.getString("object_version"))
-                            || !java.util.List.of("ACKNOWLEDGED", "VERIFIED").contains(row.getString("state"))) {
-                        throw new IllegalStateException(
-                                "Original Paimon Worker adoption differs from its retained slot");
-                    }
-                    return slot;
-                }
-            }
-        }
-        try (var insert = c.prepareStatement("""
-                INSERT INTO paimon_reserved_append_objects
-                (reservation,fingerprint,table_uuid,branch,parent_revision,parent_snapshot,provider,storage_scope,
-                 uri,object_key,bytes,sha256,state,object_version,issued_event)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'ACKNOWLEDGED',?,?)
-                """)) {
-            int i = 1;
-            insert.setObject(i++, event);
-            insert.setString(i++, plan.fingerprint());
-            insert.setObject(i++, plan.root().tableUuid());
-            insert.setString(i++, plan.root().branch());
-            insert.setObject(i++, plan.parentRevision());
-            insert.setLong(i++, plan.parentSnapshot());
-            insert.setString(i++, slot.provider().name());
-            insert.setString(i++, slot.scope());
-            insert.setString(i++, slot.uri());
-            insert.setString(i++, slot.objectKey());
-            insert.setLong(i++, slot.bytes());
-            insert.setBytes(i++, HexFormat.of().parseHex(slot.sha256()));
-            insert.setString(i++, receipt.revision().versionId());
-            insert.setObject(i, event);
-            insert.executeUpdate();
-        }
         return slot;
     }
 
     static void requireVerifiedAdopted(Connection c, PaimonStagedObject.Plan plan, UUID event,
             CatalogObjectMembership.ExactReceipt exact) throws SQLException {
-        var slot = new PaimonStagedObject(event, plan, exact.uri(), exact.revision().sizeBytes(), exact.sha256());
-        slot.requireRevision(exact.revision());
+        requireVerifiedAdopted(c, plan, event, null, exact);
+    }
+
+    static void requireVerifiedFixed(Connection c, PaimonStagedObject.Plan plan, UUID event, int ordinal,
+            CatalogObjectMembership.ExactReceipt exact) throws SQLException {
+        requireVerifiedAdopted(c, plan, event, ordinal, exact);
+    }
+
+    private static void requireVerifiedAdopted(Connection c, PaimonStagedObject.Plan plan, UUID event,
+            Integer ordinal, CatalogObjectMembership.ExactReceipt exact) throws SQLException {
         try (var read = c.prepareStatement("""
                 SELECT s.* FROM paimon_reserved_append_objects s
                 JOIN paimon_catalog_members m ON m.fingerprint=s.fingerprint AND m.uri=s.uri
                    AND m.object_version=s.object_version AND m.bytes=s.bytes AND m.sha256=s.sha256
-                WHERE s.issued_event=? AND s.state='VERIFIED'
+                WHERE s.issued_event=? AND s.issued_slot IS NOT DISTINCT FROM ? AND s.state='VERIFIED'
                 """)) {
             read.setObject(1, event);
+            read.setObject(2, ordinal, java.sql.Types.INTEGER);
             try (var row = read.executeQuery()) {
-                if (!row.next() || !matches(row, slot)
+                if (!row.next() || !matches(row, issued(row.getObject("reservation", UUID.class), plan, exact))
                         || !exact.revision().versionId().equals(row.getString("object_version"))) {
                     throw new IllegalStateException("Paimon accepted closure lacks its exact verified original Worker");
                 }
@@ -201,13 +260,10 @@ final class JdbcPaimonStagedObjects {
                          AND s.object_version=m.object_version AND s.bytes=m.bytes AND s.sha256=m.sha256
                     )
                     AND NOT EXISTS (
-                      SELECT 1 FROM paimon_catalog_publications a JOIN paimon_catalog_members inherited
+                      SELECT 1 FROM paimon_accepted_publication_inventory a JOIN paimon_catalog_members inherited
                          ON inherited.fingerprint=a.fingerprint
-                         JOIN paimon_catalog_preparations prepared ON prepared.fingerprint=a.fingerprint
-                         JOIN write_commit_receipts w ON w.commit_fingerprint=a.fingerprint
-                       WHERE a.table_uuid=? AND a.branch=? AND a.reference_revision=? AND a.snapshot_id=?
-                         AND w.state='COMMITTED' AND w.published_version=a.snapshot_id
-                         AND w.manifest_sha256=prepared.request_digest AND md5(inherited.uri)=md5(m.uri)
+                       WHERE a.table_uuid=? AND a.branch=? AND a.selected_revision=? AND a.selected_snapshot=?
+                         AND md5(inherited.uri)=md5(m.uri)
                          AND inherited.uri=m.uri AND inherited.object_version=m.object_version
                          AND inherited.bytes=m.bytes AND inherited.sha256=m.sha256
                     )

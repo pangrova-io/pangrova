@@ -29,7 +29,7 @@ use lance_table::format::{DataFile, Manifest};
 use object_store::path::Path;
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
-use crate::accepted_objects::{physical_field_map, AcceptedObjects};
+use crate::accepted_objects::{physical_field_map, AcceptedObjects, DataFileLocation};
 use crate::exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget};
 
 const IO_BUDGET: u64 = 8 * 1024 * 1024;
@@ -37,6 +37,13 @@ pub(crate) const METADATA_BUDGET: u64 = 64 * 1024 * 1024;
 
 pub(crate) fn legacy_digest(schema: &ArrowSchema) -> Result<[u8; 32]> {
     crate::blob_contract::require_physical_file_schema(schema).map_err(Error::invalid_input)?;
+    physical_shape_digest(schema)
+}
+
+/// Historical physical shape only. A match is not semantic format admission:
+/// the Blob observer verifies the actual tagged SDK manifest and independently
+/// computes its metadata-preserving V3 identity before returning evidence.
+pub(super) fn physical_shape_digest(schema: &ArrowSchema) -> Result<[u8; 32]> {
     let c_schema = arrow_schema::ffi::FFI_ArrowSchema::try_from(schema)?;
     let normalized = unsafe {
         crate::physical_schema_identity::import_c_schema(std::ptr::from_ref(&c_schema).cast())
@@ -161,7 +168,7 @@ pub(crate) async fn open_exact_blob_file(
     columns: &[&str],
     blob_column: &str,
     metadata_budget: u64,
-) -> Result<(FileReader, u32)> {
+) -> Result<(FileReader, u32, DataFileLocation)> {
     let fragment = manifest.fragments.iter().find(|f| f.id == fragment_id)
         .ok_or_else(|| Error::invalid_input("Unknown accepted fragment"))?;
     if fragment.deletion_file.is_some() {
@@ -180,7 +187,22 @@ pub(crate) async fn read_visible_blob_row(
     row: &crate::row_lineage::SnapshotRow,
     column: &str,
     metadata_budget: u64,
-) -> Result<(RecordBatch, u32)> {
+) -> Result<(RecordBatch, DataFileLocation)> {
+    read_visible_blob_row_with_budget(objects, manifest, snapshot, row, column,
+        MetadataReadBudget::new(metadata_budget)).await
+}
+
+/// Share one metadata budget across selected lineage/deletion and the
+/// physical Blob descriptor carrier.
+#[cfg(feature = "snapshot-reader")]
+pub(crate) async fn read_visible_blob_row_with_budget(
+    objects: &AcceptedObjects,
+    manifest: &Manifest,
+    snapshot: &str,
+    row: &crate::row_lineage::SnapshotRow,
+    column: &str,
+    metadata_budget: MetadataReadBudget,
+) -> Result<(RecordBatch, DataFileLocation)> {
     use futures::TryStreamExt;
     objects.require_manifest(manifest)?;
     if !row.belongs_to(objects) || row.snapshot() != snapshot {
@@ -194,8 +216,8 @@ pub(crate) async fn read_visible_blob_row(
         let path = objects.deletion_path(manifest, fragment.id, deletion)?;
         objects.require(deletion.base_id, &path)?.verify().await?;
     }
-    let (reader, field_id) =
-        open_blob_carrier(objects, manifest, fragment, &[column], column, metadata_budget).await?;
+    let (reader, _, location) =
+        open_blob_carrier_with_budget(objects, manifest, fragment, &[column], column, metadata_budget).await?;
     let (_, mut batches) = read_accepted_indices(&reader, &[address.row_offset()]).await?;
     let batch = batches.try_next().await?
         .filter(|batch| batch.num_rows() == 1 && batch.num_columns() == 1)
@@ -203,7 +225,7 @@ pub(crate) async fn read_visible_blob_row(
     if batches.try_next().await?.is_some() {
         return Err(Error::invalid_input("Exact Blob selection emitted more than one descriptor"));
     }
-    Ok((batch, field_id))
+    Ok((batch, location))
 }
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
@@ -214,7 +236,20 @@ async fn open_blob_carrier(
     columns: &[&str],
     blob_column: &str,
     metadata_budget: u64,
-) -> Result<(FileReader, u32)> {
+) -> Result<(FileReader, u32, DataFileLocation)> {
+    open_blob_carrier_with_budget(objects, manifest, fragment, columns, blob_column,
+        MetadataReadBudget::new(metadata_budget)).await
+}
+
+#[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
+async fn open_blob_carrier_with_budget(
+    objects: &AcceptedObjects,
+    manifest: &Manifest,
+    fragment: &lance_table::format::Fragment,
+    columns: &[&str],
+    blob_column: &str,
+    metadata_budget: MetadataReadBudget,
+) -> Result<(FileReader, u32, DataFileLocation)> {
     if !fragment.overlays.is_empty() {
         return Err(Error::invalid_input("Blob row overlays are not supported"));
     }
@@ -246,8 +281,16 @@ async fn open_blob_carrier(
         return Err(Error::invalid_input("Accepted Blob file is not V2.2"));
     }
     let object = objects.file(manifest, file)?;
+    // The exact opened object is the carrier for this descriptor. Carry its
+    // original base, path and row bound forward; do not select the file again
+    // when a consumer later resolves an inline or sidecar payload.
+    let location = DataFileLocation {
+        base: file.base_id,
+        path: object.location().clone(),
+        physical_rows: rows,
+    };
     let projection = blob_projection(schema, file)?;
-    let reader = open_scoped_file(
+    let reader = open_scoped_file_with_budget(
         object,
         ConcreteFileVersion::V2_2,
         rows,
@@ -255,7 +298,7 @@ async fn open_blob_carrier(
         metadata_budget,
     )
     .await?;
-    Ok((reader, field_id))
+    Ok((reader, field_id, location))
 }
 
 #[cfg(any(feature = "physical-fixtures", feature = "snapshot-reader"))]
@@ -361,8 +404,35 @@ pub(crate) async fn read_projected(
             "Invalid bounded physical row interval or projection",
         ));
     }
+    // The C ABI requests exact top-level names, not SDK nested path expressions.
+    // Keep the physical field IDs and full child trees from the opened file.
+    let full = reader.schema();
+    let fields = columns
+        .iter()
+        .map(|column| {
+            full.fields
+                .iter()
+                .find(|field| field.name.as_str() == *column)
+                .cloned()
+                .ok_or_else(|| Error::invalid_input(format!("Unknown physical field: {column}")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let selected = Schema {
+        fields,
+        metadata: full.metadata.clone(),
+    };
+    // This is the official SDK mapping for the opened version's complete schema.
+    // Structural layouts use -1 for virtual parent fields, not physical columns.
+    let (field_ids, column_indices) = versions::data_file_columns(reader.version(), full);
+    let mapping = field_ids
+        .into_iter()
+        .zip(column_indices)
+        .filter_map(|(field_id, column_index)| {
+            (column_index >= 0).then_some((field_id as u32, column_index as u32))
+        })
+        .collect();
     let projection =
-        versions::reader_projection_from_column_names(reader.version(), reader.schema(), columns)?;
+        versions::reader_projection_from_field_ids(reader.version(), &selected, &mapping)?;
     let ranges: Arc<[Range<u64>]> = Arc::from(vec![interval]);
     let stream = reader
         .read_stream_projected(
@@ -429,13 +499,20 @@ pub(crate) async fn read_accepted_indices(
             "Invalid bounded accepted physical selection",
         ));
     }
+    // Ordered visible pages without gaps are already a single exact range.
+    // Keep that representation for the SDK's range scheduler instead of
+    // allocating one index per row (then the decoder's u64 index vector).
+    // The strict increasing and terminal-bound checks above prove that this
+    // range contains exactly the original selected offsets and no others.
+    let start = u64::from(offsets[0]);
+    let stop = u64::from(*offsets.last().unwrap()) + 1;
+    let selection = if stop - start == offsets.len() as u64 {
+        ReadBatchParams::Ranges(Arc::from(vec![start..stop]))
+    } else {
+        ReadBatchParams::Indices(arrow_array::UInt32Array::from(offsets.to_vec()))
+    };
     let stream = reader
-        .read_stream(
-            ReadBatchParams::Indices(arrow_array::UInt32Array::from(offsets.to_vec())),
-            1024,
-            1,
-            FilterExpression::no_filter(),
-        )
+        .read_stream(selection, 1024, 1, FilterExpression::no_filter())
         .await?;
     let schema = stream.schema();
     Ok((

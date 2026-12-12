@@ -8,7 +8,19 @@ the generated-values materializer, whose availability depends on the actual
 immutable-cache readiness gate. It is distinct from the cache-disabled function
 exporter catalogue used by function-contract tests.
 
-## Current function catalogue capture (CI 729)
+## Capture provenance
+
+The historical captures below qualify only the indicated source, producer and
+byte digests. Matching the canonical descriptor digest or recomputing a catalog
+manifest identity is not evidence of another Native capture. An updated fixture
+must come from the original, unmodified producer output, with the producing
+source revision and capture receipt verified against the successful job.
+The Native CI recorder executes the exporter itself, rejects pre-existing
+output, and verifies the tracked checkout and build products at capture time.
+The Worker receipt instead requires the packaged image and the successful real
+handshake test. Neither receipt substitutes for the ordinary regression gates.
+
+## Function catalogue capture (CI 729)
 
 On 2026-12-01, [CI 729, run 46734999200](https://github.com/pangrova-io/pangrova/actions/runs/46734999200)
 attempt 1 built and captured the function-exporter catalogue independently on
@@ -366,16 +378,20 @@ and a FILE capability key so the deployed model and FILE descriptors are retaine
 
 ```bash
 export PANGROVA_E2E_FILE_CAPABILITY_KEY="$(openssl rand -base64 32)"
+capture="$(mktemp -d)"
 mvn -q -pl pangrova-testing/pangrova-testing-integration-tests -Pfull-regression \
   -Dtest=NativeCapabilityHandshakeE2ETest \
   -Dpangrova.e2e.ai.image-id="${PANGROVA_E2E_AI_IMAGE_ID:?set the verified local model image digest}" \
-  -Dpangrova.e2e.native-inventory-output="$PWD/pangrova-protocol/src/test/resources/capability-contracts/actual-native-capability-inventory.bin" \
+  -Dpangrova.e2e.native-inventory-output="$capture/actual-native-capability-inventory.bin" \
   test
 ```
 
 The separate cache-disabled fixture is still produced by the matching
-`pangrova_function_export --catalogue`. Record the two actual hashes and counts,
-then run the affected protocol contracts; an export is not a test result.
+`pangrova_function_export --catalogue`. Both outputs must initially be stored
+outside the checked-in fixture paths. Verify the actual capture receipts and
+record both artifact identities, byte hashes and counts before replacing any
+fixture with its original bytes. Run the affected protocol contracts against the
+proposed update; an export is not a test result.
 
 
 ## Iceberg publication-scoped split capture
@@ -432,3 +448,156 @@ production-readiness claim. Recover the exact run's artifacts, verify their
 hashes and source, review the new complete catalogue and inventory, and explicitly
 update the checked-in binary fixtures and receipt. All ordinary comparison and
 full-regression gates remain in force against the checked-in files.
+
+## Checkout-side identity rebinding (2026-12-09)
+
+A capture carries the identity bytes of the protocol sources it was produced
+against, so any `.proto` or generated-code change made every test consuming the
+checked-in bytes fail with a currency error unrelated to its own claim. Several
+earlier commits answered that by rewriting the identity fields inside the
+tracked binaries (`3ebcd587d`, `14ca63bc0`, `7a699e352`), which broke every
+byte hash recorded above and destroyed the evidentiary value of the fixture.
+
+`org.pangrova.protocol.capability.inventory.CapturedCapabilityInventory` is now the
+single rule for that rewriting, applied at read time instead of in the stored
+bytes. It refreshes only the identities Native itself derives from the shared
+protocol sources: `protocol.descriptor_set_sha256`,
+`function_catalog.canonical_descriptor_sha256`,
+`binding_declaration_sha256`, `execution_selection_sha256` and the covering
+`manifest_sha256`. Capabilities, artifact formats, functions, models and the
+Native engine version are never rewritten.
+
+Consumers therefore choose deliberately:
+
+| Accessor | Returns |
+| --- | --- |
+| `CanonicalCapabilityInventoryTestFixture.captured()` / `ActualNativeCatalogue.bytes()` | the tracked bytes, unmodified |
+| `CanonicalCapabilityInventoryTestFixture.inventory()` / `ActualNativeCatalogue.inventory()` / `CanonicalWorkerInventory.actual()` | the capture bound to this checkout's descriptor set |
+
+Raw-byte comparison and the recorded ledger below stay authoritative for what
+Native exported. Agreement between the Native artifact and the JVM remains
+asserted only by the packaged startup handshake, which is the sole place that
+claim belongs; rebinding must never be applied to an inventory received from a
+live Worker registration, whose identity must match the artifact that produced
+it.
+
+The tracked files were, after the identity rewrite of `7a699e352`:
+
+| Fixture | Bytes | SHA-256 | Content |
+| --- | ---: | --- | --- |
+| `function-contracts/actual-native-catalogue.bin` | 784269 | `ad2c1e34b81358dba42b41e9fd8c668084e558b08283abbdd351a3de897021fa` | 9 capabilities, 978 registrations |
+| `capability-contracts/actual-native-capability-inventory.bin` | 796114 | `a8ac7fed7581175bf75ebb0692c306d04bc757feb843e71b472f50981f92ca6a` | 19 capabilities, 992 registrations |
+
+The next genuine capture replaces these bytes **unmodified**; its identity fields
+are expected to differ from the current descriptor set and that is no longer a
+reason to edit the file.
+
+### Producer confirmation (2026-12-09)
+
+The rebound bytes were checked against the actual exporter rather than against
+reasoning. Rebuilding every Native product from this checkout:
+
+```bash
+./pangrova-worker-native/bin/build-lance-ffi.sh
+cmake --build pangrova-worker-native/build --target pangrova_native
+cmake --build pangrova-worker-native/build --target pangrova_function_export
+./pangrova-worker-native/build/pangrova_function_export --catalogue > /tmp/raw.bin
+```
+
+* `cmp /tmp/raw.bin function-contracts/actual-native-catalogue.bin` reports no
+  difference, so the identity fields `CapturedCapabilityInventory` derives are
+  exactly the fields this Native build emits.
+* `NativeCapabilityHandshakeE2ETest` passes against the packaged library, with
+  `protocol.descriptor_set_sha256 = 01c40df8c3a554f6…` on both sides.
+* `FunctionContractHashes.digest(manifest without manifest_sha256)` reproduces
+  the exporter's own `manifest_sha256` (`879d8d65288a41ec…`), which is the same
+  rule `FunctionCatalogContracts.validate` applies. The rebinding therefore
+  refreshes the commitment the way Native computes it instead of inventing a
+  Java-side value.
+
+The earlier local handshake failure was a stale build, not a contract defect:
+`cmake/PangrovaProtobuf.cmake` declares the `.proto` sources in `DEPENDS` and
+globs them with `CONFIGURE_DEPENDS`, and `cmake/FindLanceCFFI.cmake` refuses to
+configure once the Lance archive no longer matches its sources. Both sides have
+to be rebuilt after a protocol change; `build-lance-ffi.sh` before configure is
+required by `AGENTS.md` for that reason.
+
+Other modules now receive this capture through the `native-capture` test jar of
+`pangrova-protocol` instead of reading it from this source tree by path.
+
+## Worker-binding capture (2026-12-09, checkout-side)
+
+The model-binding contract changed in the same commit as this entry: `ModelBinding`
+now carries the public model `signature_sha256` and an independent
+`binding_contract_sha256`, and no longer transports `service_id`,
+`credential_ref` or `route_policy_version`. Those are content changes inside the
+`models` entries, which `CapturedCapabilityInventory` deliberately never rewrites,
+so the Worker inventory needed a real capture rather than a rebinding.
+
+This capture is checkout-side and **not** backed by a GitHub artifact. The CI
+recorder refuses it by design: `record-native-capability-capture.py` requires
+`linux-x86_64`, a clean tracked checkout and the CI run identity. Everything below
+is therefore stated as what was actually run on this machine, not as a production
+image qualification.
+
+| Element | Value |
+| --- | --- |
+| Source revision | `21b17fa2f41bee8eac1f0c11de0eca4a54f7930f` plus the uncommitted model-binding contract change shipped in this commit |
+| Platform | Darwin 22.6.0, arm64; clang from the pinned local LLVM toolchain |
+| Native build order | `build-lance-ffi.sh`, then `cmake --build pangrova-worker-native/build --parallel` (clean exit) |
+| `libpangrova_native.dylib` | 431782981 bytes, `9800f7a4399a9d8784c26ee9fb966ab8d045c4c18ed643eaa60650a14ea24d9e` (build output identical to the staged `pangrova-worker` test resource; both untracked) |
+| AI fixture | local image `sha256:ccbba01809d99ce1a7684cbecc4d776e7eb218fc0e43b18b9630130903d2a276`, real Flyway migrations |
+| Handshake | `NativeCapabilityHandshakeE2ETest` — 1 test, 0 failures, 0 errors, 0 skips, 18.82 s |
+| Worker inventory (new) | 796919 bytes, `4915e429e1cd84f9c746dd6fa198b82454e61fd4ca08c634c7b75687b389c7f2` |
+| Worker inventory (replaced) | 796114 bytes, `a8ac7fed7581175bf75ebb0692c306d04bc757feb843e71b472f50981f92ca6a` |
+| Raw descriptor set in the capture | `bb2fa608207c378ca21f33880beaee357e9389d8d852ae2849c1532a6d7891de` (was `01c40df8c3a554f6fdb5cbb9c26a6640ff3c23e7dd3164c0791e886c4aa79ee5`) |
+| Normalized canonical descriptor | `271fe1342832b5df0ea442a890ab726f2f36c68ae7f98c0d69b02bab879f7306` |
+| Protocol regression | 843 tests, 0 failures, 0 errors, 0 skips |
+
+Decoded against the canonical descriptor set, the catalogue content moved only
+where the sources changed:
+
+| Field | Replaced capture | This capture |
+| --- | ---: | ---: |
+| `capabilities` | 19 | 19 |
+| `functions` | 106 | 108 |
+| `models` | 2 | 2 |
+| `function_catalog.registered_functions` | 992 | 994 |
+| `function_catalog.definitions` | 111 | 111 |
+| `function_catalog.physical_type_projections` | 24 | 24 |
+| `function_catalog.vector_companions` | 1 | 1 |
+
+The two added functions are `file_from_url` and `file_from_bytes` under
+`extension:org.pangrova:functions_file`, which the current Native build advertises
+and the December 2 capture could not.
+
+The defect this contract change removes is visible directly in the replaced bytes:
+for `local-tinyllama` the stored `binding_contract_sha256`
+(`38440939112cc3ec6076bd0682f0f3b1687c1d93f00371f3e2f8f60087adf33a`) was *equal* to
+that model's `signature_sha256`, i.e. the deployment fence was a copy of the public
+identity and committed to nothing extra. After the change the two digests are
+independent (`signature_sha256 7983be061b8418b36fb5def223373080abf0a48a0fa793d25676a6cafec7bb2f`,
+`binding_contract_sha256 c2fb6dba3fb8edcf13b972106e22b52cbd6d73f267cfa7eb03f01ca961427ff8`),
+and the same holds for `local-all-minilm`
+(`8a8cacc58eecb95e2e2174444a69a8a5400d711fa5af138d8b79d5009681ea51` versus
+`71cccbe26120a7fbd8459ab555479f6e6efd82a05672282388b90315429b141b`).
+
+### Producer confirmation for the exporter catalogue
+
+The same rebuild also re-ran the cache-disabled exporter so the *other* tracked
+fixture could be revalidated rather than assumed:
+
+```bash
+./pangrova-worker-native/build/pangrova_function_export --catalogue > /tmp/raw.bin
+cmp /tmp/raw.bin pangrova-protocol/src/test/resources/function-contracts/actual-native-catalogue.bin
+```
+
+Same length (784269 bytes) and, decoded, exactly three differing fields:
+`protocol.descriptor_set_sha256`,
+`function_catalog.canonical_descriptor_sha256` and
+`function_catalog.manifest_sha256`. Those are precisely the fields
+`CapturedCapabilityInventory` refreshes at read time, so
+`function-contracts/actual-native-catalogue.bin`
+(`ad2c1e34b81358dba42b41e9fd8c668084e558b08283abbdd351a3de897021fa`) was left
+untouched, as the rebinding rule intends. The Worker inventory differed in real
+content and so was replaced.

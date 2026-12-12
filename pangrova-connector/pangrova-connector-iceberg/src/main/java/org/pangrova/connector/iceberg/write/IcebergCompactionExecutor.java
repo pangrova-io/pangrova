@@ -7,6 +7,7 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.ManifestFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
@@ -20,6 +21,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.util.PropertyUtil;
 import org.apache.iceberg.actions.BinPackRewriteFilePlanner;
 import org.apache.iceberg.actions.RewriteFileGroup;
+import org.pangrova.connector.iceberg.read.IcebergDataFileReader;
 import org.pangrova.connector.iceberg.read.IcebergPositionDeletes;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
@@ -60,7 +62,6 @@ public final class IcebergCompactionExecutor {
 
     private static final Logger LOG = LoggerFactory.getLogger(IcebergCompactionExecutor.class);
 
-    private static final LongPredicate NO_DELETES = position -> false;
     private static final Schema POS_DELETE_SCHEMA = new Schema(
             Types.NestedField.required(2147483546, "file_path", Types.StringType.get()),
             Types.NestedField.required(2147483545, "pos", Types.LongType.get()));
@@ -71,6 +72,14 @@ public final class IcebergCompactionExecutor {
     private static final long MAX_RECLUSTER_BYTES = 64L * 1024 * 1024;
     private static final long MAX_RECLUSTER_ROWS = 100_000L;
     private static final int MAX_RECLUSTER_FILES = 1_024;
+    private static final int RECLUSTER_CHECK_ROWS = 4_096;
+    /**
+     * Largest source-file scope one official single-snapshot RewriteFiles commit was measured to
+     * accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract.
+     */
+    public static final int MAX_COMPACTION_SOURCE_FILES = 1_500_000;
+    // Independent finite inventory bound for repartitioning fan-out; not an output heap measurement.
+    private static final int MAX_EVOLVED_OUTPUT_FILES = MAX_COMPACTION_SOURCE_FILES;
     public static final String COMPACTION_RUN = "pangrova.compaction.run-id";
     public static final String RECLUSTER_RUN = "pangrova.recluster.run-id";
     public static final String RECLUSTER_GENERATION = "pangrova.recluster.generation";
@@ -88,25 +97,58 @@ public final class IcebergCompactionExecutor {
             Consumer<List<Record>> arrange, Runnable requireActive, Expression scope) {
         Snapshot base = table.currentSnapshot();
         if (base == null) return List.of();
+        long target = configuredTarget(table);
+        if (target <= 0) throw new IllegalArgumentException("RECLUSTER target file size must be positive");
         var groups = planClustering(table, base, scope);
         List<String> fragments = new ArrayList<>();
         for (List<FileScanTask> group : groups.values()) {
-            List<Record> rows = new ArrayList<>();
-            for (FileScanTask task : group) {
-                requireActive.run();
-                rows.addAll(readSurvivingRows(table, table.schema(), task, NO_DELETES));
-            }
+            var rows = new ArrayList<Record>();
+            long expectedRows = readReclusterGroup(table, group, rows, requireActive);
             if (!rows.isEmpty()) {
                 requireActive.run();
                 arrange.accept(rows);
-                FileScanTask sample = group.get(0);
-                writeDataFiles(table, table.schema(), sample.spec(), sample.file().partition(), rows,
-                        DEFAULT_TARGET_FILE_SIZE_BYTES, order, table.location() + "/data/recluster-" + attemptId + "-")
-                        .forEach(file -> fragments.add(ContentFileParser.toJson(file, table.spec())));
+                var files = writeReclusterGroup(table, order, attemptId, target, group.get(0), rows,
+                        MAX_RECLUSTER_FILES - fragments.size(), requireActive);
+                IcebergCompactionRows.requireFinalizedRows(files, expectedRows);
+                files.forEach(file -> fragments.add(ContentFileParser.toJson(file, table.spec())));
             }
         }
         requireActive.run();
         return List.copyOf(fragments);
+    }
+
+    private static long readReclusterGroup(Table table, List<FileScanTask> group,
+            List<Record> rows, Runnable requireActive) {
+        long expected = 0;
+        for (var task : group) {
+            requireActive.run();
+            // The selected whole-file Parquet cohort can have identity fields
+            // supplied by its original manifest. Reuse the SDK exact-row reader
+            // used by COMPACT rather than a physical projection without constants.
+            var observed = IcebergCompactionRows.readExactDeleteEffect(table, task, rows::add, requireActive);
+            if (observed.physicalRows() != task.file().recordCount()
+                    || observed.survivingRows() != task.file().recordCount()) {
+                throw new IllegalStateException("RECLUSTER source scan differs from original row count");
+            }
+            expected = Math.addExact(expected, observed.physicalRows());
+        }
+        return expected;
+    }
+
+    private static List<DataFile> writeReclusterGroup(Table table, SortOrder order, UUID attemptId,
+            long target, FileScanTask sample, List<Record> rows, int remainingFiles, Runnable requireActive) {
+        var budget = IcebergRollingDataFiles.OutputBudget.limited(remainingFiles, Long.MAX_VALUE, requireActive);
+        var prefix = table.location() + "/data/recluster-" + attemptId + "-";
+        try (var output = new IcebergRollingDataFiles(table, table.schema(), sample.spec(),
+                sample.file().partition(), target, order, prefix, FileFormat.PARQUET, budget)) {
+            for (int i = 0; i < rows.size(); i++) {
+                if ((i & (RECLUSTER_CHECK_ROWS - 1)) == 0) requireActive.run();
+                output.write(rows.get(i));
+            }
+            return output.finish();
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Failed to write RECLUSTER data files", failure);
+        }
     }
 
     /** Publishes only the replacement files produced for the winning attempt and exact base. */
@@ -199,9 +241,11 @@ public final class IcebergCompactionExecutor {
                 }
                 if (task.spec().specId() != table.spec().specId()
                         || task.file().format() != FileFormat.PARQUET
-                        || !task.deletes().isEmpty()) {
+                        || !task.deletes().isEmpty() || task.start() != 0
+                        || task.length() != task.file().fileSizeInBytes()) {
                     throw new UnsupportedOperationException(
-                            "RECLUSTER requires Parquet files with the current partition spec and no row deletes");
+                            "RECLUSTER requires Parquet files with the current partition spec and no row deletes;"
+                                    + " whole input files required");
                 }
                 bytes = Math.addExact(bytes, task.file().fileSizeInBytes());
                 rows = Math.addExact(rows, task.file().recordCount());
@@ -265,6 +309,9 @@ public final class IcebergCompactionExecutor {
         if (baseSnapshot == null) {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
+        requireWithinCommitCeiling(countSourceFiles(table, baseSnapshot));
+        var output = new RewriteOutput(targetFileSizeBytes,
+                IcebergCompactionOutputPolicy.configuredFormat(table), stagedPathPrefix, stagedPathPrefix == null);
 
         Set<DataFile> oldDataFiles = new HashSet<>();
         Set<DeleteFile> oldDeleteFiles = new HashSet<>();
@@ -272,19 +319,23 @@ public final class IcebergCompactionExecutor {
         long totalBytesRewritten = 0L;
 
         long groupCount = 0;
+        boolean evolved = false;
         try (var groups = rewriteGroups(table, baseSnapshot.snapshotId(), targetFileSizeBytes)) {
             for (RewriteFileGroup group : groups) {
                 groupCount++;
-                boolean mergeable = isMergeableGroup(table, group);
-                if (mergeable) {
-                    rewriteGroup(table, group.fileScanTasks(), targetFileSizeBytes,
-                            oldDataFiles, oldDeleteFiles, newDataFiles, stagedPathPrefix);
+                if (output.stagedPathPrefix() == null && IcebergCompactionPartitionEvolution.accepts(table, group)) {
+                    var files = IcebergCompactionPartitionEvolution.rewrite(table, group.fileScanTasks(),
+                            output.targetBytes(), output.format(), MAX_EVOLVED_OUTPUT_FILES - newDataFiles.size());
+                    for (var task : group.fileScanTasks()) oldDataFiles.add(task.file());
+                    newDataFiles.addAll(files);
+                    evolved = true;
+                } else if (isMergeableGroup(table, group)) {
+                    rewriteGroup(table, group.fileScanTasks(), output, oldDataFiles, oldDeleteFiles, newDataFiles);
                 } else {
                     // Mixed partition specs cannot share one output file without the
                     // per-row PartitionKey rewrite; stream each original-spec file separately.
                     for (FileScanTask task : group.fileScanTasks()) {
-                        rewriteGroup(table, List.of(task), targetFileSizeBytes,
-                                oldDataFiles, oldDeleteFiles, newDataFiles, stagedPathPrefix);
+                        rewriteGroup(table, List.of(task), output, oldDataFiles, oldDeleteFiles, newDataFiles);
                     }
                 }
                 for (FileScanTask task : group.fileScanTasks()) {
@@ -299,6 +350,10 @@ public final class IcebergCompactionExecutor {
             return new CompactionSummary(0, 0, 0L, 0L, 0);
         }
 
+        if (evolved && newDataFiles.size() > MAX_EVOLVED_OUTPUT_FILES) {
+            throw new IllegalStateException("Iceberg evolved partition output exceeds its bounded commit inventory");
+        }
+        oldDeleteFiles = IcebergCompactionDeleteCoverage.covered(table, baseSnapshot, oldDataFiles, oldDeleteFiles);
         commitRewrite(table, baseSnapshot, oldDataFiles, oldDeleteFiles, newDataFiles, runId);
 
         long totalBytesProduced = newDataFiles.stream()
@@ -316,6 +371,43 @@ public final class IcebergCompactionExecutor {
                 totalBytesRewritten, bytesSaved, oldDeleteFiles.size());
     }
 
+    /**
+     * Counts the same live data-file inventory as the unfiltered SDK scan, without
+     * constructing FileScanTasks or building a duplicate delete index. The actual
+     * rewrite still lets the SDK plan tasks and determine delete applicability.
+     */
+    static int countSourceFiles(Table table, Snapshot snapshot) {
+        int count = 0;
+        // DataTableScan's ManifestGroup also deduplicates the selected data manifests.
+        var manifests = new HashSet<>(snapshot.dataManifests(table.io()));
+        for (var manifest : manifests) {
+            if (!manifest.hasAddedFiles() && !manifest.hasExistingFiles()) continue;
+            try (var files = ManifestFiles.readPaths(manifest, table.io(), table.specs())) {
+                for (String ignored : files) {
+                    count = Math.incrementExact(count);
+                }
+            } catch (IOException e) {
+                throw new UncheckedIOException("Failed to count compaction source files", e);
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Refuses a scope the official commit cannot absorb, before any staging output exists.
+     *
+     * @param sourceFileCount immutable snapshot source files
+     * @throws IllegalArgumentException when the scope exceeds the measured single-commit ceiling
+     */
+    static void requireWithinCommitCeiling(int sourceFileCount) {
+        if (sourceFileCount > MAX_COMPACTION_SOURCE_FILES) {
+            throw new IllegalArgumentException("Compaction scope of " + sourceFileCount
+                    + " source files exceeds the measured single-commit ceiling of "
+                    + MAX_COMPACTION_SOURCE_FILES
+                    + "; the official Iceberg commit has no bounded form for this scope");
+        }
+    }
+
     /** Plans against the supplied immutable snapshot without reading data files or creating output. */
     public static boolean requiresRewrite(Table table) {
         var snapshot = table.currentSnapshot();
@@ -328,10 +420,14 @@ public final class IcebergCompactionExecutor {
     }
 
     /** Same Iceberg table setting and fallback used by the official BinPack planner. */
-    private static long configuredTarget(Table table) {
+    /** Official table-level target shared by local and distributed SDK maintenance. */
+    public static long configuredTarget(Table table) {
         return PropertyUtil.propertyAsLong(table.properties(),
                 TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES);
     }
+
+    private record RewriteOutput(long targetBytes, FileFormat format, String stagedPathPrefix,
+            boolean ordinaryEquality) {}
 
     private static CloseableIterable<RewriteFileGroup> rewriteGroups(Table table, long snapshot, long targetBytes) {
         var planner = new BinPackRewriteFilePlanner(table, org.apache.iceberg.expressions.Expressions.alwaysTrue(),
@@ -360,22 +456,19 @@ public final class IcebergCompactionExecutor {
         return true;
     }
 
-    private static void rewriteGroup(Table table, List<FileScanTask> tasks,
-                                     long targetFileSizeBytes,
-                                     Set<DataFile> oldDataFiles,
-                                     Set<DeleteFile> oldDeleteFiles,
-                                     Set<DataFile> newDataFiles, String stagedPathPrefix) {
+    private static void rewriteGroup(Table table, List<FileScanTask> tasks, RewriteOutput output,
+            Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles) {
         if (isStreamingGroup(table, tasks)) {
-            rewriteStreamingGroup(table, tasks, targetFileSizeBytes, oldDataFiles, oldDeleteFiles, newDataFiles,
-                    stagedPathPrefix);
+            rewriteStreamingGroup(table, tasks, output, oldDataFiles, oldDeleteFiles, newDataFiles);
             return;
         }
         Schema schema = table.schema();
         List<Record> rows = new ArrayList<>();
+        long surviving = 0;
         for (FileScanTask task : tasks) {
-            rejectEqualityDeletes(task);
-            var deletedPositions = deletedPositions(table, task);
-            rows.addAll(readSurvivingRows(table, schema, task, deletedPositions));
+            requireOrdinaryEquality(task, output);
+            var transfer = IcebergCompactionRows.readExactDeleteEffect(table, task, rows::add, () -> {});
+            surviving = Math.addExact(surviving, transfer.survivingRows());
             oldDataFiles.add(task.file());
             task.deletes().forEach(oldDeleteFiles::add);
         }
@@ -385,48 +478,47 @@ public final class IcebergCompactionExecutor {
         SortOrder order = table.sortOrder() == null ? SortOrder.unsorted() : table.sortOrder();
         sortBySortOrder(rows, order, schema);
         FileScanTask sample = tasks.get(0);
-        newDataFiles.addAll(writeDataFiles(table, schema, sample.spec(),
-                sample.file().partition(), rows, targetFileSizeBytes, order, stagedPathPrefix));
+        var files = writeDataFiles(table, schema, sample.spec(),
+                sample.file().partition(), rows, order, output);
+        IcebergCompactionRows.requireFinalizedRows(files, surviving);
+        newDataFiles.addAll(files);
     }
 
-    /** Full-file unsorted Parquet groups need no row buffering, including when they have position deletes. */
+    /** Whole supported unsorted files need no row buffering, including with position deletes. */
     private static boolean isStreamingGroup(Table table, List<FileScanTask> tasks) {
         return (table.sortOrder() == null || table.sortOrder().isUnsorted())
-                && tasks.stream().allMatch(task -> task.file().format() == FileFormat.PARQUET
+                && tasks.stream().allMatch(task -> IcebergDataFileReader.supports(task.file().format())
                         && task.start() == 0 && task.length() == task.file().fileSizeInBytes());
     }
 
     /** Keeps one rolling SDK writer and no whole-group row list. The existing REPLACE decision is unchanged. */
-    private static void rewriteStreamingGroup(Table table, List<FileScanTask> tasks, long targetFileSizeBytes,
-            Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles,
-            String stagedPathPrefix) {
+    private static void rewriteStreamingGroup(Table table, List<FileScanTask> tasks, RewriteOutput policy,
+            Set<DataFile> oldDataFiles, Set<DeleteFile> oldDeleteFiles, Set<DataFile> newDataFiles) {
         var sample = tasks.get(0);
         var schema = table.schema();
         try (var output = new IcebergRollingDataFiles(table, schema, sample.spec(), sample.file().partition(),
-                targetFileSizeBytes, SortOrder.unsorted(), stagedPathPrefix)) {
+                policy.targetBytes(), SortOrder.unsorted(), policy.stagedPathPrefix(), policy.format())) {
+            long surviving = 0;
             for (var task : tasks) {
-                rejectEqualityDeletes(task);
-                long rows = scanSurvivingRows(table, schema, task, deletedPositions(table, task),
-                        (row, position) -> output.write(row), true);
-                if (rows != task.file().recordCount()) {
-                    throw new IllegalStateException("Compaction scan differs from its original file row count");
-                }
+                requireOrdinaryEquality(task, policy);
+                var transfer = IcebergCompactionRows.readExactDeleteEffect(table, task, output::write, () -> {});
+                surviving = Math.addExact(surviving, transfer.survivingRows());
                 oldDataFiles.add(task.file());
                 oldDeleteFiles.addAll(task.deletes());
             }
-            newDataFiles.addAll(output.finish());
+            var files = output.finish();
+            IcebergCompactionRows.requireFinalizedRows(files, surviving);
+            newDataFiles.addAll(files);
         } catch (IOException failure) {
             throw new UncheckedIOException("Failed to finish streamed compacted data files", failure);
         }
     }
 
-    private static void rejectEqualityDeletes(FileScanTask task) {
-        for (DeleteFile deleteFile : task.deletes()) {
-            if (deleteFile.content() == FileContent.EQUALITY_DELETES) {
-                throw new UnsupportedOperationException(
-                        "Compaction cannot materialize equality deletes without a "
-                                + "row-level key match: " + deleteFile.path());
-            }
+    private static void requireOrdinaryEquality(FileScanTask task, RewriteOutput policy) {
+        if (!policy.ordinaryEquality() && task.deletes().stream()
+                .anyMatch(file -> file.content() == FileContent.EQUALITY_DELETES)) {
+            throw new UnsupportedOperationException(
+                    "Retained Iceberg compaction has no qualified equality-delete stage");
         }
     }
 
@@ -493,14 +585,6 @@ public final class IcebergCompactionExecutor {
         }
     }
 
-    private static List<Record> readSurvivingRows(
-            Table table, Schema schema, FileScanTask task,
-            LongPredicate deletedPositions) {
-        List<Record> surviving = new ArrayList<>();
-        forEachSurvivingRow(table, schema, task, deletedPositions, (row, position) -> surviving.add(row));
-        return surviving;
-    }
-
     static void forEachSurvivingRow(Table table, Schema schema, FileScanTask task,
             LongPredicate deletedPositions, ObjLongConsumer<Record> consumer) {
         scanSurvivingRows(table, schema, task, deletedPositions, consumer, false);
@@ -508,37 +592,16 @@ public final class IcebergCompactionExecutor {
 
     static long scanSurvivingRows(Table table, Schema schema, FileScanTask task,
             LongPredicate deletedPositions, ObjLongConsumer<Record> consumer, boolean exact) {
-        try (CloseableIterable<Record> reader = Parquet
-                .read(table.io().newInputFile(task.file().path().toString()))
-                .project(schema)
-                .createReaderFunc(fs -> GenericParquetReaders.buildReader(schema, fs))
-                .split(task.start(), task.length())
-                .build()) {
-
-            long position = task.start();
-            for (Record row : reader) {
-                if (exact && position >= task.file().recordCount()) {
-                    throw new IllegalStateException("Logical scan exceeded exact physical file row count");
-                }
-                if (!deletedPositions.test(position)) {
-                    consumer.accept(row, position);
-                }
-                position++;
-            }
-            return position - task.start();
-        } catch (IOException e) {
-            throw new UncheckedIOException(
-                    "Failed to read data file: " + task.file().path(), e);
-        }
+        return IcebergCompactionRows.scan(table, schema, task, deletedPositions, consumer, exact, () -> {});
     }
 
     /** Streams the arranged rows into the actual target-sized SDK output files. */
     private static List<DataFile> writeDataFiles(
             Table table, Schema schema, PartitionSpec spec,
             org.apache.iceberg.StructLike partition, List<Record> rows,
-            long targetFileSizeBytes, SortOrder order, String stagedPathPrefix) {
-        try (var output = new IcebergRollingDataFiles(table, schema, spec, partition, targetFileSizeBytes, order,
-                stagedPathPrefix)) {
+            SortOrder order, RewriteOutput policy) {
+        try (var output = new IcebergRollingDataFiles(table, schema, spec, partition, policy.targetBytes(), order,
+                policy.stagedPathPrefix(), policy.format())) {
             for (Record row : rows) {
                 output.write(row);
             }

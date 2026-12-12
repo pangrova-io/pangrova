@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.shuffle.nativewire.NativeShuffleWorkerFactory;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
@@ -56,17 +57,42 @@ public final class WorkerTaskBootstrap {
                         org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
             nativeExecutor.setCatalogRuntime(catalogs);
         }
-        var workerBackend = refs.workerExecutedTaskBackend();
-        if (workerBackend != null) {
-            var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(
-                    executor, workerBackend);
+        // Keep the concrete native owner before optional execution backends wrap it.
+        var ordinaryFileOwner = config.transportSecurityConfig().fileCustodyTlsPort() != 0
+                && executor instanceof NativeTaskExecutor nativeExecutor
+                && refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime
+                ? nativeExecutor : null;
+        var workerBackends = refs.workerExecutedTaskBackends();
+        if (!workerBackends.isEmpty()) {
+            var composite = new org.pangrova.worker.execution.CompositeTaskExecutor(executor, workerBackends);
             ownership.retain(composite);
-            refs.setWorkerExecutedTaskBackend(null);
+            workerBackends.forEach(refs::removeWorkerExecutedTaskBackend);
             executor = composite;
         }
         injectShuffleHmacKey(refs);
         RemoteTaskStatusReporter reporter = createStatusReporter(config, observability);
         refs.retainStatusReporter(reporter);
+        if (refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+            catalogs.installOriginalPaimonRead(reporter.paimonOriginalReadAccess());
+            catalogs.installOriginalIcebergRead(reporter.icebergOriginalReadAccess());
+        }
+        if (config.transportSecurityConfig().fileCustodyTlsPort() != 0) {
+            if (ordinaryFileOwner == null) throw new IllegalStateException("No Native original-file catalog owner");
+            ordinaryFileOwner.setOrdinaryFileTransport(reporter.ordinaryFileTransport());
+            if (workerBackends.stream().anyMatch(backend -> backend.supports(
+                    org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST))
+                    && refs.catalogResourceResolver()
+                        instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
+                var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
+                try {
+                    catalogs.installRealtimeEventStage(
+                            reporter::exchangeEvent, stores, refs.nodeMemoryPool(), refs.memoryArbitrator());
+                } catch (RuntimeException | Error failure) {
+                    org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, stores::close);
+                    throw failure;
+                }
+            }
+        }
         MemoryRefs memoryDeps =
                 new MemoryRefs(
                         refs.resourceManager(),
@@ -82,12 +108,55 @@ public final class WorkerTaskBootstrap {
                         memoryDeps,
                         transportDeps,
                         retainedOrchestrationExecutor(config, ownership));
-        TaskManager tm = new TaskManager(deps, config.workerId(), 0.0, refs.admissionIncarnation());
+        TaskManager tm = new TaskManager(deps, config.workerId(), refs.admissionIncarnation(),
+                new org.pangrova.worker.task.TaskLifecycleMetrics(refs.workerMetrics()));
+        if (refs.realtimeHistoryQualification().isPresent()) {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No registered Native retained event read owner");
+            }
+            var historyOwner = reporter.realtimeHistoryReadOwner().orElseThrow(() ->
+                    new IllegalStateException("No enrolled original Dataset read owner"));
+            ordinaryFileOwner.installHistoryReadQualification(
+                    new org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification(
+                            tm.currentAdmissionOwner(), historyOwner));
+        }
         ownership.publish(tm);
         refs.setTaskManager(tm);
+        installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
+        installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
         configureTaskManager(config, refs, tm, ownership);
         registerNativeWriter(refs);
         LOG.info("event=task_manager_initialized transport=native");
+    }
+
+    private static void installPaimonOssLogicalReadQualification(WorkerComponentRefs refs,
+            NativeTaskExecutor original, TaskManager tasks) {
+        refs.paimonOssLogicalRead().ifPresent(role -> {
+            if (original == null) {
+                throw new IllegalStateException("No original registered Native Paimon logical read owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            original.installPaimonOssLogicalRead(
+                    new org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification(
+                            tasks.currentAdmissionOwner(), role, actual));
+        });
+    }
+
+    private static void installOfficialIndexReadQualification(WorkerComponentRefs refs,
+            NativeTaskExecutor original, TaskManager tasks) {
+        refs.officialIndexQualification(
+                LanceIndexQualificationRole.SELECTED_READ)
+                .ifPresent(role -> {
+                    if (original == null) {
+                        throw new IllegalStateException("No original registered Native ranked read owner");
+                    }
+                    original.installOfficialReadQualification(
+                            new org.pangrova.worker.catalog.NativeOfficialReadTaskQualification(
+                                    tasks.currentAdmissionOwner(), role,
+                                    org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                                            refs.nativeCapabilityInventory())));
+                });
     }
 
     private static void configureTaskManager(
@@ -407,7 +476,7 @@ public final class WorkerTaskBootstrap {
                                     + "PANGROVA_WORKER_COORDINATOR_URL env var"));
         }
         warnIfSingleHostUrl(coordinatorUrl);
-        return parseReporterFromUrl(coordinatorUrl, observability, config.internalAuthSecret());
+        return parseReporterFromUrl(coordinatorUrl, observability, config);
     }
 
     static void warnIfSingleHostUrl(String coordinatorUrl) {
@@ -444,10 +513,30 @@ public final class WorkerTaskBootstrap {
     }
 
     private static RemoteTaskStatusReporter parseReporterFromUrl(
-            String url, WorkerTelemetryInitializer observability, String internalAuthSecret) {
+            String url, WorkerTelemetryInitializer observability, WorkerBootstrapConfig config) {
         try {
-            return new RemoteTaskStatusReporter(
-                    url, observability.tracingProvider(), observability.metricsProvider(), internalAuthSecret);
+            var reporter = new RemoteTaskStatusReporter(
+                    url, observability.tracingProvider(), observability.metricsProvider(), config.internalAuthSecret());
+            try {
+                var settings = config.transportSecurityConfig();
+                if (settings.fileCustodyTlsPort() != 0) {
+                    if (config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+                        throw new IllegalArgumentException("Task custody requires existing internal authentication");
+                    }
+                    var uri = java.net.URI.create(url);
+                    var origin = new java.net.URI("https", null, uri.getHost(), settings.fileCustodyTlsPort(),
+                            null, null, null);
+                    var tls = org.pangrova.transport.http.tls.PemMutualTls.context(
+                            java.nio.file.Path.of(settings.certificateChainPath()),
+                            java.nio.file.Path.of(settings.privateKeyPath()),
+                            java.nio.file.Path.of(settings.rootCaPath()));
+                    reporter.installFileTransport(origin.toString(), tls);
+                }
+                return reporter;
+            } catch (Exception | Error failure) {
+                org.pangrova.common.lifecycle.ResourceCloser.closeOnFailure(failure, reporter);
+                throw failure;
+            }
         } catch (org.pangrova.common.exception.BootstrapFailedException e) {
             throw e;
         } catch (Exception e) {

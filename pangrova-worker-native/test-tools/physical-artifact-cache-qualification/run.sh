@@ -6,6 +6,6 @@ worker=$(cd -- "$here/../.." && pwd)
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/pangrova-physical-cache.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 "${CXX:-c++}" -std=c++20 -O2 -Wall -Wextra -Werror -I"$worker/src" \
-    "$here/cache_bookkeeping.cc" "$worker/src/capabilities/artifact/ArtifactCacheBookkeeping.cpp" \
+    "$here/cache_bookkeeping.cc" "$worker/src/engine/resource/ArtifactCacheBookkeeping.cpp" \
     -pthread -o "$scratch/probe"
 "$scratch/probe"

@@ -1,6 +1,7 @@
 package org.pangrova.indexing.codec.data;
 
 import org.pangrova.indexing.api.constants.ScalarIndexArtifactFormat;
+import org.pangrova.indexing.api.codec.PreparedIndexPayload;
 import org.pangrova.indexing.api.codec.TypeSerializer;
 
 import org.pangrova.indexing.api.enums.IndexType;
@@ -8,8 +9,12 @@ import org.pangrova.indexing.api.data.IndexData;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.zip.CRC32;
 
@@ -58,33 +63,129 @@ public final class IndexSerializer {
      * @return serialized bytes
      */
     public byte[] serialize(IndexData data) {
+        return prepare(data).toBytes();
+    }
+
+    /**
+     * Prepares the versioned artifact before storage ownership is acquired.
+     * Codecs can retain an immutable wire-length-known source rather than a full payload array.
+     */
+    public PreparedArtifact prepare(IndexData data) {
         TypeSerializer<?> serializer = registry.get(data.indexType());
-        byte[] payload = serializePayload(serializer, data);
+        var payload = preparePayload(serializer, data);
+        ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE).order(ByteOrder.BIG_ENDIAN);
+        header.putInt(MAGIC);
+        header.putShort(CURRENT_FORMAT_VERSION);
+        header.putShort((short) data.indexType().getStableId());
+        header.putInt(0); // reserved
+        header.putInt(payload.sizeBytes());
+        return new PreparedArtifact(header.array(), payload, checksumEnabled);
+    }
 
-        int totalSize = checksumEnabled
-                ? HEADER_SIZE + payload.length + CRC_SIZE
-                : HEADER_SIZE + payload.length;
-        ByteBuffer buf = ByteBuffer.allocate(totalSize).order(ByteOrder.BIG_ENDIAN);
-        buf.putInt(MAGIC);
-        buf.putShort(CURRENT_FORMAT_VERSION);
-        buf.putShort((short) data.indexType().getStableId());
-        buf.putInt(0); // reserved
-        buf.putInt(payload.length);
-        buf.put(payload);
+    /** Codec-owned artifact; the caller owns the destination stream. */
+    public static final class PreparedArtifact {
+        private static final int WRITE_CHUNK_BYTES = 64 * 1024;
 
-        if (checksumEnabled) {
-            // CRC32 covers BOTH the header and the payload so that any bit
-            // flip in the magic/version/typeId/length fields is detected on
-            // read instead of producing a misinterpreted (and potentially
-            // crashing) deserialization. Previously only the payload was
-            // checksummed.
-            CRC32 crc = new CRC32();
-            crc.update(buf.array(), 0, HEADER_SIZE + payload.length);
-            // CRC32.getValue() returns unsigned 32-bit value as long; narrowing is lossless
-            buf.putInt((int) crc.getValue());
+        private final byte[] header;
+        private final PreparedIndexPayload payload;
+        private final boolean checksumEnabled;
+
+        private PreparedArtifact(byte[] header, PreparedIndexPayload payload, boolean checksumEnabled) {
+            this.header = header;
+            this.payload = payload;
+            this.checksumEnabled = checksumEnabled;
         }
 
-        return buf.array();
+        public long sizeBytes() {
+            return (long) header.length + payload.sizeBytes() + (checksumEnabled ? CRC_SIZE : 0);
+        }
+
+        /** Writes exactly the prepared wire-format envelope without closing the caller-owned stream. */
+        public void writeTo(OutputStream out) throws IOException {
+            out.write(header);
+            CRC32 crc = checksumEnabled ? new CRC32() : null;
+            if (crc != null) {
+                crc.update(header);
+            }
+            var payloadOutput = new SizedPayloadOutput(out, payload.sizeBytes(), crc);
+            payload.writeTo(payloadOutput);
+            payloadOutput.requireComplete();
+            if (crc != null) {
+                out.write(ByteBuffer.allocate(CRC_SIZE).order(ByteOrder.BIG_ENDIAN)
+                        .putInt((int) crc.getValue()).array());
+            }
+        }
+
+        private byte[] toBytes() {
+            var buffer = ByteBuffer.allocate(Math.toIntExact(sizeBytes()));
+            try {
+                writeTo(new OutputStream() {
+                    @Override
+                    public void write(int value) {
+                        buffer.put((byte) value);
+                    }
+
+                    @Override
+                    public void write(byte[] bytes, int offset, int length) {
+                        buffer.put(bytes, offset, length);
+                    }
+                });
+            } catch (IOException failure) {
+                throw new UncheckedIOException(failure);
+            }
+            return buffer.array();
+        }
+
+        /** Bound every delegated write and reject incomplete encodings before a receipt can be returned. */
+        private static final class SizedPayloadOutput extends OutputStream {
+            private final OutputStream destination;
+            private final CRC32 crc;
+            private int remaining;
+
+            private SizedPayloadOutput(OutputStream destination, int size, CRC32 crc) {
+                this.destination = destination;
+                this.remaining = size;
+                this.crc = crc;
+            }
+
+            @Override
+            public void write(int value) throws IOException {
+                requireCapacity(1);
+                destination.write(value);
+                if (crc != null) {
+                    crc.update(value);
+                }
+                remaining--;
+            }
+
+            @Override
+            public void write(byte[] bytes, int offset, int length) throws IOException {
+                Objects.checkFromIndexSize(offset, length, bytes.length);
+                requireCapacity(length);
+                int end = offset + length;
+                while (offset < end) {
+                    int count = Math.min(WRITE_CHUNK_BYTES, end - offset);
+                    destination.write(bytes, offset, count);
+                    if (crc != null) {
+                        crc.update(bytes, offset, count);
+                    }
+                    remaining -= count;
+                    offset += count;
+                }
+            }
+
+            private void requireCapacity(int length) throws IOException {
+                if (length > remaining) {
+                    throw new IOException("Codec exceeded its prepared payload length");
+                }
+            }
+
+            private void requireComplete() throws IOException {
+                if (remaining != 0) {
+                    throw new IOException("Codec did not complete its prepared payload length");
+                }
+            }
+        }
     }
 
     /**
@@ -179,8 +280,8 @@ public final class IndexSerializer {
     }
 
     @SuppressWarnings("unchecked")
-    private static <T extends IndexData> byte[] serializePayload(
+    private static <T extends IndexData> PreparedIndexPayload preparePayload(
             TypeSerializer<T> serializer, IndexData data) {
-        return serializer.serialize((T) data);
+        return serializer.prepare((T) data);
     }
 }

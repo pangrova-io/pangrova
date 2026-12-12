@@ -3,7 +3,7 @@ package org.pangrova.planner.adaptivequery;
 import java.util.Map;
 import java.util.Objects;
 
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 
 /**
  * Statistics collected after a shuffle stage completes.

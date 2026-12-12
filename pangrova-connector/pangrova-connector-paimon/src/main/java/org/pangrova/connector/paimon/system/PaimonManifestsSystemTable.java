@@ -9,9 +9,7 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
-import org.apache.paimon.utils.SnapshotManager;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import org.apache.paimon.table.source.snapshot.TimeTravelUtil;
 
 /**
  * Exposes Paimon manifest files via {@code table$manifests}.
@@ -20,8 +18,6 @@ import org.slf4j.LoggerFactory;
  * and counts of added and deleted files.</p>
  */
 public final class PaimonManifestsSystemTable implements ConnectorSystemTable {
-
-    private static final Logger LOG = LoggerFactory.getLogger(PaimonManifestsSystemTable.class);
 
     private static final List<String> COLUMNS = List.of(
             "file_name", "file_size", "num_added_files", "num_deleted_files");
@@ -42,27 +38,21 @@ public final class PaimonManifestsSystemTable implements ConnectorSystemTable {
         if (!(table instanceof FileStoreTable fst)) {
             return List.of();
         }
-        SnapshotManager snapshotManager = fst.snapshotManager();
-        Snapshot latest = snapshotManager.latestSnapshot();
-        if (latest == null) {
-            return List.of();
-        }
+        // The official MANIFESTS system table selects the same historical
+        // snapshot as the table's read options, or the latest when unspecified.
+        Snapshot selected = TimeTravelUtil.tryTravelOrLatest(fst);
+        if (selected == null) return List.of();
         List<TypedRow> rows = new ArrayList<>();
-        try {
-            List<ManifestFileMeta> manifests = fst.store()
-                    .manifestListFactory().create()
-                    .read(latest.deltaManifestList());
-            for (ManifestFileMeta manifest : manifests) {
-                TypedRow row = TypedRow.builder()
-                        .putString("file_name", manifest.fileName())
-                        .putLong("file_size", manifest.fileSize())
-                        .putLong("num_added_files", manifest.numAddedFiles())
-                        .putLong("num_deleted_files", manifest.numDeletedFiles())
-                        .build();
-                rows.add(row);
-            }
-        } catch (Exception e) {
-            LOG.warn("event=manifests_system_table_failed error={}", e.getMessage());
+        // BASE, DELTA and CHANGELOG are all part of the SDK manifest view.
+        // A single delta cannot stand in for the selected snapshot inventory.
+        for (ManifestFileMeta manifest : fst.store().manifestListFactory().create().readAllManifests(selected)) {
+            TypedRow row = TypedRow.builder()
+                    .putString("file_name", manifest.fileName())
+                    .putLong("file_size", manifest.fileSize())
+                    .putLong("num_added_files", manifest.numAddedFiles())
+                    .putLong("num_deleted_files", manifest.numDeletedFiles())
+                    .build();
+            rows.add(row);
         }
         return List.copyOf(rows);
     }

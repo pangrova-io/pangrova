@@ -1,5 +1,6 @@
 package org.pangrova.planner.metadata.catalog;
 
+import org.pangrova.connector.api.metadata.ConnectorMetadataScope;
 import org.pangrova.table.api.ownership.TableReadAuthority;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.metadata.api.catalog.CatalogReadAccess;
@@ -23,6 +24,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.function.Consumer;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -40,6 +43,23 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     private final Map<QualifiedTableName, ConnectorReadSelection> exactSelections;
     private final Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments;
     private final PlanningRelationDeclarations relations;
+    private final Function<QualifiedTableName, Optional<PinnedPublication>> pinnedPublications;
+
+    /** Existing query-owned generation publication; cannot authorize catalog or table access. */
+    public record PinnedPublication(long snapshotId, Consumer<ConnectorReadSelection> verifyIdentity) {
+        public PinnedPublication {
+            if (snapshotId <= 0) throw new IllegalArgumentException("Published output snapshot must be positive");
+            java.util.Objects.requireNonNull(verifyIdentity);
+        }
+
+        void requireSelection(ConnectorReadSelection read) {
+            if (read.snapshotId().orElse(-1L) != snapshotId) {
+                throw new IllegalStateException("Read differs from the original pinned generation snapshot");
+            }
+            verifyIdentity.accept(read);
+        }
+    }
+
     private final ConcurrentHashMap<PlanningRelationAuthority, CompletableFuture<AdmittedRead>> bindings =
             new ConcurrentHashMap<>();
 
@@ -51,7 +71,15 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
     /** Creates a compilation owner with access to versioned ANALYZE results. */
     public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session,
             CurrentTableStatistics persistedStatistics) {
+        this(catalogs, session, persistedStatistics, ignored -> Optional.empty());
+    }
+
+    /** Supplies the original query pin's output selector before ordinary connector binding. */
+    public PlanningReadBindingResolver(CatalogReadAccess catalogs, ConnectorSession session,
+            CurrentTableStatistics persistedStatistics,
+            Function<QualifiedTableName, Optional<PinnedPublication>> pinnedPublications) {
         this.catalogs = java.util.Objects.requireNonNull(catalogs, "catalogs");
+        this.pinnedPublications = java.util.Objects.requireNonNull(pinnedPublications, "pinnedPublications");
         this.authenticatedSession = PlanningConnectorSession.bind(session,
                 session.getCatalog().orElse(null), session.getSchema().orElse(null));
         this.relations = new PlanningRelationDeclarations(authenticatedSession);
@@ -158,7 +186,26 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
                 catalogs.tableControl().findForRead(authority.base(), "SQL metadata discovery");
             }
             var discovery = discoverSource(authority, session, metadata);
-            return discovery == null ? null : MetadataResolvedTable.fromReadBinding(this, authority, discovery);
+            if (discovery == null) return null;
+            var definition = session.getQueryAuthority().filter(ConnectorMetadataScope.class::isInstance)
+                    .map(ConnectorMetadataScope.class::cast).filter(scope -> !scope.isClosed())
+                    .flatMap(scope -> scope.originalInputDefinition().filter(original ->
+                            original.executionId().equals(scope.queryId()) && original.table().equals(table)
+                                    && original.tenant().equals(session.getProperties().get("tenant_id"))));
+            if (definition.isEmpty() || authority.relation().metadataKind().isPresent()) {
+                return MetadataResolvedTable.fromReadBinding(this, authority, discovery);
+            }
+            var control = tableAuthority(table);
+            if (control.enabled()) {
+                control.findForRead(table, "Admitted write definition").ifPresent(owner ->
+                        control.requireReadIdentity(owner, metadata.getTableIdentity(session, discovery.handle()),
+                                "Admitted write definition"));
+            }
+            var target = metadata.getTableReadMetadata(session, discovery.handle()).requireExactDeclaration();
+            if (!target.table().equals(new SchemaTableName(table.schema(), table.table()))) {
+                throw new IllegalStateException("Admitted write declaration belongs to another table");
+            }
+            return MetadataResolvedTable.fromDiscovery(this, authority, discovery, target);
         });
     }
 
@@ -286,10 +333,10 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             throw new IllegalArgumentException("Source is outside the exact selected vector: " + key);
         }
         var cached = bindings.get(authority);
-        if (cached != null) return await(cached);
+        if (cached != null) return requirePinnedPublication(authority, await(cached));
         var proposed = new CompletableFuture<AdmittedRead>();
         var existing = bindings.putIfAbsent(authority, proposed);
-        if (existing != null) return await(existing);
+        if (existing != null) return requirePinnedPublication(authority, await(existing));
         try {
             proposed.complete(withSession(authority.base(), session -> loadAdmitted(authority, session, discovery)));
         } catch (RuntimeException e) {
@@ -299,7 +346,15 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
             proposed.completeExceptionally(e);
             throw e;
         }
-        return await(proposed);
+        return requirePinnedPublication(authority, await(proposed));
+    }
+
+    private AdmittedRead requirePinnedPublication(PlanningRelationAuthority authority, AdmittedRead admitted) {
+        if (authority.relation().metadataKind().isEmpty()) {
+            pinnedPublications.apply(authority.base()).ifPresent(output ->
+                    output.requireSelection(admitted.binding().orElseThrow()));
+        }
+        return admitted;
     }
 
     private static <T> T await(CompletableFuture<T> selected) {
@@ -347,6 +402,14 @@ public final class PlanningReadBindingResolver implements ConnectorStatisticsPro
         var liveHandle = handle;
         var snapshot = PlanningSnapshotSelectors.snapshot(session, key.catalog(), key.schema(), key.table());
         var range = PlanningIncrementalSelectors.range(session, key.catalog(), key.schema(), key.table());
+        var output = metadataRelation ? Optional.<PinnedPublication>empty() : pinnedPublications.apply(key);
+        if (output.isPresent()) {
+            long original = output.orElseThrow().snapshotId();
+            if (snapshot.isPresent() && snapshot.getAsLong() != original) {
+                throw new IllegalStateException("Explicit source differs from the originally pinned output");
+            }
+            snapshot = OptionalLong.of(original);
+        }
         if (snapshot.isPresent() && range.isPresent()) {
             throw new IllegalStateException("A source cannot bind both an exact snapshot and an incremental range");
         }

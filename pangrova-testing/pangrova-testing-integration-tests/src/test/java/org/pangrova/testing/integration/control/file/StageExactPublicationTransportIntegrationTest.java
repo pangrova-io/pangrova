@@ -16,6 +16,7 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.file.api.importing.StageExactMultipartPublication;
 import org.pangrova.file.api.importing.StageExactPublication;
@@ -24,7 +25,7 @@ import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.metadata.file.StageExactOssFixture;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.protocol.rest.file.StageExactPublicationHttp;
@@ -61,6 +62,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -77,6 +79,7 @@ class StageExactPublicationTransportIntegrationTest {
     private static final String SUCCESS = "ACTIVE_EXACT_WORKER_COMPLETE";
     private static final String STOPPED = "JOINED_FIRST_PART_STOPPED";
     private static final int PART_BYTES = 8 * 1024 * 1024;
+    private static final int READBACK_WINDOW_BYTES = 64 * 1024 * 1024;
 
     @TempDir Path directory;
 
@@ -98,6 +101,16 @@ class StageExactPublicationTransportIntegrationTest {
     @Test
     void separateWorkerPublishesMultipartWithActualFrozenCursorPages() throws Exception {
         run(multipartBytes(), false, false);
+    }
+
+    @Test
+    void separateBoundedWorkerPublishesLargeOriginalAndReadsRetainedSelection() throws Exception {
+        byte[] bytes = new byte[9 * PART_BYTES + 137];
+        for (int window = 0; window < 10; window++) {
+            Arrays.fill(bytes, window * PART_BYTES, Math.min(bytes.length, (window + 1) * PART_BYTES),
+                    (byte) (17 + window));
+        }
+        run(bytes, false, false);
     }
 
     @Test
@@ -145,7 +158,7 @@ class StageExactPublicationTransportIntegrationTest {
             var incoming = http.location("incoming");
             var destination = http.location("managed");
             var accessor = uploader.accessor(incoming.profile());
-            String name = "media/source file.bin";
+            String name = "media/source-file.bin";
             var original = accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(bytes),
                     bytes.length, null);
             accessor.putReservedRevision(incoming, name, new ByteArrayInputStream(new byte[bytes.length]),
@@ -259,7 +272,11 @@ class StageExactPublicationTransportIntegrationTest {
                 assertThat(state.joinedSources()).isEmpty();
                 assertThat(state.writeBinding()).isEmpty();
                 assertThat(state.published()).isEmpty();
-                assertThat(http.largestManagedRangeBytes()).isEqualTo(size);
+                assertThat(http.largestManagedRangeBytes()).isEqualTo(Math.min(size, READBACK_WINDOW_BYTES));
+                if (size > READBACK_WINDOW_BYTES) {
+                    assertThat(http.largestSourceRangeBytes()).isEqualTo(PART_BYTES);
+                    verifyRetainedSelection(db, http, attempt.receipt().object());
+                }
             }
             assertThat(count(db, "stage_import_exact_publication_reservations")).isOne();
             assertThat(count(db, "stage_import_exact_receipt_issuances")).isEqualTo(expectedIssuances);
@@ -267,10 +284,11 @@ class StageExactPublicationTransportIntegrationTest {
             if (size > StageExactPublication.MAX_SINGLE_OBJECT_BYTES) {
                 assertThat(http.writes()).isEqualTo(2);
                 assertThat(http.multipartInitiations()).isOne();
-                assertThat(http.multipartParts()).isEqualTo(2);
+                int expectedParts = StageExactMultipartPublication.Plan.of(size).partCount();
+                assertThat(http.multipartParts()).isEqualTo(expectedParts);
                 assertThat(http.multipartCompletions()).isOne();
                 assertThat(count(db, "stage_import_exact_multipart_custody")).isEqualTo(expectedIssuances);
-                assertThat(count(db, "stage_import_exact_multipart_part_acks")).isEqualTo(2);
+                assertThat(count(db, "stage_import_exact_multipart_part_acks")).isEqualTo(expectedParts);
                 assertThat(count(db, "stage_import_exact_multipart_complete_intents")).isOne();
             } else {
                 assertThat(http.writes()).isEqualTo(3);
@@ -287,6 +305,51 @@ class StageExactPublicationTransportIntegrationTest {
         }
     }
 
+    /** Read the retained physical receipt from PostgreSQL and independently reconstruct the original bytes. */
+    private static void verifyRetainedSelection(DataSource db, StageExactOssFixture http, BlobObjectId expected)
+            throws Exception {
+        ExactObjectRevision revision;
+        try (var connection = db.getConnection(); var statement = connection.createStatement();
+                var rows = statement.executeQuery("""
+                        SELECT r.provider, r.scope_sha256, r.object_key, a.version_id, r.content_bytes,
+                               s.content_sha256
+                        FROM managed_file_exact_publication_selection s
+                        JOIN stage_import_exact_publication_reservations r USING (publication_id)
+                        JOIN stage_import_exact_publication_acks a USING (publication_id)
+                        """)) {
+            assertThat(rows.next()).isTrue();
+            revision = new ExactObjectRevision(StorageType.valueOf(rows.getString(1)), rows.getString(2),
+                    rows.getString(3), rows.getString(4), rows.getLong(5));
+            assertThat(rows.getString(6)).isEqualTo(expected.checksum());
+            assertThat(revision.sizeBytes()).isEqualTo(expected.size());
+            assertThat(rows.next()).isFalse();
+        }
+        var destination = http.location("managed");
+        try (var provider = http.provider()) {
+            var accessor = provider.accessor(destination.profile());
+            assertThat(accessor.statReservedRevision(destination, revision).immutableVersionId())
+                    .isEqualTo(revision.versionId());
+            var digest = Sha256Digests.sha256();
+            byte[] buffer = new byte[64 * 1024];
+            long observed = 0;
+            while (observed < revision.sizeBytes()) {
+                long length = Math.min(PART_BYTES, revision.sizeBytes() - observed);
+                try (var body = accessor.openRevisionRange(destination, revision, observed, length)) {
+                    long readback = 0;
+                    for (int count; (count = body.read(buffer)) != -1;) {
+                        assertThat(count).isPositive();
+                        digest.update(buffer, 0, count);
+                        readback += count;
+                    }
+                    assertThat(readback).isEqualTo(length);
+                    observed += readback;
+                }
+            }
+            assertThat(observed).isEqualTo(expected.size());
+            assertThat(HexFormat.of().formatHex(digest.digest())).isEqualTo(expected.checksum());
+        }
+    }
+
     private static Process startWorker(Path drafts, Path log, Path root, String endpoint, String coordinator,
             String secret, StageOriginalLateReceiptIntegrationTest.IssuedAttempt issued, boolean stopAfterFirstPart) throws Exception {
         var request = issued.attempt().request();
@@ -299,8 +362,13 @@ class StageExactPublicationTransportIntegrationTest {
         var task = new StageImportSourceHttp.Request(request.ticket().bearer(), scope, attempt.admissionSha256());
         var java = Path.of(System.getProperty("java.home"), "bin", "java").toString();
         String cp = System.getProperty("surefire.test.class.path", System.getProperty("java.class.path"));
-        var process = new ProcessBuilder(java, "-cp", cp, StageExactPublicationTransportIntegrationTest.class.getName())
-                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        var command = new ArrayList<>(List.of(java));
+        if (issued.attempt().receipt().object().size() > READBACK_WINDOW_BYTES) {
+            // Independently bound the actual Worker JVM; the local OSS protocol fixture is a different owner.
+            command.add("-Xmx128m");
+        }
+        command.addAll(List.of("-cp", cp, StageExactPublicationTransportIntegrationTest.class.getName()));
+        var process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         var mapper = JsonMapperFactory.create();
         try (var input = new DataOutputStream(process.getOutputStream())) {
             // The ephemeral task ticket and test service secret travel only through the owned process pipe.

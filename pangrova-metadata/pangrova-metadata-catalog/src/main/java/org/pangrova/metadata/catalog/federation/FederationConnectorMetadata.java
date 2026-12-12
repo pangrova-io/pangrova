@@ -41,6 +41,19 @@ public class FederationConnectorMetadata implements ConnectorMetadata {
     }
 
     @Override
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        throw new UnsupportedOperationException("createSchema not supported");
+    }
+
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        if (!adapter.listSchemas().contains(schemaName)) {
+            throw new org.pangrova.connector.api.exception.SchemaNotFoundException(schemaName);
+        }
+        return Optional.empty();
+    }
+
+    @Override
     public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
         TableMetadata metadata = adapter.getTable(tableName.schema(), tableName.table());
         return metadata == null ? null : new FederationTableHandle(tableName.schema(), tableName.table());

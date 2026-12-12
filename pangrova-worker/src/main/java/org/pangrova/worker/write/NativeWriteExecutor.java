@@ -124,7 +124,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             throw new IllegalStateException("Native write handles are exhausted");
         }
         NativeWriteSession session =
-                new NativeWriteSession(taskId, columnNames, catalogName, physicalColumns);
+                new NativeWriteSession(taskId, columnNames, catalogName, physicalColumns,
+                        descriptor.dmlOperation() == DmlOperation.MERGE);
         // Publication precedes allocation; close rejects the live admission until initialization
         // exits.
         activeSessions.put(handle, session);
@@ -150,6 +151,15 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         List<String> descriptorCols =
                 descriptor.columns().stream().map(WriteDescriptor.ColumnSchema::name).toList();
         List<String> schemaColumns = resources.writeColumnNames();
+        if (descriptor.dmlOperation() == DmlOperation.MERGE) {
+            if (!physicalColumns || !resources.outputHandle().requiresOriginalSdkPublication()
+                    || !"MERGE".equals(resources.outputHandle().writeMode())
+                    || descriptorCols.size() != schemaColumns.size() + 1
+                    || !"INTEGER".equals(descriptor.columns().get(schemaColumns.size()).type())) {
+                throw new IllegalArgumentException("Original MERGE requires its exact typed Native action layout");
+            }
+            return schemaColumns;
+        }
         if (!physicalColumns) {
             List<String> logicalColumns =
                     schemaColumns.containsAll(descriptorCols)
@@ -271,11 +281,15 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
         try (BufferAllocator allocator =
                         sharedAllocator.newChildAllocator(
                                 "batch-decode-" + writeHandle, 0, BATCH_DECODE_MEMORY_BYTES);
-                ColumnarBatch decoded = ColumnarBatch.open(data, allocator, rowCount, columnCount);
-                ReadableBatch projected =
-                        WritePageProjector.projectToWriteSchema(
-                                decoded, ws.columnNames(), ws.physicalColumns())) {
-            appendToSink(ws.sink(), projected);
+                ColumnarBatch decoded = ColumnarBatch.open(data, allocator, rowCount, columnCount)) {
+            if (ws.mutationActions()) {
+                appendMutations(ws, decoded);
+            } else {
+                try (ReadableBatch projected = WritePageProjector.projectToWriteSchema(
+                        decoded, ws.columnNames(), ws.physicalColumns())) {
+                    appendToSink(ws.sink(), projected);
+                }
+            }
             ws.rowsAppended().addAndGet(decoded.rowCount());
         } catch (IOException e) {
             LOG.error("event=write_batch_decode_failed handle={} rows={} columns={} bytes={}",
@@ -295,6 +309,29 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
                     ws.catalogName(),
                     currentBatch,
                     ws.rowsAppended().get());
+        }
+    }
+
+    private static void appendMutations(NativeWriteSession session, ReadableBatch batch) throws IOException {
+        if (!(session.sink() instanceof org.pangrova.connector.api.data.MutationPageSink sink)
+                || !WritePageProjector.hasCanonicalPhysicalColumns(batch.columns())
+                || batch.columns().size() != session.columnNames().size() + 1) {
+            throw new IllegalArgumentException("Original MERGE batch has no exact action channel");
+        }
+        int actionOrdinal = session.columnNames().size();
+        java.util.function.IntFunction<org.pangrova.connector.api.enums.RowMutationAction> actions = row -> {
+            var value = batch.value(row, actionOrdinal);
+            if (!(value instanceof Integer code)) {
+                throw new IllegalArgumentException("Original MERGE action is not an INTEGER");
+            }
+            return org.pangrova.connector.api.enums.RowMutationAction.fromCode(code);
+        };
+        for (int row = 0; row < batch.rowCount(); row++) session.requireMutationPhase(actions.apply(row));
+        int[] ordinals = java.util.stream.IntStream.range(0, actionOrdinal).toArray();
+        int[] fallback = new int[actionOrdinal];
+        java.util.Arrays.fill(fallback, -1);
+        try (var rows = batch.project(session.columnNames(), ordinals, fallback)) {
+            sink.appendMutationBatch(rows, actions);
         }
     }
 
@@ -577,6 +614,8 @@ public final class NativeWriteExecutor implements NativeWriter, AutoCloseable {
             case OVERWRITE ->
                 sinkProvider.createOverwritePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);
+            case MERGE ->
+                sinkProvider.createMergePageSink(ConnectorTransactionHandle.empty(), session, outputHandle);
             case DELETE ->
                 sinkProvider.createDeletePageSink(
                             ConnectorTransactionHandle.empty(), session, outputHandle);

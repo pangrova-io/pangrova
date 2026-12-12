@@ -1,5 +1,6 @@
 package org.pangrova.metadata.generation.jdbc;
 
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.enums.GenerationExchangeDistribution;
 
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
@@ -249,10 +250,11 @@ class PostgresGenerationStageExchangeStoreTest {
                 .isInstanceOf(GenerationStorageException.class).rootCause()
                 .hasMessageContaining("immutable producer winners");
         completeProducer();
-        assertThat(builds.listRunnableJobs(10, NOW)).isEmpty();
+        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, NOW)).isEmpty();
         assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW)).isEmpty();
         exchanges.finalizeExchange(KEY, owner(), proof(allocation), providerResponse());
-        assertThat(builds.listRunnableJobs(10, NOW)).containsExactly(KEY);
+        assertThat(builds.listRunnableJobs(10, Long.MAX_VALUE, NOW))
+                .extracting(GenerationJobStore.RunnableJob::key).containsExactly(KEY);
         assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 8, Duration.ofMinutes(1), NOW))
                 .hasValueSatisfying(lease -> assertThat(lease.pageId()).isEqualTo("terminal-0"));
     }

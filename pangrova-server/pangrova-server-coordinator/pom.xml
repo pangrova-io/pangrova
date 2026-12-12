@@ -20,6 +20,7 @@
     </properties>
 
     <dependencies>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-execution-context</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-memory</artifactId><scope>runtime</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-cache-redis</artifactId><scope>runtime</scope></dependency>
@@ -57,7 +58,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-file-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-file-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-memory</artifactId><scope>test</scope></dependency>
-        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-postgresql</artifactId><scope>runtime</scope></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-table-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-postgresql</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-query-memory</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-persistence-coordination-api</artifactId></dependency>
@@ -104,6 +105,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-coordination-control</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-coordination-control</artifactId>
             <version>${project.version}</version><type>test-jar</type><classifier>tests</classifier><scope>test</scope></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-streaming-worker</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-ai-api</artifactId>
@@ -469,7 +471,6 @@
         <dependency>
             <groupId>com.lancedb</groupId>
             <artifactId>lance-core</artifactId>
-            <version>0.39.0</version>
             <scope>test</scope>
             <exclusions>
                 <exclusion>
@@ -512,6 +513,14 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-security-codec</artifactId>
             <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-connector-iceberg</artifactId>
+            <type>test-jar</type>
+            <version>${project.version}</version>
+            <classifier>tests</classifier>
+            <scope>test</scope>
         </dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -588,6 +597,27 @@
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-jar-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>coordinator-process-test-fixtures</id>
+                        <phase>test-compile</phase>
+                        <goals><goal>test-jar</goal></goals>
+                        <configuration>
+                            <classifier>process-fixtures</classifier>
+                            <includes>
+                                <include>org/pangrova/server/coordinator/bootstrap/ManagedBlobQualificationMain*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/MaterializedDatasetQualificationMain*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/PaimonPreparedRecoveryProcess*.class</include>
+                                <include>org/pangrova/server/coordinator/bootstrap/IcebergStageDeploymentTestSupport*.class</include>
+                            </includes>
+                            <archive>
+                                <manifestEntries>
+                                    <Automatic-Module-Name>org.pangrova.testing.coordinatorprocess</Automatic-Module-Name>
+                                </manifestEntries>
+                            </archive>
+                        </configuration>
+                    </execution>
+                </executions>
                 <configuration>
                     <archive>
                         <manifestEntries>

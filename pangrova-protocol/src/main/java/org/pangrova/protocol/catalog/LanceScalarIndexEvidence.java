@@ -1,0 +1,495 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.IndexMember;
+import org.pangrova.protocol.catalog.LanceScalarIndexCandidate.Output;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.storage.ObjectRevisionCodec;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.LancePartitionReadReceipts;
+import org.pangrova.protocol.v2.LanceScalarIndexKind;
+import org.pangrova.protocol.v2.LanceScalarIndexMemberFact;
+import org.pangrova.protocol.v2.LanceScalarIndexMemberPutRequest;
+import org.pangrova.protocol.v2.LanceScalarIndexMemberPutResult;
+import org.pangrova.protocol.v2.LanceScalarIndexObserveRequest;
+import org.pangrova.protocol.v2.LanceScalarIndexObserveResult;
+import org.pangrova.protocol.v2.LanceScalarIndexPrepareRequest;
+import org.pangrova.protocol.v2.LanceScalarIndexPrepareResult;
+import org.pangrova.protocol.v2.LanceScalarIndexRetireRequest;
+import org.pangrova.protocol.v2.LanceScalarIndexRetireResult;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
+
+/**
+ * Canonical private index protocol. JDBC uses typed projections of the original wire,
+ * not a second JSON representation, and only the actual Worker result may join an invocation.
+ */
+@Internal
+public final class LanceScalarIndexEvidence {
+    private LanceScalarIndexEvidence() {}
+
+    /** The actual original execution and selected Worker, as frozen in its canonical request. */
+    public record Lease(String ownerId, String ownerIncarnation, long ownerToken, long controlEpoch, long deadlineMs) {
+        public Lease {
+            if (ownerId.isBlank() || ownerIncarnation.isBlank() || ownerToken <= 0
+                    || controlEpoch <= 0 || deadlineMs <= 0) {
+                throw new IllegalArgumentException("Original index invocation lacks its execution lease");
+            }
+        }
+
+        private ExecutionOwnerIdentity wire() {
+            return ExecutionOwnerIdentity.newBuilder().setOwnerId(ownerId).setOwnerIncarnation(ownerIncarnation)
+                    .setFencingToken(ownerToken).build();
+        }
+
+        private static Lease from(ExecutionOwnerIdentity owner, long epoch, long deadline) {
+            return new Lease(owner.getOwnerId(), owner.getOwnerIncarnation(), owner.getFencingToken(), epoch, deadline);
+        }
+    }
+
+    public record Worker(String id, String admissionDomainId, String incarnationId) {
+        public Worker {
+            if (id.isBlank() || !UUID.fromString(admissionDomainId).toString().equals(admissionDomainId)
+                    || !UUID.fromString(incarnationId).toString().equals(incarnationId)) {
+                throw new IllegalArgumentException("Original index invocation requires its actual registered Worker");
+            }
+        }
+
+        private WorkerExecutionIdentity wire() {
+            return WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(admissionDomainId)
+                    .setIncarnationId(incarnationId).build();
+        }
+
+        private static Worker from(String id, WorkerExecutionIdentity identity) {
+            return new Worker(id, identity.getAdmissionDomainId(), identity.getIncarnationId());
+        }
+    }
+
+    public static final class Request {
+        private final LanceScalarIndexProposal proposal;
+        private final LanceScalarIndexPrepareRequest wire;
+
+        private Request(LanceScalarIndexProposal proposal, LanceScalarIndexPrepareRequest wire) {
+            this.proposal = proposal;
+            this.wire = wire;
+        }
+
+        public LanceScalarIndexProposal proposal() { return proposal; }
+        public SourcePublicationReservation reservation() { return proposal.reservation(); }
+        public Lease lease() {
+            return Lease.from(wire.getExecutionOwner(), wire.getControlEpoch(), wire.getDeadlineEpochMs());
+        }
+        public Worker worker() { return Worker.from(wire.getTargetWorkerId(), wire.getTargetWorker()); }
+        public long timestampNanos() { return wire.getTimestampEpochNanos(); }
+        public byte[] bytes() { return wire.toByteArray(); }
+        public byte[] digest() { return sha(bytes()); }
+        public LanceScalarIndexPrepareRequest wire() { return wire; }
+    }
+
+    /** Build only from the original accepted data proposal and selected existing Worker. */
+    public static Request request(LanceScalarIndexProposal proposal, CatalogExecutionBinding catalog,
+            SecurityContext security, Lease lease, Worker worker, long timestamp) {
+        requireCatalog(proposal, catalog, security);
+        if (timestamp <= 0) throw new IllegalArgumentException("Original index requires its immutable SDK timestamp");
+        var root = proposal.source().table().datasetUri();
+        var closure = proposal.closure();
+        var receipts = LancePartitionReadReceipts.newBuilder()
+                .setManifest(NativeDatasetReadReceiptCodec.encodeObject(root, closure.manifest()))
+                .setSelectedMembershipSha256(checksum(closure.dataMembershipSha256()))
+                .setCompleteDataObjects(closure.dataObjects())
+                .setCompleteMembershipSha256(checksum(closure.dataMembershipSha256()));
+        proposal.sourceData().forEach(data -> receipts.addObjects(
+                NativeDatasetReadReceiptCodec.encodeObject(root, data)));
+        var wire = LanceScalarIndexPrepareRequest.newBuilder().setCatalog(catalog).setSecurity(security)
+                .setExecutionId(proposal.executionId()).setExecutionOwner(lease.wire())
+                .setControlEpoch(lease.controlEpoch())
+                .setDeadlineEpochMs(lease.deadlineMs()).setAcceptedSource(SourceSnapshotCodec.encode(
+                        proposal.source().reference(), catalog))
+                .setExactReceipts(receipts).setProposalFingerprint(proposal.fingerprint())
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setTimestampEpochNanos(timestamp).setStableFieldId(proposal.fieldId())
+                .setFieldName(proposal.fieldName())
+                .setIndexName(proposal.indexName()).setKind(wireKind(proposal.kind()))
+                .setSourceReadBudgetBytes(proposal.budget().sourceReadBytes())
+                .setIndexWriteBudgetBytes(proposal.budget().indexBytes())
+                .setMaximumIndexMembers(proposal.budget().indexMembers())
+                .setMetadataBudgetBytes(proposal.budget().metadataBytes())
+                .setTargetWorkerId(worker.id()).setTargetWorker(worker.wire()).setExpectedRows(proposal.target().rows())
+                .build();
+        return new Request(proposal, wire);
+    }
+
+    /** Reopen the exact canonical bytes retained before original SDK dispatch. */
+    public static Request reopenRequest(LanceScalarIndexProposal proposal, byte[] bytes) {
+        try {
+            var actual = LanceScalarIndexPrepareRequest.parseFrom(bytes);
+            var expected = request(proposal, actual.getCatalog(), actual.getSecurity(),
+                    Lease.from(actual.getExecutionOwner(), actual.getControlEpoch(), actual.getDeadlineEpochMs()),
+                    Worker.from(actual.getTargetWorkerId(), actual.getTargetWorker()), actual.getTimestampEpochNanos());
+            if (!actual.equals(expected.wire()) || !java.util.Arrays.equals(bytes, expected.bytes())) {
+                throw new IllegalArgumentException("Stored index request differs from the original exact proposal");
+            }
+            return expected;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original index request is malformed", malformed);
+        }
+    }
+
+    static LanceScalarIndexKind wireKind(SourceScalarIndexKind kind) {
+        return switch (kind) {
+            case BTREE -> LanceScalarIndexKind.LANCE_SCALAR_INDEX_KIND_BTREE;
+        };
+    }
+
+    static SourceScalarIndexKind sourceKind(LanceScalarIndexKind kind) {
+        return switch (kind) {
+            case LANCE_SCALAR_INDEX_KIND_BTREE -> SourceScalarIndexKind.BTREE;
+            case LANCE_SCALAR_INDEX_KIND_UNSPECIFIED, UNRECOGNIZED ->
+                    throw new IllegalArgumentException("Unsupported source scalar index kind " + kind);
+        };
+    }
+
+    private static void requireCatalog(LanceScalarIndexProposal proposal, CatalogExecutionBinding catalog,
+            SecurityContext security) {
+        var deployment = proposal.source().reference().deployment();
+        if (!"lance".equals(catalog.getConnectorProvider())
+                || !deployment.catalog().equals(catalog.getCatalogName())
+                || !deployment.incarnation().equals(catalog.getCatalogIncarnationId())
+                || deployment.revision() != catalog.getCatalogRevision()
+                || !proposal.principal().equals(security.getPrincipal())
+                || !proposal.source().table().key().tenant().equals(security.getTenantId())
+                || !catalog.getUnknownFields().asMap().isEmpty() || !security.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Index request differs from its original catalog and principal");
+        }
+    }
+
+    public static final class Prepared {
+        private final Request request;
+        private final LanceScalarIndexPrepareResult wire;
+        private final LanceScalarIndexCandidate candidate;
+
+        private Prepared(Request request, LanceScalarIndexPrepareResult wire, LanceScalarIndexCandidate candidate) {
+            this.request = request;
+            this.wire = wire;
+            this.candidate = candidate;
+        }
+
+        public Request request() { return request; }
+        public LanceScalarIndexCandidate candidate() { return candidate; }
+        public LanceScalarIndexPrepareResult wire() { return wire; }
+        public byte[] bytes() { return wire.toByteArray(); }
+        public byte[] digest() { return sha(bytes()); }
+    }
+
+    /** The original actual joined SDK output, never an already accepted snapshot. */
+    public static Prepared prepared(Request request, LanceScalarIndexPrepareResult actual) {
+        var proposal = request.proposal();
+        var members = actual.getIndexMembersList().stream()
+                .map(member -> new IndexMember(member.getRelativePath(), member.getSizeBytes(),
+                        requireDigest(member.getContentSha256()))).toList();
+        var candidate = new LanceScalarIndexCandidate(proposal, UUID.fromString(actual.getIndexUuid()),
+                UUID.fromString(actual.getTransactionUuid()), actual.getStableFieldId(), actual.getIndexedRows(),
+                actual.getManifestBytes(), actual.getTransactionBytes(), members);
+        var expected = LanceScalarIndexPrepareResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
+                .setPrepareRequestSha256(checksum(request.digest()))
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setStableFieldId(proposal.fieldId()).setIndexedRows(proposal.target().rows())
+                .setManifestBytes(candidate.manifest())
+                .setManifestSha256(ProtocolChecksums.sha256(candidate.manifest()))
+                .setTransactionBytes(candidate.transaction())
+                .setTransactionSha256(ProtocolChecksums.sha256(candidate.transaction())).setSdkJoined(true);
+        candidate.indexMembers().forEach(member -> expected.addIndexMembers(member(member)));
+        if (!actual.equals(expected.build())) {
+            throw new IllegalArgumentException("Original index SDK output differs from its immutable proposal");
+        }
+        return new Prepared(request, actual, candidate);
+    }
+
+    /** Reopen the actual original SDK result without issuing another build. */
+    public static Prepared reopenPrepared(Request request, byte[] bytes) {
+        try {
+            var response = prepared(request, LanceScalarIndexPrepareResult.parseFrom(bytes));
+            if (!java.util.Arrays.equals(bytes, response.bytes())) {
+                throw new IllegalArgumentException("Stored index SDK result is not its original canonical bytes");
+            }
+            return response;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original index result is malformed", malformed);
+        }
+    }
+
+    private static LanceScalarIndexMemberFact member(IndexMember fact) {
+        return LanceScalarIndexMemberFact.newBuilder().setRelativePath(fact.relativePath()).setSizeBytes(fact.bytes())
+                .setContentSha256(checksum(fact.sha256())).build();
+    }
+
+    /** One original V192 physical output, after the actual immutable provider receipt was independently verified. */
+    public record Verified(ExactReceipt manifest, ExactReceipt transaction, List<ExactReceipt> indexMembers) {
+        public Verified {
+            Objects.requireNonNull(manifest);
+            Objects.requireNonNull(transaction);
+            indexMembers = List.copyOf(indexMembers);
+        }
+    }
+
+    /** All original physical outputs, in the same closed SDK member order followed by transaction/manifest. */
+    public static Verified requireVerified(Prepared prepared, List<ExactReceipt> outputs) {
+        var expected = prepared.candidate().outputs();
+        if (outputs.size() != expected.size()) {
+            throw new IllegalArgumentException("Original index output set is incomplete");
+        }
+        var root = prepared.request().proposal().source().table().datasetUri();
+        var index = new ArrayList<ExactReceipt>();
+        ExactReceipt manifest = null;
+        ExactReceipt transaction = null;
+        for (int i = 0; i < expected.size(); i++) {
+            var selected = expected.get(i);
+            var receipt = outputs.get(i);
+            if (!selected.verified(root, receipt.revision(), receipt.sha256()).equals(receipt)) {
+                throw new IllegalArgumentException("Original index version differs from its candidate output");
+            }
+            switch (selected.role()) {
+                case INDEX -> index.add(receipt);
+                case MANIFEST -> manifest = receipt;
+                case TRANSACTION -> transaction = receipt;
+                default -> throw new IllegalStateException("Unknown original index output role");
+            }
+        }
+        return new Verified(manifest, transaction, index);
+    }
+
+    /** Exact request for the original Worker to transfer or reopen its one actual closed SDK member. */
+    public static LanceScalarIndexMemberPutRequest memberPut(Prepared prepared, UUID reservation, int ordinal,
+            Lease lease, Optional<ExactObjectRevision> acknowledged) {
+        var members = prepared.candidate().indexMembers();
+        if (ordinal < 0 || ordinal >= members.size()) {
+            throw new IllegalArgumentException("Original index member ordinal is outside its closure");
+        }
+        var body = LanceScalarIndexMemberPutRequest.newBuilder().setOriginal(prepared.request().wire())
+                .setPrepareResponseSha256(checksum(prepared.digest())).setReservationId(reservation.toString())
+                .setOrdinal(ordinal).setMember(member(members.get(ordinal)))
+                .setExecutionOwner(lease.wire()).setControlEpoch(lease.controlEpoch())
+                .setDeadlineEpochMs(lease.deadlineMs());
+        if (acknowledged.isPresent()) {
+            var exact = acknowledged.orElseThrow();
+            var output = prepared.candidate().outputs().get(ordinal);
+            output.verified(prepared.request().proposal().source().table().datasetUri(), exact, output.sha256());
+            body.setAcknowledgedRevision(ObjectRevisionCodec.encode(exact));
+        }
+        return body.build();
+    }
+
+    /** An actual provider acknowledgement is separate from the original SDK payload joining. */
+    public record MemberAcknowledgement(ExactReceipt receipt, boolean sdkJoined) {}
+
+    /** Validate the actual receipt even if the original body owner has not yet joined. */
+    public static MemberAcknowledgement requireMemberPut(Prepared prepared, LanceScalarIndexMemberPutRequest request,
+            LanceScalarIndexMemberPutResult actual) {
+        var acknowledged = request.hasAcknowledgedRevision()
+                ? Optional.of(ObjectRevisionCodec.decode(request.getAcknowledgedRevision()))
+                : Optional.<ExactObjectRevision>empty();
+        var expected = memberPut(prepared, UUID.fromString(request.getReservationId()), request.getOrdinal(),
+                Lease.from(request.getExecutionOwner(), request.getControlEpoch(), request.getDeadlineEpochMs()),
+                acknowledged);
+        if (!expected.equals(request) || !actual.getProposalFingerprint().equals(
+                prepared.request().proposal().fingerprint())
+                || !actual.getPrepareResponseSha256().equals(checksum(prepared.digest()))
+                || !actual.getReservationId().equals(request.getReservationId())
+                || actual.getOrdinal() != request.getOrdinal()
+                || !actual.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Original index member acknowledgement differs");
+        }
+        var returned = ObjectRevisionCodec.decode(actual.getRevision());
+        if (acknowledged.filter(value -> !value.equals(returned)).isPresent()) {
+            throw new IllegalArgumentException("Original reopened index acknowledgement changed its exact version");
+        }
+        Output target = prepared.candidate().outputs().get(request.getOrdinal());
+        var receipt = target.verified(prepared.request().proposal().source().table().datasetUri(),
+                returned, requireDigest(actual.getContentSha256()));
+        return new MemberAcknowledgement(receipt, actual.getSdkJoined());
+    }
+
+    public static final class Observe {
+        private final Prepared prepared;
+        private final Verified verified;
+        private final LanceScalarIndexObserveRequest wire;
+
+        private Observe(Prepared prepared, Verified verified, LanceScalarIndexObserveRequest wire) {
+            this.prepared = prepared;
+            this.verified = verified;
+            this.wire = wire;
+        }
+
+        public Prepared prepared() { return prepared; }
+        public Verified verified() { return verified; }
+        public Lease lease() {
+            return Lease.from(wire.getExecutionOwner(), wire.getControlEpoch(), wire.getDeadlineEpochMs());
+        }
+        public Worker worker() { return Worker.from(wire.getObserverWorkerId(), wire.getObserverWorker()); }
+        public LanceScalarIndexObserveRequest wire() { return wire; }
+        public byte[] bytes() { return wire.toByteArray(); }
+        public byte[] digest() { return sha(bytes()); }
+    }
+
+    /** Independent original readback, after every V192 immutable receipt is durably verified. */
+    public static Observe observe(Prepared prepared, Verified verified, Lease lease, Worker observer,
+            long objectReadBudget) {
+        var outputs = new ArrayList<ExactReceipt>(verified.indexMembers());
+        outputs.add(verified.transaction());
+        outputs.add(verified.manifest());
+        var canonical = requireVerified(prepared, outputs);
+        var proposal = prepared.request().proposal();
+        long required = proposal.closure().manifest().revision().sizeBytes();
+        for (var data : proposal.sourceData()) required = Math.addExact(required, data.revision().sizeBytes());
+        for (var output : outputs) required = Math.addExact(required, output.revision().sizeBytes());
+        var grant = proposal.budget();
+        long maximum = Math.addExact(Math.addExact(grant.sourceReadBytes(), grant.indexBytes()),
+                grant.metadataBytes());
+        if (objectReadBudget < required || objectReadBudget > maximum) {
+            throw new IllegalArgumentException(
+                    "Independent index observation requires its explicit original read budget");
+        }
+        var root = proposal.source().table().datasetUri();
+        var wire = LanceScalarIndexObserveRequest.newBuilder().setOriginal(prepared.request().wire())
+                .setPrepareResponseSha256(checksum(prepared.digest()))
+                .setManifest(NativeDatasetReadReceiptCodec.encodeObject(root, canonical.manifest()))
+                .setTransaction(NativeDatasetReadReceiptCodec.encodeObject(root, canonical.transaction()))
+                .setExecutionOwner(lease.wire()).setControlEpoch(lease.controlEpoch())
+                .setDeadlineEpochMs(lease.deadlineMs())
+                .setObserverWorkerId(observer.id()).setObserverWorker(observer.wire())
+                .setObjectReadBudgetBytes(objectReadBudget);
+        canonical.indexMembers().forEach(receipt ->
+                wire.addIndexMembers(NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
+        return new Observe(prepared, canonical, wire.build());
+    }
+
+    /** Restore the original exact observation request without inventing another observer or deadline. */
+    public static Observe reopenObserve(Prepared prepared, Verified verified, byte[] bytes) {
+        try {
+            var actual = LanceScalarIndexObserveRequest.parseFrom(bytes);
+            var expected = observe(prepared, verified,
+                    Lease.from(actual.getExecutionOwner(), actual.getControlEpoch(), actual.getDeadlineEpochMs()),
+                    Worker.from(actual.getObserverWorkerId(), actual.getObserverWorker()),
+                    actual.getObjectReadBudgetBytes());
+            if (!expected.wire().equals(actual) || !java.util.Arrays.equals(bytes, expected.bytes())) {
+                throw new IllegalArgumentException("Stored index observation differs from its original exact outputs");
+            }
+            return expected;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original index observation is malformed", malformed);
+        }
+    }
+
+    /** Independently observed official manifest and exact complete immutable DATA+INDEX closure. */
+    public record Observed(Observe original, List<ExactReceipt> members, String membershipSha256,
+            LanceScalarIndexObserveResult wire) {
+        public Observed {
+            members = List.copyOf(members);
+        }
+
+        public byte[] bytes() { return wire.toByteArray(); }
+        public byte[] digest() { return sha(bytes()); }
+    }
+
+    /** Compare the actual independently joined SDK observation, not a synthetic/caller-reported visibility ACK. */
+    public static Observed observed(Observe original, LanceScalarIndexObserveResult actual) {
+        var proposal = original.prepared().request().proposal();
+        var root = proposal.source().table().datasetUri();
+        var verified = original.verified();
+        var members = new ArrayList<>(proposal.sourceData());
+        members.addAll(verified.indexMembers());
+        members.sort(Comparator.comparing(ExactReceipt::uri));
+        var scope = new CatalogObjectMembership.Scope(proposal.source().reference().exactRevisionScopeSha256(), root);
+        var required = members.stream().map(receipt -> new CatalogObjectMembership.Required(
+                receipt.uri(), receipt.revision().sizeBytes())).iterator();
+        var membership = CatalogObjectMembership.verifyExact(scope, required, members.iterator()).digest(scope);
+        var expected = LanceScalarIndexObserveResult.newBuilder().setProposalFingerprint(proposal.fingerprint())
+                .setObserveRequestSha256(checksum(original.digest()))
+                .setPrepareResponseSha256(checksum(original.prepared().digest()))
+                .setIndexUuid(proposal.indexId().toString()).setTransactionUuid(proposal.transactionId().toString())
+                .setStableFieldId(proposal.fieldId()).setFieldName(proposal.fieldName())
+                .setIndexName(proposal.indexName())
+                .setKind(wireKind(proposal.kind())).setIndexedRows(proposal.target().rows())
+                .setCompleteCoverage(true).setManifestSha256(checksum(verified.manifest().sha256()))
+                .setTransactionSha256(checksum(verified.transaction().sha256()))
+                .setCompleteMembershipSha256(checksum(membership)).setSdkJoined(true);
+        proposal.sourceData().forEach(receipt ->
+                expected.addOriginalDataMembers(NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
+        verified.indexMembers().forEach(receipt ->
+                expected.addIndexMembers(NativeDatasetReadReceiptCodec.encodeObject(root, receipt)));
+        if (!expected.build().equals(actual)) {
+            throw new IllegalArgumentException(
+                    "Official index observation differs from the original complete exact cohort");
+        }
+        return new Observed(original, members, membership, actual);
+    }
+
+    /** Retire only the original local stage, using the exact already joined authoritative observation. */
+    public static LanceScalarIndexRetireRequest retire(Observed observed, Lease current) {
+        var canonical = reopenObserved(observed.original(), observed.bytes());
+        return LanceScalarIndexRetireRequest.newBuilder().setObservation(canonical.original().wire())
+                .setObserved(canonical.wire()).setObservationResponseSha256(checksum(canonical.digest()))
+                .setExecutionOwner(current.wire()).setControlEpoch(current.controlEpoch())
+                .setDeadlineEpochMs(current.deadlineMs()).build();
+    }
+
+    /** Require the actual same-stage retirement acknowledgement, not an inferred provider deletion. */
+    public static void requireRetired(Observed observed, LanceScalarIndexRetireResult actual) {
+        var original = observed.original();
+        var expected = LanceScalarIndexRetireResult.newBuilder()
+                .setProposalFingerprint(original.prepared().request().proposal().fingerprint())
+                .setPrepareResponseSha256(checksum(original.prepared().digest()))
+                .setObservationResponseSha256(checksum(observed.digest())).setSdkRetired(true).build();
+        if (!actual.equals(expected)) {
+            throw new IllegalStateException("Original local scalar index stage retirement is unconfirmed");
+        }
+    }
+
+    /** Reopen only the exact independently joined canonical bytes retained by the original owner. */
+    public static Observed reopenObserved(Observe original, byte[] bytes) {
+        try {
+            var value = observed(original, LanceScalarIndexObserveResult.parseFrom(bytes));
+            if (!java.util.Arrays.equals(bytes, value.bytes())) {
+                throw new IllegalArgumentException("Stored index observation response is not its canonical bytes");
+            }
+            return value;
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original index observation response is malformed", malformed);
+        }
+    }
+
+    private static byte[] sha(byte[] bytes) { return Sha256Digests.sha256().digest(bytes); }
+
+    private static Checksum checksum(byte[] bytes) {
+        return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                .setDigest(ByteString.copyFrom(bytes)).build();
+    }
+
+    private static Checksum checksum(String hex) { return checksum(HexFormat.of().parseHex(hex)); }
+
+    private static String requireDigest(Checksum value) {
+        if (value.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256 || value.getDigest().size() != 32
+                || !value.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("Original index requires an exact content SHA-256");
+        }
+        return HexFormat.of().formatHex(value.getDigest().toByteArray());
+    }
+}

@@ -1,5 +1,5 @@
 #include "capabilities/artifact/TabularExportWriter.h"
-#include "capabilities/artifact/VerifiedTabularRangeReader.h"
+#include "engine/resource/VerifiedTabularRangeReader.h"
 #include "TestMemoryHelper.h"
 #include "TestTempDirectory.h"
 
@@ -42,7 +42,7 @@ TEST(TabularExportRoundTripTest, NativeWriterAndVerifiedReaderAgreeOnPhysicalSch
   unsigned int size = 0;
   ASSERT_EQ(EVP_Digest(data.data(), data.size(), digest.data(), &size, EVP_sha256(), nullptr), 1);
   ASSERT_EQ(size, 32);
-  auto result = VerifiedTabularRangeReader::open({
+  auto result = resource::VerifiedTabularRangeReader::open({
       {path.string(), data.size(), std::string(reinterpret_cast<char*>(digest.data()), size), 3, 1, 3}},
       tabularExportPhysicalSchema(type, pool.get()), {"value", "id"}, 2,
       budget, budget, arrow::default_memory_pool(), [] { return false; });

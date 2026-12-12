@@ -12,7 +12,7 @@ import org.pangrova.connector.iceberg.write.IcebergDeleteWriter;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.codec.ConnectorBinaryPageCodec;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.batch.api.page.NativePage;
@@ -130,6 +130,387 @@ class IcebergPageSourceProviderTest {
         assertThat(allRows.get(0).getRaw("name")).isEqualTo("row_0");
         assertThat(allRows.get(0).getRaw("amount")).isEqualTo(0.0);
         assertThat(allRows.get(1).getRaw("id")).isEqualTo(1L);
+    }
+
+    @Test
+    void selectedHistoricalProjectionReadsOriginalDroppedColumn() throws IOException {
+        Table table = createTableWithData("db", "historical_projection", 3);
+        long originalSnapshot = table.currentSnapshot().snapshotId();
+        IcebergSplit split = firstSplit(table);
+        table.updateSchema().deleteColumn("name").commit();
+        table.refresh();
+        assertThat(table.schema().findField(2)).isNull();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var current = metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "historical_projection"));
+        var selected = metadata.bindRead(SESSION, current.withTimeTravelSnapshot(Long.toString(originalSnapshot)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var projection = List.of(columns.get("name"), columns.get("id"));
+        var source = provider.createPageSource(TX, SESSION, split, selected.handle(),
+                projection, NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!source.isFinished()) {
+                Page page = source.getNextPage();
+                if (page != null) {
+                    assertThat(page.columns()).containsExactly("name", "id");
+                    rows.addAll(page.rows());
+                }
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).extracting(row -> row.getString("name")).containsExactly("row_0", "row_1", "row_2");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactly(0L, 1L, 2L);
+    }
+
+    @Test
+    void selectedParquetRangesRespectAbsolutePositionDeletesWithoutDuplicatingRows() throws IOException {
+        createNamespace("db");
+        var table = catalog.createTable(TableIdentifier.of("db", "range_rows"), TEST_SCHEMA);
+        var output = table.io().newOutputFile(table.location() + "/data/range-data.parquet");
+        DataWriter<Record> writer = Parquet.writeData(output).schema(TEST_SCHEMA)
+                .createWriterFunc(GenericParquetWriter::create)
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES, "4096")
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_CHECK_MIN_RECORD_COUNT, "20")
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_CHECK_MAX_RECORD_COUNT, "100")
+                .set(org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_TRACK_UNCOMPRESSED, "true")
+                .withSpec(table.spec()).build();
+        int rowCount = 3072;
+        try (writer) {
+            for (int i = 0; i < rowCount; i++) {
+                var row = GenericRecord.create(TEST_SCHEMA);
+                row.setField("id", (long) i);
+                row.setField("name", "payload-" + i + "-" + "content".repeat(30));
+                row.setField("amount", (double) i);
+                writer.write(row);
+            }
+        }
+        var data = writer.toDataFile();
+        assertThat(data.splitOffsets()).hasSizeGreaterThan(2);
+        table.newAppend().appendFile(data).commit();
+        var delete = IcebergDeleteWriter.buildPositionDeleteFile(table, data.path().toString(),
+                List.of(0L, (long) rowCount - 1));
+        table.newRowDelta().addDeletes(delete).commit();
+        table.refresh();
+        var task = table.newScan().planFiles().iterator().next();
+        var committedDelete = task.deletes().get(0);
+        var descriptor = new IcebergDeleteFile(committedDelete.path().toString(), "POSITION", List.of(),
+                committedDelete.recordCount(), committedDelete.dataSequenceNumber());
+        var original = IcebergSplit.builder(data.path().toString(), 0, data.fileSizeInBytes(), "PARQUET")
+                .tableName("db.range_rows").snapshotId(table.currentSnapshot().snapshotId())
+                .deleteFiles(List.of(descriptor)).build();
+        var offsets = data.splitOffsets();
+        long boundary = offsets.get(offsets.size() / 2);
+        var ranges = List.of(original.withRange(0, boundary),
+                original.withRange(boundary, data.fileSizeInBytes() - boundary));
+        var expected = java.util.stream.LongStream.range(1, rowCount - 1).boxed().toList();
+        var observed = new ArrayList<Long>();
+        int count = 0;
+        for (var range : ranges) {
+            var rows = flattenRows(drainPages("db", "range_rows", table, range,
+                    List.of(allColumnHandles().get(0))));
+            assertThat(rows).isNotEmpty().hasSizeLessThan(rowCount - 2);
+            observed.addAll(rows.stream().map(row -> row.getLong("id")).toList());
+            var countPages = drainPages("db", "range_rows", table, range, List.of());
+            assertThat(countPages).allSatisfy(page -> assertThat(page.columns()).isEmpty());
+            count += countPages.stream().mapToInt(Page::getPositionCount).sum();
+        }
+        assertThat(observed).containsExactlyElementsOf(expected);
+        assertThat(count).isEqualTo(rowCount - 2);
+    }
+
+    @Test
+    void emptyProjectionCountsRowsWithoutConsumingUnsupportedNativePage() throws IOException {
+        var table = createTableWithData("db", "count_only", 5);
+        var split = firstSplit(table);
+        var handle = IcebergTableHandleFactory.fromTable("db", "count_only", table);
+        var source = provider.createPageSource(TX, SESSION, split, handle, List.of(), NO_FILTER);
+        int count = 0;
+        try {
+            assertThat(source.getNextNativePage()).isNull();
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.isFinished()).isFalse();
+            while (!source.isFinished()) {
+                var page = source.getNextPage();
+                if (page == null) continue;
+                assertThat(page.columns()).isEmpty();
+                count += page.getPositionCount();
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(count).isEqualTo(5);
+    }
+
+    @Test
+    void selectedOrcReadsHistoricalProjectionAndActualPositionDeletes() throws IOException {
+        createNamespace("db");
+        var table = catalog.createTable(TableIdentifier.of("db", "orc_rows"), TEST_SCHEMA);
+        var output = table.io().newOutputFile(table.location() + "/data/selected.orc");
+        DataWriter<Record> writer = org.apache.iceberg.orc.ORC.writeData(output).schema(TEST_SCHEMA)
+                .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                .withSpec(table.spec()).build();
+        try (writer) {
+            for (long id = 0; id < 4; id++) {
+                var row = GenericRecord.create(TEST_SCHEMA);
+                row.setField("id", id);
+                row.setField("name", "orc-" + id);
+                row.setField("amount", (double) id);
+                writer.write(row);
+            }
+        }
+        var data = writer.toDataFile();
+        table.newAppend().appendFile(data).commit();
+        var delete = IcebergDeleteWriter.buildPositionDeleteFile(table, data.path().toString(), List.of(1L));
+        table.newRowDelta().addDeletes(delete).commit();
+        table.refresh();
+        long snapshot = table.currentSnapshot().snapshotId();
+        var task = table.newScan().planFiles().iterator().next();
+        var actualDelete = task.deletes().get(0);
+        assertThat(task.file().format()).isEqualTo(org.apache.iceberg.FileFormat.ORC);
+        var split = IcebergSplit.builder(task.file().path().toString(), task.start(), task.length(), "ORC")
+                .tableName("db.orc_rows").snapshotId(snapshot)
+                .deleteFiles(List.of(new IcebergDeleteFile(actualDelete.path().toString(), "POSITION", List.of(),
+                        actualDelete.recordCount(), actualDelete.dataSequenceNumber()))).build();
+        table.updateSchema().deleteColumn("name").commit();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var current = metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "orc_rows"));
+        var selected = metadata.bindRead(SESSION, current.withTimeTravelSnapshot(Long.toString(snapshot)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, split, selected.handle(),
+                List.of(columns.get("name"), columns.get("id")), NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            while (!source.isFinished()) {
+                var page = source.getNextNativePage();
+                if (page == null) continue;
+                try (page) {
+                    var decoded = ConnectorBinaryPageCodec.toPage(page);
+                    assertThat(decoded.columns()).containsExactly("name", "id");
+                    rows.addAll(decoded.rows());
+                }
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).extracting(row -> row.getString("name")).containsExactly("orc-0", "orc-2", "orc-3");
+        assertThat(rows).extracting(row -> row.getLong("id")).containsExactly(0L, 2L, 3L);
+
+        var counter = provider.createPageSource(TX, SESSION, split, selected.handle(), List.of(), NO_FILTER);
+        int count = 0;
+        try {
+            assertThat(counter.getNextNativePage()).isNull();
+            while (!counter.isFinished()) {
+                var page = counter.getNextPage();
+                if (page != null) count += page.getPositionCount();
+            }
+        } finally {
+            counter.close();
+        }
+        assertThat(count).isEqualTo(3);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = org.apache.iceberg.FileFormat.class,
+            names = {"PARQUET", "ORC"})
+    void selectedRichScalarValuesRemainExactInExistingTypedPage(org.apache.iceberg.FileFormat format)
+            throws IOException {
+        createNamespace("db");
+        String name = "rich_" + format.name().toLowerCase(java.util.Locale.ROOT);
+        var schema = new Schema(
+                Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "weight", Types.FloatType.get()),
+                Types.NestedField.optional(3, "amount", Types.DecimalType.of(10, 2)),
+                Types.NestedField.optional(4, "bytes", Types.BinaryType.get()),
+                Types.NestedField.optional(5, "event_time", Types.TimestampType.withoutZone()),
+                Types.NestedField.optional(6, "day", Types.DateType.get()));
+        var table = catalog.createTable(TableIdentifier.of("db", name), schema);
+        var output = table.io().newOutputFile(table.location() + "/data/item." + format.name().toLowerCase(
+                java.util.Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(schema)
+                    .createWriterFunc(GenericParquetWriter::create).withSpec(table.spec()).build();
+            case ORC -> org.apache.iceberg.orc.ORC.writeData(output).schema(schema)
+                    .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).build();
+            default -> throw new AssertionError(format);
+        };
+        var time = java.time.LocalDateTime.of(2026, 12, 9, 10, 20, 30, 123_456_000);
+        var day = java.time.LocalDate.of(2026, 12, 9);
+        try (writer) {
+            var row = GenericRecord.create(schema);
+            row.setField("id", 7L);
+            row.setField("weight", 1.25f);
+            row.setField("amount", new java.math.BigDecimal("12.34"));
+            row.setField("bytes", java.nio.ByteBuffer.wrap(new byte[]{1, 2, 3}));
+            row.setField("event_time", time);
+            row.setField("day", day);
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        var split = firstSplit(table);
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", name)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, split, selected.handle(),
+                List.of(columns.get("weight"), columns.get("amount"), columns.get("bytes"),
+                        columns.get("event_time"), columns.get("day")), NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            assertThat(source.getNextNativePage()).isNull();
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.isFinished()).isFalse();
+            while (!source.isFinished()) {
+                var page = source.getNextPage();
+                if (page != null) rows.addAll(page.rows());
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getRaw("weight")).isEqualTo(1.25f);
+            assertThat(row.getRaw("amount")).isEqualTo(new java.math.BigDecimal("12.34"));
+            assertThat((byte[]) row.getRaw("bytes")).containsExactly((byte) 1, (byte) 2, (byte) 3);
+            assertThat(row.getTimestamp("event_time")).isEqualTo(time);
+            assertThat(row.getRaw("day")).isEqualTo(day);
+        });
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = org.apache.iceberg.FileFormat.class,
+            names = {"PARQUET", "ORC"})
+    void selectedNestedValuesAreDetachedIntoTypedRows(org.apache.iceberg.FileFormat format) throws IOException {
+        createNamespace("db");
+        String name = "nested_" + format.name().toLowerCase(java.util.Locale.ROOT);
+        var child = Types.StructType.of(
+                Types.NestedField.optional(3, "label", Types.StringType.get()),
+                Types.NestedField.optional(4, "payload", Types.BinaryType.get()));
+        var element = Types.StructType.of(
+                Types.NestedField.optional(7, "name", Types.StringType.get()),
+                Types.NestedField.optional(8, "score", Types.IntegerType.get()));
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "detail", child),
+                Types.NestedField.optional(5, "items", Types.ListType.ofOptional(6, element)),
+                Types.NestedField.optional(9, "media", Types.MapType.ofOptional(10, 11,
+                        Types.StringType.get(), Types.BinaryType.get())));
+        var table = catalog.createTable(TableIdentifier.of("db", name), schema);
+        var writerSchema = table.schema();
+        var output = table.io().newOutputFile(table.location() + "/data/item." + format.name().toLowerCase(
+                java.util.Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(writerSchema)
+                    .createWriterFunc(GenericParquetWriter::create).withSpec(table.spec()).build();
+            case ORC -> org.apache.iceberg.orc.ORC.writeData(output).schema(writerSchema)
+                    .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).build();
+            default -> throw new AssertionError(format);
+        };
+        try (writer) {
+            var row = GenericRecord.create(writerSchema);
+            row.setField("id", 7L);
+            var detail = GenericRecord.create(writerSchema.findField("detail").type().asStructType());
+            detail.setField("label", "rgb");
+            detail.setField("payload", java.nio.ByteBuffer.wrap(new byte[]{1, 2, 3}));
+            row.setField("detail", detail);
+            var item = GenericRecord.create(writerSchema.findField("items").type().asListType().elementType().asStructType());
+            item.setField("name", "frame");
+            item.setField("score", 42);
+            row.setField("items", java.util.Arrays.asList(item, null));
+            var media = new java.util.LinkedHashMap<String, java.nio.ByteBuffer>();
+            media.put("depth", java.nio.ByteBuffer.wrap(new byte[]{4, 5}));
+            media.put("missing", null);
+            row.setField("media", media);
+            writer.write(row);
+            var second = GenericRecord.create(writerSchema);
+            second.setField("id", 9L);
+            writer.write(second);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", name)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, firstSplit(table), selected.handle(),
+                List.of(columns.get("media"), columns.get("detail"), columns.get("items"), columns.get("id")), NO_FILTER);
+        var rows = new ArrayList<TypedRow>();
+        try {
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.getNextNativePage()).isNull();
+            while (!source.isFinished()) {
+                var page = source.getNextPage();
+                if (page != null) rows.addAll(page.rows());
+            }
+        } finally {
+            source.close();
+        }
+        assertThat(rows).hasSize(2);
+        assertThat(rows.get(0).getLong("id")).isEqualTo(7L);
+        var detail = (org.pangrova.types.value.ColumnValue.RowValue) rows.get(0).get("detail");
+        assertThat(detail.fields().get(0)).isEqualTo("rgb");
+        assertThat((byte[]) detail.fields().get(1)).containsExactly((byte) 1, (byte) 2, (byte) 3);
+        var items = (org.pangrova.types.value.ColumnValue.ArrayValue) rows.get(0).get("items");
+        assertThat(items.elements()).isEqualTo(java.util.Arrays.asList(List.of("frame", 42), null));
+        var media = (org.pangrova.types.value.ColumnValue.MapValue) rows.get(0).get("media");
+        assertThat(media.entries()).hasSize(2);
+        assertThat((byte[]) media.entries().get("depth")).containsExactly((byte) 4, (byte) 5);
+        assertThat(media.entries().get("missing")).isNull();
+        assertThat(rows.get(1).getLong("id")).isEqualTo(9L);
+        assertThat(rows.get(1).getRaw("detail")).isNull();
+        assertThat(rows.get(1).getRaw("items")).isNull();
+        assertThat(rows.get(1).getRaw("media")).isNull();
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(value = org.apache.iceberg.FileFormat.class,
+            names = {"PARQUET", "ORC"})
+    void selectedZonedTimestampRetainsUtcInstantInExistingTypedPage(org.apache.iceberg.FileFormat format)
+            throws IOException {
+        createNamespace("db");
+        String name = "zoned_" + format.name().toLowerCase(java.util.Locale.ROOT);
+        var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                Types.NestedField.optional(2, "event_time", Types.TimestampType.withZone()),
+                Types.NestedField.optional(3, "wall_time", Types.TimestampType.withoutZone()));
+        var table = catalog.createTable(TableIdentifier.of("db", name), schema);
+        var output = table.io().newOutputFile(table.location() + "/data/item." + format.name().toLowerCase(
+                java.util.Locale.ROOT));
+        DataWriter<Record> writer = switch (format) {
+            case PARQUET -> Parquet.writeData(output).schema(table.schema())
+                    .createWriterFunc(GenericParquetWriter::create).withSpec(table.spec()).build();
+            case ORC -> org.apache.iceberg.orc.ORC.writeData(output).schema(table.schema())
+                    .createWriterFunc(org.apache.iceberg.data.orc.GenericOrcWriter::buildWriter)
+                    .withSpec(table.spec()).build();
+            default -> throw new AssertionError(format);
+        };
+        var wall = java.time.LocalDateTime.of(2026, 12, 9, 4, 5, 6, 123_456_000);
+        var zoned = wall.atOffset(java.time.ZoneOffset.ofHours(8));
+        try (writer) {
+            var row = GenericRecord.create(table.schema());
+            row.setField("id", 7L);
+            row.setField("event_time", zoned);
+            row.setField("wall_time", wall);
+            writer.write(row);
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        var metadata = new org.pangrova.connector.iceberg.IcebergMetadata(catalog, "test");
+        var selected = metadata.bindRead(SESSION, metadata.getTableHandle(SESSION,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", name)));
+        var columns = metadata.getColumnHandles(SESSION, selected.handle());
+        var source = provider.createPageSource(TX, SESSION, firstSplit(table), selected.handle(),
+                List.of(columns.get("event_time"), columns.get("wall_time")), NO_FILTER);
+        try {
+            assertThat(source.preferredFormat()).isEqualTo(org.pangrova.connector.api.enums.PageOutputFormat.ROW);
+            assertThat(source.getNextNativePage()).isNull();
+            assertThat(source.getNextPage().rows()).singleElement().satisfies(row -> {
+                assertThat(row.getTimestamp("event_time")).isEqualTo(
+                        zoned.withOffsetSameInstant(java.time.ZoneOffset.UTC).toLocalDateTime());
+                assertThat(row.getTimestamp("wall_time")).isEqualTo(wall);
+            });
+        } finally {
+            source.close();
+        }
     }
 
     @Test

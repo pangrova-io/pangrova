@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.resilience.CircuitBreakerPolicy;
 import org.pangrova.coordination.api.leadership.MaintenanceLeadershipListener;
 import org.pangrova.coordinator.resilience.resilience4j.ResilienceRegistry;
@@ -16,6 +17,9 @@ import org.pangrova.governance.runtime.quality.GovernanceStatementHandler;
 import org.pangrova.governance.runtime.quality.LogAlertChannel;
 import org.pangrova.governance.runtime.quality.UnconfiguredQualityRuleExecutor;
 import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.persistence.generation.api.publication.GenerationPublicationStore;
 import org.pangrova.persistence.governance.postgresql.JdbcGovernanceAuditTrail;
@@ -50,11 +54,37 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     private CdcRegistrationHandler cdcRegistrationHandler;
     private MaintenanceScheduler maintenanceScheduler;
     private org.pangrova.table.api.maintenance.MaintenanceTableSource maintenanceTableSource;
+    private ControlledTableMaintenance controlledMaintenance;
+
+    /** Manual statements and the optional periodic scheduler borrow the same maintenance owner. */
+    synchronized ControlledTableMaintenance controlledMaintenance(CatalogRegistry catalogs, String coordinatorId) {
+        if (closing || closed) {
+            throw new IllegalStateException("Coordinator maintenance is closed");
+        }
+        java.util.Objects.requireNonNull(catalogs, "catalogs");
+        if (catalogRegistry != null && catalogRegistry != catalogs) {
+            throw new IllegalArgumentException("Maintenance must use the existing catalog authority");
+        }
+        if (controlledMaintenance == null) {
+            catalogRegistry = catalogs;
+            controlledMaintenance = new ControlledTableMaintenance(catalogs, catalogs.tableMaintenance(),
+                    distributedLease, coordinatorId, new OtelExecutionTraceContextFactory());
+        }
+        return controlledMaintenance;
+    }
+
+    synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
+        if (closing || closed || controlledMaintenance == null) {
+            throw new IllegalStateException("Governed coordinator maintenance is not running");
+        }
+        controlledMaintenance.installWorkerCompaction(host);
+    }
 
     // Governance
     private GovernanceContext governanceModule;
     private org.pangrova.governance.api.quality.WriteQualityGate writeQualityGate;
     private LineageEventEmitter lineageEmitter;
+    private org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
 
     // Resilience
     private ResilienceRegistry resilienceRegistry;
@@ -77,7 +107,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     // AI infrastructure maintenance
     private org.pangrova.coordinator.ai.branch.BranchTtlCleanupTask branchTtlCleanupTask;
 
-    private org.pangrova.metadata.catalog.registry.CatalogRegistry catalogRegistry;
+    @GuardedBy("this")
+    private CatalogRegistry catalogRegistry;
     private final CatalogMaintenance catalogMaintenance;
 
     ModuleIntegrationBootstrap() {
@@ -89,6 +120,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     // Distributed lease (shared across indexing and DT refresh)
+    @GuardedBy("this")
     private org.pangrova.persistence.coordination.api.lease.DistributedLease distributedLease;
 
     @Override
@@ -141,8 +173,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     /** Supplies the catalog authority required by governance assembly and streaming. */
-    void setCatalogRegistry(org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
+    synchronized void setCatalogRegistry(CatalogRegistry catalogs) {
+        if (controlledMaintenance != null && catalogRegistry != catalogs) {
+            throw new IllegalStateException("Cannot replace the live maintenance catalog authority");
+        }
         this.catalogRegistry = catalogs;
+    }
+
+    private synchronized CatalogRegistry getCatalogRegistry() {
+        return catalogRegistry;
     }
 
     synchronized void setStreamingBootstrap(StreamingBootstrap streamingBootstrap) {
@@ -155,7 +194,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource) {
-        startStreaming(config, dataSource, catalogRegistry);
+        startStreaming(config, dataSource, getCatalogRegistry());
     }
 
     void startStreaming(CoordinatorBootstrapConfig config, DataSource dataSource,
@@ -164,7 +203,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             LOG.info("Phase skipped: streaming not enabled");
             return;
         }
-        this.catalogRegistry = catalogs;
+        setCatalogRegistry(catalogs);
         MaintenanceScheduler scheduler = buildMaintenanceScheduler(catalogs, config);
         this.maintenanceScheduler = scheduler;
         CdcRegistrationStore cdcStore = createCdcRegistrationStore(dataSource);
@@ -189,6 +228,12 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         }
     }
 
+    /** Join the actual automatic table visitors before their query or catalog owners close. */
+    void drainTableMaintenance() {
+        var scheduler = maintenanceScheduler;
+        if (scheduler != null) scheduler.close();
+    }
+
     private static CdcRegistrationStore createCdcRegistrationStore(DataSource dataSource) {
         if (dataSource == null) {
             return new InMemoryCdcRegistrationStore();
@@ -206,10 +251,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
             throw new IllegalStateException("Enabled governance requires the durable metadata datasource");
         }
         QualityRuleStore ruleStore = new org.pangrova.metadata.governance.TableControlQualityRuleStore(
-                java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry").tableGovernance(),
+                java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry").tableGovernance(),
                 org.pangrova.persistence.governance.postgresql.QualityRuleStores.jdbc(dataSource));
         lineageEmitter = LineageBackendConfiguration.createEmitter(
                 new org.pangrova.persistence.query.postgresql.lineage.JdbcQueryLineageOutbox(dataSource));
+        String lineageNamespace = System.getProperty("pangrova.lineage.namespace", "pangrova");
+        lineageResource = new org.pangrova.server.coordinator.http.endpoint.LineageResource(
+                new org.pangrova.persistence.query.postgresql.lineage.JdbcLineageQueryRepository(dataSource),
+                new org.pangrova.persistence.query.postgresql.audit.JdbcQueryAuditStore(dataSource),
+                tenantResolver, lineageNamespace);
         AlertChannelRegistry channelRegistry = new AlertChannelRegistry();
         channelRegistry.register(new LogAlertChannel());
         DataQualityAlerter alerter = new DataQualityAlerter(channelRegistry);
@@ -294,6 +344,8 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     MaintenanceScheduler getMaintenanceScheduler() { return maintenanceScheduler; }
     LineageEventEmitter getLineageEmitter() { return lineageEmitter; }
 
+    org.pangrova.server.coordinator.http.endpoint.LineageResource getLineageResource() { return lineageResource; }
+
     CircuitBreakerPolicy getCircuitBreakerPolicy() { return resilienceRegistry; }
     ResilienceRegistry getResilienceRegistry() { return resilienceRegistry; }
     TenantResolver getTenantResolver() { return tenantResolver; }
@@ -301,9 +353,14 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
     org.pangrova.operations.recovery.RecoveryPlaybook getRecoveryPlaybook() { return recoveryPlaybook; }
     IndexingBootstrap getIndexingBootstrap() { return indexingBootstrap; }
     IndexQueryBootstrap getIndexQueryBootstrap() { return indexQueryBootstrap; }
-    org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() { return distributedLease; }
+    synchronized org.pangrova.persistence.coordination.api.lease.DistributedLease getDistributedLease() {
+        return distributedLease;
+    }
 
-    void setDistributedLease(org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
+    synchronized void setDistributedLease(org.pangrova.persistence.coordination.api.lease.DistributedLease lease) {
+        if (controlledMaintenance != null && distributedLease != lease) {
+            throw new IllegalStateException("Cannot replace the live maintenance lease authority");
+        }
         this.distributedLease = lease;
     }
 
@@ -311,15 +368,15 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
                          org.pangrova.observability.api.metrics.MetricsProvider metricsProvider,
                          GenerationJobStore artifactBuildStore) {
         try {
-            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(
-                    java.util.Objects.requireNonNull(catalogRegistry, "catalogRegistry"));
+            var catalogs = java.util.Objects.requireNonNull(getCatalogRegistry(), "catalogRegistry");
+            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
             var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation();
             var snapshotValidator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
-                    artifactBuildStore, catalogRegistry,
+                    artifactBuildStore, catalogs,
                     session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
             indexQueryBootstrap = new IndexQueryBootstrap(
                     metadataStore, metricsProvider, INDEX_EVAL_TIMEOUT_MS, 0,
-                    catalogRegistry, snapshotValidator::validate, compilation::close);
+                    catalogs, snapshotValidator::validate, compilation::close);
             LOG.info("Phase: index-query — initialized (query-only split filter)");
         } catch (Exception e) {
             LOG.warn("event=index_query_start_failed error={} action=skip_index_filtering",
@@ -479,6 +536,7 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         closeModule(governanceModule, "governance");
         governanceModule = null;
         lineageEmitter = null;
+        lineageResource = null;
         writeQualityGate = null;
     }
 
@@ -507,15 +565,16 @@ final class ModuleIntegrationBootstrap implements MaintenanceLeadershipListener,
         if (catalogs == null) {
             // Metadata-less mode has no ownership records. Keep the scheduler idle
             // rather than maintaining tables nobody has proved Pangrova may touch.
-            this.maintenanceTableSource = java.util.List::of;
+            this.maintenanceTableSource = (after, limit) -> new org.pangrova.table.api.maintenance
+                    .MaintenanceTableSource.Page(java.util.List.of(), java.util.Optional.empty());
             return AbsentTableMaintenance.createDefaultScheduler();
         }
         org.pangrova.table.maintenance.TableControlMaintenanceService policies =
                 catalogs.tableMaintenance();
         org.pangrova.table.maintenance.MaintenanceConfig maintenanceConfig =
                 org.pangrova.table.maintenance.MaintenanceConfig.defaults();
-        var executor = new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
-                catalogs, policies, distributedLease, config.coordinatorId(), new OtelExecutionTraceContextFactory());
+        var executor = controlledMaintenance(catalogs, config.coordinatorId());
+        // The same owner is used even if SQL starts before this optional scheduler.
         this.maintenanceTableSource =
                 new org.pangrova.coordinator.maintenance.ControlledTableSource(
                         catalogs.tableControl(), policies);

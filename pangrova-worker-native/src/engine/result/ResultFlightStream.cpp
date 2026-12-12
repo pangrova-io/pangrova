@@ -2,12 +2,13 @@
 #include "engine/result/ResultPayloadQueue.h"
 #include "engine/result/ResultFrameCredit.h"
 #include "engine/columnar/CanonicalBatchStream.h"
+#include "engine/columnar/ResultSchemaOrdinals.h"
 
-#include <arrow/util/key_value_metadata.h>
 #include <folly/ScopeGuard.h>
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -42,10 +43,15 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
  public:
   ResultFlightStream(FlightResultServer::TaskOutputInfo info,
       std::shared_ptr<arrow::Schema> display, int64_t timeoutSeconds,
-      const arrow::flight::ServerCallContext* context)
+      const arrow::flight::ServerCallContext* context, std::optional<uint64_t> resumeGeneration)
       : info_(std::move(info)), display_(std::move(display)),
         timeout_seconds_(timeoutSeconds), context_(context) {
-    info_.ownership->acquireReader();
+    // Delivery stats are monotonic offsets of this exact reader, so a resumed leg reports its own
+    // frames; the queue alone decides where the resume starts. Seeding a count from the queue would
+    // claim batches this reader never surfaced while leaving their first-payload timestamp unset.
+    reader_epoch_ = resumeGeneration ? info_.ownership->resumeReader(*resumeGeneration)
+                                     : info_.ownership->acquireReader();
+    opened_bytes_ = info_.queue->deliveredBytes();
   }
 
   ~ResultFlightStream() override {
@@ -61,6 +67,7 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
   std::shared_ptr<arrow::Schema> schema() override { return display_; }
 
   arrow::Result<FlightPayload> GetSchemaPayload() override {
+    if (!current()) return arrow::Status::Cancelled("Result stream is no longer the current reader");
     if (!live()) return fail(arrow::Status::Cancelled("Result authority was revoked or expired"));
     if (schema_frame_) return schema_frame_.flightPayload();
     // Schema must precede data, even when every data credit is occupied.
@@ -85,13 +92,22 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
   arrow::Result<FlightPayload> Next() override {
     if (!failure_.ok()) return failure_;
     if (eof_) return FlightPayload{};
+    // A detach or a resume supersedes this stream, which ends it cleanly: the reader handed the
+    // remainder back to the attempt, so stopping is neither a failure nor a revoked authority.
+    if (!current()) return FlightPayload{};
     try {
       auto wait = static_cast<int64_t>(info_.authority.deadline_epoch_ms()) - epochMillis();
       if (timeout_seconds_ > 0) wait = std::min(wait, timeout_seconds_ * 1000);
       const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait);
       auto result = info_.queue->next(deadline, [this] { return !live(); });
-      if (!result.ok()) return fail(result.status());
-      if (!live()) return fail(arrow::Status::Cancelled("Result authority was revoked or expired"));
+      if (!result.ok()) {
+        if (!current()) return FlightPayload{};
+        return fail(result.status());
+      }
+      if (!live()) {
+        if (!current()) return FlightPayload{};
+        return fail(arrow::Status::Cancelled("Result authority was revoked or expired"));
+      }
       if (!*result) {
         eof_ = true;
         delivery_.set_producer_eof_nanos(elapsedNanos());
@@ -117,21 +133,35 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
   arrow::Status finish(bool committed) {
     if (closed_) return failure_;
     closed_ = true;
-    const auto release = folly::makeGuard([this] { info_.ownership->releaseReader(); });
+    PANGROVA_LOG(INFO) << "event=result_flight_stream_closed task_id=" << taskId()
+                       << " committed=" << committed << " eof=" << eof_
+                       << " delivered_batches=" << delivery_.payload_batches()
+                       << " delivered_bytes=" << (info_.queue->deliveredBytes() - opened_bytes_)
+                       << " retained_bytes=" << info_.queue->retainedBytes()
+                       << " detached=" << info_.ownership->detached()
+                       << " reader_epoch=" << reader_epoch_
+                       << " failure=" << (failure_.ok() ? std::string() : failure_.ToString());
+    // Retire and revoke in one epoch-checked transition: a detach or resume that superseded this
+    // stream in between must keep its successor's authority and queue intact.
+    if (!info_.ownership->retireReader(reader_epoch_)) {
+      schema_frame_ = ResultPayloadQueue::Frame{};
+      return failure_.ok() || failure_.IsCancelled() ? arrow::Status::OK() : failure_;
+    }
     if (failure_.ok()) {
       if (!committed) {
-        (void)fail(arrow::Status::IOError("Result reader closed before committed EOF"));
+        failure_ = arrow::Status::IOError("Result reader closed before committed EOF");
+        reportTerminalFailure(failure_);
       } else if (info_.report_stream_finished) {
         try {
           delivery_.set_transport_complete_nanos(elapsedNanos());
           info_.report_stream_finished(delivery_);
         } catch (const std::exception& error) {
-          (void)fail(arrow::Status::IOError("Cannot commit result delivery: ", error.what()));
+          failure_ = arrow::Status::IOError("Cannot commit result delivery: ", error.what());
+          reportTerminalFailure(failure_);
         }
       }
     }
     schema_frame_ = ResultPayloadQueue::Frame{};
-    info_.ownership->revokeAuthority();
     info_.queue->abort(arrow::Status::Cancelled("Result Flight reader closed"));
     info_.ownership->revokeAndClearQueue();
     return failure_;
@@ -144,15 +174,28 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
 
   const std::string& taskId() const { return info_.authority.attempt().task_id(); }
 
+  // True while this stream is the attempt's only reader and its transport is usable.
+  bool current() const { return info_.ownership->isCurrentReader(reader_epoch_); }
+
   bool live() const {
-    return !(context_ && context_->is_cancelled()) &&
+    return current() &&
+        !(context_ && context_->is_cancelled()) &&
         !info_.ownership->authorityRevoked() &&
         info_.authority.deadline_epoch_ms() > static_cast<uint64_t>(epochMillis());
   }
 
+  void reportTerminalFailure(const arrow::Status& status) {
+    if (!info_.report_stream_failure) return;
+    try {
+      info_.report_stream_failure(status.ToString());
+    } catch (const std::exception& error) {
+      logFailure(arrow::Status::IOError("Result stream failure report failed: ", error.what()));
+    }
+  }
+
   arrow::Status fail(const arrow::Status& status) {
     failure_ = status;
-    if (info_.ownership->revokeAuthority() && info_.report_stream_failure) {
+    if (info_.ownership->revokeAuthorityFor(reader_epoch_) && info_.report_stream_failure) {
       try {
         info_.report_stream_failure(status.ToString());
       } catch (const std::exception& error) {
@@ -173,6 +216,8 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
   const arrow::flight::ServerCallContext* context_;
   const std::chrono::steady_clock::time_point opened_at_ = std::chrono::steady_clock::now();
   protocol::v2::NativeResultDeliveryStats delivery_;
+  uint64_t reader_epoch_ = 0;
+  int64_t opened_bytes_ = 0;
   ResultPayloadQueue::Frame schema_frame_;
   bool eof_ = false;
   bool closed_ = false;
@@ -182,7 +227,7 @@ class ResultFlightStream final : public arrow::flight::FlightDataStream {
 
 arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> resultFlightStream(
     FlightResultServer::TaskOutputInfo info, int64_t timeoutSeconds,
-    const arrow::flight::ServerCallContext* context) {
+    const arrow::flight::ServerCallContext* context, std::optional<uint64_t> resumeGeneration) {
   if (!info.claimed || !info.pool || !info.queue || !info.output_type || !info.wire_schema ||
       !info.ownership || static_cast<size_t>(info.wire_schema->num_fields()) != info.output_type->size() ||
       info.column_labels.size() != info.output_type->size()) {
@@ -199,16 +244,13 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> resultFlightStre
     if (!sameFieldLayout(*storage->field(i), *fields[i])) {
       return arrow::Status::TypeError("Result presentation changes the admitted output type at ordinal ", i);
     }
-    auto metadata = fields[i]->metadata()
-        ? fields[i]->metadata()->Copy() : std::make_shared<arrow::KeyValueMetadata>();
-    metadata->Append("pangrova:result:ordinal", std::to_string(i));
-    fields[i] = fields[i]->WithMetadata(metadata)->WithName(info.column_labels[i]);
+    fields[i] = fields[i]->WithName(info.column_labels[i]);
   }
-  auto display = arrow::schema(std::move(fields), typed->metadata());
+  ARROW_ASSIGN_OR_RAISE(auto display, columnar::resultSchemaWithOrdinals(std::move(fields), typed->metadata()));
   const auto ownership = info.ownership;
   try {
     return std::make_unique<ResultFlightStream>(
-        std::move(info), std::move(display), timeoutSeconds, context);
+        std::move(info), std::move(display), timeoutSeconds, context, resumeGeneration);
   } catch (const std::runtime_error& error) {
     if (ownership->authorityRevoked()) {
       return arrow::Status::Cancelled("Result reader admission failed: ", error.what());

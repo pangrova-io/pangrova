@@ -1,7 +1,7 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.common.enums.StagePublicationMode;
 
 import org.flywaydb.core.Flyway;

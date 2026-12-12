@@ -8,9 +8,9 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.connector.api.index.predicate.IsNull;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
-import org.pangrova.indexing.api.data.BTreePage;
+import org.pangrova.indexing.api.data.btree.BTreePage;
 import org.pangrova.indexing.strategies.btree.provider.BTreeStrategyProvider;
 import org.pangrova.indexing.strategies.btree.serializer.BTreeSerializer;
 import org.pangrova.indexing.codec.data.IndexSerializer;
@@ -83,7 +83,10 @@ class BTreeCompositeRoundTripTest {
     void rejectsImpossiblePayloadCountsTrailingBytesAndMissingPositions() {
         var serializer = new BTreeSerializer();
         for (int count : new int[]{-1, Integer.MAX_VALUE}) {
-            byte[] bytes = SerdeCodec.toBytes(out -> { out.writeBoolean(false); out.writeInt(count); });
+            byte[] bytes = SerdeCodec.toBytes(out -> {
+                out.writeBoolean(false);
+                out.writeInt(count);
+            });
             assertThatThrownBy(() -> serializer.deserialize(bytes)).isInstanceOf(UncheckedIOException.class);
         }
         byte[] empty = serializer.serialize(new BTreeIndexData(List.of()));

@@ -8,11 +8,14 @@ import java.util.Map;
 
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.bitmap.BitmapIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreePage;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.data.spatial.BoundingBox;
 import org.pangrova.indexing.api.data.spatial.RTreeIndexData;
 import org.pangrova.indexing.api.data.spatial.RTreeNode;
-import org.pangrova.indexing.api.data.spatial.SparseEntry;
-import org.pangrova.indexing.api.data.spatial.SparseIndexData;
+import org.pangrova.indexing.api.data.sparse.SparseEntry;
+import org.pangrova.indexing.api.data.sparse.SparseIndexData;
 import org.pangrova.indexing.api.data.text.GinIndexData;
 import org.pangrova.indexing.api.data.text.NGramBloomIndexData;
 import org.pangrova.indexing.api.data.text.PrefixEntry;

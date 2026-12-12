@@ -2,6 +2,7 @@ package org.pangrova.materialization.kernel;
 
 import org.pangrova.materialization.api.enums.MaterializationAttemptAdmission;
 import org.pangrova.materialization.api.enums.GcState;
+import org.pangrova.materialization.api.enums.GcDecision;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Consumer;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -51,6 +53,8 @@ import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.MaterializationStatus;
+import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
+import org.pangrova.persistence.materialization.api.lifecycle.ReconciliationScanPage;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
@@ -80,8 +84,17 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     private final Map<AttemptId, List<SourcePin>> pinsByAttempt = new HashMap<>();
     private final Map<AttemptId, MaterializationWriteCapability> capabilities = new HashMap<>();
     private final List<GcLedgerEntry> gcLedger = new ArrayList<>();
+    private final List<Integer> queryRenewalBatchSizes = new ArrayList<>();
+    private long gcRevision;
+    private Optional<GenerationId> gcLast = Optional.empty();
+    private Optional<GenerationId> gcUpper = Optional.empty();
     private final List<MaterializationEvent> events = new ArrayList<>();
     private final java.util.Set<String> liveAnchors = new java.util.HashSet<>();
+    private Consumer<Runnable> buildingWrite = Runnable::run;
+    private int reconciliationScans;
+    private long reconciliationRevision;
+    private Optional<AttemptId> reconciliationLast = Optional.empty();
+    private Optional<AttemptId> reconciliationUpper = Optional.empty();
     private boolean failNextScheduleUpdate;
 
     public InMemoryMaterializationRepository(Clock clock) {
@@ -315,15 +328,39 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore) {
-        return attempts.values().stream()
-                .filter(attempt -> isActive(attempt.state()))
+    public ReconciliationScanPage scanReconciliationPage(Instant observedBefore, int limit) {
+        if (observedBefore == null || limit < 1 || limit > 1024) {
+            throw new IllegalArgumentException("Recovery scan requires a cutoff and a limit of 1..1024");
+        }
+        reconciliationScans++;
+        Comparator<AttemptId> order = Comparator.comparing(id -> id.value().toString());
+        var active = attempts.values().stream().filter(attempt -> isActive(attempt.state()))
+                .sorted(Comparator.comparing(RefreshAttempt::id, order)).toList();
+        var upper = reconciliationUpper.or(() -> active.stream().map(RefreshAttempt::id).max(order));
+        var rows = active.stream().filter(attempt -> upper.isPresent()
+                        && order.compare(attempt.id(), upper.orElseThrow()) <= 0
+                        && reconciliationLast.map(last -> order.compare(attempt.id(), last) > 0).orElse(true))
+                .limit(limit).toList();
+        var last = rows.isEmpty() ? reconciliationLast : Optional.of(rows.get(rows.size() - 1).id());
+        var candidates = rows.stream()
                 .filter(attempt -> !liveAnchors.contains(attempt.fence().executionAnchor())
                         || (attempt.state() == AttemptState.QUARANTINED
-                                && attempt.updatedAt().isBefore(observedBefore)))
-                .sorted(Comparator.comparing(RefreshAttempt::updatedAt)
-                        .thenComparing(attempt -> attempt.id().value()))
-                .toList();
+                                && attempt.updatedAt().isBefore(observedBefore))).toList();
+        return new ReconciliationScanPage(reconciliationRevision, upper, last, rows.size(), candidates,
+                rows.size() < limit || last.equals(upper));
+    }
+
+    @Override
+    public boolean completeReconciliationPage(ReconciliationScanPage page) {
+        if (reconciliationRevision != page.revision()) return false;
+        reconciliationRevision++;
+        reconciliationLast = page.exhausted() ? Optional.empty() : page.lastVisited();
+        reconciliationUpper = page.exhausted() ? Optional.empty() : page.upper();
+        return true;
+    }
+
+    public int reconciliationScans() {
+        return reconciliationScans;
     }
 
     private static boolean isActive(AttemptState state) {
@@ -331,6 +368,11 @@ public final class InMemoryMaterializationRepository implements MaterializationR
                 || state == AttemptState.BUILDING
                 || state == AttemptState.COMMITTED
                 || state == AttemptState.QUARANTINED;
+    }
+
+    /** Controls the simulated write and acknowledgement of the BUILDING transition. */
+    public void onBuildingWrite(Consumer<Runnable> write) {
+        buildingWrite = write;
     }
 
     @Override
@@ -345,7 +387,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
             throw MaterializationException.concurrentPublication(
                     "attempt " + attempt.value() + " is no longer preparing");
         }
-        attempts.put(attempt, current.markBuilding(now));
+        buildingWrite.accept(() -> attempts.put(attempt, current.markBuilding(now)));
     }
 
     @Override
@@ -901,7 +943,11 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         Instant now = clock.now();
         boolean pinned = readerPins.getOrDefault(generation.id(), List.of()).stream()
                 .anyMatch(pin -> pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now));
-        if (pinned || hasLiveBase(generation) || publishedGeneration(generation.id())) {
+        if (pinned || hasLiveBase(generation) || publishedGeneration(generation.id())
+                || !generation.id().equals(entry.generation()) || entry.state() != GcState.PENDING
+                || entry.decision() != GcDecision.COLLECT || gcLedger.stream().noneMatch(pending -> pending.entryId().equals(entry.entryId())
+                        && pending.generation().equals(entry.generation()) && pending.decision() == GcDecision.COLLECT
+                        && pending.state() == GcState.PENDING && pending.evidence().equals(entry.evidence()))) {
             return false;
         }
         physicalDrop.run();
@@ -1051,20 +1097,35 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
-    public int purgeExpiredReaderPins(Instant now) {
-        int[] removed = {0};
-        readerPins.replaceAll((generation, pins) -> {
-            List<ReaderPin> retained = new ArrayList<>(pins.size());
-            for (ReaderPin pin : pins) {
-                if (pin.reader().kind() == ReaderKind.REFRESH_ATTEMPT || pin.isActiveAt(now)) {
-                    retained.add(pin);
-                } else {
-                    removed[0]++;
-                }
+    public void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt) {
+        if (readers.isEmpty() || readers.size() > MaterializationRepository.MAX_QUERY_RENEWAL_BATCH) {
+            throw new IllegalArgumentException("Query reader renewal requires a nonempty bounded batch");
+        }
+        var batch = List.copyOf(readers);
+        queryRenewalBatchSizes.add(batch.size());
+        for (ReaderId reader : batch) {
+            if (reader.kind() != ReaderKind.QUERY) {
+                throw new IllegalArgumentException("Query reader renewal accepts only QUERY reader identities");
             }
-            return retained;
-        });
-        return removed[0];
+            renewReaderPins(reader, expiresAt, heartbeatAt);
+        }
+    }
+
+    public List<Integer> queryRenewalBatchSizes() {
+        return List.copyOf(queryRenewalBatchSizes);
+    }
+
+    @Override
+    public int purgeExpiredReaderPins(Instant now, int limit) {
+        if (limit <= 0) throw new IllegalArgumentException("limit must be positive");
+        var expired = readerPins.values().stream().flatMap(List::stream)
+                .filter(pin -> pin.reader().kind() == ReaderKind.QUERY && !pin.isActiveAt(now))
+                .sorted(java.util.Comparator.comparing(ReaderPin::expiresAt)
+                        .thenComparing(pin -> pin.generation().value())
+                        .thenComparing(pin -> pin.reader().id()))
+                .limit(limit).toList();
+        for (var pin : expired) releaseReaderPin(pin.generation(), pin.reader());
+        return expired.size();
     }
 
     private static Instant later(Instant left, Instant right) {
@@ -1090,8 +1151,57 @@ public final class InMemoryMaterializationRepository implements MaterializationR
     }
 
     @Override
+    public GenerationGcPage scanGenerationGcPage(Instant now, Instant eligibleBefore, int limit) {
+        if (limit < 1) {
+            throw new IllegalArgumentException("limit must be positive");
+        }
+        // PostgreSQL UUID ordering is unsigned byte ordering, not Java UUID.compareTo.
+        Comparator<GenerationId> order = Comparator.comparing(id -> id.value().toString());
+        var active = generations.values().stream().filter(generation ->
+                generation.state() != GenerationState.PUBLISHED && generation.state() != GenerationState.COLLECTED)
+                .sorted(Comparator.comparing(Generation::id, order)).toList();
+        var upper = gcUpper.or(() -> active.stream().map(Generation::id).max(order));
+        var rows = active.stream().filter(generation -> upper.isPresent()
+                        && order.compare(generation.id(), upper.orElseThrow()) <= 0
+                        && gcLast.map(last -> order.compare(generation.id(), last) > 0).orElse(true))
+                .limit(limit).toList();
+        var last = rows.isEmpty() ? gcLast : Optional.of(rows.get(rows.size() - 1).id());
+        return new GenerationGcPage(gcRevision, upper, last, rows.size(), rows.stream()
+                .filter(generation -> isCollectable(generation, now, eligibleBefore)).toList(),
+                rows.size() < limit || last.equals(upper));
+    }
+
+    @Override
+    public boolean completeGenerationGcPage(GenerationGcPage page) {
+        if (gcRevision != page.revision()) {
+            return false;
+        }
+        gcRevision++;
+        gcLast = page.exhausted() ? Optional.empty() : page.lastVisited();
+        gcUpper = page.exhausted() ? Optional.empty() : page.upper();
+        return true;
+    }
+
+    @Override
     public void recordGcDecision(GcLedgerEntry entry) {
         gcLedger.add(entry);
+    }
+
+    @Override
+    public Optional<GcLedgerEntry> beginGcDecision(Generation generation, GcLedgerEntry proposed) {
+        if (!generation.id().equals(proposed.generation())
+                || proposed.decision() != GcDecision.COLLECT
+                || proposed.state() != GcState.PENDING || !generation.state().canTransitionTo(GenerationState.COLLECTED)) {
+            throw new IllegalArgumentException("GC requires a pending collection for the observed generation");
+        }
+        var current = generations.get(generation.id());
+        if (current == null || current.state() != generation.state()) return Optional.empty();
+        var original = gcLedger.stream().filter(entry -> entry.generation().equals(proposed.generation())
+                && entry.state() == GcState.PENDING && entry.decision() == proposed.decision()
+                && entry.evidence().equals(proposed.evidence())).findFirst();
+        if (original.isPresent()) return original;
+        recordGcDecision(proposed);
+        return Optional.of(proposed);
     }
 
     @Override
@@ -1121,6 +1231,9 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         } else if (generation.state() == GenerationState.COMMITTED) {
             settled = !generation.createdAt().isAfter(eligibleBefore)
                     && attemptState == AttemptState.SUPERSEDED;
+        } else if (generation.state() == GenerationState.QUARANTINED) {
+            settled = !generation.createdAt().isAfter(eligibleBefore)
+                    && attemptState == AttemptState.ABANDONED;
         } else {
             return false;
         }

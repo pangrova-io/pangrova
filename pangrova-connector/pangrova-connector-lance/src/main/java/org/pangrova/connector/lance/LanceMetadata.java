@@ -1,15 +1,29 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.enums.SourceScalarIndexKind;
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.exception.ConnectorException;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
+import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
+import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
+import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
 import org.pangrova.connector.api.index.CommitListener;
@@ -26,11 +40,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
 /** Tenant-scoped SQL metadata and catalog CAS after one journaled Native publication. */
-public final class LanceMetadata implements ConnectorMetadata {
+public final class LanceMetadata implements ConnectorMetadata,
+        RealtimeCdcWriteMetadata, org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanceMetadata.class);
     private final String catalog;
     private final String warehouse;
@@ -62,6 +79,11 @@ public final class LanceMetadata implements ConnectorMetadata {
         this.snapshots = java.util.Objects.requireNonNull(snapshots);
     }
 
+    @Override
+    public void cleanupQuery(org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+        controlPlane.ifPresent(control -> control.cleanupOriginalRetainedMedia(authority));
+    }
+
     boolean ownsReadContext(LanceSnapshotResolver expected) {
         return snapshots == expected;
     }
@@ -69,18 +91,60 @@ public final class LanceMetadata implements ConnectorMetadata {
         String tenant = LanceSessionIdentity.tenant(session);
         return store.get().listSchemas(catalog, tenant);
     }
-    @Override public void createSchema(ConnectorSession session, String schemaName) {
+    @Override public boolean hasExactSchemaName(ConnectorSession session, String schemaName) {
+        String tenant = LanceSessionIdentity.tenant(session);
+        return schemaName != null && !schemaName.isBlank() && store.get().schemaExists(catalog, tenant, schemaName);
+    }
+    /**
+     * Creates one managed Lance schema with no properties.
+     *
+     * <p>Lance publishes no schema properties, so a non-empty declaration is rejected instead of
+     * being silently dropped. Atomic namespace creation distinguishes success from
+     * {@link SchemaAlreadyExistsException} without a separate existence read.</p>
+     */
+    @Override public void createSchema(ConnectorSession session, String schemaName,
+            Map<String, String> properties) {
         String tenant = LanceSessionIdentity.tenant(session);
         LanceCatalogStore.requireSchema(schemaName);
-        store.get().createSchema(catalog, tenant, schemaName);
+        java.util.Objects.requireNonNull(properties, "properties");
+        if (!properties.isEmpty()) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Lance publishes no schema properties; declared schema properties are rejected, never dropped");
+        }
+        if (!store.get().createSchemaIfAbsent(catalog, tenant, schemaName)) {
+            throw new SchemaAlreadyExistsException(schemaName);
+        }
+    }
+    @Override public void dropSchema(ConnectorSession session, String schemaName) {
+        store.get().dropSchema(catalog, LanceSessionIdentity.tenant(session), schemaName);
+    }
+    /**
+     * Proves that the schema exists through the store's own exact schema lookup.
+     *
+     * <p>Lance publishes no schema properties at all, so an existing schema answers
+     * {@link Optional#empty()}; an absent schema is the typed {@link SchemaNotFoundException}.</p>
+     */
+    @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        String tenant = LanceSessionIdentity.tenant(session);
+        LanceCatalogStore.requireSchema(schemaName);
+        if (!store.get().schemaExists(catalog, tenant, schemaName)) {
+            throw new SchemaNotFoundException(schemaName);
+        }
+        return Optional.empty();
     }
     @Override public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
         String tenant = LanceSessionIdentity.tenant(session);
-        return store.get().list(catalog, tenant).stream()
-                .filter(table -> schemaName.isEmpty() || schemaName.orElseThrow().equals(table.schema())).toList();
+        return store.get().list(catalog, tenant, schemaName);
     }
+    /** Managed source heads are resolved by the exact catalog, tenant, schema and table key. */
+    @Override public boolean supportsExactTableNameLookup() { return true; }
+
     @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName) {
         String tenant = LanceSessionIdentity.tenant(session);
+        if (warehouse.startsWith("oss://")) {
+            var scope = LanceOriginalInputDefinitions.scope(session, catalog, tenant, tableName);
+            if (scope.isPresent()) return store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
+        }
         return store.get().load(catalog, tenant, tableName);
     }
 
@@ -90,6 +154,68 @@ public final class LanceMetadata implements ConnectorMetadata {
         var live = requireDefinition(session, table);
         return java.util.Optional.of(new org.pangrova.connector.api.metadata.table.TableIdentity(
                 "LANCE", live.tableId(), live.datasetUri(), LanceTableHandle.hex(live.schemaFence())));
+    }
+
+    @Override
+    public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
+        // The exact manifest identity is owned by Lance. A general snapshot capability
+        // or table UUID would not prove a retained Lance publication.
+        if (controlPlane.isPresent() && selected.handle() instanceof LanceTableHandle table
+                && !LanceRealtimeTableDeclaration.declared(table.properties())
+                && selected.state() == ReadSnapshotState.SNAPSHOT
+                && selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}")) {
+            return Set.of(RetainedSnapshotUse.DIRECT_READ);
+        }
+        return Set.of();
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> retainedPublication(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        if (!retainedSnapshotUses(session, selected).contains(RetainedSnapshotUse.DIRECT_READ)) {
+            return Optional.empty();
+        }
+        var observed = snapshots.selectData(session, requireTable(session, selected.handle()));
+        LanceReadSelection.requireSame(observed, selected);
+        return observed.publication();
+    }
+
+    @Override
+    public Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
+            ConnectorSession session, ConnectorTableHandle table) {
+        var selector = requireTable(session, table);
+        if (selector.version() != 2 || !selector.datasetUri().startsWith("s3://")
+                || !LanceRealtimeTableDeclaration.declared(selector.properties()) || controlPlane.isEmpty()) {
+            return Optional.empty();
+        }
+        var observed = snapshots.select(session, selector);
+        var original = observed.table();
+        if (original.version() != 2 || original.rowCount() != 0
+                || !LanceRealtimeTableDeclaration.declared(original.properties())
+                || !LanceRealtimeCdcOutputHandle.exactColumns(original)) {
+            throw new IllegalStateException("Selected event table differs from its exact initialized base");
+        }
+        var publication = observed.publication().orElseThrow();
+        if (!org.pangrova.common.crypto.Sha256Digests.isSha256Hex(publication.exactRevisionScopeSha256())) {
+            return Optional.empty();
+        }
+        var captured = LanceReadSelection.capture(observed);
+        var selection = new ConnectorReadSelection(captured.handle(), captured.declaration(), TableStatistics.UNKNOWN,
+                captured.state(), captured.snapshotId(), captured.sourceIdentity(), captured.schemaIdentity(),
+                Optional.empty(), Optional.empty());
+        return Optional.of(new RealtimeHistoryBase(selection, publication));
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> externalSourceRegistration(
+            ConnectorSession session) {
+        return controlPlane.flatMap(control -> control.externalSourceRegistration(session));
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.RetainedGenerationOutput> generationOutputRetention(
+            ConnectorSession session) {
+        return controlPlane.map(control -> new LanceGenerationOutputRetention(catalog, this, session, store));
     }
 
     @Override
@@ -127,7 +253,8 @@ public final class LanceMetadata implements ConnectorMetadata {
     public List<FileColumnDeclaration> getFileColumnDeclarations(ConnectorSession session, ConnectorTableHandle table) {
         return getTableReadMetadata(session, table).requireExactDeclaration().fileColumns();
     }
-    @Override public ConnectorTableReadMetadata getTableReadMetadata(ConnectorSession session, ConnectorTableHandle table) {
+    @Override public ConnectorTableReadMetadata getTableReadMetadata(
+            ConnectorSession session, ConnectorTableHandle table) {
         return new ConnectorTableReadMetadata(getTableMetadata(session, table),
                 TableDeclarationEvidence.EXACT);
     }
@@ -138,19 +265,157 @@ public final class LanceMetadata implements ConnectorMetadata {
         return java.util.Collections.unmodifiableMap(columns);
     }
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-        return LanceReadSelection.statistics(snapshots.select(session, requireTable(session, table)));
+        return LanceReadSelection.statistics(snapshots.selectData(session, requireTable(session, table)));
     }
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
-        return LanceReadSelection.capture(snapshots.select(session, requireTable(session, table)));
+        return LanceReadSelection.capture(snapshots.selectData(session, requireTable(session, table)));
+    }
+
+    @Override public Optional<OriginalRetainedMediaSelection> originalRetainedMediaSelection(
+            ConnectorSession session, ConnectorTableHandle handle) {
+        var table = requireTable(session, handle);
+        if (!table.datasetUri().startsWith("oss://") || table.version() <= 0) return Optional.empty();
+        var scope = LanceOriginalInputDefinitions.require(session, table.catalog(), table.tenantId(), table.table());
+        var original = store.get().originalOssBlobAppendDefinition(scope, table);
+        var selected = LanceReadSelection.capture(new LanceSnapshotResolver.Selection(
+                original.table(), Optional.of(original.reference())));
+        return Optional.of(new OriginalRetainedMediaSelection(selected, original.reference()));
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence> generatedValueReadEvidence(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        if (controlPlane.isEmpty() || selected.state() != ReadSnapshotState.SNAPSHOT) return Optional.empty();
+        var observed = snapshots.selectData(session, requireTable(session, selected.handle()));
+        LanceReadSelection.requireSame(observed, selected);
+        var publication = observed.publication().orElseThrow();
+        if (!publication.datasetUri().startsWith("s3://")
+                || publication.exactRevisionScopeSha256().isEmpty()) return Optional.empty();
+        return controlPlane.orElseThrow().generatedValueSourceFields(session, publication,
+                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard())
+                .map(fields -> LanceGeneratedSourceEvidence.capture(observed, selected, fields));
     }
 
     @Override public void validateReadBinding(ConnectorSession session, ConnectorReadSelection binding) {
-        LanceReadSelection.requireSame(snapshots.select(session, requireTable(session, binding.handle())), binding);
+        LanceReadSelection.requireSame(snapshots.selectData(session, requireTable(session, binding.handle())), binding);
     }
 
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
+        return createManagedDefinition(session, metadata, false);
+    }
+
+    /** The existing private exact ordinary role must observe its declared physical VECTOR schema before CREATE. */
+    LanceOutputHandle createQualifiedS3OrdinaryDefinition(ConnectorSession session, ConnectorTableMetadata metadata) {
+        if (!warehouse.startsWith("s3://")) {
+            throw new IllegalArgumentException("Qualified ordinary CREATE requires its original S3 warehouse");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            return createManagedDefinition(session, metadata, true);
+        }
+    }
+
+    private LanceOutputHandle createManagedDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
+            boolean qualifiedS3Ordinary) {
         String tenant = LanceSessionIdentity.tenant(session);
         requireManagedDeclaration(metadata);
+        List<LanceColumn> columns = createColumns(metadata);
+        var declaredProfile = LanceRealtimeTableDeclaration.profile(metadata.properties(), columns);
+        var profile = declaredProfile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && (qualifiedS3Ordinary || warehouse.startsWith("oss://"))
+                && columns.stream().anyMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
+                ? org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR : declaredProfile;
+        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && !nativeControl().supportsRealtimeEventTableCreate()) {
+            throw new UnsupportedOperationException("Formal realtime event CREATE is not qualified");
+        }
+        byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns(), profile);
+        String tableId = UUID.randomUUID().toString();
+        var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
+                warehouse + "/" + tableId + ".lance", columns, metadata.properties(), fence, 0, 1, 0);
+        store.get().create(table);
+        // Event v1 must retain its actual EMPTY_TRANSACTION and the two
+        // exact final metadata receipts before the independent v2 operation.
+        if (qualifiedS3Ordinary || (profile
+                == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && table.datasetUri().startsWith("s3://"))) {
+            return allocateQualifiedS3Ordinary(session, table);
+        }
+        return allocate(table, NativeWriteOperation.CREATE, "INSERT");
+    }
+    @Override public ConnectorOutputTableHandle createOriginalInputTable(ConnectorSession session,
+            ConnectorTableMetadata metadata, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
+        return createPrivateBlobDefinition(session, metadata, limits.maximumRows(), limits.maximumObjectBytes(),
+                limits.maximumTotalBytes(), limits.maximumObjects());
+    }
+
+    @Override public ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
+            ConnectorTableHandle table, org.pangrova.connector.api.metadata.NativeOriginalInputLimits limits) {
+        var requested = requireTable(session, table);
+        boolean oss = requested.datasetUri().startsWith("oss://");
+        var originalScope = oss ? LanceOriginalInputDefinitions.require(session,
+                requested.catalog(), requested.tenantId(), requested.table()) : null;
+        var current = oss ? store.get().loadOriginalOssBlobDefinition(originalScope)
+                : store.get().load(requested.catalog(), requested.tenantId(), requested.table());
+        NativeWriteOperation operation;
+        if (requested.version() == 0) {
+            LanceSnapshotResolver.requireExactEmptyDefinition(current, requested);
+            operation = NativeWriteOperation.CREATE;
+        } else {
+            // The private original-input route may append only to its current
+            // exact managed definition. Original V289 proof is independently
+            // reopened by the source publication owner before SDK preparation.
+            if (current == null || (!current.datasetUri().startsWith("s3://") && !oss)
+                    || !java.security.MessageDigest.isEqual(LanceCatalogStore.state(current).payload(),
+                            LanceCatalogStore.state(requested).payload())
+                    || current.rowCount() >= org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
+                    || limits.maximumRows() > org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS
+                            - current.rowCount()) {
+                throw new IllegalArgumentException("Managed Blob APPEND requires its bounded current definition");
+            }
+            operation = NativeWriteOperation.APPEND;
+        }
+        var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
+        var observed = nativeControl().managedBlobInputSchema(session,
+                current.columns().stream().map(LanceColumn::metadata).toList(), declared);
+        var output = oss && operation == NativeWriteOperation.APPEND
+                ? newOriginalOssBlobAppendOutput(current, originalScope)
+                : newOutput(current, operation, "INSERT", false);
+        return output.withOriginalInput(LanceManagedBlobDeclaration.allocate(output, observed, limits.maximumRows(),
+                limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
+    }
+
+    /** Private deployment fixture and future qualified producer entry; not a public DDL route. */
+    LanceOutputHandle createPrivateBlobDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
+            long rows, long objectBytes, long totalBytes, int objects) {
+        if (LanceRealtimeTableDeclaration.declared(metadata.properties())) {
+            throw new IllegalArgumentException("Realtime event CREATE does not declare managed Blob input");
+        }
+        String tenant = LanceSessionIdentity.tenant(session);
+        requireManagedLocation(metadata);
+        var originalScope = warehouse.startsWith("oss://")
+                ? LanceOriginalInputDefinitions.require(session, catalog, tenant, metadata.table()) : null;
+        List<LanceColumn> columns = createColumns(metadata);
+        var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(metadata.properties(), columns);
+        var observed = nativeControl().managedBlobInputSchema(session, metadata.typedColumns(), declared);
+        String tableId = UUID.randomUUID().toString();
+        var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
+                warehouse + "/" + tableId + ".lance", columns, metadata.properties(),
+                observed.physicalSchemaSha256(), 0, 1, 0);
+        var output = newOutput(table, NativeWriteOperation.CREATE, "INSERT", false);
+        var frozen = LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
+        var original = output.withOriginalInput(frozen);
+        // Validate both original declaration and exact input before persisting the definition.
+        if (originalScope != null) {
+            store.get().createOriginalBlob(table, frozen, originalScope);
+        } else {
+            store.get().create(table);
+        }
+        return original;
+    }
+
+    private static List<LanceColumn> createColumns(ConnectorTableMetadata metadata) {
         if (metadata.typedColumns().isEmpty() || metadata.columns().size() != metadata.typedColumns().size()) {
             throw new IllegalArgumentException("Lance CREATE requires exact ordered typed columns");
         }
@@ -161,15 +426,19 @@ public final class LanceMetadata implements ConnectorMetadata {
         }
         columns.forEach(LanceColumn::requireManagedWriteSupported);
         LanceFileDeclaration.requireExact(columns, metadata.properties());
-        byte[] fence = nativeControl().schemaFingerprint(session, metadata.typedColumns());
-        String tableId = UUID.randomUUID().toString();
-        var table = new LanceTableHandle(catalog, tenant, metadata.table(), tableId,
-                warehouse + "/" + tableId + ".lance", columns, metadata.properties(), fence, 0, 1, 0);
-        store.get().create(table);
-        return allocate(table, NativeWriteOperation.CREATE, "INSERT");
+        return columns;
     }
+
     /** CREATE allocates a fresh managed dataset, never attaches existing files. */
     private static void requireManagedDeclaration(ConnectorTableMetadata metadata) {
+        if (LanceManagedBlobDeclaration.declared(metadata.properties())) {
+            throw new UnsupportedOperationException(
+                    "Managed Blob CREATE requires the qualified original-input and source-publication host");
+        }
+        requireManagedLocation(metadata);
+    }
+
+    private static void requireManagedLocation(ConnectorTableMetadata metadata) {
         for (String property : metadata.properties().keySet()) {
             if ("location".equalsIgnoreCase(property) || "external".equalsIgnoreCase(property)) {
                 throw new IllegalArgumentException(
@@ -194,19 +463,12 @@ public final class LanceMetadata implements ConnectorMetadata {
 
     @Override public void addColumn(ConnectorSession session, ConnectorTableHandle table,
             ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
-        var current = unpublished(session, table);
         LanceSchemaEvolutionPlan.requireUserColumnName(column.name());
         if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
-        if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
-            throw new IllegalArgumentException("Lance column already exists");
-        }
-        var added = LanceColumn.from(column);
-        added.requireManagedWriteSupported();
-        var columns = new java.util.ArrayList<>(current.columns());
-        columns.add(added);
-        var properties = new LinkedHashMap<>(current.properties());
-        addStructuralProperties(properties, column.name(), structuralProperties);
-        replaceUnpublishedColumns(session, current, columns, properties);
+        // A prepared candidate is not a published schema revision. Do not discard its result.
+        var current = unpublished(session, table);
+        var next = LanceSchemaEvolutionPlan.add(current, column, structuralProperties);
+        replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
     @Override public void changeColumnType(ConnectorSession session, ConnectorTableHandle table, String name,
@@ -234,19 +496,8 @@ public final class LanceMetadata implements ConnectorMetadata {
         var properties = new LinkedHashMap<>(current.properties());
         LanceSchemaEvolutionPlan.STRUCTURAL_COLUMN_PROPERTIES.forEach(
                 prefix -> properties.remove(prefix + column.name()));
-        addStructuralProperties(properties, column.name(), structuralProperties);
+        LanceSchemaEvolutionPlan.addStructuralProperties(properties, column.name(), structuralProperties);
         replaceUnpublishedColumns(session, current, columns, properties);
-    }
-
-    private static void addStructuralProperties(Map<String, String> properties, String column,
-            Map<String, String> structuralProperties) {
-        for (var entry : structuralProperties.entrySet()) {
-            if (LanceSchemaEvolutionPlan.STRUCTURAL_COLUMN_PROPERTIES.stream()
-                    .noneMatch(prefix -> entry.getKey().equals(prefix + column))
-                    || properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
-                throw new IllegalArgumentException("Lance column structural property differs from exact declaration");
-            }
-        }
     }
 
     @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
@@ -261,8 +512,147 @@ public final class LanceMetadata implements ConnectorMetadata {
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
+    /**
+     * Private typed caller for an already admitted exact published field identity. The SQL ALTER
+     * surface remains gated until official field-ID resolution and end-to-end qualification exist.
+     */
+    SourceSnapshot publishQualifiedSchemaChange(ConnectorSession session, ConnectorTableHandle table,
+            SourceSchemaEvolutionIntent.Change change, byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var catalogStore = store.get();
+            var accepted = catalogStore.loadSnapshot(selected);
+            var control = nativeControl();
+            SourceSchemaEvolutionIntent intent;
+            if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
+                var next = LanceSchemaEvolutionPlan.rename(accepted.table(), rename.sourceName(), rename.targetName());
+                var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control,
+                        accepted.table(), next);
+                intent = LanceSchemaEvolutionPlan.renameIntent(owner.queryId(), accepted, rename, schema);
+            } else if (change instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
+                var next = LanceSchemaEvolutionPlan.drop(accepted.table(), drop.sourceName());
+                var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control,
+                        accepted.table(), next);
+                intent = LanceSchemaEvolutionPlan.dropIntent(owner.queryId(), accepted, drop, schema);
+            } else if (change instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
+                // Only the existing durable proposal can bind an addition's field identity and schema.
+                intent = catalogStore.reopenSchemaEvolutionIntent(owner.queryId(), accepted).orElseThrow(() ->
+                        new IllegalStateException("Published nullable addition requires its original proposal"));
+                if (!addition.equals(intent.change())) {
+                    throw new IllegalArgumentException("Nullable addition differs from its original durable proposal");
+                }
+            } else {
+                throw new IllegalArgumentException("Unsupported exact published schema operation");
+            }
+            return control.publishSchemaEvolution(session, intent, originalAuthorizationScope);
+        }
+    }
+
+    /** Resume the already selected immutable row deletion of this same protected execution only. */
+    Optional<SourceSnapshot> resumeQualifiedRowDeletion(ConnectorSession session, ConnectorTableHandle table,
+            byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadSnapshot(selected);
+            return nativeControl().resumeRowDeletion(session,
+                    new SourceSnapshot(LanceCatalogStore.state(accepted.table()), accepted.reference()),
+                    originalAuthorizationScope);
+        }
+    }
+
+    /** The first private official BTree operation; no public SQL capability is opened by this method. */
+    SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
+            int stableFieldId, String field, String index,
+            SourceScalarIndexIntent.Budget budget,
+            byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadSnapshot(selected);
+            var original = accepted.table();
+            if (original.columns().stream().noneMatch(column -> column.name().equals(field))) {
+                throw new IllegalArgumentException("Scalar index differs from its original declared field");
+            }
+            var next = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
+                    original.tableId(), original.datasetUri(), original.columns(), original.properties(),
+                    original.schemaFence(), Math.addExact(original.version(), 1),
+                    Math.addExact(original.revision(), 1), original.rowCount());
+            var intent = new SourceScalarIndexIntent(
+                    owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
+                    LanceCatalogStore.state(next), stableFieldId, field, index,
+                    SourceScalarIndexKind.BTREE, budget);
+            return nativeControl().publishScalarIndex(session, intent, originalAuthorizationScope);
+        }
+    }
+
+    /** The first private official vector/FTS operation; no public SQL capability is opened by this method. */
+    SourceSnapshot publishQualifiedOfficialIndex(ConnectorSession session, ConnectorTableHandle table,
+            int stableFieldId, String field, String index,
+            SourceOfficialIndexIntent.Specification specification, SourceOfficialIndexIntent.Budget budget,
+            byte[] originalAuthorizationScope) {
+        var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadSnapshot(selected);
+            var original = accepted.table();
+            if (original.columns().stream().noneMatch(column -> column.name().equals(field))) {
+                throw new IllegalArgumentException("Official index differs from its original declared field");
+            }
+            var next = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
+                    original.tableId(), original.datasetUri(), original.columns(), original.properties(),
+                    original.schemaFence(), Math.addExact(original.version(), 1),
+                    Math.addExact(original.revision(), 1), original.rowCount());
+            var intent = new SourceOfficialIndexIntent(
+                    owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
+                    LanceCatalogStore.state(next), stableFieldId, field, index,
+                    specification, budget);
+            return nativeControl().publishOfficialIndex(session, intent, originalAuthorizationScope);
+        }
+    }
+
+    /** Private metadata reservation only. Recover a stored proposal before any further Native schema request. */
+    SourceSchemaEvolutionIntent reservePublishedNullableAddition(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, OptionalInt proposedFieldId) {
+        var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var catalogStore = store.get();
+            var accepted = catalogStore.loadSnapshot(selected);
+            var previous = catalogStore.reopenSchemaEvolutionIntent(owner.queryId(), accepted);
+            if (previous.isPresent()) {
+                return LanceSchemaEvolutionPlan.requireRecoveredNullableAddition(previous.orElseThrow(), accepted,
+                        column, proposedFieldId);
+            }
+            int allocatedFieldId = proposedFieldId.orElseThrow(() ->
+                    new IllegalArgumentException("New nullable proposal requires its nominated persistent field"));
+            var control = nativeControl();
+            var next = LanceSchemaEvolutionPlan.add(accepted.table(), column, Map.of());
+            var baseObservation = control.inputSchema(session,
+                    accepted.table().columns().stream().map(LanceColumn::metadata).toList());
+            var targetObservation = control.inputSchema(session, next.columns().stream().map(LanceColumn::metadata)
+                    .toList());
+            var intent = LanceSchemaEvolutionPlan.nullableAdditionIntent(owner.queryId(), accepted, column,
+                    allocatedFieldId, baseObservation, targetObservation);
+            catalogStore.recordSchemaEvolutionIntent(intent);
+            return intent;
+        }
+    }
+
+    private static void requireOrdinaryTable(LanceTableHandle table) {
+        if (LanceRealtimeTableDeclaration.declared(table.properties())) {
+            throw new UnsupportedOperationException("Realtime event table has a fixed typed event schema");
+        }
+    }
+
     private LanceTableHandle unpublished(ConnectorSession session, ConnectorTableHandle table) {
         var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
         if (selected.version() != 0 || selected.rowCount() != 0) {
             throw new UnsupportedOperationException(
                     "Lance published schema evolution requires a qualified Native commit");
@@ -274,28 +664,170 @@ public final class LanceMetadata implements ConnectorMetadata {
     private void replaceUnpublishedColumns(ConnectorSession session, LanceTableHandle current,
             List<LanceColumn> columns, Map<String, String> properties) {
         LanceFileDeclaration.requireExact(columns, properties);
+        var profile = LanceRealtimeTableDeclaration.profile(properties, columns);
+        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && current.datasetUri().startsWith("oss://") && columns.stream().anyMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)) {
+            profile = org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+        }
         byte[] schema = nativeControl().schemaFingerprint(session,
-                columns.stream().map(LanceColumn::metadata).toList());
+                columns.stream().map(LanceColumn::metadata).toList(), profile);
         var next = new LanceTableHandle(catalog, current.tenantId(), current.table(), current.tableId(),
                 current.datasetUri(), columns, properties, schema, 0, Math.addExact(current.revision(), 1), 0);
         store.get().replaceUnpublishedDefinition(current, next);
     }
 
+    private Optional<RealtimeCdcPublicationControl> realtimeControl() {
+        // The existing host control object may expose this separate shared SPI.
+        // Merely having ordinary Native metadata control never qualifies realtime writes.
+        return controlPlane.filter(RealtimeCdcPublicationControl.class::isInstance)
+                .map(RealtimeCdcPublicationControl.class::cast);
+    }
+
+    @Override
+    public long realtimeEventBaseVersion(ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        if (!LanceRealtimeTableDeclaration.declared(pinned.properties())
+                || !LanceRealtimeCdcOutputHandle.exactColumns(pinned)) {
+            throw new IllegalArgumentException("Expected the original explicitly declared realtime event table");
+        }
+        return pinned.version();
+    }
+
+    @Override
+    public ConnectorOutputTableHandle beginOriginalRealtimeEventInsert(ConnectorSession session,
+            ConnectorTableHandle table, ConnectorOutputTableHandle originalCreate) {
+        if (!nativeControl().supportsRealtimeEventTableCreate()
+                || !(originalCreate instanceof LanceOutputHandle original)
+                || original.nativeDatasetSchemaProfile()
+                    != org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
+                || original.allocation().operation() != NativeWriteOperation.CREATE
+                || original.nativeDatasetFileLimits().isEmpty()) {
+            throw new UnsupportedOperationException("Original realtime event empty write is not qualified");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var pinned = requireTable(session, table);
+            var originalTable = requireTable(session, original.table());
+            LanceSnapshotResolver.requireExactEmptyDefinition(pinned, originalTable);
+            return pinned.datasetUri().startsWith("s3://")
+                    ? allocateQualifiedS3Ordinary(session, pinned)
+                    : beginInsert(session, pinned);
+        }
+    }
+
+    @Override
+    public void initializeRealtimeEventTable(ConnectorSession session, ConnectorTableHandle table,
+            byte[] originalAuthorizationScope) {
+        var pinned = requireTable(session, table);
+        long version = realtimeEventBaseVersion(session, pinned);
+        if (version <= 0 || !nativeControl().supportsRealtimeEventTableCreate()) {
+            throw new UnsupportedOperationException("Realtime event initialization requires its original empty CREATE");
+        }
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var accepted = store.get().loadRealtimeInitializationSource(pinned, owner.queryId(),
+                    session.getUser(), originalAuthorizationScope);
+            if (version >= 2) {
+                nativeControl().verifyRealtimeEventTable(session, accepted.reference(), originalAuthorizationScope);
+                return;
+            }
+            var original = accepted.table();
+            var successor = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(),
+                    original.tableId(), original.datasetUri(), original.columns(), original.properties(),
+                    original.schemaFence(), 2, Math.addExact(original.revision(), 1), 0);
+            var intent = new org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent(
+                    owner.queryId(), new SourceSnapshot(LanceCatalogStore.state(original), accepted.reference()),
+                    LanceCatalogStore.state(successor));
+            var initialized = nativeControl().initializeRealtimeEventTable(session, intent, originalAuthorizationScope);
+            if (initialized == null || initialized.reference().version() != 2
+                    || !initialized.reference().tableId().equals(original.tableId())
+                    || !initialized.reference().datasetUri().equals(original.datasetUri())) {
+                throw new IllegalStateException("Original realtime initialization returned no accepted successor");
+            }
+            nativeControl().verifyRealtimeEventTable(session, initialized.reference(), originalAuthorizationScope);
+        }
+    }
+
+    @Override
+    public boolean supportsRealtimeCdcEvents(ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        return pinned.version() >= 2 && LanceRealtimeTableDeclaration.declared(pinned.properties())
+                && LanceRealtimeCdcOutputHandle.exactColumns(pinned)
+                && realtimeControl().filter(
+                        RealtimeCdcPublicationControl::realtimeEventsQualified)
+                        .isPresent();
+    }
+
+    @Override
+    public RealtimeCdcOutputHandle beginRealtimeCdcEvents(
+            ConnectorSession session, ConnectorTableHandle table,
+            org.pangrova.connector.api.commit.WriteAuthorizationReceipt authorization) {
+        var pinned = requireTable(session, table);
+        if (!supportsRealtimeCdcEvents(session, pinned)) {
+            throw new UnsupportedOperationException("Lance realtime event runtime is not qualified");
+        }
+        var accepted = store.get().loadSnapshot(pinned).reference();
+        var directory = realtimeControl().orElseThrow().observeRealtimeEventStore(session, accepted, authorization);
+        var allocation = new RealtimeCdcEventAllocation(
+                accepted, directory, UUID.randomUUID());
+        return new LanceRealtimeCdcOutputHandle(pinned, allocation,
+                RealtimeCdcOutputHandle.MODE);
+    }
+
+    @Override
+    public CommittedWrite finishRealtimeCdcEvents(ConnectorSession session,
+            RealtimeCdcOutputHandle output, List<byte[]> fragments,
+            DistributedWriteCommitContext context) {
+        if (!(output instanceof LanceRealtimeCdcOutputHandle event)) {
+            throw new IllegalArgumentException("Expected the original Lance realtime output handle");
+        }
+        var table = requireTable(session, event.table());
+        var allocation = event.eventAllocation();
+        if (context.cdcSource() == null || context.cdcSource().physicalSource().isEmpty() || context.copyFile() != null
+                || !context.tenantId().equals(table.tenantId()) || context.baseSnapshotId() != table.version()
+                || !allocation.matchesAcceptedBase(store.get().loadSnapshot(table).reference())) {
+            throw new IllegalArgumentException(
+                    "Lance realtime intent differs from its original accepted source and table");
+        }
+        var control = realtimeControl().filter(
+                RealtimeCdcPublicationControl::realtimeEventsQualified)
+                .orElseThrow(() -> new UnsupportedOperationException(
+                        "Original realtime event runtime is not qualified"));
+        // Native control consumes the current original journal claim and actual independent reopen proof.
+        // No ordinary APPEND, base snapshot publication or source offset acknowledgement occurs here.
+        return control.publishRealtimeEvents(session, allocation, fragments, context);
+    }
+
     @Override public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
+        if (LanceRealtimeTableDeclaration.declared(pinned.properties()) && pinned.version() != 0) {
+            throw new UnsupportedOperationException("Realtime event rows require the original CDC publication");
+        }
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND, "INSERT");
     }
     @Override public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         var pinned = requireTable(session, table);
+        requireOrdinaryTable(pinned);
         return allocate(pinned, pinned.version() == 0
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE, "OVERWRITE");
+    }
+
+    @Override public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
+        var pinned = requireTable(session, table);
+        requireOrdinaryTable(pinned);
+        if (pinned.version() == 0) {
+            throw new UnsupportedOperationException("Lance DELETE requires a published dataset with stable row IDs");
+        }
+        return allocate(pinned, NativeWriteOperation.DELETE, "DELETE");
     }
     @Override public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         store.get().drop(requireTable(session, table));
     }
 
-    @Override public void finishDistributedWrite(ConnectorSession session, ConnectorOutputTableHandle output,
+    @Override public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(
+            ConnectorSession session, ConnectorOutputTableHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
         if (!(output instanceof LanceOutputHandle lance)) {
             throw new IllegalArgumentException("Expected Lance output handle");
@@ -306,6 +838,11 @@ public final class LanceMetadata implements ConnectorMetadata {
             throw new SecurityException("Lance write intent tenant or base snapshot mismatch");
         }
         long rows = LanceCommitFragments.validate(lance, fragments, context);
+        if (LanceRealtimeTableDeclaration.declared(lance.table().properties())
+                && (lance.table().version() != 0 || rows != 0
+                    || lance.allocation().operation() != NativeWriteOperation.CREATE)) {
+            throw new IllegalArgumentException("Realtime event CREATE must publish an exactly empty original table");
+        }
         var accepted = store.get().accepted(lance, fragments, context);
         if (accepted.isEmpty()) {
             var reservation = store.get().reserve(lance, fragments, context);
@@ -322,6 +859,9 @@ public final class LanceMetadata implements ConnectorMetadata {
                 reference.version(), reference.manifestSha256());
         cleanupAfterBarrier(session, lance, context);
         notifyCommitted(lance, context, publication);
+        // The validated winner fragments are the rows this dataset version published; an overwrite or delete
+        // rewrites rows rather than adding them, so only an append proves an affected count.
+        return CommittedWrite.of("INSERT".equals(lance.writeMode()), rows);
     }
 
     @Override public org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt abortDistributedWrite(
@@ -387,17 +927,89 @@ public final class LanceMetadata implements ConnectorMetadata {
         return snapshots.catalogDefinition(session, selector);
     }
 
+    /** Private producer metadata route. Does not qualify public CREATE or source publication. */
+    org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation originalBlobInputAllocation(
+            ConnectorSession session, LanceOutputHandle output, long rows, long objectBytes,
+            long totalBytes, int objects) {
+        var table = requireTable(session, output.table());
+        var current = store.get().load(table.catalog(), table.tenantId(), table.table());
+        LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
+        var declared = LanceManagedBlobDeclaration.qualifiedWriteColumns(current.properties(), current.columns());
+        var observed = nativeControl().managedBlobInputSchema(session,
+                current.columns().stream().map(LanceColumn::metadata).toList(), declared);
+        return LanceManagedBlobDeclaration.allocate(output, observed, rows, objectBytes, totalBytes, objects);
+    }
+
     private LanceOutputHandle allocate(LanceTableHandle table,
             NativeWriteOperation operation, String mode) {
+        requireWritableDefinition(table);
+        return newOutput(table, operation, mode, false);
+    }
+
+    private void requireWritableDefinition(LanceTableHandle table) {
+        if (LanceManagedBlobDeclaration.declared(table.properties())) {
+            throw new UnsupportedOperationException(
+                    "Managed Blob requires the qualified original-input and source-publication host");
+        }
         table.columns().forEach(LanceColumn::requireManagedWriteSupported);
         if (table.version() == 0) {
             var current = store.get().load(table.catalog(), table.tenantId(), table.table());
             LanceSnapshotResolver.requireExactEmptyDefinition(current, table);
         }
+    }
+
+    /**
+     * Exact S3 allocation for explicitly admitted schema profiles.
+     * Only already admitted INSERT execution may opt into the same closed-file custody contract.
+     */
+    LanceOutputHandle allocateQualifiedS3Ordinary(ConnectorSession session, ConnectorTableHandle handle) {
+        var owner = session.getQueryAuthority().orElseThrow();
+        try (var ignored = owner.enterOperation()) {
+            var table = requireTable(session, handle);
+            if (!table.datasetUri().startsWith("s3://")) {
+                throw new IllegalArgumentException("Qualified ordinary S3 allocation requires its original S3 source");
+            }
+            var operation = table.version() == 0 ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND;
+            requireWritableDefinition(table);
+            return newOutput(table, operation, "INSERT", true);
+        }
+    }
+
+    private LanceOutputHandle newOriginalOssBlobAppendOutput(LanceTableHandle table,
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        var parent = store.get().originalOssBlobAppendDefinition(scope, table);
         String writeId = UUID.randomUUID().toString();
-        return new LanceOutputHandle(table, new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
+        var allocation = new NativeWriteAllocation(table.datasetUri(), NativeWriteOperation.APPEND,
+                table.version(), table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId,
+                UUID.randomUUID().toString(), table.columns().stream().map(LanceColumn::name).toList());
+        return new LanceOutputHandle(table, allocation, "INSERT", parent.reference());
+    }
+
+    private LanceOutputHandle newOutput(LanceTableHandle table, NativeWriteOperation operation, String mode,
+            boolean qualifiedS3) {
+        String writeId = UUID.randomUUID().toString();
+        var allocation = new NativeWriteAllocation(table.datasetUri(), operation, table.version(),
                 table.schemaFence(), writeId, "_pangrova/write-staging/" + writeId, UUID.randomUUID().toString(),
-                table.columns().stream().map(LanceColumn::name).toList()), mode,
+                table.columns().stream().map(LanceColumn::name).toList());
+        boolean ordinaryS3 = table.datasetUri().startsWith("s3://")
+                && !LanceManagedBlobDeclaration.declared(table.properties())
+                && LanceRealtimeTableDeclaration.profile(table.properties(), table.columns())
+                        == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.STANDARD
+                && table.columns().stream().noneMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR);
+        boolean exactFiles = qualifiedS3 || ordinaryS3 || table.datasetUri().startsWith("oss://");
+        if (table.version() > 0 && operation == NativeWriteOperation.APPEND && exactFiles) {
+            var original = store.get().ordinaryAppendBase(table);
+            return new LanceOutputHandle(table, allocation, mode, original.snapshot().reference(), null,
+                    original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
+        }
+        if (table.version() == 0 && operation == NativeWriteOperation.CREATE
+                && exactFiles && "INSERT".equals(mode)
+                && !LanceManagedBlobDeclaration.declared(table.properties())) {
+            return new LanceOutputHandle(
+                    table, allocation, mode, null, null, null, LanceOutputHandle.newOrdinaryLimits());
+        }
+        return new LanceOutputHandle(table, allocation, mode,
                 table.version() == 0 ? null : store.get().loadSnapshot(table).reference());
     }
     private record LanceColumnHandle(String columnName) implements ColumnHandle {}

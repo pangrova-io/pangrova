@@ -1,19 +1,25 @@
 package org.pangrova.table.maintenance;
 
 import org.pangrova.table.api.enums.OwnershipMode;
+import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.ownership.TableControlStore;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
+import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.security.api.exception.AccessDeniedException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -65,6 +71,22 @@ public final class TableControlMaintenanceService {
     public TableMaintenancePolicy policyFor(TableControlRecord record) {
         return store.findPolicy(record.tableId())
                 .orElseGet(() -> TableMaintenanceDefaults.defaultsFor(record, clock.instant()));
+    }
+
+    /** Advisory discovery only; execution always rechecks current ownership, authority and policy. */
+    public List<String> candidateNames(List<TableControlRecord> registrations) {
+        if (registrations.isEmpty()) return List.of();
+        TableControlStore.requirePageLimit(registrations.size());
+        var active = registrations.stream().filter(record -> record.state() == TableControlState.ACTIVE).toList();
+        if (active.isEmpty()) return List.of();
+        var ids = active.stream().map(TableControlRecord::tableId).collect(java.util.stream.Collectors.toSet());
+        var explicit = store.findPolicies(ids);
+        var now = clock.instant();
+        return active.stream().filter(record -> {
+            var policy = explicit.get(record.tableId());
+            if (policy == null) policy = TableMaintenanceDefaults.defaultsFor(record, now);
+            return !policy.enabledOperations().isEmpty();
+        }).map(TableControlRecord::qualifiedName).toList();
     }
 
     public void savePolicy(TableMaintenancePolicy policy) {
@@ -151,6 +173,29 @@ public final class TableControlMaintenanceService {
         return run;
     }
 
+    /**
+     * Persists a host-reserved identifier so the execution anchor and maintenance history
+     * refer to the same logical work. On an uncertain acknowledgement, only the exact
+     * original receipt confirms admission.
+     */
+    public TableMaintenanceRun admitRun(UUID runId, TableControlRecord record,
+            MaintenanceOperation operation, String mode, String versionBefore, String actor,
+            Map<String, String> details) {
+        TableMaintenanceRun run = TableMaintenanceRun.running(
+                runId, record, operation, mode, versionBefore, actor, clock.instant(), details);
+        try {
+            store.createRun(run);
+        } catch (RuntimeException failure) {
+            try {
+                if (store.findRun(run.runId()).filter(run::equals).isPresent()) return run;
+            } catch (RuntimeException unavailable) {
+                if (unavailable != failure) failure.addSuppressed(unavailable);
+            }
+            throw failure;
+        }
+        return run;
+    }
+
     /** Persists the terminal state of a run. */
     public TableMaintenanceRun finishRun(TableMaintenanceRun run, MaintenanceRunState state,
             String versionAfter, Map<String, String> details) {
@@ -160,8 +205,100 @@ public final class TableControlMaintenanceService {
         return transition.requireConfirmedReceipt(store.applyTerminalTransition(transition));
     }
 
+    /**
+     * Reopens the exact original run after a format-owned atomic publication. The format may
+     * have committed its terminal evidence in the same transaction as the catalog pointer.
+     * Observing that receipt never proposes an additional transition.
+     */
+    public Optional<TableMaintenanceRun> confirmedTerminal(TableMaintenanceRun admission) {
+        var current = store.findRun(admission.runId()).orElseThrow(() ->
+                new TableControlException("Original maintenance admission is absent: " + admission.runId()));
+        if (current.state() == MaintenanceRunState.RUNNING) {
+            if (!admission.equals(current)) {
+                throw TableControlException.staleWrite("Original maintenance admission changed: " + admission.runId());
+            }
+            return Optional.empty();
+        }
+        new MaintenanceRunTransition(admission, current);
+        return Optional.of(current);
+    }
+
+    /** Reopens only the durable original admission by identity, independent of newer history. */
+    public TableMaintenanceRun requireRun(UUID runId) {
+        return store.findRun(runId).orElseThrow(() ->
+                new TableControlException("Original maintenance admission is absent: " + runId));
+    }
+
+    public Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId) {
+        return store.findPendingWorkerCompaction(tableId);
+    }
+
+    /** A retired execution proven never to have issued physical work may end without publishing. */
+    public Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {
+        if (!original.isWorkerCompaction() || original.state() != MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("Expected an original running Worker compaction");
+        }
+        return store.recoverUnissuedWorkerCompaction(original);
+    }
+
+    /** Read-only original Worker receipt; neither latest lookup nor point read grants execution ownership. */
+    public Optional<TableMaintenanceRun> findWorkerCompaction(UUID tableId, String tenant, Optional<UUID> runId) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Compaction tenant is required");
+        var observed = runId.isPresent() ? store.findRun(runId.orElseThrow())
+                : store.findLatestWorkerCompaction(tableId, tenant);
+        return observed.filter(run -> run.tableId().equals(tableId) && run.isWorkerCompaction()
+                && tenant.equals(run.details().get("maintenance_tenant")));
+    }
+
+    /** Exact internal HA routing lookup; arbitrary non-maintenance execution IDs have no match. */
+    public Optional<TableMaintenanceRun> findWorkerCompactionExecution(String executionId) {
+        UUID runId;
+        try {
+            runId = UUID.fromString(executionId);
+        } catch (IllegalArgumentException notMaintenance) {
+            return Optional.empty();
+        }
+        return runId.toString().equals(executionId)
+                ? store.findRun(runId).filter(TableMaintenanceRun::isWorkerCompaction) : Optional.empty();
+    }
+
+    /** Read current physical evidence without joining mutable state outside the backend snapshot. */
+    public Optional<WorkerCompactionStatus> findWorkerCompactionStatus(
+            UUID tableId, String tenant, Optional<UUID> runId) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Compaction tenant is required");
+        return store.findWorkerCompactionStatus(tableId, tenant, runId);
+    }
+
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return store.findLatestRun(tableId, operation);
+    }
+
+    /**
+     * Gets terminal attempt times for requested actions, including their procedure aliases.
+     * Each requested action returns at most one actual durable completion instant.
+     */
+    public Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId,
+            Set<MaintenanceOperation> requested) {
+        if (requested.isEmpty()) return Map.of();
+        var actions = EnumSet.noneOf(MaintenanceOperation.class);
+        requested.forEach(operation -> actions.add(operation.canonicalAction()));
+        var exact = EnumSet.noneOf(MaintenanceOperation.class);
+        for (var operation : MaintenanceOperation.values()) {
+            if (actions.contains(operation.canonicalAction())) exact.add(operation);
+        }
+        var times = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+        store.latestTerminalAttempts(tableId, exact).forEach((operation, finishedAt) ->
+                times.merge(operation.canonicalAction(), finishedAt, TableControlMaintenanceService::newer));
+        var results = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+        for (var operation : requested) {
+            var finishedAt = times.get(operation.canonicalAction());
+            if (finishedAt != null) results.put(operation, finishedAt);
+        }
+        return Map.copyOf(results);
+    }
+
+    private static Instant newer(Instant first, Instant second) {
+        return first.isAfter(second) ? first : second;
     }
 
     public List<TableMaintenanceRun> listRuns(UUID tableId, int limit) {

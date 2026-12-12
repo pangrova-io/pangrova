@@ -39,6 +39,7 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.coordinator.feature.enums.MaterializedReadAdmission;
 
 class TrainingDatasetReadPlanTest {
     private static final String ROOT = "s3://acceptance/export/generation";
@@ -73,6 +74,50 @@ class TrainingDatasetReadPlanTest {
     }
 
     @Test
+    void projectsNestedMediaMetadataByRootNameWithoutLosingChildNames() throws Exception {
+        var required = Type.Nullability.NULLABILITY_REQUIRED;
+        var label = Type.newBuilder().setString(Type.String.newBuilder().setNullability(required)).build();
+        var offset = Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(required)).build();
+        var media = Type.newBuilder().setStruct(Type.Struct.newBuilder().setNullability(required)
+                .addTypes(label).addTypes(offset)).build();
+        var schema = NamedStruct.newBuilder().addAllNames(List.of("media", "uri", "offset", "label"))
+                .setStruct(Type.Struct.newBuilder().setNullability(required).addTypes(media).addTypes(label)).build();
+        var published = publication(List.of(FIRST, SECOND), ByteString.EMPTY, java.util.Map.of("cat.db.source", "5"),
+                schema, List.of("media", "label"));
+        var selected = List.of("label", "media");
+        assertThat(nextPage(published, 0, 3, selected).stop()).isEqualTo(3);
+        var plan = Plan.parseFrom(create(published, "read-media", 0, 3, selected).bytes());
+        var root = plan.getRelations(0).getRoot();
+        assertThat(root.getNamesList()).containsExactly("label", "media", "uri", "offset");
+        var detail = root.getInput().getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class)
+                .getTrainingRead();
+        assertThat(TrainingReadContract.validate(detail).getStruct().getTypesList()).containsExactly(label, media);
+        assertThatThrownBy(() -> nextPage(published, 0, 3, List.of("uri")))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void readsOnlyPublishedResultRangesForTheWholeProtectedInputVector() throws Exception {
+        var sources = java.util.Map.of("cat.db.source", "5", "cat.db.tags", "19");
+        var published = publication(List.of(SECOND, FIRST), ByteString.EMPTY, sources);
+        var original = published.page(2, 6);
+        var exact = new TrainingDatasetStatementService.PublishedPage(
+                original.version(), original.manifest(), original.page(), sources);
+        var bytes = TrainingDatasetReadPlan.create(exact, "read-vector", 2, 6, List.of("id")).bytes();
+        var detail = Plan.parseFrom(bytes).getRelations(0).getRoot().getInput().getExtensionLeaf().getDetail()
+                .unpack(RelationDetailEnvelope.class).getTrainingRead();
+        assertThat(detail.getSplitRowCount()).isEqualTo(8);
+        assertThat(detail.getObjectRangesList()).extracting(range -> range.getObject().getS3VersionId())
+                .containsExactly("version-a", "version-b");
+        var skewed = new TrainingDatasetStatementService.PublishedPage(original.version(), original.manifest(),
+                original.page(), java.util.Map.of("cat.db.source", "5", "cat.db.tags", "20"));
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.create(skewed, "read-vector", 2, 6, List.of("id")))
+                .hasMessageContaining("retained source vector");
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.nextPage(original, 2, 6, List.of("id")))
+                .hasMessageContaining("retained source vector");
+    }
+
+    @Test
     void carriesThePublishedOriginalTypedReceiptThroughTheActualReadPlan() throws Exception {
         String scope = "c".repeat(64);
         var original = new ExactObjectRevision(StorageType.S3, scope, "export/generation/a.arrow", "version-a", 100);
@@ -87,6 +132,32 @@ class TrainingDatasetReadPlanTest {
         assertThat(object.getS3VersionId()).isEqualTo(original.versionId());
         assertThat(TrainingReadContract.validate(detail)).isEqualTo(detail.getOutputSchema());
         assertThat(planned.objectBytes()).isEqualTo(100);
+    }
+
+    @Test
+    void privateMaterializedReadCarriesExactTypedOssReceiptsAndFullObjectBudget() throws Exception {
+        String scope = "c".repeat(64);
+        var original = new ExactObjectRevision(StorageType.OSS, scope, "export/generation/a.arrow", "original", 100);
+        var output = new GenerationOutput("object-a", "oss://acceptance/export/generation/a.arrow",
+                "TABULAR_DATA", "a", 0, GenerationOutputScope.WORK_UNIT, 100, 3,
+                "b".repeat(64), "", "", Optional.of(original));
+        var sources = java.util.Map.of("cat.db.source", "5", "cat.db.tags", "19");
+        var fixture = publication(List.of(output), ByteString.copyFrom(java.util.HexFormat.of().parseHex(scope)),
+                sources);
+        var page = fixture.page(0, 3);
+        var candidate = new TrainingDatasetStatementService.PublishedPage(
+                page.version(), page.manifest(), page.page(), sources);
+        var planned = TrainingDatasetReadPlan.create(candidate, "candidate", 0, 3, List.of("id"),
+                MaterializedReadAdmission.QUALIFICATION);
+        var detail = Plan.parseFrom(planned.bytes()).getRelations(0).getRoot().getInput()
+                .getExtensionLeaf().getDetail().unpack(RelationDetailEnvelope.class).getTrainingRead();
+        var object = detail.getObjectRanges(0).getObject();
+        assertThat(object.getS3VersionId()).isEmpty();
+        assertThat(ObjectRevisionCodec.decode(object.getExactRevision())).isEqualTo(original);
+        assertThat(planned.objectBytes()).isEqualTo(100);
+        assertThat(TrainingReadContract.validateQualifiedCandidate(detail)).isEqualTo(detail.getOutputSchema());
+        assertThatThrownBy(() -> TrainingDatasetReadPlan.create(candidate, "ordinary", 0, 3, List.of("id")))
+                .hasMessageContaining("private retained qualification");
     }
 
     @Test
@@ -197,7 +268,8 @@ class TrainingDatasetReadPlanTest {
                     .map(range -> new TrainingDatasetLifecycleStore.IndexedRange(
                             range.output(), range.start(), range.stop())).toList();
             return new TrainingDatasetStatementService.PublishedPage(version, manifest,
-                    new TrainingDatasetLifecycleStore.IndexedPage(summary.stop(), summary.fullObjectBytes(), ranges));
+                    new TrainingDatasetLifecycleStore.IndexedPage(summary.stop(), summary.fullObjectBytes(), ranges),
+                    java.util.Map.of(version.definition().source().id(), version.definition().source().snapshot()));
         }
     }
 
@@ -231,21 +303,35 @@ class TrainingDatasetReadPlanTest {
     }
 
     private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope) {
+        return publication(objects, scope, java.util.Map.of("cat.db.source", "5"));
+    }
+
+    private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope,
+            java.util.Map<String, String> snapshots) {
         var type = Type.Struct.newBuilder().setNullability(Type.Nullability.NULLABILITY_REQUIRED)
                 .addTypes(Type.newBuilder().setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)))
                 .addTypes(Type.newBuilder().setString(Type.String.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE)));
         var schema = NamedStruct.newBuilder().addAllNames(List.of("id", "label")).setStruct(type).build();
+        return publication(objects, scope, snapshots, schema, List.of("id", "label"));
+    }
+
+    private static PublicationFixture publication(List<GenerationOutput> objects, ByteString scope,
+            java.util.Map<String, String> snapshots, NamedStruct schema, List<String> columns) {
         String schemaSha = Sha256Digests.sha256Hex(schema.toByteArray());
         var key = new TrainingDatasetLifecycleStore.Key(new TrainingDatasetId("tenant", "cat", "db", "dataset"), 1);
         var source = new TrainingDatasetLifecycleStore.Source("cat.db.source", "5", "ICEBERG", "source-uuid",
                 "s3://acceptance/source", "e".repeat(64));
-        var def = new TrainingDatasetLifecycleStore.Definition(key, source, List.of("id", "label"),
+        var def = new TrainingDatasetLifecycleStore.Definition(key, source, columns,
                 Base64.getEncoder().encodeToString(schema.toByteArray()), schemaSha, NOW.plusSeconds(3600), "pin",
                 TrainingDatasetReadStrategy.MATERIALIZED, "e".repeat(64));
         var intent = new TrainingDatasetLifecycleStore.Intent("trainer", DeferredAuthorizationScope.raw(
-                new QualifiedTableName("cat", "db", "source"), Set.of("id", "label"),
+                new QualifiedTableName("cat", "db", "source"), Set.copyOf(columns),
                 new QualifiedTableName("cat", "db", "dataset")));
-        var storage = ArtifactStorageAuthority.newBuilder().setRootUri(ROOT).setRequireS3Version(true)
+        boolean oss = objects.get(0).exactRevision().filter(r -> r.provider() == StorageType.OSS).isPresent();
+        var storage = ArtifactStorageAuthority.newBuilder()
+                .setRootUri(oss ? "oss://acceptance/export/generation" : ROOT).setRequireS3Version(!oss)
+                .setExactRevisionProvider(oss ? org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_OSS
+                        : org.pangrova.protocol.v2.ExactObjectRevisionRef.Provider.PROVIDER_UNSPECIFIED)
                 .setExactRevisionScopeSha256(scope)
                 .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("cat").setConnectorProvider("iceberg")
                         .setCatalogIncarnationId("05333dd7-1303-4c53-9f31-12bb1043d01d").setCatalogRevision(1)
@@ -257,7 +343,7 @@ class TrainingDatasetReadPlanTest {
         var format = BuiltInCapabilityCatalog.tabularExportFormat();
         var identity = new TabularExportManifestCodec.Identity("tenant", artifact, GenerationOutputTypeIds.TABULAR_EXPORT,
                 "generation", source.id(), source.snapshot(), GenerationExecutionKind.EXPORT,
-                GenerationDependencySet.sourceSnapshotWithOutputSchema(source.id(), source.snapshot(), schemaSha),
+                GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, schemaSha),
                 GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, format.getFormatId(), format.getMajorVersion(),
                 format.getMinorVersion(), java.util.HexFormat.of().formatHex(format.getSchemaSha256().toByteArray()), format.getWriterBuildId());
         var summary = TabularExportManifestCodec.summarize(identity, objects);

@@ -297,7 +297,8 @@ public final class RetrievalPlanBinder {
                 hint.scoreFieldIndex(), documentFields.get(0),
                 hint.stableKeyFieldIndexes(), intent.inputLimit(),
                 intent.outputLimit(), intent.modelId(), intent.modelVersion(),
-                intent.modelSignature(), intent.modelOutputType(),
+                intent.modelSignature(), intent.modelBindingContract(),
+                intent.modelOutputType(),
                 intent.modelLimits(), intent.query(),
                 hint.candidateSchema());
     }

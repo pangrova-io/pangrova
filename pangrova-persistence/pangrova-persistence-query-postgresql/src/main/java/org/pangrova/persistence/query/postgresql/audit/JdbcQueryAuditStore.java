@@ -5,6 +5,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -33,31 +34,38 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
 
     // Query ids are stable per execution, so a retried save must overwrite rather
     // than fail on the primary key.
-    private static final String SQL_SAVE =
+    private static final String SQL_SAVE_COLUMNS =
             "INSERT INTO query_audit_records "
-                    + "(query_id, user_id, sql_text, tenant_id, stage_count, task_count, "
-                    + "cpu_time_ms, wall_time_ms, peak_memory_bytes, spilled_bytes, "
-                    + "input_rows, output_rows, input_bytes, output_bytes, "
-                    + "shuffle_read_bytes, shuffle_write_bytes, completed_at, success) "
-                    + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-                    + "ON CONFLICT (query_id) DO UPDATE SET "
-                    + "user_id = EXCLUDED.user_id, sql_text = EXCLUDED.sql_text, "
+                    + "(query_id, user_id, sql_text, tenant_id, stage_count, native_attempt_count, "
+                    + "native_cpu_time_ms, native_spilled_bytes, commit_proven_output_rows, wall_time_ms, "
+                    + "completed_at, success";
+    private static final String SQL_SAVE_VALUES = "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?";
+    private static final String SQL_SAVE_UPDATE =
+            "ON CONFLICT (query_id) DO UPDATE SET "
+                    + "user_id = EXCLUDED.user_id, "
+                    // A replay still replaces all reported metrics and timestamps. Reuse an exact
+                    // unchanged SQL TEXT value rather than emitting a second out-of-line copy.
+                    + "sql_text = CASE WHEN query_audit_records.sql_text COLLATE \"C\" "
+                    + "IS NOT DISTINCT FROM EXCLUDED.sql_text COLLATE \"C\" "
+                    + "THEN query_audit_records.sql_text ELSE EXCLUDED.sql_text END, "
                     + "tenant_id = EXCLUDED.tenant_id, stage_count = EXCLUDED.stage_count, "
-                    + "task_count = EXCLUDED.task_count, cpu_time_ms = EXCLUDED.cpu_time_ms, "
+                    + "native_attempt_count = EXCLUDED.native_attempt_count, "
+                    + "native_cpu_time_ms = EXCLUDED.native_cpu_time_ms, "
+                    + "native_spilled_bytes = EXCLUDED.native_spilled_bytes, "
+                    + "commit_proven_output_rows = EXCLUDED.commit_proven_output_rows, "
                     + "wall_time_ms = EXCLUDED.wall_time_ms, "
-                    + "peak_memory_bytes = EXCLUDED.peak_memory_bytes, "
-                    + "spilled_bytes = EXCLUDED.spilled_bytes, "
-                    + "input_rows = EXCLUDED.input_rows, output_rows = EXCLUDED.output_rows, "
-                    + "input_bytes = EXCLUDED.input_bytes, output_bytes = EXCLUDED.output_bytes, "
-                    + "shuffle_read_bytes = EXCLUDED.shuffle_read_bytes, "
-                    + "shuffle_write_bytes = EXCLUDED.shuffle_write_bytes, "
                     + "completed_at = EXCLUDED.completed_at, success = EXCLUDED.success";
 
+    // Unknown legacy output remains the original default. An actually known value can populate
+    // the legacy column only on a new INSERT; replay never rewrites any legacy metric.
+    private static final String SQL_SAVE = SQL_SAVE_COLUMNS + ") " + SQL_SAVE_VALUES + ") " + SQL_SAVE_UPDATE;
+    private static final String SQL_SAVE_KNOWN_OUTPUT = SQL_SAVE_COLUMNS + ", output_rows) "
+            + SQL_SAVE_VALUES + ", ?) " + SQL_SAVE_UPDATE;
+
     private static final String SQL_FIND_BY_ID =
-            "SELECT query_id, user_id, sql_text, tenant_id, stage_count, task_count, "
-                    + "cpu_time_ms, wall_time_ms, peak_memory_bytes, spilled_bytes, "
-                    + "input_rows, output_rows, input_bytes, output_bytes, "
-                    + "shuffle_read_bytes, shuffle_write_bytes, completed_at, success "
+            "SELECT query_id, user_id, sql_text, tenant_id, stage_count, native_attempt_count, "
+                    + "native_cpu_time_ms, native_spilled_bytes, commit_proven_output_rows, wall_time_ms, "
+                    + "completed_at, success "
                     + "FROM query_audit_records WHERE query_id = ? AND user_id = ?";
 
     private static final String SQL_DELETE_OLDER_THAN =
@@ -73,28 +81,25 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
     @Override
     public void save(QueryAuditRecord record) {
         Objects.requireNonNull(record, "record must not be null");
+        Long outputRows = record.outputRows();
         try (Connection conn = dataSource.getConnection();
-             PreparedStatement ps = conn.prepareStatement(SQL_SAVE)) {
+             PreparedStatement ps = conn.prepareStatement(outputRows == null ? SQL_SAVE : SQL_SAVE_KNOWN_OUTPUT)) {
             int index = 1;
             ps.setString(index++, record.queryId());
             ps.setString(index++, record.userId());
             ps.setString(index++, record.sql());
             ps.setString(index++, record.tenantId());
             ps.setInt(index++, record.stageCount());
-            ps.setInt(index++, record.taskCount());
-            ps.setLong(index++, record.cpuTimeMs());
+            // An absent counter is written as SQL NULL: a defaulted 0 would claim an audited empty measurement.
+            setNullableLong(ps, index++, record.nativeAttemptCount());
+            setNullableLong(ps, index++, record.nativeCpuTimeMs());
+            setNullableLong(ps, index++, record.nativeSpilledBytes());
+            setNullableLong(ps, index++, outputRows);
             ps.setLong(index++, record.wallTimeMs());
-            ps.setLong(index++, record.peakMemoryBytes());
-            ps.setLong(index++, record.spilledBytes());
-            ps.setLong(index++, record.inputRows());
-            ps.setLong(index++, record.outputRows());
-            ps.setLong(index++, record.inputBytes());
-            ps.setLong(index++, record.outputBytes());
-            ps.setLong(index++, record.shuffleReadBytes());
-            ps.setLong(index++, record.shuffleWriteBytes());
             ps.setTimestamp(index++, record.completedAt() == null
                     ? null : Timestamp.from(record.completedAt()));
             ps.setBoolean(index++, record.success());
+            if (outputRows != null) ps.setLong(index, outputRows);
             ps.executeUpdate();
         } catch (SQLException failure) {
             LOG.error("event=audit_record_lost query_id={} error={}",
@@ -121,17 +126,11 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
                         rs.getString("sql_text"),
                         rs.getString("tenant_id"),
                         rs.getInt("stage_count"),
-                        rs.getInt("task_count"),
-                        rs.getLong("cpu_time_ms"),
+                        nullableLong(rs, "native_attempt_count"),
+                        nullableLong(rs, "native_cpu_time_ms"),
+                        nullableLong(rs, "native_spilled_bytes"),
+                        nullableLong(rs, "commit_proven_output_rows"),
                         rs.getLong("wall_time_ms"),
-                        rs.getLong("peak_memory_bytes"),
-                        rs.getLong("spilled_bytes"),
-                        rs.getLong("input_rows"),
-                        rs.getLong("output_rows"),
-                        rs.getLong("input_bytes"),
-                        rs.getLong("output_bytes"),
-                        rs.getLong("shuffle_read_bytes"),
-                        rs.getLong("shuffle_write_bytes"),
                         completedAt == null ? null : completedAt.toInstant(),
                         rs.getBoolean("success")));
             }
@@ -156,5 +155,18 @@ public final class JdbcQueryAuditStore implements QueryAuditStore {
                     retentionDays, failure.getMessage(), failure);
             return 0;
         }
+    }
+
+    private static void setNullableLong(PreparedStatement ps, int index, Long value) throws SQLException {
+        if (value == null) {
+            ps.setNull(index, Types.BIGINT);
+        } else {
+            ps.setLong(index, value.longValue());
+        }
+    }
+
+    private static Long nullableLong(ResultSet rs, String column) throws SQLException {
+        long value = rs.getLong(column);
+        return rs.wasNull() ? null : Long.valueOf(value);
     }
 }

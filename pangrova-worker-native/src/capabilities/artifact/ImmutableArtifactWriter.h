@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -11,6 +12,11 @@
 #include "engine/resource/ArtifactObjectRevision.h"
 
 namespace facebook::velox::memory { class MemoryPool; }
+namespace pangrova::resource {
+class NativeMultipartJournalFactory;
+class TaskObjectReadBudget;
+struct NativeMultipartWritePolicy;
+}
 
 namespace pangrova::artifact {
 
@@ -56,7 +62,23 @@ class ImmutableArtifactWriter final {
       const std::string& staging_uri,
       const std::string& object_role,
       const std::string& storage_binding = {},
-      facebook::velox::memory::MemoryPool* task_pool = nullptr);
+      facebook::velox::memory::MemoryPool* task_pool = nullptr,
+      const std::function<void()>& checkpoint = {});
+
+  // Explicit ordered-output composition only. The owning task must supply
+  // original encryption and its separate readback allowance; ordinary PUT
+  // selection is unchanged until these are admitted by the actual runtime.
+  static ImmutableArtifactObject putMultipartFile(
+      const std::string& local_path,
+      const std::string& staging_uri,
+      const std::string& object_role,
+      const std::string& storage_binding,
+      uint32_t ordinal,
+      facebook::velox::memory::MemoryPool* task_pool,
+      const resource::NativeMultipartJournalFactory& journals,
+      resource::TaskObjectReadBudget& read_budget,
+      const resource::NativeMultipartWritePolicy& policy,
+      const std::function<void()>& checkpoint);
 };
 
 }  // namespace pangrova::artifact

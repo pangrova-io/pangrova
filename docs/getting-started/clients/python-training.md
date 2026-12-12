@@ -56,6 +56,140 @@ The published manifest helpers additionally require PUBLISHED and unexpired
 retention before attempting a read. Lifecycle mutations use the normal
 authorized SQL commands.
 
+## Framework-neutral Arrow batches
+
+A trainer or data-loading framework can discover a published version once using
+`get_dataset_manifest`. Both manifest types preserve the canonical immutable
+`source_versions` vector, including mixed-format source snapshots. The logical
+snapshot still does not have a global row-count or ordering contract.
+
+```python
+import os
+from pangrova import Client
+from pangrova.dataset import DatasetRangeRequest, MaterializedDatasetManifest
+from pangrova.dataset_client import get_dataset_manifest, iter_dataset_batches
+
+def connect():
+    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"])
+
+with connect() as client:
+    manifest = get_dataset_manifest(client, "lake", "analytics", "samples", 1)
+
+for source in manifest.source_versions:
+    print(source.source_id, source.format, source.snapshot)
+
+# Only an ordered materialization provides an explicit ordinal request.
+if isinstance(manifest, MaterializedDatasetManifest):
+    selection = (DatasetRangeRequest(manifest, 0, manifest.row_count, manifest.columns)
+                 if manifest.row_count else None)
+else:
+    selection = manifest
+
+if selection is not None:
+    with iter_dataset_batches(connect, selection) as batches:
+        for start, stop, batch in batches:
+            # Process one Arrow RecordBatch in the external application.
+            # Logical snapshot: start and stop are both None.
+            # Ordered range: start and stop are the verified ordinal interval.
+            print(start, stop, batch.num_rows)
+```
+
+This helper delegates to the existing bounded Flight and range readers. A
+logical materialized range pins the original Arrow schema, including field
+and schema metadata, across each nonempty admitted page. It does not select
+a training framework, assign workers, reorder samples,
+automatically retry or advance application checkpoints. An ordered checkpoint
+also stores its canonical source version vector and uses encoding version 2;
+it can be restored only for the exact saved publication and range.
+
+## Standard Arrow RecordBatchReader
+
+For external consumers that accept an Arrow reader or the Arrow C Stream
+interface, use `open_dataset_record_batch_reader` with the same exact selection
+as above. The reader exposes its verified Arrow schema even for a zero-row
+logical snapshot. A nonempty ordered range obtains its first verified batch
+before returning the reader, then continues through bounded pages.
+
+For a published **zero-row materialization**, pass its exact manifest rather
+than requesting a fictitious row range. The SDK refreshes that version using
+the ordinary authenticated metadata endpoint and reads the Arrow schema
+captured at publication; it does not open a Flight read. Field types,
+nullability, nested fields and metadata are available even with no batches.
+If the version has no retained schema evidence, the call fails explicitly
+instead of guessing from column names. Nonempty materializations still
+require an explicit ordered range.
+
+```python
+from pangrova.dataset_client import open_dataset_record_batch_reader
+
+# The selection above is None only for a zero-row ordered publication.
+reader_input = manifest if selection is None else selection
+with open_dataset_record_batch_reader(connect, reader_input) as reader:
+    print(reader.schema)
+    for batch in reader:
+        print(batch.num_rows)
+```
+
+PyArrow consumers can accept the reader directly, or import its Arrow C
+Stream with `pyarrow.RecordBatchReader.from_stream(reader)`. Consume and close
+such external readers within the SDK context; exiting it releases the
+entered Flight read even if the consumer stopped early. The SDK does not
+introduce a second storage path, copy the complete Dataset into a Table,
+or promise an external framework's buffering limits. Use batch iteration
+rather than `read_all()` for large datasets. For materialized application
+checkpoints use the ordinal-aware `iter_dataset_batches` above: the standard
+Arrow stream itself does not contain ordinal or progress receipts.
+
+## Apache Arrow Dataset Scanner integration
+
+The repository example [arrow_dataset_scanner.py](https://github.com/pangrova-io/pangrova/blob/main/examples/python/arrow_dataset_scanner.py)
+uses the official Apache Arrow Dataset Scanner from the installed Arrow extra.
+It consumes the existing public Dataset streaming contracts, without creating
+another storage connector or loading the full Dataset into a Table.
+
+Run it against a published, retained logical snapshot:
+
+```sh
+ACERO_ALIGNMENT_HANDLING=reallocate python examples/python/arrow_dataset_scanner.py \
+  --dataset lake.analytics.samples --version 1 --column id --batch-rows 8192
+```
+
+It keeps one bounded Flight input batch at a time and gives only that batch
+to Scanner, with batch and fragment read-ahead disabled. Application-side
+projection and filtering do **not** push additional selection into Pangrova's
+Native engine. Define the desired SQL projection/filter in the Dataset first,
+or choose the server-side projection when preparing an ordered range. The
+optional application Scanner can further process the resulting Arrow batch.
+
+Set the official Arrow 20 Acero option ACERO_ALIGNMENT_HANDLING=reallocate
+before starting the external process. Flight data buffers can have different
+alignment from Acero input requirements. The option reallocates only buffers
+that require alignment; do not suppress the warning using the ignore option.
+The example's standalone process supplies this default, but importing the
+example does not mutate an application's global Arrow settings.
+
+For an explicitly ordered materialized range, the same example provides
+scan_ordered_range. Supply the original DatasetRangeRequest, an independently
+restored DatasetRangeCheckpoint, a bounded input-batch budget and an
+application-owned transaction context manager. The context manager receives
+the exact preceding and candidate raw checkpoints and yields a sink for
+each projected Scanner output. The application must commit all outputs and
+the candidate checkpoint together on successful exit, alongside the
+application's own transformation/processing revision; the SDK checkpoint
+binds the exact *input* projection and range, not a trainer's mutable code.
+Even an input batch
+entirely eliminated by filtering advances the *raw* interval once committed.
+No new filtered row ordinals are invented. An interrupted or completed range
+can be reopened from the exact durable checkpoint; a completed range opens no
+new Flight read. Snapshot streams still do not have a row-order or resumable
+ordinal contract.
+
+Local qualification runs the official Arrow Scanner over real loopback REST
+and Flight streams carrying mixed-source manifest metadata, and verifies the
+ordered consumer's atomic output/checkpoint commits using SQLite. These
+fixtures do not prove deployed mixed-format Native execution, trainer
+throughput, or physical object-store read performance.
+
 ## Logical retained snapshot
 
 ```python
@@ -75,6 +209,67 @@ The direct read uses the configured authenticated ingress to observe the
 ordinary query ID. The current open-snapshot response does not carry a signed
 HA route receipt: owner unavailability fails the read rather than guessing a
 replacement route or reopening the ticket.
+
+## Stream Arrow IPC files
+
+The Python SDK can stream a complete retained snapshot or one already planned
+materialized page directly into an application-owned Arrow IPC draft using the
+installed Arrow extra. Each call preserves the exact projection and writes
+batches incrementally without building a complete Arrow Table.
+
+```python
+from pangrova.dataset_client import export_snapshot_dataset_arrow_ipc
+
+# Using a snapshot returned by get_snapshot_dataset_manifest:
+with open("snapshot.arrow.draft", "xb") as draft:
+    observed_rows = export_snapshot_dataset_arrow_ipc(client, snapshot, draft)
+# Publish the application-owned draft only after successful return and file close.
+```
+
+For an ordered materialized range, first obtain its bounded immutable prefix
+with `next_dataset_page(client, request)`, then pass `page.request` to
+`export_dataset_range_arrow_ipc(client, page.request, draft)`. A successful
+return confirms that page's exact cardinality, terminal query success and
+accepted read-close intent. Checkpoint advancement and publication remain the
+external application's responsibility. The snapshot variant returns only the
+observed row count, never a stable ordinal or cardinality guarantee, and even
+an empty snapshot exports its exact schema. Neither function closes the
+caller-owned output. Pass a writable Python binary sink directly (including
+a synchronous sink whose writes can accept a prefix), or a native Arrow output
+such as `pyarrow.OSFile` or `pyarrow.BufferOutputStream`. Do not pre-wrap it in
+`pyarrow.PythonFile`, `BufferedOutputStream` or `CompressedOutputStream`:
+these wrappers may hide a short underlying write. If the read, output or final
+close fails, discard the unpublished draft rather than using its potentially
+incomplete content.
+
+To supply a complete nonempty logical range as a single Arrow IPC stream,
+use `export_logical_dataset_range_arrow_ipc(connect, request, draft)`. It
+automatically visits the exact bounded planned pages in ordinal order,
+closes each admitted read before planning the next, and preserves one exact
+Arrow schema and its metadata across the complete stream. The return count
+confirms the requested range, not application processing or checkpoint
+commit. Publish the caller-owned draft after success and file close.
+
+For a retained, published zero-row materialization, use
+`export_empty_dataset_arrow_ipc(client, manifest, draft)`. This function
+copies the exact validated publication schema IPC stream (schema and EOS)
+without reserializing it, preserving metadata and the original bytes. It
+returns zero rows only after the full stream has been written and leaves the
+output open. Like the Java `DatasetClient.emptyArrowSchemaStream`, this
+uses the ordinary exact version metadata API, not a fictitious empty range
+or a Flight ticket. Nonempty materializations still require an explicit
+range. Use the same caller-owned draft publication and ordinary timeout
+rules as the other exporters.
+
+The Python Dataset page iterator, logical-range stream, framework batch
+iterator, and Arrow IPC exporters accept an optional `timeout` in seconds.
+For a logical range it is one monotonic budget across all pages, not a new
+timeout for each Client or Flight stream. It bounds metadata planning, read
+admission, Flight transfer and terminal observation in addition to the
+original per-read and retention limits. An admitted read still receives its
+ordinary cleanup when the budget expires; a caller-owned partial IPC draft
+is not successful and must not be published. Omitting `timeout` preserves the
+existing per-Client and per-read defaults.
 
 ## Ordered materialized range
 
@@ -145,12 +340,84 @@ Local tests verify real loopback HTTP/Flight protocol behavior. A deployed
 same-revision acceptance run is separately required; see
 [Live Python SDK acceptance](python-acceptance.md).
 
+## Plan bounded materialized pages for external consumers
+
+Frameworks which assign their own ranks, tasks, or export partitions can
+subdivide an exact ordered `DatasetRangeRequest` in constant space. The
+caller supplies the global partition count and index; no list of all rows,
+objects, or partitions is constructed. The same manifest, request and
+partition count produce the same logical boundaries. Empty partitions
+return `None`. These are ordinal allocations, not physical splits or
+load/byte balancing guarantees.
+
+Use `iter_dataset_pages` to discover one server-selected storage page at a time.
+It yields the exact immutable range plus the page's full referenced object
+bytes and object count. It closes each metadata Client before yielding.
+A plan does not open Flight, retain a lease, or acknowledge consumption.
+Limit any external metadata lookahead and reauthorize each read.
+
+```python
+from pangrova.dataset import DatasetRangeCheckpoint
+from pangrova.dataset_client import iter_dataset_pages, open_dataset_range
+
+# 'request' is one exact immutable, nonempty DatasetRangeRequest; 'connect'
+# supplies process-local authenticated Clients as above.
+# The external scheduler has assigned partition 2 of 8.
+assigned = request.partition(2, 8)
+if assigned is not None:
+    confirmed = DatasetRangeCheckpoint.begin(assigned)
+    remaining = confirmed.remaining_request(assigned)
+    if remaining is not None:
+        for page in iter_dataset_pages(connect, remaining):
+            print("planned storage bytes:", page.full_object_bytes)
+            with connect() as client, open_dataset_range(client, page.request) as session:
+                position = page.request.start
+                for batch in session.batches:
+                    # Replace printing with the application's own durable consumption.
+                    print(batch.num_rows)
+                    confirmed = confirmed.advance(position, position + batch.num_rows)
+                    position = confirmed.next_position
+                    # Persist confirmed.to_dict() with consumption state.
+```
+
+On restart, deserialize the saved confirmed checkpoint, validate it against
+the original assigned partition, and replan from its remaining request.
+A completed checkpoint needs no planning or Flight call. Discard any
+unconsumed planned pages: neither the planning sequence nor a queue position
+can be substituted for a consumption checkpoint. Physical page boundaries
+are determined by the current authorized server; the stable continuation is
+the immutable ordinal, not a page number. No equivalent global ordinal
+contract is advertised for a direct SNAPSHOT selection.
+
+## Qualified independent physical member reads
+
+If the published snapshot metadata advertises the server's optional
+`physical_read` capability for its exact release and source cohort, the
+`pangrova.dataset_physical` SDK can enumerate its sealed physical member
+assignments with `iter_physical_dataset_members(..., timeout=20)`. The
+optional timeout starts with iteration and is shared by successive metadata
+requests; it is not renewed for each page.
+
+Applications can use `read_physical_dataset_page` for a caller-owned bounded
+streaming draft, or `consume_physical_dataset_member` for the existing bounded
+whole-page callback. Both use the same authorized physical page, original
+source version, Flight EOF, terminal FINISHED observation and accepted close
+intent. For the multi-page consumer, an optional `timeout` is one elapsed-time
+read budget across all entered pages. Cleanup still runs even after expiry.
+It does not roll back earlier successful application commits; recover your
+durable checkpoint if a later page or callback fails.
+
+Physical member IDs and checkpoints never authorize a read or a deletion.
+If the server does not advertise this capability, use the ordinary published
+snapshot or materialized range reader. There is no automatic fallback from a
+physical checkpoint to a different row order or a current snapshot.
+
 ## External PyTorch consumption
 
 Pangrova does not run the trainer. Install PyTorch separately in your own
 application environment along with the SDK's Arrow extra. The runnable
 `examples/python/pytorch_arrow.py` example receives a JSON array of
-application-assigned disjoint SELECT statements (one per DataLoader worker).
+application-assigned disjoint SELECT statements (one per global rank/loader slot).
 For example, with a single process and an existing numeric table:
 
 ```json
@@ -166,13 +433,40 @@ The example opens one process-local Client and a managed Query per DataLoader
 iterator. A graceful iterator close before terminal success closes the Flight
 reader and requests logical query cancellation; abrupt worker termination is
 not a synchronous cancellation or physical drain guarantee. It pulls one
-Arrow RecordBatch, validates nonnull numeric projection and converts only
-that batch to float32 tensors; a real application chooses its own numeric
-dtypes, especially for categorical labels. PyTorch's DataLoader uses `batch_size=None` because a
+Arrow RecordBatch at a time. The example converts non-null numeric scalars
+without casting BIGINT IDs or DOUBLE features to float32. A column declared
+as Pangrova VECTOR becomes a row-by-dimension tensor retaining its float32
+or float64 coordinates. Ragged, null and untyped list inputs are not silently
+padded, flattened or imputed. Tensor data belongs to the consumer.
+PyTorch's DataLoader uses `batch_size=None` because a
 RecordBatch is already a batch, with external-worker prefetch limited in the
 example. Increasing worker count requires explicitly disjoint caller queries
 and appropriate cluster memory/concurrency allocation; the SDK does not
 infer sharding or create identical readers on every worker.
+
+On macOS the example keeps each spawned DataLoader worker's multiprocessing tracker pipe
+local to Python. This lets the rank exit after its last tensor even while PyTorch's
+shared-memory manager finishes cleaning up.
+
+Other external consumers can use the same read-only NumPy minibatch view.
+For example, run the following application loop from the repository's
+`examples/python` directory with scikit-learn installed separately. Open the
+published Dataset `selection` as above; it must include a non-null VECTOR
+column named `embedding`:
+
+```python
+from sklearn.preprocessing import StandardScaler
+from arrow_numeric import dense_column
+from pangrova.dataset_client import open_dataset_record_batch_reader
+
+scaler = StandardScaler()
+with open_dataset_record_batch_reader(connect, selection) as reader:
+    for batch in reader:
+        scaler.partial_fit(dense_column(batch, "embedding"))
+```
+
+The application owns the estimator and its state. This example does not
+persist checkpoints, train a model in Pangrova or change the storage contract.
 
 For deterministic materialized data, the same external example accepts
 `--dataset`, an exact published `--version` and a JSON array of explicitly
@@ -189,23 +483,369 @@ python examples/python/pytorch_arrow.py --dataset lake.analytics.samples \
   --column id --column feature --workers 2
 ```
 
-Each spawned worker owns one declared `DatasetRangeRequest` and fresh
-process-local authenticated Clients for its bounded pages. The example emits
-the exact ordinal interval with each tensor batch, retains BIGINT as int64,
-and does not infer the application's sharding or acknowledge durable progress.
-The application owns its assignment, consumed offsets and checkpoints.
+To read **the whole ordered materialization**, omit `--ranges`. For a fixed
+world size and loader count, each process computes only its own ordinal
+intervals from the immutable manifest. The global rank (not node-local
+rank) and local worker index uniquely determine each interval. Every row
+belongs to one slot, without padding. Empty slots, including an empty
+version, open no Flight stream. This balances row counts, not bytes, tokens,
+or training steps; the application still coordinates synchronous training.
+
+If your loader must resume with a *different* number of processes, choose
+stable logical input shards independently of today's topology. This is an
+alternative for consumer-owned pipelines, not a way to reopen a fixed-rank
+checkpoint directory. In `examples/python/trainer_rank.py`, `RankLayout.input_shards`
+lazily enumerates only the nonempty shards assigned to this worker:
+
+```python
+from trainer_rank import RankLayout
+from pangrova.dataset import DatasetRangeCheckpoint
+from pangrova.dataset_client import iter_dataset_range
+
+layout = RankLayout(rank, world_size, slots_per_rank)
+for shard_id, shard in layout.input_shards(whole_range, shard_count=1024,
+                                          worker_id=local_worker, worker_count=slots_per_rank):
+    # Application-owned storage, keyed by immutable selection + shard id.
+    cursor = load_committed(shard_id, shard) or DatasetRangeCheckpoint.begin(shard)
+    remaining = cursor.remaining_request(shard)
+    if remaining is None:
+        continue
+    with iter_dataset_range(connect, remaining) as batches:
+        for start, stop, batch in batches:
+            after = cursor.advance(start, stop)
+            commit_output_and_cursor(shard_id, batch, cursor, after)
+            cursor = after
+```
+
+Keep the published selection, projection and logical shard count fixed. Stop
+or fence the old workers before redistributing incomplete shards; the example
+does not coordinate concurrent owners. An application transaction must commit
+the output and the exact checkpoint together. A completed shard can then move
+to another worker without opening a Flight read. The overall processing order
+can change; do not infer unchanged training steps or model reproducibility.
+
+
+```bash
+torchrun --standalone --nproc-per-node=2 examples/python/pytorch_arrow.py \
+  --dataset lake.analytics.samples --version 1 \
+  --column id --column feature --workers 2 --checkpoint-dir /state/samples-epoch-1
+```
+
+For caller-defined subsets, supply the same `--ranges` file on every rank,
+ordered by global rank then local loader, with one nonempty range per slot.
+Automatic whole-version and explicit subset assignments have different
+checkpoint identities and cannot resume one another.
+
+Each worker opens its own authenticated clients and emits bounded tensors,
+preserving BIGINT IDs as int64. Only the rank's **consuming process** records
+progress, after the example has printed its batch. Reading, tensor conversion,
+queueing and prefetch do not acknowledge consumption. To restart, rerun the
+same command with `--resume` against the same per-rank files. Complete
+ranges open no Flight stream; unacknowledged data is replayed. New runs
+refuse to overwrite existing state. Use a dedicated persistent POSIX directory
+per job/epoch with hard-link and atomic-replace support, one active writer
+per global rank, and storage visible to its replacement. Elastic world size
+or loader-slot reassignment is unsupported. The example does **not** make a
+training update and a JSON file one transaction. For training, persist the
+confirmed per-slot cursors with the corresponding model/optimizer and rank
+checkpoint under the trainer's own coordinated protocol. Plain SQL inputs
+do not provide this restart guarantee.
+
 Choose batch limits compatible with the deployment. Interleaved DataLoader
 output is not global delivery order. The independent high-volume real Arrow
 and PyTorch gate in [Live Python SDK acceptance](python-acceptance.md#high-volume-arrow-and-external-pytorch-consumer)
 validates every row and exact per-range projection against the retained
 materialization; running the example alone does not qualify production.
-The SDK has component-level source and installed-wheel Arrow fixture evidence,
-but a successful independent deployed high-volume external PyTorch run has
-not yet been established. The live gate requires the exact approved Torch
-wheelhouse, retained source, published Dataset and an authenticated deployment.
+A local independent-process run used the installed SDK wheel, PyTorch 2.5.1,
+two ranks and two spawned workers per rank. Each slot confirmed one row before
+restart. The resumed readers returned the remaining 12 of 16 rows with their
+original INT64 and INT32 values. Restarting from the completed cursors returned
+zero rows. The separate high-volume gate requires its approved Torch wheelhouse,
+retained source, published Dataset and authenticated deployment.
 
 A direct snapshot SQL read does not promise global order or restart ordinals. Image/audio/document
 bytes should be streamed through the authorized FILE chunk reader into a
 bounded external decoder or sink, not accumulated or converted to a giant
 tensor. Model state, optimizer/checkpoint, shuffle and distributed training
 remain the application's responsibility.
+
+For a materialized RGB-D observation index, `examples/python/rgbd_episode.py`
+illustrates a bounded frame read using a fixed Dataset version and exact FILE
+version. The application supplies the original media layout and frame checksum;
+it does not make external media retention implicit or qualify Native deployment.
+Assign fixed, disjoint logical ordinal partitions to external consumers:
+
+```bash
+python examples/python/rgbd_episode.py --dataset lake.training.frames --version 7 \
+  --volume lake.robot.media --worker-origin https://worker.example:8081 \
+  --partitions 8 --partition 3
+```
+
+Each selected observation yields its exact global ordinal, episode ID, integer
+nanosecond timestamp, RGB8 plane and little-endian uint16 depth plane. The
+example opens only the selected byte range of the original conditional FILE
+version and verifies its SHA-256 before giving it to the application. With
+NumPy installed in the **application** environment, `numpy_planes(frame)`
+provides read-only, shaped `(height, width, 3)` uint8 and `(height, width)`
+little-endian uint16 array views of that same bounded frame allocation. Release
+the arrays and frame after consumption; writable normalization, GPU transfer,
+tensor conversion and model training are external responsibilities.
+
+A two-camera application can store one row per camera and capture instant.
+Project the camera ID, joint readings and action from the same materialized
+version and join them to the verified frame by global ordinal. Group cameras by
+episode ID and integer nanosecond timestamp. In a local run, two independent
+Workers served a versioned MinIO Stage and an Iceberg-backed materialization.
+The SDK verified 12 byte ranges across four objects for two episodes, three
+instants per episode and two cameras. The external LeRobot 0.7.1 image dataset
+writer and reader preserved every RGB pixel, millimeter depth sample, joint
+reading, action and original timestamp. The consumer stored the uint16 depth
+planes as INT32 and checked each reopened value against its source.
+
+For restartable jobs, the example's `consume_frame_range` accepts an immutable
+`DatasetRangeRequest`, its saved `DatasetRangeCheckpoint`, and a caller-owned
+transaction context manager. The transaction receives the previous and
+proposed per-frame cursors and yields a sink that consumes `(ordinal, frame)`.
+Advance the durable position only when that sink and its transaction exit
+successfully. Persist the exact FILE space, packed layout revision
+(`packed-rgb8-depth-u16le-v1`) and application checkpoint identity together
+with application outputs. On restart, restore the saved cursor and independently
+load the same Dataset version and assigned range. Reading a Flight descriptor,
+opening a FILE range or converting arrays is not consumption acknowledgement.
+One descriptor row represents exactly one frame, so each invocation requests
+only the next `frame_budget` rows (or the remaining shorter interval),
+draining those reads to successful terminal EOF. It does not request a
+larger range and discard prefetched descriptors. The immutable checkpoint
+still covers the application's entire original assignment.
+
+The component regression uses actual PyArrow Flight, disk-backed HTTP FILE
+ranges and a real SQLite application transaction. A bounded interval followed by
+a fresh client and restored checkpoint reads only the remaining media and
+descriptors. An optional external NumPy qualification reuses the same flow
+with actual array views; run it in an application environment that supplies NumPy:
+
+```bash
+python pangrova-client/pangrova-client-python/tests/qualification/rgbd_numpy_consumer.py
+```
+
+Neither component qualification proves distributed trainer execution, a managed
+production Native Worker, or retention of externally referenced media.
+
+## External document and image shard supply
+
+For applications that consume grouped image/text samples or document
+payloads as local archives, `examples/python/multimodal_shard.py` writes one
+bounded, uncompressed standard TAR shard from an exact materialized Dataset
+range. The application owns the descriptor table and the selected FILE
+space. Publish the following columns in its descriptor Dataset:
+
+| Column | Meaning |
+| --- | --- |
+| `sample_id` | Stable application sample ID (string) |
+| `caption` | UTF-8 text or annotation (string, at most 1 MiB) |
+| `media_path`, `media_version`, `media_size`, `media_etag` | Exact relative FILE location and original conditional read identity; size is BIGINT, ETag may be null |
+| `media_sha256`, `media_type` | Original content SHA-256 and declared MIME (PNG, JPEG, plain text, PDF, MP4 or WAV) |
+
+The immutable ordinal is the archive member stem. Each sample comprises
+`<ordinal>.txt` (caption), `<ordinal>.png`, `.jpg`, `.document.txt`,
+`.pdf`, `.mp4` or `.wav` (original media), and `<ordinal>.json` (Dataset/FILE identity and
+checksums). WebDataset 1.0.2 and a PyTorch 2.5.1 DataLoader reopened two
+such shards in local qualification. An Iceberg and a Lance source supplied
+four text and PNG samples. A historical CTAS selected the original rows
+after both sources advanced. The client then published a materialized Dataset
+from the resulting Iceberg snapshot and exported its two ranges. A local
+Transformers 4.57.3 tokenizer reproduced the expected token IDs, and its
+ViT image processor reproduced every channel of both 8 × 6 images. The
+application retained each original FILE version and checked its SHA-256.
+
+A second four-sample run included MP4 and PCM WAV alongside text and PNG.
+The client reopened the two TAR shards through WebDataset. PyAV decoded all
+three 16 × 16 RGB frames and their presentation times (0, 0.25 and 0.5
+seconds). Python's WAV reader verified all 1,024 mono samples at 8 kHz.
+The media bytes came from the original FILE versions.
+
+### Publish a revision with caption embeddings
+
+Keep the descriptor Dataset version and the external model digest alongside
+the feature backfill. In the local text/image example, Ollama returned 384
+coordinates per caption for `all-minilm`. The application wrote the sample ID,
+event time, quality flag, model digest and JSON-encoded vector to Lance, then
+ran `MATERIALIZE FEATURE VIEW … VERSION 1 SNAPSHOT '…'` against the selected
+Lance version. A later append was excluded and the quality filter retained
+five feature rows, including a repeated input.
+
+To construct the revised training input, bind the **same** Lance version and the
+descriptor Iceberg snapshot when joining. For example, substitute the captured
+numeric source versions for the placeholders below.
+
+```sql
+CREATE TABLE lake.training.caption_training_v2 AS
+SELECT DISTINCT d.sample_id, d.caption, d.media_path, d.media_version,
+       d.media_size, d.media_etag, d.media_sha256, d.media_type,
+       f.embedding_dim, f.model_digest, f.vector_json
+FROM lake.training.descriptors FOR VERSION AS OF <descriptor_snapshot> AS d
+JOIN features.training.captions FOR VERSION AS OF <feature_version> AS f
+  ON d.sample_id = f.sample_id
+WHERE f.quality = 1
+```
+
+Publish training Dataset version 2 with its `source_snapshots` bound to the
+resulting Iceberg snapshot. The Python range client reopened both published
+versions. Version 1 returned the original four captions and the original
+manifest hash. Version 2 returned four unique rows with each model digest
+and all 384 coordinates matching the external model response.
+
+Choose fixed partitions, a maximum sample count and a bounded local shard
+size. One invocation exports one shard and prints its resulting application
+cursor and artifact receipt:
+
+```bash
+python examples/python/multimodal_shard.py \
+  --dataset lake.training.image_text --version 7 \
+  --volume lake.training.media --worker-origin https://worker.example:8081 \
+  --output-dir /approved/shards --partitions 8 --partition 3 \
+  --max-samples 128 --max-shard-bytes 536870912 > state-next.json
+```
+
+Persist the printed state with the artifact receipt before advancing the
+application's assignment. The next invocation uses the same options and
+`--checkpoint state-next.json`; write its new state to a separate file.
+The exported shard's filename is deterministic for the fixed job assignment
+and ordinal interval. An exact replay may reuse an existing byte-identical
+artifact, never overwrite conflicting output. The example requires a local
+POSIX output directory supporting hard links and directory synchronization;
+one application writer owns each assignment. Saving the printed cursor is
+not automatically atomic with installing a filesystem artifact. An export
+checkpoint confirms only the source ordinal and the application's artifact
+receipt; it does not restore a trainer's sample order, shuffle/RNG state,
+batch or distributed worker topology, model or optimizer state.
+
+For applications with transactional output, the `export_shard` function
+provides the complete verified private shard to a publication callback
+`publish(before, after, artifact)`. The callback owns committing the output
+receipt and its checkpoint together. A completed checkpoint opens no
+Dataset or FILE stream. Each source is located from its selected descriptor
+and exact FILE version, not by listing storage directories. The original read
+uses one authorized sequential FILE range per media object in bounded chunks
+and verifies its full SHA-256 before publication. The example never collects the full media file into
+memory; its TAR copy window is 64 KiB and its configured per-shard disk limit
+is at most 512 MiB. Choose fixed limits appropriate for the media before
+starting an assignment. If its exact selected shard cannot fit, no output
+receipt or checkpoint is published; the application must explicitly choose
+a new suitable assignment rather than silently changing its saved identity.
+External current-version media must still be retained and independently
+authorized; the descriptor does not pin external bytes.
+
+The component regression uses actual PyArrow Flight, file-backed HTTP ranges,
+a real synthetic PNG and multi-MiB UTF-8 document, standard-library TAR
+readback and a SQLite application receipt/checkpoint transaction. A fresh
+reader following a committed shard opens only the remaining Dataset range.
+This is not a deployed Native Worker or a distributed training benchmark.
+
+## External typed Parquet interchange
+
+Applications using Arrow Dataset, Hugging Face Datasets, Ray Data, Spark, or
+another Parquet-capable framework can consume an explicit immutable
+materialized range through the repository's
+[parquet_dataset_export.py](https://github.com/pangrova-io/pangrova/blob/main/examples/python/parquet_dataset_export.py)
+example. This is an external interchange file, **not** a new Pangrova
+connector or a server-side export/publication capability. No new SDK
+dependency is required beyond its existing Arrow extra.
+
+A local check exported 16 ordered `BIGINT`/`INTEGER` pairs, including IDs above
+2⁵³, from a frozen materialized version. Hugging Face Datasets 4.0.0 and Ray Data
+2.60.1 reopened the Parquet file and matched the row order and value digest from
+PyTorch and JAX readers of the same version. TensorFlow 2.22.0 matched that digest
+after writing and reopening a TFRecord with serialized INT64 and INT32 tensors.
+The macOS check ran PyArrow 20.0.0 and TensorFlow in separate processes because
+loading their native libraries together failed during initialization.
+
+LeRobot 0.7.1 also reopened the numeric pairs as two offline episodes. Its
+declared feature schema preserved the INT32 action, while its default scalar
+reader returned an INT64 tensor. The consumer checked the value range before
+converting the action back to INT32. This check covered numeric frames.
+
+```bash
+python examples/python/parquet_dataset_export.py \
+  --dataset lake.training.samples --version 7 \
+  --column id --column embedding --column capture \
+  --start 0 --stop 1000000 --max-rows 65536 --row-group-rows 4096 \
+  --max-bytes 536870912 --output-dir /application/approved-files
+```
+
+One invocation prepares one bounded file (at most 65,536 rows with these
+options). It reads the chosen columns via authenticated, version-specific
+Flight ranges, writes typed Arrow batches directly to Parquet 2.6 with ZSTD,
+and verifies the completed footer, row count and Arrow schema before making
+the output available. Schema metadata, fixed-size vectors, decimal values,
+nested fields and nanosecond timestamps remain typed; the example does not
+convert them to Python dictionaries or pandas. Use a schema supported by
+the Arrow Parquet writer and the intended consumer. The example coalesces
+adjacent typed inputs across Flight pages into row groups of at most the
+requested size, conservatively retaining at most 4 MiB of referenced input
+buffers for pending groups. A larger already bounded input is written directly;
+the existing maximum of 4,096 row groups and encoded-file byte budget remain
+unchanged. Row groups can be smaller when the buffer ceiling requires it.
+Neither the pending-buffer ceiling nor Parquet compression guarantees a fixed
+encoder or total process memory footprint.
+
+The file's `pangrova.dataset-publication` footer holds the immutable Dataset
+manifest, exact mixed-format source version vector, projection and original
+global ordinal interval for that file. It is metadata, not an authorization
+grant or a server-issued publication receipt. The example never enumerates
+source storage directories. It streams one bounded input batch, admits at
+most 4,096 row groups and at most 512 MiB encoded output, including footer
+bytes. If the caller's selected rows exceed a limit, reduce the assigned
+file rows and reopen the unchanged application checkpoint.
+
+The CLI emits a content-addressed file receipt and a candidate checkpoint.
+The application must durably choose the receipt and commit its position
+together before the next invocation (pass only that committed
+`checkpoint` JSON object via `--checkpoint`). The library-style
+`export_parquet` function accepts the same application-owned commit callback
+as the other ordered consumers. A completed checkpoint opens no further
+read. Independent encoders or Flight batch boundaries can change Parquet
+bytes on replay; do not infer byte-identical encoding or trainer exactly-once
+from the stable logical range. An unpublished candidate is not part of the
+committed data set.
+
+For an exactly published **zero-row materialization**, omit `--start`,
+`--stop` and `--checkpoint`. Select the columns as usual. The example uses
+the authenticated, retained Arrow schema from the existing version endpoint to
+produce a strictly typed zero-row Parquet file (no row groups and no Flight
+request). It independently reopens the file before reporting the candidate
+receipt. Its `pangrova-empty-parquet-v1` footer records the original immutable
+manifest and projected columns, not a fabricated range or consumption
+checkpoint. The CLI returns `"checkpoint": null`; the application owns
+publication of the schema-only candidate just as it owns populated files. The
+library-style `export_empty_parquet` accepts an artifact-only callback.
+If publication schema evidence is absent, or a selected type cannot make the
+same strict Arrow/Parquet round trip even with zero rows, the export fails
+without reporting a candidate. External framework-specific empty-input
+semantics still require qualification.
+
+The downstream framework receives the **explicit committed file list**, not
+a mutable directory scan. For example, with official PyArrow:
+
+```python
+import pyarrow.dataset as ds
+
+# Load these paths from the application's verified output receipt manifest.
+scanner = ds.dataset(committed_parquet_paths, format="parquet").scanner(
+    columns=["id", "embedding"], batch_size=4096,
+    batch_readahead=0, fragment_readahead=0
+)
+for batch in scanner.to_batches():
+    print(batch.num_rows)
+```
+
+Validate every receipt's exact size/digest and file interval before including
+it in the list. The application assigns workers and controls training
+shuffle, RNG, optimizer state, and coordinated checkpoints. The Arrow-only
+contract fixture independently reads the real generated files with Arrow
+Dataset Scanner after a SQLite application receipt/cursor commit, and checks
+the exact nested typed values, including nanosecond time and BIGINT IDs.
+The three-format vector in that fixture exercises the public metadata
+contract, not the physical connectors. Deployed mixed-format Native/Flight
+execution, alternate framework installation and throughput are separately
+qualified.

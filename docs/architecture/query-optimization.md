@@ -79,7 +79,10 @@ Guarantees:
   quarantined attempts are retried after the quiescing grace even while their
   anchor lives. A live coordinator is never robbed of its in-flight attempt.
 - Reader-pin insertion serializes with generation collection, so a generation
-  selected by GC cannot be dropped after a concurrent reader pinned it.
+  selected by GC cannot be dropped after a concurrent reader pinned it. When
+  the connector owns a retained output and the query has its committed receipt,
+  the reader must reopen that exact version. A missing hold is not a reason
+  to read the connector's current version.
 - A scheduled refresh that loses to a concurrent publication releases its
   lease and retries after the base backoff without counting a failure.
   Reconciliation, source-pin reclamation, and GC run on their own executor, so
@@ -95,7 +98,10 @@ Guarantees:
   proves the commit or proves its absence settles the attempt. `DROP` settles
   every remaining attempt of the object, so a quarantined name can be recreated.
 - A replayed command id is scoped to the object that recorded it and re-checks
-  the caller's authority before returning the stored outcome.
+  the caller's authority before returning the stored outcome. If two calls
+  race to publish that same reserved attempt, only the winning transaction
+  moves the head. The other call can return that exact committed publication
+  after its transaction rolls back, without issuing another write.
 
 ### 2.3 Query Rewrite
 
@@ -970,10 +976,14 @@ This section defines the metrics and tracing integration points for the query op
 
 From the span hierarchy defined in [14 §8.2](./observability.md):
 
-- `query.optimize` — Top-level optimization span (Coordinator, INTERNAL)
-  - `query.optimize.rbo` — Rule-based optimization phase
-  - `query.optimize.cbo` — Cost-based optimization phase
-  - `query.optimize.statistics` — Statistics collection phase
+`QueryTracer.startPhaseSpan(phase, parent)` produces a `query.<phase>` span, but no production
+caller starts an optimization-phase span today. The spans below are therefore **not emitted** and
+must not be relied on by dashboards, alerts or SLOs:
+
+- `query.optimize` — Top-level optimization span (not emitted)
+  - `query.optimize.rbo` — Rule-based optimization phase (not emitted)
+  - `query.optimize.cbo` — Cost-based optimization phase (not emitted)
+  - `query.optimize.statistics` — Statistics collection phase (not emitted)
 
 ### 10.3 Log Events
 

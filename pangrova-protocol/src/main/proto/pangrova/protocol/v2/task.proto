@@ -8,6 +8,7 @@ import "pangrova/protocol/v2/common.proto";
 import "pangrova/protocol/v2/connector.proto";
 import "pangrova/protocol/v2/execution_binding.proto";
 import "pangrova/protocol/v2/capability.proto";
+import "pangrova/protocol/v2/lance_realtime.proto";
 
 enum TaskKind {
   TASK_KIND_UNSPECIFIED = 0;
@@ -19,6 +20,7 @@ enum TaskKind {
   TASK_KIND_BACKGROUND_VALIDATE = 6;
   TASK_KIND_BACKGROUND_EXPORT = 7;
   TASK_KIND_CDC_INGEST = 8;
+  TASK_KIND_COMPACT_STAGE = 9;
 }
 
 message PartitionValue {
@@ -54,6 +56,9 @@ message DataSplit {
   // Paimon publication root from the accepted append and original object reservation.
   // Bound into the exact split identity and validated against the Worker storage namespace.
   optional string paimon_exact_table_root = 15;
+  // Lance dataset root from the accepted partition and original object reservation.
+  // Bound into the exact split identity and validated against the Worker storage namespace.
+  optional string lance_exact_table_root = 16;
 }
 
 message SecurityContext {
@@ -124,6 +129,69 @@ message TaskRequest {
   reserved "build_key_ordinal";
   // Up to four sorted, distinct BIGINT columns in the producer ExchangeRel output.
   repeated uint32 build_key_ordinals = 24;
+  // One isolated maintenance group, never a publication or GC command.
+  CompactionStageAdmission compaction_stage = 25;
+  // Server-authored immutable Dataset source manifest identity for one retained
+  // realtime history READ. Independently checked against its held original read.
+  bytes source_manifest_sha256 = 26;
+}
+
+// The exact, immutable metadata-only admission for one Worker compaction stage.
+message CompactionStageAdmission {
+  CatalogExecutionBinding catalog = 1;
+  string schema_name = 2;
+  string table_name = 3;
+  string table_id = 4;
+  string run_id = 5;
+  string maintenance_holder = 6;
+  uint64 maintenance_epoch = 7;
+  string format = 8;
+  string format_table_uuid = 9;
+  string table_location = 10;
+  string schema_fingerprint = 11;
+  string source_version = 12;
+  string plan_fingerprint = 13;
+  string admission_sha256 = 14;
+  CompactionStageBudget budget = 15;
+  uint64 page_ordinal = 16;
+  CompactionStageGroup group = 17;
+  string group_attempt_id = 18;
+}
+
+message CompactionStageBudget {
+  uint32 max_groups_per_page = 1;
+  uint32 max_reference_bytes_per_page = 2;
+  uint32 max_input_files_per_group = 3;
+  uint64 max_input_bytes_per_group = 4;
+  uint64 max_working_set_bytes_per_group = 5;
+  uint32 max_output_files_per_group = 6;
+  uint64 max_output_bytes_per_group = 7;
+}
+
+message CompactionStageGroup {
+  uint64 ordinal = 1;
+  string layout_fingerprint = 2;
+  string partition_fingerprint = 3;
+  optional uint32 bucket = 4;
+  string input_inventory_sha256 = 5;
+  string input_reference = 6;
+  uint32 input_files = 7;
+  uint64 input_bytes = 8;
+  uint64 working_set_bytes = 9;
+}
+
+// Stage output evidence, separate from actual Worker task drain and catalog publication.
+message CompactionStageReceipt {
+  string table_id = 1;
+  string run_id = 2;
+  string admission_sha256 = 3;
+  uint64 group_ordinal = 4;
+  string group_attempt_id = 5;
+  string input_inventory_sha256 = 6;
+  string output_inventory_sha256 = 7;
+  string receipt_reference = 8;
+  uint32 output_files = 9;
+  uint64 output_bytes = 10;
 }
 
 // One bounded Worker-side CDC ingest attempt. The binding is admitted once and
@@ -147,6 +215,8 @@ message CdcIngestBinding {
   // Positive observed provider-owned physical identity, independently of stream owner epoch.
   // The actual Worker data consumer must observe this incarnation before and after staging.
   string source_incarnation = 13;
+  // Only the separately qualified independent event-table output carries this original allocation.
+  RealtimeEventOutputAllocation realtime_output = 14;
 }
 
 enum CdcWriteOperation {
@@ -184,6 +254,81 @@ message ObjectStoreExecutionBinding {
   // may be selected; local storage has neither remote settings field.
   S3ExecutionSettings s3 = 4;
   OssExecutionSettings oss = 5;
+  // Worker-local only. Present solely on the exact issued ordinary OSS CREATE.
+  OrdinaryOssWritePolicy ordinary_oss_write_policy = 6;
+  // Worker-local evidence of the independently qualified original scalar READ.
+  // This binds the existing admission, not a new permission or stored state.
+  QualifiedLanceScalarRead qualified_lance_scalar_read = 7;
+  // Worker-local evidence of independent original official ranked read qualification.
+  QualifiedLanceOfficialIndexRead qualified_lance_official_index_read = 8;
+  // Worker-local only: the original held accepted OSS Blob read. The
+  // current read owner projects the original catalog's encryption scope;
+  // there is no ordinary write policy or new storage authority here.
+  QualifiedLanceOssBlobRead qualified_lance_oss_blob_read = 9;
+  // Worker-local original private initial managed Blob CREATE output.
+  // This is neither an ordinary file writer nor an independent read lease.
+  QualifiedLanceOssBlobWrite qualified_lance_oss_blob_write = 10;
+  // Worker-local proof of the existing exact admitted Dataset source/read task.
+  // Its immutable source manifest and selection already passed original read
+  // owner checks. This adds neither a stored grant nor a credential.
+  QualifiedLanceRealtimeHistoryRead qualified_lance_realtime_history_read = 11;
+  // Worker-local only; binds the existing signed Paimon logical READ role to its original task and route.
+  QualifiedPaimonOssLogicalRead qualified_paimon_oss_logical_read = 12;
+}
+
+message QualifiedPaimonOssLogicalRead {
+  bytes task_sha256 = 1;
+  bytes scope_sha256 = 2;
+}
+
+message QualifiedLanceRealtimeHistoryRead {
+  bytes task_sha256 = 1;
+  bytes selection_sha256 = 2;
+  bytes source_manifest_sha256 = 3;
+}
+
+message QualifiedLanceOssBlobWrite {
+  enum OwnerRole {
+    OWNER_ROLE_UNSPECIFIED = 0;
+    ORIGINAL_INPUT = 1;
+    STAGE_PRODUCER = 2;
+    MEMBER_VERIFY = 3;
+    CANDIDATE_OBSERVER = 4;
+  }
+  bytes request_sha256 = 1;
+  bytes scope_sha256 = 2;
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 3;
+  string kms_key_id = 4;
+  OwnerRole owner_role = 5;
+}
+
+message QualifiedLanceOssBlobRead {
+  bytes request_sha256 = 1;
+  bytes scope_sha256 = 2;
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 3;
+  string kms_key_id = 4;
+}
+
+message QualifiedLanceOfficialIndexRead {
+  bytes task_sha256 = 1;
+  bytes selection_sha256 = 2;
+}
+
+message QualifiedLanceScalarRead {
+  bytes task_sha256 = 1;
+  bytes selection_sha256 = 2;
+}
+
+// Projected from the immutable original Catalog revision, never a write grant.
+message OrdinaryOssWritePolicy {
+  enum ServerSideEncryption {
+    UNSPECIFIED = 0;
+    AES256 = 1;
+    KMS = 2;
+  }
+  ServerSideEncryption server_side_encryption = 1;
+  string kms_key_id = 2;
+  bytes scope_sha256 = 3;
 }
 
 message S3ExecutionSettings {
@@ -262,6 +407,81 @@ message LanceWriteBinding {
   string allocation_staging_prefix = 11;
   // Exact PG-accepted base. Positive read versions require it; CREATE forbids it.
   AcceptedSourceSnapshotRef base_snapshot = 12;
+  // Private managed original-input producer companion. The ordinary Dataset
+  // writer does not consume it or gain capability merely from its presence.
+  OriginalArrowInputAllocation original_input_allocation = 13;
+  OriginalArrowInputTaskIssuance original_input_task = 14;
+  // Ordinary bounded file metadata, never a Blob or Artifact authority.
+  // The task attempt and data URI are assigned by the original dispatch owner.
+  OrdinaryDatasetFileIssuance ordinary_file = 15;
+  LanceDatasetSchemaProfile schema_profile = 16;
+  // Exact ordered top-level VECTOR declarations from the original ordinary output handle.
+  repeated OrdinaryDatasetVectorColumn ordinary_file_vectors = 17;
+}
+
+message OrdinaryDatasetVectorColumn {
+  uint32 column_ordinal = 1;
+  LogicalType type = 2;
+}
+
+// One ordinary V2.0 data-file allocation. Bounds are present in the original
+// connector template; the attempt and data URI are present only after binding.
+// Publication requires a separately qualified Worker and exact object receipt.
+message OrdinaryDatasetFileIssuance {
+  uint64 maximum_file_bytes = 1;
+  uint64 maximum_transaction_bytes = 2;
+  uint64 writer_cache_bytes = 3;
+  TaskAttemptId task_attempt = 4;
+  string data_uri = 5;
+  // For APPEND only: the original accepted exact manifest, independently reopened.
+  LanceReadObjectReceipt base_manifest = 6;
+  // Explicit original logical file-count cap. Zero retains the original single-file cohort.
+  uint32 maximum_files = 7;
+  // Exact attempt-bound roster, populated only for two or more allocated DATA files.
+  // The first member is data_uri; subsequent members use the original ordinal.
+  repeated string data_uris = 8;
+}
+
+// Private original Arrow producer allocation. The ordinary LanceWriteBinding
+// remains the original Dataset CREATE owner; this metadata-only companion does
+// not grant a public write operation, object-store permissions or publication.
+message OriginalArrowInputAllocation {
+  string write_id = 1;
+  string generation = 2;
+  Checksum dataset_schema_fence_sha256 = 3;
+  repeated string write_column_names = 4;
+  bytes logical_schema_ipc = 5;
+  Checksum logical_schema_sha256 = 6;
+  uint64 maximum_rows = 7;
+  uint64 maximum_object_bytes = 8;
+  uint64 maximum_total_bytes = 9;
+  uint32 maximum_objects = 10;
+  // Optional original server-selected media; its canonical bytes enter the
+  // V156 allocation SHA. This is not a raw URI or read authorization.
+  OriginalArrowRetainedMediaInput retained_media = 11;
+}
+
+// First private retained-media cohort: one selected original cell and one
+// elected destination row in the singleton logical Blob field.
+message OriginalArrowRetainedMediaInput {
+  LanceBlobSelection selection = 1;
+  LanceBlobPlanResult original_plan = 2;
+  LanceReadObjectReceipt payload = 3;
+  uint64 range_offset = 4;
+  uint64 range_length = 5;
+  Checksum range_sha256 = 6;
+  string destination_column = 7;
+  string source_hold_id = 8;
+  string execution_id = 9;
+}
+
+// One attempt's fixed, originally reserved immutable object slots. The
+// producer may fill an ordered prefix; unused slots retain their issuance.
+message OriginalArrowInputTaskIssuance {
+  TaskAttemptId task_attempt = 1;
+  Checksum logical_allocation_sha256 = 2;
+  ArtifactStorageAuthority storage_authority = 3;
+  repeated string object_uris = 4;
 }
 
 // Connector-owned, versioned serialization of the exact output handle

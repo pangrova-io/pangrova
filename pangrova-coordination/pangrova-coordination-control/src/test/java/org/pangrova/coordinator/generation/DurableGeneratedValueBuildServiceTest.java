@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers;
 
 import org.pangrova.metadata.testinfra.TableWriteAuthorityFixture;
@@ -12,6 +13,9 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.coordinator.ai.embedding.DurableGeneratedValueBuildService;
 import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator;
+import org.pangrova.coordinator.ai.embedding.GeneratedValueCleanupRecoveryFixture;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.persistence.generation.api.enums.SnapshotPinState;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.execution.task.DispatchResult;
@@ -51,6 +55,22 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.index.CommitEvent;
 import org.pangrova.connector.api.enums.CommitEventType;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.enums.Privilege;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
+import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
+import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
+import org.pangrova.persistence.security.postgresql.rowfilter.JdbcRowPolicyStore;
+import org.pangrova.security.policy.authorization.DynamicRbacAccessControl;
+import org.pangrova.security.rowfilter.RowLevelSecurityFilter;
+import org.pangrova.security.mask.ColumnMaskingProcessor;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget;
+import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement;
+import org.pangrova.parser.api.ast.statement.CancelBackfillStatement;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory;
+import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
+import org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -160,7 +180,351 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                     assertThat(property.getValue().getStringValue()).isEqualTo("VECTOR(768)");
                 });
 
+        var pin = store.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId).orElseThrow();
+        assertThat(pin.state()).isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.PINNED);
+        assertThat(pin.reservation().source().commitFingerprint()).isEqualTo(fingerprint);
+        assertThat(pin.reservation().sourceSnapshot()).isEqualTo(SNAPSHOT);
         assertFirstPinnedPage(jobId);
+    }
+
+    @Test
+    void oneCommittedWriteSchedulesEachGeneratedColumnWithItsOriginalProjection() throws Exception {
+        verifyMultiColumnBuilds(SharedPostgresContainer.migratedDataSource("generated_multicolumn"));
+    }
+
+    @Test
+    void recoversAnOriginalSourceReleaseAfterConnectorCompletionWithoutLedgerAck() throws Exception {
+        verifyMultiColumnBuilds(SharedPostgresContainer.migratedDataSource("generated_cleanup_recovery"), true);
+    }
+
+    static void verifyMultiColumnBuilds(javax.sql.DataSource db) throws Exception {
+        verifyMultiColumnBuilds(db, false);
+    }
+
+    static void verifyMultiColumnBuilds(javax.sql.DataSource db, boolean interruptedRelease) throws Exception {
+        var original = definitions().getDefinitions(0);
+        var generated = GeneratedColumnSet.newBuilder().setSchemaVersion(1)
+                .addDefinitions(original.toBuilder().clearSourceColumns().addSourceColumns("title"))
+                .addDefinitions(original.toBuilder().setTargetColumn("body_embedding")
+                        .clearSourceColumns().addSourceColumns("body")).build();
+        var fields = new java.util.ArrayList<>(GeneratedBuildTestConnectors.sdkColumns());
+        fields.add(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("body_embedding",
+                org.pangrova.types.enums.PangrovaType.VARBINARY));
+        var connector = new SnapshotConnector(GeneratedColumnMetadataCodec.encode(generated), SNAPSHOT,
+                () -> {}, fields);
+        var handle = new ConnectorCatalogHandle(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of()), connector);
+        var registry = new FixedCatalogRegistry(handle);
+        var jobs = ModelAuthorityFixtures.artifacts().builds(db);
+        var journal = new JdbcWriteCommitJournal(db);
+        GeneratedAuthorityTestFixtures.provisionModel(db);
+        var scope = GeneratedAuthorityTestFixtures.scope(db, TABLE,
+                handle.getMetadata(session()).getTableMetadata(session(), new SnapshotTableHandle("")), generated);
+        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(db, TENANT, "alice", scope);
+        var buildService = new DurableGeneratedValueBuildService(jobs,
+                ModelAuthorityFixtures.artifacts().generatedSubmissions(db), new SnapshotGenerationSplitPlanner(registry),
+                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system", registry,
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+        buildService.bindSourceCompiler(selectedCompiler((sql, actor) -> {
+            var columns = sql.startsWith("SELECT \"title\"") ? List.of("title") : List.of("body");
+            return GeneratedProtectedInputFixtures.compiled(columns, fields, columns);
+        }));
+        var coordinator = new GeneratedValueMaterializationCoordinator(registry, buildService, db, journal,
+                ModelAuthorityFixtures.models(),
+                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
+                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
+                TableWriteAuthorityFixture.create());
+        coordinator.activateCatalogs(Set.of("lake"));
+        String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(journal, scope);
+        String later = GeneratedAuthorityTestFixtures.recordCommit(journal, scope, "second-generated-write");
+        var event = new CommitEvent(TENANT, "lake", "sales", "documents", List.of(), List.of(), Instant.now(),
+                SNAPSHOT, CommitEventType.APPEND, fingerprint);
+        // The original committed declaration is still exactly available, even though a
+        // legal later current schema now exposes an additional column.
+        var evolved = new java.util.ArrayList<>(fields);
+        evolved.add(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column("later",
+                org.pangrova.types.enums.PangrovaType.VARCHAR, java.util.OptionalInt.of(fields.size() + 1)));
+        connector.evolveCurrentDeclaration(evolved);
+        coordinator.onCommit(event);
+        var first = jobs.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()).stream()
+                .map(GenerationJobStore.RunnableJob::key).toList();
+        assertThat(first).hasSize(2);
+        var actual = new java.util.HashMap<String, String>();
+        for (var key : first) {
+            var job = jobs.findJob(TENANT, key.jobId()).orElseThrow();
+            assertThat(job.sourceSnapshot()).isEqualTo(SNAPSHOT);
+            assertThat(job.expectedPages()).isEqualTo(2);
+            var dispatch = jobs.findDispatchSpec(TENANT, key.jobId()).orElseThrow();
+            assertThat(dispatch.authorizationScope()).isEqualTo(scope);
+            var bindings = OperatorBindingSet.parseFrom(dispatch.stageGraph().requireStage(0).bindingSetBytes());
+            assertThat(bindings.getBindingsCount()).isEqualTo(2);
+            assertThat(bindings.getBindings(0).getModel().getModel().getVersion()).isEqualTo("model-v7");
+            var values = bindings.getBindings(1).getOutputArtifact().getPropertiesList().stream()
+                    .filter(property -> property.getName().equals("target_column")
+                            || property.getName().equals("source_column.0"))
+                    .collect(java.util.stream.Collectors.toMap(org.pangrova.protocol.v2.NamedValue::getName,
+                            property -> property.getValue().getStringValue()));
+            actual.put(values.get("target_column"), values.get("source_column.0"));
+        }
+        assertThat(actual).containsExactlyInAnyOrderEntriesOf(Map.of("embedding", "title", "body_embedding", "body"));
+        assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+        coordinator.onCommit(event);
+        assertThat(jobs.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()))
+                .extracting(GenerationJobStore.RunnableJob::key).containsExactlyInAnyOrderElementsOf(first);
+        // A second independently COMMITTED write with the same source generation acknowledges
+        // only its own redo anchor; the original pin owner and first write remain immutable.
+        coordinator.onCommit(new CommitEvent(TENANT, "lake", "sales", "documents", List.of(), List.of(),
+                Instant.now(), SNAPSHOT, CommitEventType.APPEND, later));
+        assertThat(journal.isDeferredWorkAcknowledged(later)).isTrue();
+        assertThat(jobs.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()))
+                .extracting(GenerationJobStore.RunnableJob::key).containsExactlyInAnyOrderElementsOf(first);
+        for (var key : first) {
+            var held = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, key.jobId()).orElseThrow();
+            assertThat(held.reservation().source().commitFingerprint()).isEqualTo(fingerprint);
+            assertThat(held.state()).isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.PINNED);
+            assertThat(jobs.findSnapshotPinForJob(TENANT, key.jobId())).isEmpty();
+        }
+        var index = jobs.reserveSnapshotPin(new org.pangrova.persistence.generation.api.job.SnapshotPinReservation(
+                TENANT, "independent-index-fixture", 1, "original-attempt", TABLE.toString(), SNAPSHOT,
+                new org.pangrova.generation.api.job.GenerationSubmissionAuthority(TENANT, "alice", scope),
+                Instant.now()));
+        assertThat(index.state()).isEqualTo(org.pangrova.persistence.generation.api.enums.SnapshotPinState.INTENDED);
+        assertThat(jobs.findSnapshotPin(TENANT, index.pinOwner())).isPresent();
+        verifyRetainedReadAndCleanup(db, jobs, registry, buildService, first, interruptedRelease);
+    }
+
+    /** Ordinary real PG publication/retention and drain fixture, not actual Native object IO. */
+    private static void verifyRetainedReadAndCleanup(javax.sql.DataSource db, PostgresGenerationJobStore jobs,
+            FixedCatalogRegistry registry, DurableGeneratedValueBuildService service,
+            List<GenerationJobKey> keys, boolean interruptedRelease) throws Exception {
+        var selectedJob = jobs.findJob(TENANT, keys.get(0).jobId()).orElseThrow();
+        var other = keys.stream().filter(key -> !key.jobId().equals(selectedJob.jobId())).findFirst().orElseThrow();
+        var otherJob = jobs.findJob(TENANT, other.jobId()).orElseThrow();
+        var saved = new java.util.ArrayList<org.pangrova.protocol.v2.DataSplit>();
+        var publications = ModelAuthorityFixtures.artifacts().generatedPublications(db);
+        try (var execution = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(db);
+                var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(registry);
+            var validator = new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(
+                    jobs, registry, session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation);
+            validator.validate(selectedJob);
+            for (int ordinal = 0; ordinal < selectedJob.expectedPages(); ordinal++) {
+                var now = Instant.now();
+                var page = jobs.claimNextPage(TENANT, selectedJob.jobId(),
+                        execution.takeOwnership(TENANT, selectedJob.jobId(), "generated-coordinator", 7), 7,
+                        Duration.ofMinutes(1), now).orElseThrow();
+                var split = org.pangrova.protocol.v2.DataSplit.parseFrom(page.splits().get(0).canonicalSplitBytes());
+                saved.add(split);
+                var object = split.getDataObjectId();
+                var values = new org.pangrova.generation.api.output.GenerationOutput("values-" + ordinal,
+                        selectedJob.stagingUri() + "/values-" + ordinal, "GENERATED_VALUES", object, 0,
+                        org.pangrova.generation.api.enums.GenerationOutputScope.SOURCE_OBJECT, 1024, 2,
+                        "a".repeat(64), "");
+                var locators = new org.pangrova.generation.api.output.GenerationOutput("locators-" + ordinal,
+                        selectedJob.stagingUri() + "/locators-" + ordinal, "ROW_LOCATORS", object, 1,
+                        org.pangrova.generation.api.enums.GenerationOutputScope.SOURCE_OBJECT, 128, 2,
+                        "b".repeat(64), "");
+                assertThat(jobs.completePage(org.pangrova.metadata.testinfra.GenerationArtifactReportFixture.completion(
+                        selectedJob, page, List.of(values, locators), now))).isTrue();
+            }
+            var now = Instant.now();
+            var claim = jobs.claimReadyForPublication(TENANT, selectedJob.jobId(),
+                    execution.takeOwnership(TENANT, selectedJob.jobId(), "generated-coordinator", 7), 7,
+                    Duration.ofMinutes(1), now).orElseThrow();
+            validator.validate(claim);
+            publications.publishClaimed(claim, "generated-coordinator", 7, now);
+
+            var catalog = registry.getCatalog("lake");
+            var metadata = catalog.getMetadata(session());
+            var selected = metadata.bindRead(session(), metadata.getTableHandle(
+                    session(), new org.pangrova.connector.api.metadata.table.SchemaTableName("sales", "documents"))
+                    .withTimeTravelSnapshot(SNAPSHOT));
+            var catalogWire = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(
+                    catalog.getDescriptor());
+            var actualSplits = saved.stream().map(split -> split.toBuilder().setCatalog(catalogWire).build()).toList();
+            var bindings = OperatorBindingSet.parseFrom(jobs.findDispatchSpec(TENANT, selectedJob.jobId())
+                    .orElseThrow().stageGraph().requireStage(0).bindingSetBytes());
+            String column = bindings.getBindings(1).getOutputArtifact().getPropertiesList().stream()
+                    .filter(property -> property.getName().equals("target_column")).findFirst().orElseThrow()
+                    .getValue().getStringValue();
+            var anchors = new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore(db);
+            var read = anchors.tryAcquireQuery("generated-held-read", "generated-coordinator", "read-process",
+                    Duration.ofMinutes(1), TENANT).orElseThrow().anchor();
+            var resolver = new org.pangrova.coordinator.generation.read.GeneratedValueGenerationBindingResolver(
+                    publications, jobs, validator::validate);
+            assertThat(resolver.resolveRetainedTemplate(TENANT, selectedJob.sourceId(), column, SNAPSHOT,
+                    actualSplits, selected, read.executionId())).isPresent();
+            assertThat(readReferences(db, read.executionId())).isEqualTo(1);
+            assertThat(anchors.releaseLocallyDrainedQuery(read)).isTrue();
+            assertThat(readReferences(db, read.executionId())).isZero();
+        }
+        grantGeneratedMaintenance(db);
+        var target = new GeneratedValueMaintenanceTarget(TENANT, "alice", TABLE.catalog(), TABLE.schema(),
+                TABLE.table());
+        assertThat(jobs.listOwnedGeneratedValueBuilds(target)).hasSize(2)
+                .extracting(org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus::state)
+                .containsExactlyInAnyOrder(GenerationJobState.PUBLISHED, GenerationJobState.QUEUED);
+        // Preserve the original grace-period fixture while using the actual owned cancellation transaction.
+        assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(),
+                Instant.now().minus(Duration.ofHours(2)))).isEqualTo(1);
+        assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(), Instant.now())).isZero();
+        if (interruptedRelease) {
+            recoverInterruptedSourceRelease(db, registry, jobs, otherJob.jobId());
+        } else {
+            service.cleanupDrainedSnapshotPins(() -> true);
+        }
+        assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, otherJob.jobId()).orElseThrow().state())
+                .isEqualTo(SnapshotPinState.RELEASED);
+        var published = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, selectedJob.jobId()).orElseThrow();
+        assertThat(published.state()).isEqualTo(SnapshotPinState.PINNED);
+        var owner = SnapshotPinOwner.forGeneratedValueGeneration(published.reservation().ownerDigest());
+        assertThat(fixtureSourcePins(registry)
+                .getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId())).hasSize(1);
+        assertThat(jobs.findPublishedGeneration(TENANT, selectedJob.artifactId(),
+                selectedJob.stagingGeneration(), selectedJob.sourceSnapshot())).isPresent();
+    }
+
+    private static org.pangrova.connector.api.index.SnapshotPinProvider fixtureSourcePins(FixedCatalogRegistry registry) {
+        return registry.getCatalog("lake").getMetadata(session()).getGeneratedValueSnapshotPinProvider(session())
+                .orElseThrow();
+    }
+
+    private static void recoverInterruptedSourceRelease(javax.sql.DataSource db, FixedCatalogRegistry registry,
+            PostgresGenerationJobStore jobs, String jobId) {
+        var held = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId).orElseThrow();
+        var original = held.reservation();
+        var owner = SnapshotPinOwner.forGeneratedValueGeneration(original.ownerDigest());
+        Instant claimedAt = Instant.now();
+        Instant cutoff = claimedAt.minus(Duration.ofHours(1));
+        var claim = jobs.claimGeneratedValueSnapshotPinCleanup(TENANT, original.pinOwner(), cutoff, claimedAt)
+                .orElseThrow();
+        assertThat(claim.state()).isEqualTo(SnapshotPinState.RELEASING);
+        assertThat(claim.reservation()).isEqualTo(original);
+
+        var pins = fixtureSourcePins(registry);
+        assertThat(pins.getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId()))
+                .hasSize(1);
+        // The first maintenance pass completed the exact connector effect but stopped before ledger finalization.
+        GeneratedValueCleanupRecoveryFixture.releaseBeforeFinalization(original, registry);
+        assertThat(pins.getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId()))
+                .isEmpty();
+        assertThat(jobs.listGeneratedValueSnapshotPinCleanup(10, cutoff, claimedAt.plusSeconds(1))).isEmpty();
+        assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId)).hasValueSatisfying(unsettled -> {
+            assertThat(unsettled.state()).isEqualTo(SnapshotPinState.RELEASING);
+            assertThat(unsettled.reservation()).isEqualTo(original);
+        });
+
+        var reopened = ModelAuthorityFixtures.artifacts().builds(db);
+        // Use the original durable operation's explicit clock: no sleeps, clock changes, or raw state updates.
+        assertThat(reopened.claimGeneratedValueSnapshotPinCleanup(TENANT, original.pinOwner(), cutoff,
+                claimedAt.plus(Duration.ofMinutes(14)))).isEmpty();
+        Instant successorAt = claimedAt.plus(Duration.ofMinutes(16));
+        assertThat(reopened.listGeneratedValueSnapshotPinCleanup(10, cutoff, successorAt))
+                .containsExactly(claim);
+        var resumed = reopened.claimGeneratedValueSnapshotPinCleanup(TENANT, original.pinOwner(), cutoff,
+                successorAt).orElseThrow();
+        assertThat(resumed.state()).isEqualTo(SnapshotPinState.RELEASING);
+        assertThat(resumed.reservation()).isEqualTo(original);
+        GeneratedValueCleanupRecoveryFixture.releaseBeforeFinalization(resumed.reservation(), registry);
+        assertThat(pins.getSnapshotPinsForIndex(TABLE.catalog(), TABLE.schema(), TABLE.table(), owner.indexId()))
+                .isEmpty();
+        assertThat(reopened.markGeneratedValueSnapshotPinReleased(TENANT, original.pinOwner(), successorAt)).isTrue();
+        var released = reopened.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId).orElseThrow();
+        assertThat(released.state()).isEqualTo(SnapshotPinState.RELEASED);
+        assertThat(released.reservation()).isEqualTo(original);
+        assertThat(reopened.findJob(TENANT, jobId)).hasValueSatisfying(job ->
+                assertThat(job.state()).isEqualTo(GenerationJobState.CANCELLED));
+        assertThat(reopened.listGeneratedValueSnapshotPinCleanup(10, cutoff, successorAt)).isEmpty();
+    }
+
+    private static int readReferences(javax.sql.DataSource db, String execution) throws java.sql.SQLException {
+        try (var connection = db.getConnection(); var statement = connection.prepareStatement(
+                "SELECT COUNT(*) FROM artifact_snapshot_pin_references WHERE execution_id=?")) {
+            statement.setString(1, execution);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new AssertionError("Missing original reference count");
+                return rows.getInt(1);
+            }
+        }
+    }
+
+    @Test
+    void zeroPageEmptyGenerationHasNoPretendPhysicalHold() throws Exception {
+        verifyEmpty(SharedPostgresContainer.migratedDataSource("generated_empty_retained"));
+    }
+
+    static void verifyEmpty(javax.sql.DataSource db) {
+        String empty = SnapshotGenerationSplitPlanner.EMPTY_SNAPSHOT;
+        var connector = new SnapshotConnector(GeneratedColumnMetadataCodec.encode(definitions()), empty,
+                () -> { throw new AssertionError("Exact EMPTY must not enumerate physical source splits"); });
+        var handle = new ConnectorCatalogHandle(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of()), connector);
+        var registry = new FixedCatalogRegistry(handle);
+        var jobs = ModelAuthorityFixtures.artifacts().builds(db);
+        var journal = new JdbcWriteCommitJournal(db);
+        GeneratedAuthorityTestFixtures.provisionModel(db);
+        var scope = GeneratedAuthorityTestFixtures.scope(db, TABLE,
+                handle.getMetadata(session()).getTableMetadata(session(), new SnapshotTableHandle("")), definitions());
+        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(db, TENANT, "alice", scope);
+        var service = new DurableGeneratedValueBuildService(jobs,
+                ModelAuthorityFixtures.artifacts().generatedSubmissions(db), new SnapshotGenerationSplitPlanner(registry),
+                new InventoryWorkerSelector(worker(true)), "s3://warehouse/system", registry,
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+        bindCompiler(service);
+        String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(journal, scope);
+        var write = journal.findByFingerprint(fingerprint).orElseThrow();
+        var jobId = service.submitCommitted(write, definitions(), TABLE, empty, session()).get(0);
+        var job = jobs.findJob(TENANT, jobId).orElseThrow();
+        assertThat(job.expectedPages()).isZero();
+        assertThat(job.state()).isEqualTo(GenerationJobState.READY_TO_PUBLISH);
+        assertThat(job.dependencySet().nativeSourceIdentity(TABLE.toString(), empty)).isPresent();
+        assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId)).isEmpty();
+        assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
+        verifyOwnedBackfillSql(db, registry, service, journal);
+    }
+
+    private static void grantGeneratedMaintenance(javax.sql.DataSource db) {
+        new JdbcGrantStore(db).addGrant(PrivilegeGrant.of("artifact_builder", Privilege.ALTER, "TABLE",
+                TABLE.catalog(), TABLE.schema(), TABLE.table(), null));
+    }
+
+    /** Actual existing AST tasks, original subject/permissions and durable zero-page job. */
+    private static void verifyOwnedBackfillSql(javax.sql.DataSource db, FixedCatalogRegistry registry,
+            DurableGeneratedValueBuildService service, JdbcWriteCommitJournal journal) {
+        grantGeneratedMaintenance(db);
+        var owner = new GeneratedValueMaterializationCoordinator(registry, service, db, journal,
+                ModelAuthorityFixtures.models(),
+                new org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority(),
+                org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication,
+                TableWriteAuthorityFixture.create());
+        var access = new DynamicRbacAccessControl(new JdbcGrantStore(db), new JdbcRoleStore(db),
+                new RowLevelSecurityFilter(new JdbcRowPolicyStore(db)),
+                new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
+        var tasks = new java.util.HashMap<Class<? extends Statement>, MetadataTask<?>>();
+        GeneratedValueBackfillTasks.register(tasks, owner, access);
+        var factory = new MetadataExecutionFactory(tasks);
+        var query = new QuerySession("generated-backfill-control", Map.of(),
+                new UserIdentity("alice", Set.of(), Map.of("tenant_id", TENANT), Instant.EPOCH),
+                TENANT, Optional.empty(),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture());
+        var context = new StatementExecutionContext(null, query.queryId(), query);
+        var table = Identifier.of(TABLE.catalog(), TABLE.schema(), TABLE.table());
+        var show = new ShowBackfillStatusStatement(table);
+        assertThat(factory.execute(show, context).rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("state")).isEqualTo("READY_TO_PUBLISH");
+            assertThat(row.getInt("expected_pages")).isZero();
+        });
+        var cancel = new CancelBackfillStatement(table, definitions().getDefinitions(0).getTargetColumn());
+        assertThat(factory.execute(cancel, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getInt("cancelled_jobs")).isOne());
+        assertThat(factory.execute(cancel, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getInt("cancelled_jobs")).isZero());
+        assertThat(factory.execute(show, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getString("state")).isEqualTo("CANCELLED"));
+        assertThat(org.pangrova.query.statement.StatementClassifier.requiresLeaderRouting(cancel)).isTrue();
+        assertThat(org.pangrova.query.statement.StatementClassifier.requiresDdlAudit(cancel)).isTrue();
+        assertThat(tasks).doesNotContainKey(
+                org.pangrova.parser.api.ast.statement.BackfillColumnStatement.class);
     }
 
     private void assertFirstPinnedPage(String jobId) {
@@ -186,7 +550,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 definitions(), TABLE, SNAPSHOT, session()))
                 .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
                 .hasMessageContaining("jointly advertises");
-        assertThat(store.listRunnableJobs(10, Instant.now())).isEmpty();
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).isEmpty();
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isFalse();
     }
 
@@ -215,7 +579,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 List.of("s3://bucket/object-0.parquet"), List.of(), Instant.now(),
                 SNAPSHOT, CommitEventType.APPEND, fingerprint));
 
-        assertThat(store.listRunnableJobs(10, Instant.now()))
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now()))
+                .extracting(GenerationJobStore.RunnableJob::key)
                 .singleElement()
                 .satisfies(key -> {
                     assertThat(key).isEqualTo(new GenerationJobKey(
@@ -239,7 +604,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 + "FOR EACH ROW EXECUTE FUNCTION reject_generated_descriptor()");
         assertThatThrownBy(() -> service.submitCommitted(write, definitions(), TABLE, SNAPSHOT, session()))
                 .isInstanceOf(org.pangrova.persistence.catalog.api.exception.MetastoreException.class);
-        assertThat(store.listRunnableJobs(10, Instant.now())).isEmpty();
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).isEmpty();
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isFalse();
         sql("DROP TRIGGER reject_generated_descriptor ON generated_value_artifacts");
         assertThat(service.submitCommitted(write, definitions(), TABLE, SNAPSHOT, session())).hasSize(1);
@@ -258,10 +623,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate::lockPublication, TableWriteAuthorityFixture.create());
         coordinator.activateCatalogs(Set.of("lake"));
         var compilations = new AtomicInteger();
-        service.bindSourceCompiler((sql, actor) -> {
+        service.bindSourceCompiler(selectedCompiler((sql, actor) -> {
             compilations.incrementAndGet();
             return GeneratedProtectedInputFixtures.compiled();
-        });
+        }));
         String fingerprint = GeneratedAuthorityTestFixtures.recordCommit(writeJournal, authorizationScope());
         var event = new CommitEvent(TENANT, "lake", "sales", "documents", List.of(), List.of(),
                 Instant.now(), SNAPSHOT, CommitEventType.APPEND, fingerprint);
@@ -271,7 +636,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         coordinator.onCommit(event);
         assertThat(compilations).hasValue(beforeReplay);
         assertThat(writeJournal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
-        assertThat(store.listRunnableJobs(10, Instant.now())).hasSize(1);
+        assertThat(store.listRunnableJobs(10, Long.MAX_VALUE, Instant.now())).hasSize(1);
     }
 
     private void sql(String statement) throws java.sql.SQLException {
@@ -303,9 +668,10 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 Identifier.of("lake", "sales", "documents"), Optional.empty(),
                 false, new SetQuery(List.of(new Query(false,
                         List.of(new AllColumns()),
-                        List.of(new TableRef(Identifier.of("lake", "sales", "documents"))),
-                        Optional.empty(), List.of(), Optional.empty(), List.of(),
-                        Optional.empty()))));
+                        List.of(new TableRef(Identifier.of("lake", "sales", "documents"))), List.of(),
+                        Optional.empty(), List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(),
+                        Optional.empty(),
+                        Optional.empty(), Optional.empty()))));
         Instant authenticatedAt = Instant.parse("2026-01-01T00:00:00Z");
         var user = new UserIdentity("alice", Set.of("model-users"),
                 Map.of("tenant_id", "untrusted-tenant", "department", "search"),
@@ -380,7 +746,27 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
     }
 
     private static void bindCompiler(DurableGeneratedValueBuildService service) {
-        service.bindSourceCompiler((sql, actor) -> GeneratedProtectedInputFixtures.compiled());
+        service.bindSourceCompiler(selectedCompiler((sql, actor) -> GeneratedProtectedInputFixtures.compiled()));
+    }
+
+    private static org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler selectedCompiler(
+            org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler original) {
+        return new org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler() {
+            @Override
+            public org.pangrova.planner.analysis.AuthorizedRelation compile(String sql, QuerySession actor) {
+                return original.compile(sql, actor);
+            }
+
+            @Override
+            public org.pangrova.planner.analysis.AuthorizedRelation compileSelected(String sql, QuerySession actor,
+                    QualifiedTableName table,
+                    org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
+                var compiled = original.compile(sql, actor);
+                return GeneratedProtectedInputFixtures.compiled(compiled.outputNames(),
+                        selected.declaration().metadata().typedColumns(), compiled.sources().get(0).tableColumns(),
+                        Optional.of(selected));
+            }
+        };
     }
 
     private static GeneratedColumnSet definitions() {

@@ -7,6 +7,7 @@ description: "CREATE / ALTER / DROP statements for catalogs, schemas, tables, vi
 
 Data definition statements for managing catalogs, schemas, tables, views, and storage profiles.
 
+The SQL parser applies the same identifier rules to column declarations, nested STRUCT fields, and INSERT target columns as it does to SELECT expressions. ANSI folds unquoted names to uppercase and Trino folds them to lowercase. Both preserve names in double quotes. Spark preserves case and accepts backtick-quoted names. The default Pangrova dialect preserves case and accepts either quoting style. Double the delimiter inside a quoted name to include it in the name.
 
 ## Catalog DDL
 
@@ -77,6 +78,15 @@ CREATE SCHEMA IF NOT EXISTS prod.analytics;
 
 CREATE SCHEMA lakehouse.reporting;
 ```
+
+An existing schema is a conflict: without `IF NOT EXISTS` the statement fails with the
+connector's typed "schema already exists" error, and with `IF NOT EXISTS` it is a no-op.
+Only that typed conflict is absorbed — a connector failure whose outcome could not be
+established still fails the statement even with `IF NOT EXISTS`.
+
+Schema creation is delegated to the catalog's connector, so the format decides what a
+schema means. A connector that cannot persist schema properties rejects a non-empty
+declaration instead of dropping it silently.
 
 ### SHOW SCHEMAS
 
@@ -155,8 +165,8 @@ ALTER TABLE prod.analytics.orders ALTER COLUMN amount TYPE DECIMAL(12, 4);
 ALTER TABLE prod.analytics.events SET PARTITION SPEC (
   year(event_time),
   month(event_time),
-  bucket(16, user_id),
-  truncate(10, event_type)
+  bucket(user_id, 16),
+  truncate(event_type, 10)
 );
 ```
 
@@ -292,10 +302,23 @@ DESCRIBE TABLE prod.analytics.events EXTENDED;
 ```
 
 The original `DESCRIBE` returns the same two columns, `column_name` and
-`data_type`. Add trailing `EXTENDED` to request those columns plus nullable
-VARCHAR `file_storage`. It is `MANAGED` or `EXTERNAL` only for an explicitly
-declared FILE column; ordinary columns, including an identical but unmarked
+`data_type`. `data_type` is the declared SQL type of the column including the
+parameters the table declares: `DECIMAL(16,4)`, `CHAR(8)`, `VARCHAR(64)`,
+`TIMESTAMP WITH TIME ZONE`, `UUID`, `VECTOR(384)`, `REAL` for a 32-bit float, and
+nested forms such as `ARRAY(VARCHAR)` or `ROW(amount DECIMAL(10,2))`. A `FILE`
+column shows the row shape that domain declares. A connector that supplies only a
+type family reports the bare family name (`VARCHAR`, `TIME`, `STRUCT`), and a client
+reads either form with the same grammar it uses for a result schema, so the two never
+disagree about a column's domain. Add trailing `EXTENDED` to request those columns plus nullable
+VARCHAR fields `file_storage` and `write_default`. FILE storage is `MANAGED` or
+`EXTERNAL` only for an explicitly declared FILE column; ordinary columns, including an identical but unmarked
 STRUCT, return SQL NULL. A missing legacy FILE storage option means EXTERNAL.
+The `write_default` field shows the format-declared scalar used for an omitted
+write column. It is display text (not an expression to execute): decimal values
+retain their scale, temporal values use ISO text, binary values use hexadecimal
+with a `0x` prefix, and an empty string remains empty. SQL NULL means no non-null
+write default is declared. This is not the historical read default for absent
+fields in older files.
 If the selected connector cannot prove its exact FILE declaration, the extended
 statement fails instead of guessing or silently substituting current metadata.
 The statement uses the same authorized table selection as DESCRIBE and does not
@@ -446,6 +469,45 @@ SHOW STORAGE PROFILES;
 
 ---
 
+## Governed AI model privileges
+
+Governed AI models form an account-scoped grant namespace, like storage profiles.
+A `MODEL` target takes exactly one name; the `catalog.schema.model` form is rejected,
+and that name is stored in the catalog coordinate of the grant with the schema, table
+and column coordinates left unset. Privilege names are single identifiers in this
+grammar, so the two model privileges are spelled `USAGE_MODEL` and `MANAGE_MODEL`;
+only those two and `ALL` are accepted on a `MODEL` scope.
+
+```sql
+GRANT USAGE_MODEL ON MODEL bge_m3 TO ROLE analyst;
+GRANT MANAGE_MODEL ON MODEL "catalog.embed" TO ROLE ml_admin WITH GRANT OPTION;
+REVOKE USAGE_MODEL ON MODEL bge_m3 FROM analyst CASCADE;
+```
+
+| Authority | Granted on |
+|---|---|
+| Invoke a model from SQL — generation, embedding, Cross-Encoder rerank | `USAGE_MODEL` on the exact model name |
+| Change a model definition | `MANAGE_MODEL` on the exact model name |
+
+`ALL [PRIVILEGES]` on a model implies both. `USAGE_MODEL` never authorizes changing
+the definition and `MANAGE_MODEL` never authorizes invoking the model. A `MODEL`
+grant never satisfies a table, column, volume, stage or storage-profile check, and
+none of those grants satisfy a model check.
+
+Invocation is authorized in the Coordinator before a Worker deployment is resolved,
+so a principal without `USAGE_MODEL` receives no model binding, and a Coordinator
+without a configured access-control authority denies model invocation rather than
+allowing it. Revocation takes effect on the next query, because the grant is read
+from the principal's current roles at that point; it does not cancel a query already
+admitted. `CREATE/ALTER/DROP EMBEDDING MODEL` and model inspection are authorized by
+the same `MODEL` grants—`MANAGE_MODEL` to change an entry and `USAGE_MODEL` to read or
+invoke it—so there is one grant set to audit rather than a role name baked into the
+catalog row. The model DDL statements are documented in
+[AI Functions](functions/ai-functions.md); grant mutation semantics are in
+[SQL privilege administration](../architecture/security.md#sql-privilege-administration).
+
+---
+
 ## Volume and Stage DDL
 
 Volumes and stages name non-table file namespaces. Both surfaces persist in the
@@ -566,6 +628,12 @@ DESCRIBE STAGE name;
 ---
 
 ## CREATE TABLE AS SELECT (CTAS)
+
+Double-quote column and table names that use reserved words or non-ASCII characters.
+For example, `CREATE TABLE summary AS SELECT "NULL" AS "指标" FROM readings` copies
+the values of the column named `NULL`.
+
+With `IF NOT EXISTS`, an existing destination keeps its rows. Only a newly created table receives the query output.
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] table_name AS

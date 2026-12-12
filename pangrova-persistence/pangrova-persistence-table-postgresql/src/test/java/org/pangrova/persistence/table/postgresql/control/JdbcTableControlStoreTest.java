@@ -38,6 +38,20 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void registryPageOrdersByStableUuidAcrossSignedBoundary() {
+        var first = managed("z").toBuilder().tableId(UUID.fromString("7fffffff-ffff-ffff-ffff-ffffffffffff")).build();
+        var next = managed("a").toBuilder().tableId(UUID.fromString("80000000-0000-0000-0000-000000000000")).build();
+        store.save(next);
+        store.save(first);
+        assertThat(store.listAfter(Optional.empty(), 1)).extracting(TableControlRecord::tableId)
+                .containsExactly(first.tableId());
+        assertThat(store.listAfter(Optional.of(first.tableId()), 1)).extracting(TableControlRecord::tableId)
+                .containsExactly(next.tableId());
+        assertThat(store.listAfter(Optional.of(next.tableId()), 1)).isEmpty();
+        assertThatThrownBy(() -> store.listAfter(Optional.empty(), 0)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void observationHistoryFollowsAcceptedRevisionsDespiteClockRollbackOrTies() {
         var record = managed("orders");
         var first = new TableVersionObservation(record.tableId(), "v1", null, "SYNC", NOW);
@@ -55,6 +69,22 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
         assertThat(store.listVersionObservations(record.tableId(), -1)).isEmpty();
         assertThat(store.listVersionObservations(UUID.randomUUID(), 10)).isEmpty();
         assertThat(store.findById(record.tableId()).orElseThrow().versionToken()).isEqualTo("v3");
+    }
+
+    @Test
+    void staleWriterCannotLowerTheCatalogRevisionWithinOneIncarnation() {
+        var current = managed("monotonic").toBuilder()
+                .catalogIncarnationId("inc-1").catalogRevision(3L).build();
+        store.save(current);
+        // A slower reconciler read revision 1 and tries to bind revision 2 afterwards.
+        var stale = current.toBuilder().catalogRevision(2L)
+                .metadataRevision(current.metadataRevision() + 1).build();
+        assertThatThrownBy(() -> store.save(stale))
+                .isInstanceOf(org.pangrova.table.api.exception.TableControlException.class);
+
+        var reloaded = store.findById(current.tableId()).orElseThrow();
+        assertThat(reloaded.catalogRevision()).isEqualTo(3L);
+        assertThat(reloaded.metadataRevision()).isEqualTo(current.metadataRevision());
     }
 
     @Test

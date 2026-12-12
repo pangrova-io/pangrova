@@ -88,6 +88,18 @@ also checks actual SDK-authored implicit and explicit Blob sidecar ranges
 through both provider implementations after current-version replacement.
 It does not qualify remote Lance dataset access or the modern Native reader.
 
+For an immutable object produced by a format SDK, the shared writer can
+borrow a frozen seekable handle instead of making a second temporary file.
+It first checks the reserved length and hashes the original content, then
+rewinds **the same handle** for one provider submission. Both passes request
+at most 64 KiB per read. Truncated content or a digest mismatch before
+submission creates no remote object. The writer records the provider's
+original version before independently reading that version back; recovery
+verifies a recorded acknowledgement and never retries an uncertain upload.
+This contract does not by itself publish a table. A managed Lance Blob
+CREATE also needs a durable owner for every generated data, media and
+metadata object and an atomic transition to the accepted table version.
+
 ## Exact provider object revisions
 
 For remote S3 and native OSS byte access, the shared storage contract now
@@ -174,6 +186,16 @@ object. Retention acknowledgements match the stored typed receipt exactly.
 For historical generations only, the previously persisted original S3
 storage authority remains the legacy retirement contract. Never downgrade
 a newly scoped generation that is missing its typed proof.
+
+Durable dispatch of such a generation separates an evidence gap from a
+structural gap. A cohort whose frozen scope cannot be read yet is deferred so a
+later bounded pass can re-observe it. A cohort that is intact but needs an
+exact-read Native materialized reader that an export attempt cannot admit ends
+the job instead: both a single-page dispatcher and the shared multi-stage DAG
+record the terminal reason. The existing cancellation transition retires the
+unissued page leases; actual Worker attempts must first drain before the
+execution anchor and retained source holds can be released. The client observes
+a terminal job rather than a generation that stays pending forever.
 
 ### Managed source revision scope and receipt proof
 

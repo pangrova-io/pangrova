@@ -1,6 +1,7 @@
 package org.pangrova.connector.paimon;
 
 import org.pangrova.connector.paimon.enums.PaimonSystemTableKind;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
@@ -16,7 +17,10 @@ import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
+import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.enums.MetadataTableKind;
 import org.pangrova.connector.api.metadata.MetadataTableListing;
 import org.pangrova.types.enums.PangrovaType;
@@ -48,7 +52,7 @@ import java.util.OptionalLong;
  * Paimon metadata implementation delegating to real Paimon Catalog API.
  * Acts as anti-corruption layer: Paimon SDK types stay within this module.
  */
-public class PaimonMetadata implements ConnectorMetadata,
+public class PaimonMetadata implements CompactionMaintenanceProvider, ConnectorMetadata,
         org.pangrova.connector.api.metadata.DistributedWriteStagingCleanup {
 
     private static final Logger LOG = LoggerFactory.getLogger(PaimonMetadata.class);
@@ -59,6 +63,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     private final PaimonProcedureExecutor procedures;
     private final PaimonCommitNotifier commitNotifier;
     private final PaimonWriteLifecycle writes;
+    private final Optional<ExternalSourceRegistrationService> externalRegistration;
     private final org.pangrova.connector.paimon.index.PaimonNativeIndexEvaluator nativeIndexEvaluator =
             new org.pangrova.connector.paimon.index.PaimonNativeIndexEvaluator();
 
@@ -68,12 +73,22 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry, String tempDir) {
+        this(catalog, catalogName, splitRegistry, tempDir, Optional.empty());
+    }
+
+    PaimonMetadata(Catalog catalog, String catalogName, PaimonSplitRegistry splitRegistry, String tempDir,
+            Optional<ExternalSourceRegistrationService> externalRegistration) {
         this.catalog = catalog;
+        this.externalRegistration = java.util.Objects.requireNonNull(externalRegistration);
         this.splitRegistry = java.util.Objects.requireNonNull(splitRegistry, "splitRegistry");
         this.catalogName = catalogName;
         this.procedures = new PaimonProcedureExecutor(catalog, tempDir);
         this.commitNotifier = new PaimonCommitNotifier(catalogName);
         this.writes = new PaimonWriteLifecycle(catalog, catalogName, commitNotifier);
+    }
+
+    @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return externalRegistration;
     }
 
     /** Opens the actual query scope; snapshots are selected separately for each accessed table. */
@@ -241,15 +256,8 @@ public class PaimonMetadata implements ConnectorMetadata,
             if (!(table instanceof FileStoreTable fileStore)) {
                 return OptionalLong.empty();
             }
-            long[] matches = fileStore.tagManager().tags().entrySet().stream()
-                    .filter(entry -> entry.getValue().contains(refName))
-                    .mapToLong(entry -> entry.getKey().id())
-                    .limit(2)
-                    .toArray();
-            if (matches.length > 1) {
-                throw new IllegalStateException("Paimon tag resolves to multiple snapshots: " + refName);
-            }
-            return matches.length == 0 ? OptionalLong.empty() : OptionalLong.of(matches[0]);
+            var tag = fileStore.tagManager().get(refName);
+            return tag.isPresent() ? OptionalLong.of(tag.orElseThrow().id()) : OptionalLong.empty();
         } catch (Catalog.TableNotExistException missing) {
             return OptionalLong.empty();
         }
@@ -407,7 +415,7 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
-    public void finishDistributedWrite(ConnectorSession session,
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        java.util.List<byte[]> fragments) {
         throw new UnsupportedOperationException(
@@ -415,11 +423,11 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
-    public void finishDistributedWrite(ConnectorSession session,
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        java.util.List<byte[]> fragments,
                                        DistributedWriteCommitContext context) {
-        writes.finish(session, (PaimonOutputTableHandle) outputHandle, fragments, context);
+        return writes.finish(session, (PaimonOutputTableHandle) outputHandle, fragments, context);
     }
 
     @Override
@@ -470,8 +478,25 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
-    public void createSchema(ConnectorSession session, String schemaName) {
-        PaimonDdlOperations.createSchema(catalog, schemaName);
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        PaimonDdlOperations.createSchema(catalog, schemaName, properties);
+    }
+
+    @Override
+    public void dropSchema(ConnectorSession session, String schemaName) {
+        PaimonDdlOperations.dropSchema(catalog, schemaName);
+    }
+
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        return PaimonDdlOperations.schemaProperties(catalog, schemaName);
+    }
+
+    @Override
+    public SchemaPropertyMutation alterSchemaProperties(
+            ConnectorSession session, String schemaName,
+            Map<String, String> updates, List<String> removals) {
+        return PaimonDdlOperations.alterSchemaProperties(catalog, schemaName, updates, removals);
     }
 
     public String getCatalogName() {
@@ -506,6 +531,13 @@ public class PaimonMetadata implements ConnectorMetadata,
                           String columnName, PangrovaType columnType, Object defaultValue) {
         PaimonDdlOperations.addColumn(
                 catalog, (PaimonTableHandle) table, columnName, columnType, defaultValue);
+    }
+
+    @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        PaimonDdlOperations.addDeclaredColumn(
+                catalog, (PaimonTableHandle) table, column, structuralProperties, defaultValue);
     }
 
     @Override
@@ -550,6 +582,12 @@ public class PaimonMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.of(SnapshotExpirationArgumentPolicy.countRange());
+    }
+
+    @Override
     public java.util.List<org.pangrova.types.value.TypedRow> executeProcedure(
             ConnectorSession session, String procedureName,
             java.util.Map<String, String> arguments) {
@@ -560,6 +598,20 @@ public class PaimonMetadata implements ConnectorMetadata,
     public java.util.List<org.pangrova.types.value.TypedRow> executeCompaction(
             ConnectorSession session, Map<String, String> arguments, ConnectorMaintenanceRun run) {
         return procedures.executeCompact(arguments.getOrDefault("arg0", ""), Optional.of(run));
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
+            ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+        if (!(table instanceof PaimonTableHandle handle)) {
+            return Optional.empty();
+        }
+        // Validate the selected target now; subsequent phases resolve fresh SDK metadata.
+        loadFileStore(handle);
+        var budget = new PaimonCompactionGroupBudget(1024, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
+        var spillDir = java.util.Objects.requireNonNull(procedures.tempDirectory());
+        return Optional.of(new PaimonCompactionMaintenance(() -> loadFileStore(handle), budget,
+                () -> java.nio.file.Path.of(spillDir)));
     }
 
     private List<SchemaTableName> listTablesInSchema(String schema) {

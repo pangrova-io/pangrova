@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.scheduler;
 
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
+
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 
@@ -8,6 +10,7 @@ import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.v2.RuntimeFilterBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.query.api.journal.TaskStateEvent;
 
 /**
  * Dispatches a task to a target worker.
@@ -16,6 +19,14 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
  * to the Worker's {@code /v1/task} endpoint via JDK HttpClient.</p>
  */
 public interface TaskDispatcher {
+
+    /**
+     * Obtains a positive live exact compaction qualification before durable admission.
+     * A transport without this route cannot schedule an original compaction stage.
+     */
+    default boolean qualifyCompactionStage(SubmitTaskRequest request, WorkerInfo worker) {
+        return false;
+    }
 
     /** Binds the selected physical Worker before task intent or frozen COPY authority is persisted. */
     default SubmitTaskRequest bindWorkerIdentity(SubmitTaskRequest request, WorkerInfo worker) {
@@ -70,6 +81,17 @@ public interface TaskDispatcher {
             RuntimeFilterBinding update, WorkerInfo worker) {
         return CompletableFuture.failedFuture(
                 new UnsupportedOperationException("Runtime filter delivery is unavailable"));
+    }
+
+    /** Resolves only the exact currently registered original Worker, never an alternate placement. */
+    default java.util.Optional<WorkerInfo> originalWorker(TaskStateEvent issued) {
+        return java.util.Optional.empty();
+    }
+
+    /** Recovers exit-only evidence for an original durable issuance, not a new task. */
+    default CompletableFuture<SchedulerCancelResult> recoverTaskDrain(TaskStateEvent issued) {
+        return CompletableFuture.completedFuture(
+                SchedulerCancelResult.failed("Original task recovery is unavailable", false));
     }
 
     /**

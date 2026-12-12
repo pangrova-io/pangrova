@@ -43,6 +43,29 @@ class FileContentDigest final {
   uint64_t size_ = 0;
 };
 
+// Sequential second pass over the original, already opened source. The caller
+// supplies each bounded destination; this reader owns only the incremental
+// identity. A returned window is valid until its caller reuses that buffer.
+// A private multipart consumer could join one part at a time, but only a
+// successful finish proves the complete payload (not storage publication).
+class ExactFilePayloadReader final {
+ public:
+  ExactFilePayloadReader(std::istream& source, const FileContentIdentity& expected);
+  ExactFilePayloadReader(const ExactFilePayloadReader&) = delete;
+  ExactFilePayloadReader& operator=(const ExactFilePayloadReader&) = delete;
+
+  uint64_t remaining() const noexcept { return remaining_; }
+  std::string_view readNext(std::span<char> destination);
+  void finish();
+
+ private:
+  std::istream& source_;
+  const FileContentIdentity expected_;
+  FileContentDigest digest_;
+  uint64_t remaining_;
+  bool open_ = true;
+};
+
 // The caller owns the opened source and bounded scratch. Only a clean EOF
 // completes inspection. No whole-file allocation or provider I/O.
 FileContentIdentity inspectFileContent(std::istream& source, std::span<char> scratch,
@@ -55,10 +78,18 @@ void rewindFileContent(std::istream& source);
 // must still check the payload's expected digest before physical publication.
 void readExactFileBytes(std::istream& source, std::span<char> destination);
 
+// When the C++ transport owns the final prepared payload, verify its exact
+// inspected SHA-256 as well as length and clean EOF before provider I/O.
+void readExactFileBytes(std::istream& source, std::span<char> destination,
+    const FileContentIdentity& expected);
+
 // Stream no more than the previously inspected length, and only succeed if
-// every byte, length and clean EOF still match the original identity.
+// every byte, length and clean EOF still match the original identity. A
+// caller checkpoint can stop the current operation before another joined
+// window or final payload confirmation; it does not acknowledge publication.
 void copyExactFileContent(std::istream& source, const FileContentIdentity& expected,
-    std::span<char> scratch, const std::function<void(std::string_view)>& consume);
+    std::span<char> scratch, const std::function<void(std::string_view)>& consume,
+    const std::function<void()>& checkpoint = {});
 
 // Stream an already selected immutable range source using only caller-owned
 // scratch. Each read joins before returning its bytes. The reader owns backend

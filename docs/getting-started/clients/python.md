@@ -75,7 +75,8 @@ line comments and block comments. Markers inside quoted tokens/comments are
 not bind parameters.
 
 Supported value types are `None`, `bool`, `int`, finite `float` and `Decimal`,
-`str`, `bytes`, `date`, timezone-naive `datetime`, and `UUID`. Python integers
+`str`, `bytes`, `date`, timezone-naive `time` and `datetime`, `UUID`, and
+explicitly typed `SqlArray`. Python integers
 within signed BIGINT use the server's integer grammar; wider exact integers
 that fit `DECIMAL(38,0)` use a decimal literal instead. Finite `Decimal`
 values are checked for the server's maximum precision (38) and nonnegative
@@ -84,11 +85,43 @@ exponent marker, so a wide value is never misparsed as BIGINT. Fractional
 decimal values preserve their exact digits and scale, including scale 38.
 The SQL planner still infers the result type of a small integral literal;
 use `CAST(? AS DECIMAL(p,s))` if the declared DECIMAL type is required.
+Temporal literals are always written with six fractional digits, because that
+is the scale the engine stores: `TIME '12:30:00.000000'` rather than the
+shorter text `isoformat()` would produce for a whole second. The digits sent
+are the digits declared.
+
 Neither client-side formatting nor this bound promises that arbitrary
 arithmetic or approximate float coercions are supported by the server.
 
-Time-only and timezone-aware datetime parameters are not supported by the
-current typed SQL parameter contract. Unsupported types, out-of-range exact
+Use `SqlArray` when a bound value is an ordinary SQL ARRAY. Its element type
+is explicit even for empty or entirely null arrays; nested `ARRAY(type)` uses
+the same canonical SQL type syntax. Values are detached at construction.
+For example:
+
+```python
+from pangrova import SqlArray
+
+client.execute_update("INSERT INTO training VALUES (?, ?)", [
+    SqlArray("VARCHAR", ["lake", None, "river "]),
+    SqlArray("ARRAY(BIGINT)", [[10, 20], None, []]),
+])
+```
+
+The element type is read through the engine's canonical type grammar, the same
+vocabulary a result schema and `DESCRIBE` publish: `BOOLEAN`, `TINYINT`,
+`SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR`
+or `VARCHAR(n)`, `CHAR(n)`, `VARBINARY` or `VARBINARY(n)`, `BINARY(n)`, `DATE`,
+`TIME[(p)]`, `TIMESTAMP[(p)]`, `UUID`, and nested `ARRAY(<element>)`. Vendor
+spellings are refused instead of guessed, so `INT`, `STRING`, `NUMERIC` and
+`DOUBLE PRECISION` raise rather than silently mapping onto a similar domain.
+`REAL` is admitted as the SQL-standard spelling of this engine's 32-bit `FLOAT`.
+`DECIMAL` always carries its precision and scale, and a bare temporal name
+defaults to the stored scale, so `TIME` and `TIME(6)` render the same
+`CAST(... AS TIME(6))`. An element value finer than its declared scale is
+refused at construction rather than truncated by the engine.
+Large media must continue through the governed FILE/Blob streaming path,
+not inline SQL parameters. Timezone-aware temporal parameters are not
+supported by the current typed SQL parameter contract. Unsupported types, out-of-range exact
 numbers, missing or excess values, and unterminated quotes/comments fail
 locally. Do not use a value parameter for an identifier, SQL operator, or
 fragment. Session properties are explicit text-to-text mappings.
@@ -180,7 +213,7 @@ with Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
     assert client.ping()                  # readiness, not SQL
     print(client.liveness())              # process liveness
     affected = client.execute_update("DELETE FROM events WHERE id = ?", [42])
-    # None when the current server does not report actual affected rows.
+    # None when the connector commit cannot prove how many rows the statement changed.
     print(affected)
 ```
 
@@ -384,9 +417,12 @@ Optional `pattern`, `schema_pattern` and `table_pattern` use JDBC-style
 case-sensitive `%`, `_` and backslash escape, applied to actual returned
 names. `list_columns(namespace, table, pattern=...)` filters DESCRIBE columns;
 it does not invent JDBC nullability or field identifiers not returned by SQL.
-`describe_table_extended` explicitly requests the three-column extended schema. It returns
+`describe_table_extended` explicitly requests the four-column extended schema. It returns
 `file_storage` as `MANAGED`, `EXTERNAL` or `None` for ordinary columns; incomplete
 FILE declaration evidence is a query error, not a fabricated ownership mode.
+The `write_default` field is textual metadata for the selected scalar write default,
+or `None` when no non-null default is declared. Empty default text remains `""`.
+This value is not the historical read default or an expression to execute.
 
 Additional governed metadata methods: `describe_catalog`, `list_views`,
 `list_stages`, `describe_stage`, `list_volumes`, `describe_volume`,
@@ -432,17 +468,73 @@ cancellation intent is not a physical drain receipt. A complete traversal
 requires actual terminal success, and does not open another schema until
 physical drain is confirmed.
 
+## Streaming SQL results into Arrow IPC
+
+For a result that must be persisted or handed to another Arrow-aware
+application, use a caller-owned draft rather than collecting all rows:
+
+```python
+with client.submit("SELECT id, embedding FROM lake.training.samples") as query:
+    with open("samples.arrow.draft", "xb") as output:
+        rows = query.export_arrow_ipc(output)
+        output.flush()
+    print(rows)
+    # Publish the completed draft according to the application's own policy.
+```
+
+The same streaming IPC writer is used for SQL and Dataset exports. It borrows a
+native Arrow sink or a direct synchronous binary sink, finishes a short write,
+and never closes the caller's destination. Success requires actual Flight EOF
+and the Coordinator's terminal FINISHED confirmation, not just local bytes
+written. A failed export leaves a possibly partial draft to discard. A valid
+empty result still writes its exact Arrow schema; a resultless statement writes
+no Arrow stream and returns zero (use `update_count` for affected rows). The
+export does not replay a query or advance an application checkpoint.
+
+## Query lineage
+
+The Coordinator's durable logical lineage can be read without reopening a query
+or issuing another SQL statement. For example, an application can inspect the
+source and output columns of an earlier training-data preparation query:
+
+```python
+fact = client.lineage_by_query(query_id)
+for source in fact.inputs:
+    print(source.namespace, source.name)
+for output in fact.outputs:
+    for column in output.columns:
+        print(output.name, column.name, column.derivation)
+
+recent = client.lineage_by_target("lake.training.samples", limit=20)
+consumers = client.lineage_by_source("lake.raw.observations", limit=20)
+```
+
+These methods use the existing authorized query/source/target lineage REST
+lookups. Source and target searches match the exact logical dataset name; the
+Coordinator restricts the returned facts to the caller's own query history in
+the active tenant. Each search returns at most the requested 1–100 facts
+(default 20), bounded by the Client's response byte limit. An empty list is
+not proof that a dataset has no lineage. A missing exact-query terminal fact
+is reported by the server; it is not interpreted as an empty successful query.
+
+The returned immutable facts carry the original query ID, terminal phase,
+timestamp, nullable SQL, and logical dataset/column names with derivation
+kind. They do not certify physical revisions, snapshot holds, read admission
+or complete dependency graphs. Obtain version-pinned training lineage from
+the Dataset version's `source_versions` and its published read contract.
+
 ## Supported capability parity
 
 | JDBC / REST / CLI capability | Python equivalent | Actual boundary |
 | --- | --- | --- |
 | Authenticated SQL, DDL, DML, value parameters | `submit`, `execute_update` | One server-parsed statement; parameters encoded as typed SQL literals, not server prepared state |
-| Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; affected rows unknown unless reported |
+| Forward-only results and resultless completion | Arrow `batches`, `update_count` | Actual terminal success; an affected count only when the commit proves one, else `None` |
 | Default context, USE BRANCH, explicit durable sessions | Constructor/per-request properties, confirmed branch routes, session lifecycle and exact revision selection | Stateless SET and explicit transactions unsupported; selected Native execution requires qualification |
 | Query control, timeout, cancel, receipt | Query managed context, bounded version observation, wait/status/cancel/recover | No retries of uncertain submission or consumed tickets; owner-aware signed receipt |
 | Query diagnostics, health | Own query profile JSON/SVG, history, health/liveness | No global unscoped query/task management |
+| Durable logical query lineage | `lineage_by_query`, `lineage_by_source`, `lineage_by_target` | Own terminal lineage, not physical version authority |
 | JDBC catalog/schema/table/column discovery and patterns | Authorized SQL metadata helpers | No fabricated fields from incomplete legacy REST catalog adapter |
-| CLI SQL file, output, success receipt | Executable Arrow IPC file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
+| SQL / CLI Arrow IPC output, success receipt | `Query.export_arrow_ipc`, executable SQL file example | No terminal UI, Java-specific formatter, or multi-statement script parser |
 | Stage/Volume FILE data plane | `FileClient` metadata, bounded listing, conditional range, explicit byte checkpoint and seekable reads, single/content-bound multipart write, exact-version delete, URL grants | Signed Worker data-plane only, explicit TLS and allowed origins; bounded binary loader, no internal Worker RPC or historical provider access |
 | Stage imports / versioned Dataset | `StageClient`, Dataset snapshot / materialized range interfaces | Enabled same-revision cohorts and actual server connector limits |
 | Java driver-only interfaces | Not applicable | No JDBC ResultSet scrolling, callable statements, generated keys, batch execution or Java trust-store formats |
@@ -452,7 +544,7 @@ physical drain is confirmed.
 
 | Client surface | Required server contract | Python dependencies |
 | --- | --- | --- |
-| Submission, status, cancellation and profile | REST API v2 | Standard library |
+| Submission, status, cancellation, profile and query lineage | REST API v2 with the corresponding endpoint | Standard library |
 | Batch streams and SQL metadata | REST API v2 and Arrow Flight result endpoints | `pyarrow>=20,<21` (`arrow` extra) |
 | FILE conditional ranges and Stage jobs | Signed Worker FILE data plane; enabled public Stage import lifecycle | Standard library |
 

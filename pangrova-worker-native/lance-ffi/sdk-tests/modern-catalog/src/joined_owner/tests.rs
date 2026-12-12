@@ -250,3 +250,56 @@ fn ordinary_joined_blocking_call_is_retained_until_actual_completion() {
         assert!(task.pending.lock().unwrap().is_empty());
     });
 }
+
+/// A successful private SDK command owns its runtime as well as the exact
+/// read cohort. Normal runtime-owned blocking work must finish even when the
+/// caller has already computed the result and closed its selected read task.
+#[cfg(feature = "official-candidate")]
+#[test]
+fn ordinary_completed_command_joins_runtime_before_returning() {
+    use std::{sync::mpsc, thread, time::{Duration, SystemTime, UNIX_EPOCH}};
+
+    let deadline = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)
+        .unwrap().as_millis()).unwrap() + 30_000;
+    let (release, wait) = mpsc::channel();
+    let (computed, observed) = mpsc::channel();
+    let (completed, result) = mpsc::channel();
+    let bytes_processed = Arc::new(AtomicUsize::new(0));
+    let worker = thread::spawn({
+        let bytes_processed = bytes_processed.clone();
+        move || {
+            let output = complete_command(deadline, async {
+                let task = JoinedReadTask::default();
+                let (entered, started) = oneshot::channel();
+                let processing = tokio::task::spawn_blocking(move || {
+                    entered.send(()).expect("ordinary blocking work started");
+                    wait.recv_timeout(Duration::from_secs(10)).expect("ordinary work may finish");
+                    let bytes = [17usize, 31, 89, 131];
+                    bytes_processed.store(bytes.iter().sum(), Ordering::Release);
+                });
+                started.await.map_err(|error| error.to_string())?;
+                task.close().await.map_err(|error| error.to_string())?;
+                // The read task has joined, but an admitted runtime job still
+                // owns its normal work. Completion must wait for that owner.
+                drop(processing);
+                computed.send(()).map_err(|error| error.to_string())?;
+                Ok::<_, String>(4usize)
+            });
+            completed.send(output).expect("ordinary command result observed");
+        }
+    });
+    observed.recv_timeout(Duration::from_secs(10)).unwrap();
+    let first = result.recv_timeout(Duration::from_millis(100));
+    release.send(()).unwrap();
+    let (returned_early, output) = match first {
+        Ok(value) => (true, value),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            (false, result.recv_timeout(Duration::from_secs(10)).unwrap())
+        }
+        Err(error) => panic!("ordinary command disappeared: {error}"),
+    };
+    worker.join().unwrap();
+    assert!(!returned_early, "ordinary command returned before its runtime joined");
+    assert_eq!(output.unwrap(), 4);
+    assert_eq!(bytes_processed.load(Ordering::Acquire), 268);
+}

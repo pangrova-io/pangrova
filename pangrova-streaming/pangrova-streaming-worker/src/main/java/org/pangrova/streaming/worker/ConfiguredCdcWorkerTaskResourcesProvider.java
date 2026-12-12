@@ -6,6 +6,8 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
 import org.pangrova.streaming.api.source.CdcSourceReader;
 import org.pangrova.streaming.cdc.CdcRangeBatchWriter;
+import org.pangrova.streaming.cdc.CdcRangeIngestSpec;
+import org.pangrova.streaming.cdc.RealtimeCdcStageWriter;
 import org.pangrova.streaming.cdc.BoundCdcPageSinkWriter;
 import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
@@ -44,30 +46,38 @@ public final class ConfiguredCdcWorkerTaskResourcesProvider
 
     @Override
     public CdcWorkerTaskResources open(TaskRequest request) {
+        return open(request, null);
+    }
+
+    @Override
+    public CdcWorkerTaskResources open(TaskRequest request, CdcRangeIngestSpec spec) {
         CdcIngestBinding binding = request.getCdcIngest();
         String taskId = request.getAttempt().getTaskId();
         String topic = requireSingleTopic(binding);
         Map<String, String> properties = Map.copyOf(
                 Objects.requireNonNull(sourceProperties.apply(request), "source properties"));
-        if (!topic.equals(properties.get("topic"))
-                || !"false".equalsIgnoreCase(
-                        properties.getOrDefault("enable.auto.commit", "false"))) {
-            throw new IllegalArgumentException(
-                    "Worker CDC source properties must bind the admitted topic and disable auto-commit");
-        }
+        sources.validateTaskSource(binding.getSourceProvider(), topic, properties);
         CdcSourceReader reader = null;
-        BoundCdcPageSinkWriter writer = null;
+        CdcRangeBatchWriter writer;
         boolean bound = false;
         try {
             catalogs.bindTask(taskId, request);
             bound = true;
-            var resources = catalogs.resolve(taskId);
+            if (binding.hasRealtimeOutput()) {
+                var resources = catalogs.realtimeResources(taskId).orElseThrow(() ->
+                        new IllegalStateException("Original event task has no bound private staging resources"));
+                writer = RealtimeCdcStageWriter.bind(Objects.requireNonNull(spec, "original admitted CDC ranges"),
+                        resources.allocator(), resources.stage());
+            } else {
+                var resources = catalogs.resolve(taskId);
+                writer = new BoundCdcPageSinkWriter(
+                        resources.pageSinkProvider(), resources.session(), resources.outputHandle());
+            }
             reader = sources.open(binding.getSourceProvider(),
                     binding.getStreamId() + ":" + taskId + ":" + binding.getSourceOwnershipEpoch(),
-                    properties);
+                    properties, org.pangrova.streaming.api.source.CdcBufferBudget.forJvmHeap(
+                            request.getResourceGrant().getJvmHeapBytes()));
             CdcRecordConverter converter = converters.get(binding.getFormatId());
-            writer = new BoundCdcPageSinkWriter(
-                    resources.pageSinkProvider(), resources.session(), resources.outputHandle());
             return new Resources(reader, converter, writer, catalogs, taskId);
         } catch (RuntimeException | Error failure) {
             closeQuietly(reader);
@@ -112,14 +122,14 @@ public final class ConfiguredCdcWorkerTaskResourcesProvider
     private static final class Resources implements CdcWorkerTaskResources {
         private final CdcSourceReader reader;
         private final CdcRecordConverter converter;
-        private final BoundCdcPageSinkWriter writer;
+        private final CdcRangeBatchWriter writer;
         private final CatalogResourceResolver catalogs;
         private final String taskId;
 
         private Resources(
                 CdcSourceReader reader,
                 CdcRecordConverter converter,
-                BoundCdcPageSinkWriter writer,
+                CdcRangeBatchWriter writer,
                 CatalogResourceResolver catalogs,
                 String taskId) {
             this.reader = reader;

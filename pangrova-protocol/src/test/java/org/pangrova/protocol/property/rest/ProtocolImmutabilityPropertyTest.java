@@ -7,8 +7,11 @@ import org.pangrova.common.client.metadata.MetadataNamePattern;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.file.StagePreparationCapability;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.common.enums.StagePublicationMode;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -79,13 +82,15 @@ class ProtocolImmutabilityPropertyTest {
 
     /** Shared non-DTO value records are admitted only after checking their component structure. */
     private static final Set<Class<?>> AUDITED_VALUE_RECORDS = Set.of(
-            ExactObjectRevision.class, ExactObjectRevision.Target.class, StagePreparationCapability.class);
+            ExactObjectRevision.class, ExactObjectRevision.Target.class, StagePreparationCapability.class,
+            ConnectorStorageContract.class);
 
     private static final List<Class<?>> ALL_DTO_CLASSES = discoverDtoClasses();
 
     @Test
     void resultAddressAndReportEvidenceAreIncludedInTheImmutableDtoAudit() {
-        assertThat(ALL_DTO_CLASSES).contains(ResultEndpoint.class, TaskReportEvidence.class);
+        assertThat(ALL_DTO_CLASSES).contains(ResultEndpoint.class, TaskReportEvidence.class,
+                SubmitTaskRequest.class, ValidatedTaskSubmission.class);
     }
 
     /**
@@ -207,8 +212,8 @@ class ProtocolImmutabilityPropertyTest {
                 || type.getPackageName().startsWith(root + "."))) {
             return true;
         }
-        // The envelope's final fields are checked separately by the DTO audit.
-        return type == TaskReportEvidence.class && ALL_DTO_CLASSES.contains(type);
+        // Every discovered final envelope is independently checked for final fields, field types and setters.
+        return Modifier.isFinal(type.getModifiers()) && ALL_DTO_CLASSES.contains(type);
     }
 
     private static boolean hasImmutableValueComponents(Class<?> type) {
@@ -222,9 +227,18 @@ class ProtocolImmutabilityPropertyTest {
                     || AUDITED_VALUE_RECORDS.contains(value) && hasImmutableValueComponents(value);
         }
         // This collection boundary is deliberately checked by its actual generic element type.
-        return type instanceof ParameterizedType collection && collection.getRawType() == Set.class
-                && Arrays.stream(collection.getActualTypeArguments()).allMatch(
-                        ProtocolImmutabilityPropertyTest::isImmutableValueType);
+        if (type instanceof ParameterizedType collection) {
+            Class<?> rawType = (Class<?>) collection.getRawType();
+            if (rawType == Set.class || rawType == List.class) {
+                return Arrays.stream(collection.getActualTypeArguments())
+                        .allMatch(ProtocolImmutabilityPropertyTest::isImmutableValueType);
+            }
+            if (rawType == Map.class) {
+                return Arrays.stream(collection.getActualTypeArguments())
+                        .allMatch(ProtocolImmutabilityPropertyTest::isImmutableValueType);
+            }
+        }
+        return false;
     }
 
     private static boolean isPrivateMetadataPatternTokens(Field field) {

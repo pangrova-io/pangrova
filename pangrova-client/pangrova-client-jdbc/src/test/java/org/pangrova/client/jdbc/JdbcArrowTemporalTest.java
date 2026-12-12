@@ -50,6 +50,22 @@ class JdbcArrowTemporalTest {
     private static final ZoneId NEW_YORK = ZoneId.of("America/New_York");
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");
 
+    /**
+     * The width of the text this driver renders for one temporal value: an ISO date is ten characters, a time
+     * is eight, a timestamp is nineteen, and a fractional part adds a separator plus its digits. A zoned
+     * timestamp appends a six character UTC offset.
+     */
+    private static int expectedTextWidth(int sqlType, int scale) {
+        int fraction = scale > 0 ? 1 + scale : 0;
+        return switch (sqlType) {
+            case Types.DATE -> 10;
+            case Types.TIME -> 8 + fraction;
+            case Types.TIMESTAMP -> 19 + fraction;
+            case Types.TIMESTAMP_WITH_TIMEZONE -> 25 + fraction;
+            default -> 0;
+        };
+    }
+
     @Test
     void allActualArrowTemporalUnitsPreserveValueTypeScaleAndInstantSemantics() throws Exception {
         List<TemporalColumn> columns = temporalColumns();
@@ -63,8 +79,9 @@ class JdbcArrowTemporalTest {
                 assertThat(metadata.getColumnType(jdbc)).isEqualTo(column.sqlType());
                 assertThat(metadata.getColumnClassName(jdbc)).isEqualTo(column.first().getClass().getName());
                 assertThat(metadata.getScale(jdbc)).isEqualTo(column.scale());
-                assertThat(metadata.getPrecision(jdbc)).isZero();
-                assertThat(metadata.getColumnDisplaySize(jdbc)).isZero();
+                assertThat(metadata.getPrecision(jdbc)).isEqualTo(column.scale());
+                assertThat(metadata.getColumnDisplaySize(jdbc))
+                        .isEqualTo(expectedTextWidth(column.sqlType(), column.scale()));
             }
             assertThat(rows.next()).isTrue();
             verifyRow(rows, columns, false);

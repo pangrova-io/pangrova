@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.indexing;
 
+// behaviour: index.schema-eligibility
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
@@ -231,7 +233,7 @@ class IndexSchemaGuardTest {
                     default -> throw new AssertionError(
                             "Unexpected IndexMetadataStore call: " + method.getName());
                 });
-        return new IndexAwareSplitFetcher(null, null, store);
+        return new IndexAwareSplitFetcher(null, null, store, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
     }
 
     private static SplitSourceDescriptor source(PangrovaType type, boolean withSchemaIdentity) {

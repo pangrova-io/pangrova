@@ -5,6 +5,7 @@ option java_package = "org.pangrova.protocol.v2";
 option java_multiple_files = true;
 
 import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/lance_official_search.proto";
 
 // Connector-specific details carried by DataSplit.file_detail. The
 // generic task envelope owns identity, snapshot, location, range and partition
@@ -201,6 +202,9 @@ message PhysicalFileReference {
   PhysicalFileScanDetail scan = 4;
   uint64 min_sequence_number = 5;
   uint64 max_sequence_number = 6;
+  // Present for every LSM member of a qualified retained Paimon MOR split.
+  // Ordinary and single-file append descriptors leave this field absent.
+  ExactObjectRevisionRef exact_revision = 7;
 }
 
 message PaimonSplitDetail {
@@ -244,6 +248,12 @@ message FileSplitDetail {
     ScanPartitionDetail scan_partition = 6;
     // One immutable physical file, not a Dataset URI or byte-based row range.
     PhysicalFileScanDetail physical_file_scan = 7;
+    // One bounded whole-snapshot official index query. Not a physical partition
+    // or a Pangrova independent index-artifact hint.
+    LanceScalarIndexReadSelection lance_scalar_index = 9;
+    LanceOfficialIndexReadSelection lance_official_index = 13;
+    // A frozen event stage, not an empty logical base partition or writer route.
+    LanceRealtimeHistoryReadSelection lance_realtime_history = 14;
   }
   oneof connector {
     IcebergSplitDetail iceberg = 10;
@@ -263,6 +273,10 @@ message ScanPartitionDetail {
   Checksum physical_schema_sha256 = 4;
   // Private exact modern read contract; legacy ABI readers must reject it.
   LancePartitionReadReceipts exact_read_receipts = 6;
+  // Manifest-only logical visibility evidence for partition enumeration.
+  // Absence means unproved, including external deletion carriers. This
+  // does not replace physical_rows or authorize a physical read range.
+  optional uint64 visible_rows = 7;
 }
 
 // Source-relative path is supplied by the format-selected partition. The
@@ -287,6 +301,76 @@ message LancePartitionReadReceipts {
   repeated string physical_projection = 6;
 }
 
+// Private typed, original accepted scalar selection. An earlier manifest-only
+// plan chose exactly one full-coverage official SDK segment by stable field ID.
+// The original complete membership seal and selected immutable receipts remain
+// separate; neither command grants credentials or public query admission.
+message LanceScalarIndexReadSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  optional sint64 equals_i64 = 4;
+  uint64 physical_rows = 5;
+  LancePartitionReadReceipts exact_read_receipts = 6;
+  // Format-derived name of field_id in the exact immutable manifest. The
+  // original ReadRel must bind its actual typed equality to this same field.
+  string field_name = 7;
+}
+
+// Original whole-snapshot official ranked read. The format derives the exact
+// accepted segment, field and dependencies; the original task supplies its typed intent.
+message LanceOfficialIndexReadSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  LanceOfficialIndexQuery query = 4;
+  uint64 physical_rows = 5;
+  LancePartitionReadReceipts exact_read_receipts = 6;
+  string field_name = 7;
+  LanceOfficialIndexSpec spec = 8;
+  bytes index_details_sha256 = 9;
+}
+
+// Original committed event stage from the existing immutable receipt/hold.
+// The staged fragment is a complete exact Arrow input proof, not query output.
+message LanceRealtimeHistoryStageSelection {
+  AcceptedSourceSnapshotRef accepted_base = 1;
+  bytes commit_fingerprint = 2;
+  bytes stage_sha256 = 3;
+  string event_store_incarnation = 4;
+  bytes shard_id = 5;
+  uint64 shard_version = 6;
+  uint64 writer_epoch = 7;
+  string source_provider = 8;
+  string source_incarnation = 9;
+  string topic = 10;
+  int32 partition = 11;
+  int64 first_offset = 12;
+  int64 last_offset_exclusive = 13;
+  uint64 rows = 14;
+  LanceReadObjectReceipt staged_fragment = 15;
+}
+
+// Same original immutable provider receipt and actual content digest for each
+// dependency in the official frozen generation. Read-time metadata is rehashed;
+// ordinary data and sidecars remain exact-version range-readable.
+message LanceRealtimeHistoryPhysicalMember {
+  LanceReadObjectReceipt receipt = 1;
+  bool format_metadata = 2;
+}
+
+// Stored in the existing immutable Dataset source manifest. No self-digest is
+// embedded here: its owning manifest digest binds this selection externally.
+message LanceRealtimeHistoryReadSelection {
+  LanceRealtimeHistoryStageSelection stage = 1;
+  LanceReadObjectReceipt manifest = 2;
+  repeated LanceRealtimeHistoryPhysicalMember members = 3;
+  Checksum physical_cohort_sha256 = 4;
+  repeated string physical_projection = 5;
+  // Minimum independently observed fixed retention across every exact physical member.
+  uint64 immutable_retention_until_epoch_ms = 6;
+}
+
 message PhysicalFileScanDetail {
   uint64 physical_rows = 1;
   // Half-open physical row interval. Both bounds remain original file positions.
@@ -307,6 +391,8 @@ message DeletionVectorReference {
   uint64 byte_length = 3;
   optional uint64 cardinality = 4;
   uint64 physical_rows = 5;
+  // Independent immutable index member for original retained MOW reads.
+  ExactObjectRevisionRef exact_revision = 6;
 }
 
 // A partition-result type and transform frozen at the selected Iceberg snapshot.
@@ -440,4 +526,54 @@ message AcceptedSourceSnapshotRef {
   uint64 accepted_origin_catalog_revision = 13;
   // Original non-secret exact filesystem namespace. Historical publications omit this scope.
   bytes exact_revision_scope_sha256 = 14;
+}
+
+
+// Private bounded single-cell media selection. The original physical snapshot
+// identity and the independently admitted semantic schema fingerprint differ.
+message LanceBlobSelection {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  Checksum semantic_schema_sha256 = 2;
+  uint64 partition_id = 3;
+  uint32 physical_offset = 4;
+  uint64 stable_row_id = 5;
+  int32 field_id = 6;
+  LanceReadObjectReceipt manifest = 7;
+  repeated LanceReadObjectReceipt descriptor_objects = 8;
+  uint64 metadata_budget_bytes = 9;
+  uint64 decoded_byte_budget = 10;
+  Checksum selected_membership_sha256 = 11;
+  uint64 complete_data_objects = 12;
+  Checksum complete_membership_sha256 = 13;
+  uint64 object_read_budget_bytes = 14;
+  // Explicit authorized logical field; ordinary selected reads may omit it.
+  string field_name = 15;
+}
+
+enum LanceBlobPlacement {
+  LANCE_BLOB_PLACEMENT_UNSPECIFIED = 0;
+  LANCE_BLOB_PLACEMENT_INLINE = 1;
+  LANCE_BLOB_PLACEMENT_PACKED = 2;
+  LANCE_BLOB_PLACEMENT_DEDICATED = 3;
+  LANCE_BLOB_PLACEMENT_MANAGED = 4;
+  LANCE_BLOB_PLACEMENT_MANAGED_WITH_BASE = 5;
+}
+
+// Root-relative descriptor, not storage access authority or a public URI.
+message LanceBlobDescriptor {
+  LanceBlobPlacement placement = 1;
+  optional uint32 base_id = 2;
+  string relative_path = 3;
+  uint64 object_offset = 4;
+  uint64 length = 5;
+  optional uint64 expected_object_bytes = 6;
+}
+message LanceBlobPlanResult {
+  Checksum selection_sha256 = 1;
+  bool is_null = 2;
+  LanceBlobDescriptor blob_descriptor = 3;
+  bool sdk_joined = 4;
+  // Actual name for the selected stable field, used by the retained-media
+  // input owner to bind its ordinary logical SELECT permission.
+  string field_name = 5;
 }

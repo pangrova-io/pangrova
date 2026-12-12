@@ -476,11 +476,30 @@ target_link_libraries(pangrova_native_deps INTERFACE lance_c_ffi)
 if(PANGROVA_LINK_OSS_READER)
   include(PangrovaOssSdk)
   set(_oss_reader "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedVersionReader.cc")
-  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}")
-  set_source_files_properties("${_oss_reader}" PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
+  set(_oss_artifact "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssScopedArtifactStorage.cc")
+  set(_oss_sdk_lease "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssSdkLease.cc")
+  set(_oss_sdk_signer "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssSdkSigner.cc")
+  set(_oss_sdk_multipart "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/oss/OssSdkMultipartClient.cc")
+  target_sources(pangrova_native_core_objects PRIVATE "${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}"
+    "${_oss_sdk_signer}" "${_oss_sdk_multipart}")
+  set_source_files_properties("${_oss_reader}" "${_oss_artifact}" "${_oss_sdk_lease}" "${_oss_sdk_signer}" "${_oss_sdk_multipart}"
+    PROPERTIES INCLUDE_DIRECTORIES "${_oss_source}/sdk/include")
   set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedSourceReaderFactory.cpp"
     APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ScopedArtifactStorage.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/WorkerStorageAuthority.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceOrdinaryFileDelivery.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceOrdinaryInitialCandidate.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceOrdinaryAcceptedManifest.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
+  set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceOssBlobRead.cpp"
+    APPEND PROPERTY COMPILE_DEFINITIONS PANGROVA_LINK_OSS_READER=1)
   add_dependencies(pangrova_native_core_objects pangrova_oss_sdk_qualification)
+  add_dependencies(pangrova_native_lance_objects pangrova_oss_sdk_qualification)
   target_link_libraries(pangrova_native_deps INTERFACE
     pangrova_oss_qualified_sdk CURL::libcurl OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 endif()
@@ -654,6 +673,50 @@ if(PANGROVA_BUILD_TESTS)
     endif()
   endif()
 
+  # The original managed Blob Arrow input is verified before it reaches the SDK.
+  # This standalone test needs Arrow and OpenSSL, not a running Native Worker.
+  add_executable(pangrova_lance_blob_input_reader_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/LanceBlobInputReaderTest.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputReader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputSpool.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputProjection.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputSchema.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/lance/LanceBlobInputRetention.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/ArtifactObjectDraft.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/FileContentIdentity.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/BoundedTabularOutputStream.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/OrderedTabularChunkWriter.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/VerifiedTabularRangeReader.cpp")
+  target_include_directories(pangrova_lance_blob_input_reader_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src" "${CMAKE_CURRENT_SOURCE_DIR}/test")
+  target_link_libraries(pangrova_lance_blob_input_reader_test PRIVATE
+    ${PANGROVA_ARROW_TARGET} OpenSSL::Crypto)
+  add_test(NAME LanceBlobInputReaderTest COMMAND pangrova_lance_blob_input_reader_test)
+
+  # Local original-name transfer/reopen smoke. No provider or catalog is contacted.
+  add_executable(pangrova_lance_original_member_test
+    "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/LanceOriginalMemberTest.cpp")
+  target_include_directories(pangrova_lance_original_member_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/test")
+  target_link_libraries(pangrova_lance_original_member_test PRIVATE
+    pangrova_native_deps)
+  foreach(_target IN LISTS PANGROVA_OBJECT_TARGETS)
+    target_link_libraries(pangrova_lance_original_member_test PRIVATE ${_target})
+  endforeach()
+  # The OBJECT targets reference Velox and its gflags, which only the force-loaded
+  # mono archive defines. Darwin and GNU ld need different force-load spellings.
+  if(VELOX_FOUND AND VELOX_MONO_LIB)
+    if(APPLE)
+      target_link_options(pangrova_lance_original_member_test PRIVATE
+        "-Wl,-force_load,${VELOX_MONO_LIB}")
+      target_link_libraries(pangrova_lance_original_member_test PRIVATE "-lc++abi")
+    else()
+      target_link_options(pangrova_lance_original_member_test PRIVATE
+        "-Wl,--whole-archive" "${VELOX_MONO_LIB}" "-Wl,--no-whole-archive")
+    endif()
+  endif()
+  add_test(NAME LanceOriginalMemberTest COMMAND pangrova_lance_original_member_test)
+
   file(GLOB_RECURSE TEST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/test/*.cpp")
 
@@ -749,6 +812,47 @@ if(PANGROVA_BUILD_TESTS)
   # its unit tests belong in the same `ctest` invocation as everything else.
   find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PANGROVA_PRODUCTION_BUILD)
+    # Exercise the exact AWS SDK closure already selected for Native. The
+    # standalone client fixture starts no Worker and requires no cloud account.
+    add_executable(pangrova_s3_multipart_sdk_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_client.cc"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/s3/S3SdkMultipartClient.cpp")
+    target_include_directories(pangrova_s3_multipart_sdk_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(pangrova_s3_multipart_sdk_test PRIVATE
+      velox_imported OpenSSL::SSL OpenSSL::Crypto)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(pangrova_s3_multipart_sdk_test PRIVATE -Wall -Wextra -fstack-protector-strong)
+      if(PANGROVA_WERROR)
+        target_compile_options(pangrova_s3_multipart_sdk_test PRIVATE -Werror)
+      endif()
+    endif()
+    add_test(NAME S3MultipartSdkQualification
+      COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
+        "$<TARGET_FILE:pangrova_s3_multipart_sdk_test>")
+    set_tests_properties(S3MultipartSdkQualification PROPERTIES TIMEOUT 60)
+    # Repeat the same real provider exchange with the packaged canonical
+    # Worker binding and shared filesystem ABI, not a fixture-only session.
+    add_executable(pangrova_s3_multipart_archive_test
+      "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_client.cc"
+      "${CMAKE_CURRENT_SOURCE_DIR}/src/engine/resource/s3/S3SdkMultipartClient.cpp")
+    target_include_directories(pangrova_s3_multipart_archive_test PRIVATE
+      "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(pangrova_s3_multipart_archive_test PRIVATE PANGROVA_S3_QUALIFY_NATIVE_READBACK)
+    target_link_libraries(pangrova_s3_multipart_archive_test PRIVATE
+      velox_imported OpenSSL::SSL OpenSSL::Crypto pangrova_proto lance_c_ffi)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+      target_compile_options(pangrova_s3_multipart_archive_test PRIVATE -Wall -Wextra -fstack-protector-strong)
+      if(PANGROVA_WERROR)
+        target_compile_options(pangrova_s3_multipart_archive_test PRIVATE -Werror)
+      endif()
+    endif()
+    add_test(NAME S3MultipartArchiveQualification
+      COMMAND "${Python3_EXECUTABLE}" -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
+        "$<TARGET_FILE:pangrova_s3_multipart_archive_test>" --readback)
+    set_tests_properties(S3MultipartArchiveQualification PROPERTIES TIMEOUT 60)
     include(PangrovaOssQualification)
     if(PANGROVA_LINK_OSS_READER)
       include(PangrovaOssDwioQualification)

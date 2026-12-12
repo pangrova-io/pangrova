@@ -1,9 +1,11 @@
 package org.pangrova.connector.paimon;
 
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.utils.FileStorePathFactory;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
-import org.pangrova.protocol.catalog.PaimonAppendAuthority;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -12,7 +14,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
-import java.util.UUID;
+import java.util.Optional;
 
 /**
  * Local SDK view of its verified new objects and exact admitted parent. Physical submission authority is V183,
@@ -24,17 +26,18 @@ final class PaimonWriteStage {
 
     private final PaimonStagedObject.Plan plan;
     private final PaimonReservedObjectWriter writer;
-    private final Map<String, PaimonRetainedObjects.Member> exact;
+    private final Map<String, PaimonRetainedObjects.Member> parent;
+    private final Map<String, PaimonRetainedObjects.Member> outputs = new HashMap<>();
     private final long spoolLimit;
     private final Path schemaPath;
     private long identityBytes;
     private long spooled;
-    private int active;
+    private final Map<String, Draft> active = new HashMap<>();
     private boolean sealed;
     private boolean failed;
 
     PaimonWriteStage(PaimonStagedObject.Plan plan, PaimonReservedObjectWriter writer,
-            Map<String, PaimonRetainedObjects.Member> admitted, long spoolLimit) {
+            Optional<PaimonRetainedObjects> admitted, long spoolLimit) {
         if (spoolLimit <= 0 || spoolLimit > MAX_SPOOL_BYTES) {
             throw new IllegalArgumentException("Invalid bounded Paimon SDK spool limit");
         }
@@ -43,37 +46,58 @@ final class PaimonWriteStage {
         this.spoolLimit = spoolLimit;
         schemaPath = new FileSystemSchemaManager(null, new Path(plan.root().scope().tableRoot()),
                 plan.root().branch()).toSchemaPath(plan.root().schemaId());
-        exact = new HashMap<>();
-        admitted.forEach(this::add);
+        admitted.ifPresent(inventory -> inventory.requireScope(plan.root().scope()));
+        parent = admitted.map(PaimonRetainedObjects::members).orElseGet(Map::of);
+        identityBytes = admitted.map(PaimonRetainedObjects::identityBytes).orElse(0L);
     }
 
     synchronized Draft begin(String uri, long capacity) throws IOException {
+        return begin(uri, capacity, false);
+    }
+
+    /**
+     * The SDK's auxiliary DataFileIndexWriter requests overwrite mode even when
+     * writing a newly generated sidecar. Accept that open hint only for the SDK's
+     * exact paired path of a currently open, new data-file draft. This still
+     * enters the same never-reused durable reservation, not an overwrite route.
+     */
+    synchronized Draft beginFile(Path path, long capacity, boolean overwriteHint) throws IOException {
+        if (overwriteHint && !active.values().stream().anyMatch(draft -> draft.canCreateIndex(path))) {
+            throw new IOException("Paimon index output requires its active original data-file draft");
+        }
+        return begin(path.toString(), capacity, !overwriteHint);
+    }
+
+    private Draft begin(String uri, long capacity, boolean fileOutput) throws IOException {
         // Validate layout before allocating local disk or talking to a backend; no reservation has been created yet.
-        new PaimonStagedObject(new UUID(0, 0), plan, uri, 0, "0".repeat(64));
+        writer.draft(uri, 0, "0".repeat(64));
         if (uri.startsWith(schemaPath.getParent() + "/") && !schemaPath.toString().equals(uri)) {
             throw new IOException("Paimon append cannot create another schema revision");
         }
         if (sealed || failed) throw new IOException("Paimon SDK staging no longer admits writes");
-        if (exact.containsKey(uri)) throw new IOException("Paimon is not allowed to overwrite an admitted object");
-        if (capacity < 0 || capacity > spoolLimit - spooled || active >= MAX_DRAFTS) {
+        if (contains(uri) || active.containsKey(uri)) {
+            throw new IOException("Paimon is not allowed to overwrite an admitted or active object");
+        }
+        if (capacity < 0 || capacity > spoolLimit - spooled || active.size() >= MAX_DRAFTS) {
             failed = true;
             throw new IOException("Paimon aggregate SDK spool budget exceeded");
         }
-        active++;
+        var draft = new Draft(uri, capacity, fileOutput);
+        active.put(uri, draft);
         spooled += capacity;
-        return new Draft(uri, capacity);
+        return draft;
     }
 
     void put(Draft permit, String uri, InputStream in, long bytes, String sha256) throws IOException {
         synchronized (this) {
-            if (permit.closed || !permit.uri.equals(uri) || sealed || failed) {
+            if (permit.closed || active.get(uri) != permit || sealed || failed) {
                 throw new IOException("Paimon staged write lacks its active local draft");
             }
         }
         try {
-            var slot = writer.reserve(uri, bytes, sha256);
-            writer.submit(slot, in);
-            var receipt = writer.verify(slot);
+            var verified = writer.writeDraft(uri, in, bytes, sha256);
+            var slot = verified.slot();
+            var receipt = verified.receipt();
             var revision = new org.pangrova.common.file.ExactObjectRevision(slot.provider(), slot.scope(),
                     slot.objectKey(), receipt.version(), receipt.bytes());
             synchronized (this) {
@@ -85,23 +109,26 @@ final class PaimonWriteStage {
         }
     }
 
-    void admitIssued(PaimonAppendAuthority.IssuedObject original) throws IOException {
-        var slot = original.slot();
-        synchronized (this) {
-            if (sealed || failed || active != 0 || !slot.plan().equals(plan) || exact.containsKey(slot.uri())) {
-                throw new IOException("Paimon original Worker belongs to another staging generation");
-            }
+    /**
+     * Admit an original operation-owned ACK only after re-reading its exact version through the same ledger.
+     * This phase precedes SDK drafts and holds the stage lock so freeze cannot race receipt verification.
+     */
+    synchronized void admitVerified(PaimonStagedObject slot, CatalogObjectMembership.ExactReceipt original)
+            throws IOException {
+        if (sealed || failed || !active.isEmpty() || !slot.plan().equals(plan) || contains(slot.uri())) {
+            throw new IOException("Paimon original object belongs to another staging generation");
         }
         try {
+            var expected = slot.verified(original.revision(), original.sha256());
+            if (!expected.equals(original.toMembershipReceipt(plan.root().scope()))) {
+                throw new IOException("Paimon original object differs from its immutable reservation");
+            }
             var receipt = writer.verify(slot);
-            var expected = original.receipt().object();
-            if (!expected.toMembershipReceipt(plan.root().scope()).equals(receipt)) {
-                throw new IOException("Paimon verified original Worker acknowledgement differs");
+            if (!expected.equals(receipt)) {
+                throw new IOException("Paimon verified original object acknowledgement differs");
             }
-            synchronized (this) {
-                add(slot.uri(), new PaimonRetainedObjects.Member(receipt.namespaceId(), expected.revision(),
-                        receipt.sha256()));
-            }
+            add(slot.uri(), new PaimonRetainedObjects.Member(receipt.namespaceId(), original.revision(),
+                    receipt.sha256()));
         } catch (RuntimeException | IOException | Error failure) {
             fail();
             throw failure;
@@ -114,26 +141,47 @@ final class PaimonWriteStage {
     Path schemaPath() { return schemaPath; }
 
     synchronized PaimonRetainedObjects.Member member(Path path) throws FileNotFoundException {
-        var member = exact.get(path.toString());
+        String uri = path.toString();
+        var member = outputs.get(uri);
+        if (member == null) member = parent.get(uri);
         if (member == null) {
             throw new FileNotFoundException("Not admitted by this Paimon SDK generation: " + path);
         }
         return member;
     }
 
-    synchronized PaimonRetainedObjects freeze() throws IOException {
-        if (failed || active != 0) {
+    private boolean contains(String uri) {
+        return parent.containsKey(uri) || outputs.containsKey(uri);
+    }
+
+    private void seal() throws IOException {
+        if (failed || !active.isEmpty()) {
             throw new IOException("Paimon prepare requires all SDK drafts to finish successfully");
         }
         sealed = true;
-        return new PaimonRetainedObjects(plan.root().scope(), exact);
+    }
+
+    /** Worker receipts only; publication independently validates the complete retained membership. */
+    synchronized Map<String, PaimonRetainedObjects.Member> freezeOutputs(CatalogObjectMembership.Scope expected)
+            throws IOException {
+        seal();
+        if (!plan.root().scope().equals(expected)) throw new IllegalArgumentException("Paimon stage scope differs");
+        return outputs.isEmpty() ? Map.of() : new PaimonRetainedObjects(expected, outputs).members();
+    }
+
+    synchronized PaimonRetainedObjects freeze() throws IOException {
+        seal();
+        if (parent.isEmpty()) return new PaimonRetainedObjects(plan.root().scope(), outputs);
+        var all = new HashMap<>(parent);
+        all.putAll(outputs);
+        return new PaimonRetainedObjects(plan.root().scope(), all);
     }
 
     private void add(String uri, PaimonRetainedObjects.Member member) {
         long used = uri.getBytes(StandardCharsets.UTF_8).length + member.identityBytes();
         if (used > PaimonManifestClosure.Budget.MAX_PATH_BYTES - identityBytes
-                || exact.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
-                || exact.putIfAbsent(uri, member) != null) {
+                || parent.size() + outputs.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
+                || parent.containsKey(uri) || outputs.putIfAbsent(uri, member) != null) {
             throw new IllegalStateException("Paimon staged append exceeds its retained object inventory");
         }
         identityBytes += used;
@@ -142,18 +190,37 @@ final class PaimonWriteStage {
     final class Draft implements AutoCloseable {
         private final String uri;
         private final long capacity;
+        private final boolean fileOutput;
         private boolean closed;
 
-        private Draft(String uri, long capacity) {
+        private Draft(String uri, long capacity, boolean fileOutput) {
             this.uri = uri;
             this.capacity = capacity;
+            this.fileOutput = fileOutput;
+        }
+
+        private boolean canCreateIndex(Path requested) {
+            if (!fileOutput || closed) return false;
+            var primary = new Path(uri);
+            var bucket = primary.getParent().getName();
+            String bucketPrefix = FileStorePathFactory.BUCKET_PATH_PREFIX;
+            if (!bucket.startsWith(bucketPrefix) || primary.getName().endsWith(DataFilePathFactory.INDEX_PATH_SUFFIX)) {
+                return false;
+            }
+            try {
+                int number = Integer.parseInt(bucket.substring(bucketPrefix.length()));
+                if (number < 0 || !(bucketPrefix + number).equals(bucket)) return false;
+            } catch (NumberFormatException invalid) {
+                return false;
+            }
+            return DataFilePathFactory.dataFileToFileIndexPath(primary).equals(requested);
         }
 
         @Override public void close() {
             synchronized (PaimonWriteStage.this) {
                 if (!closed) {
                     closed = true;
-                    active--;
+                    active.remove(uri, this);
                     spooled -= capacity;
                 }
             }

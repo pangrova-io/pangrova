@@ -61,6 +61,40 @@ class MaterializedViewMaterializationE2ETest extends SqlE2ETestBase {
     }
 
     @Test
+    void fullRefreshPreservesDecimalValuesAndPhysicalScaleAcrossGenerations() throws Exception {
+        String suffix = Long.toHexString(System.nanoTime());
+        String table = "mv_amounts_" + suffix;
+        String source = CATALOG + "." + SCHEMA + "." + table;
+        String logical = CATALOG + "." + SCHEMA + ".mv_exact_" + suffix;
+        dataSetup.createTestTable(CATALOG, SCHEMA, table, "id BIGINT, amount DECIMAL(30,8)");
+        sqlRunner.execute("INSERT INTO " + source + " VALUES (1, 12345678901234567890.12345678)");
+        sqlRunner.executeDdl("CREATE MATERIALIZED VIEW " + logical + " AS SELECT id, amount FROM " + source);
+        try {
+            var first = published(logical);
+            var original = new java.math.BigDecimal("12345678901234567890.12345678");
+            assertThat(sqlRunner.execute("SELECT amount FROM " + logical)).extracting(row -> row.getDecimal("amount"))
+                    .containsExactly(original);
+            sqlRunner.execute("INSERT INTO " + source + " VALUES (2, -0.00000001), (3, NULL)");
+            sqlRunner.executeDdl("REFRESH MATERIALIZED VIEW " + logical);
+            var second = published(logical);
+            assertThat(second.generation()).isNotEqualTo(first.generation());
+            assertThat(sqlRunner.execute("SELECT amount FROM " + logical + " ORDER BY id"))
+                    .extracting(row -> row.getDecimal("amount"))
+                    .containsExactly(original, new java.math.BigDecimal("-0.00000001"), null);
+            try (var catalog = new HadoopCatalog(new Configuration(), icebergWarehouse().toString())) {
+                for (var generation : List.of(first, second)) {
+                    var physical = generation.physicalTable();
+                    var type = catalog.loadTable(TableIdentifier.of(physical.schema(), physical.table()))
+                            .schema().caseInsensitiveFindField("amount").type();
+                    assertThat(type).isEqualTo(org.apache.iceberg.types.Types.DecimalType.of(30, 8));
+                }
+            }
+        } finally {
+            sqlRunner.executeDdl("DROP MATERIALIZED VIEW " + logical);
+        }
+    }
+
+    @Test
     void createPublishesFirstGenerationAndRefreshAdvancesTheHead() throws Exception {
         String suffix = Long.toHexString(System.nanoTime());
         String source = CATALOG + "." + SCHEMA + ".mv_source_" + suffix;

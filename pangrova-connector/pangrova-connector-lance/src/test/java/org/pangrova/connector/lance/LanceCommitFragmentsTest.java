@@ -5,6 +5,9 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.connector.api.metadata.NativeDatasetFileLimits;
+import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
+import org.pangrova.protocol.v2.OrdinaryDatasetFileIssuance;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.LanceTransactionReference;
 import org.pangrova.protocol.v2.LanceWriteBinding;
@@ -70,17 +73,39 @@ class LanceCommitFragmentsTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("bounded nonempty");
     }
 
+    @Test
+    void commitRejectsAnOmittedOrExtraFilePlanAndASubstitutedSchemaProfile() {
+        var winners = List.of(fragment(0).toByteArray());
+        var ordinary = new LanceOutputHandle(output.table(), output.allocation(), output.mode(), null,
+                null, null, new NativeDatasetFileLimits(65536, 1024, 8192));
+        assertThatThrownBy(() -> LanceCommitFragments.validate(ordinary, winners, context(binding(ordinary))))
+                .hasMessageContaining("differs from connector allocation");
+        var binding = binding();
+        var extraFile = binding.toBuilder().setLance(binding.getLance().toBuilder()
+                .setOrdinaryFile(OrdinaryDatasetFileIssuance.getDefaultInstance())).build();
+        assertThatThrownBy(() -> LanceCommitFragments.validate(output, winners, context(extraFile)))
+                .hasMessageContaining("differs from connector allocation");
+        var realtime = binding.toBuilder().setLance(binding.getLance().toBuilder()
+                .setSchemaProfile(LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT)).build();
+        assertThatThrownBy(() -> LanceCommitFragments.validate(output, winners, context(realtime)))
+                .hasMessageContaining("differs from connector allocation");
+    }
+
     private void assertRejected(LanceWriteFragment fragment) {
         assertThatThrownBy(() -> LanceCommitFragments.validate(output,
                 List.of(fragment.toByteArray()), context(binding()))).isInstanceOf(IllegalArgumentException.class);
     }
 
     private WriteOutputBinding binding() {
+        return binding(output);
+    }
+
+    private WriteOutputBinding binding(LanceOutputHandle handle) {
         var codec = new LanceOutputHandleCodec();
-        byte[] bytes = codec.serialize(output);
+        byte[] bytes = codec.serialize(handle);
         return WriteOutputBinding.newBuilder().setLance(LanceWriteBinding.newBuilder()
                 .setCatalog(org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
-                        .setCatalogName(output.table().catalog()))
+                        .setCatalogName(handle.table().catalog()))
                 .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setTypeUrl(codec.typeUrl())
                         .setCodecVersion(codec.codecVersion()).setPayload(ByteString.copyFrom(bytes))
                         .setPayloadChecksum(ProtocolChecksums.sha256(bytes)))).build();

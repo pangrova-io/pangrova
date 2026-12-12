@@ -225,9 +225,10 @@ TEST(RowLocatorIndexTest, CancellationDuringInverseConstructionReleasesOwnerAndD
     RowLocatorSidecar::writePhysicalRowPositions(path, positions);
     CountingOwner owner;
     RowLocatorIndex index(owner);
-    size_t checkpoints = 0;
+    // Stop after the real inverse allocation rather than relying on a
+    // particular number of read-window or validation callbacks.
     EXPECT_THROW(index.load(path, count, RowLocatorIndex::Lookup::BIDIRECTIONAL, [&] {
-      if (++checkpoints > count + 1) throw std::runtime_error("cancelled");
+      if (owner.used() > count * sizeof(uint64_t)) throw std::runtime_error("cancelled");
     }), std::runtime_error);
     EXPECT_EQ(index.size(), 0);
     EXPECT_EQ(owner.used(), 0);

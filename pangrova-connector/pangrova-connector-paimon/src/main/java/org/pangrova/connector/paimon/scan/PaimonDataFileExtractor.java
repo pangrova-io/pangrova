@@ -88,7 +88,7 @@ public final class PaimonDataFileExtractor {
         Map<Integer, LevelAccumulator> levelMap = new LinkedHashMap<>();
         for (DataFileMeta file : sorted) {
             String fullPath = buildFilePath(dataSplit, file);
-            var mapping = evolution.forSource(file.schemaId());
+            var mapping = evolution.forSource(file.schemaId(), file.fileFormat());
             levelMap.computeIfAbsent(file.level(), LevelAccumulator::new)
                     .addFile(new PaimonLsmFile(new PaimonPhysicalFile(fullPath, file.fileFormat(),
                             file.fileSize(), file.rowCount(), file.schemaId()),

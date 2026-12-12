@@ -31,6 +31,7 @@ import org.pangrova.materialization.api.domain.PolicySnapshot;
 import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.enums.SecurityMode;
@@ -329,7 +330,8 @@ public final class MaterializationTestFixtures {
         }
 
         @Override
-        public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
+        public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+                PartitionAlignment alignment) {
             if (changeSetFailure != null) {
                 RuntimeException failure = changeSetFailure;
                 changeSetFailure = null;
@@ -376,7 +378,8 @@ public final class MaterializationTestFixtures {
             }
 
             @Override
-            public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
+            public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+                    PartitionAlignment alignment) {
                 throw new MaterializationSourceException(
                         MaterializationSourceFailureReason.PIN_UNSUPPORTED,
                         "source does not support change sets");

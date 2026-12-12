@@ -1,8 +1,11 @@
 // Isolated real OSS SDK + canonical retained receipt and shared lease tests.
 #include "OrdinaryOssReadFixture.h"
 #include "engine/resource/oss/OssScopedVersionReader.h"
+#include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/oss/OssVersionedPutBody.h"
 #include "engine/resource/ScopedVersionReadLease.h"
 #include "engine/resource/ExactRangePlan.h"
+#include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/FileContentIdentity.h"
 #include "pangrova/protocol/v2/task.pb.h"
 
@@ -14,6 +17,7 @@
 #include <charconv>
 #include <future>
 #include <iostream>
+#include <sstream>
 #include <thread>
 #include <vector>
 
@@ -128,6 +132,106 @@ int main(int argc, char** argv) {
         throw std::runtime_error("Closed source reader left its signer or read budget unsettled");
       }
     }
+    return 0;
+  }
+  if (operation == "artifact-write") {
+    const auto task = fixture(endpoint, true, "artifact", "old", 4);
+    const std::string uri = "oss://fixture-bucket/warehouse/generation/asset.bin";
+    protocolV2::ArtifactStorageAuthority authority;
+    *authority.mutable_catalog() = task.splits(0).catalog();
+    authority.set_root_uri("oss://fixture-bucket/warehouse/generation");
+    authority.set_exact_revision_provider(protocolV2::ExactObjectRevisionRef::PROVIDER_OSS);
+    authority.set_exact_revision_scope_sha256(pangrova::resource::test::oss::framedSha({
+        "pangrova-object-route-v1", "artifact-generation-v2", "OSS", "fixture-bucket",
+        "warehouse/generation", endpoint, "cn-hangzhou", "warehouse/generation", "true", "", ""}));
+    requireQualifiedOssArtifactRoute(authority, uri, task.worker_local_storage_bindings(0), "tenant");
+    auto session = openScopedOssProviderSession(task.worker_local_storage_bindings(0), argv[2]);
+    const std::array<char, 4> original{'o', 'l', 'd', '!'}, newer{'n', 'e', 'w', '!'};
+    auto put = [&](const auto& bytes) {
+      std::string value(bytes.data(), bytes.size());
+      std::istringstream source(value, std::ios::binary);
+      FileContentDigest digest;
+      digest.append(value);
+      std::array<char, OssVersionedPutBody::kWindowBytes> scratch{};
+      OssVersionedPutBody body(source, digest.finish(), scratch, [] {});
+      return session->putVersioned(uri, body);
+    };
+    const auto version1 = put(original);
+    const auto version2 = put(newer);
+    if (version1 != "ack-original" || version2 != "ack-new") return 64;
+    auto retain = [&](const auto& data, const auto& version) {
+      FileContentDigest digest;
+      digest.append({data.data(), data.size()});
+      const ArtifactObjectRevision stored(ArtifactObjectProvider::OSS, uri, version, data.size(),
+          digest.finish().sha256);
+      protocolV2::ArtifactObject projected;
+      projected.set_opaque_uri(stored.uri());
+      projected.set_size_bytes(stored.size());
+      projected.mutable_checksum()->set_algorithm(protocolV2::Checksum::ALGORITHM_SHA256);
+      projected.mutable_checksum()->set_digest(stored.sha256());
+      projectArtifactOriginalRevision(authority, stored, true, projected);
+      protocolV2::ArtifactObject reopened;
+      if (!reopened.ParseFromString(projected.SerializeAsString()) ||
+          !reopened.s3_version_id().empty() || reopened.exact_revision().version_id() != version) {
+        throw std::runtime_error("Original OSS write acknowledgement was not preserved");
+      }
+      requireQualifiedArtifactRevision(authority, reopened);
+      requireQualifiedOssArtifactRoute(authority, reopened.opaque_uri(),
+          task.worker_local_storage_bindings(0), "tenant");
+      return session->openVersion(reopened.opaque_uri(), reopened.exact_revision().version_id(),
+          reopened.exact_revision().size_bytes());
+    };
+    auto first = retain(original, version1);
+    auto second = retain(newer, version2);
+    session.reset();
+    if (!AlibabaCloud::OSS::IsSdkInitialized()) return 65;
+    std::array<char, 4> observed{};
+    first->readRange(0, observed.size(), observed.data());
+    if (observed != original) return 66;
+    first.reset();
+    second->readRange(0, observed.size(), observed.data());
+    if (observed != newer) return 67;
+    second.reset();
+    if (AlibabaCloud::OSS::IsSdkInitialized()) return 68;
+    std::cout << "OSS_ARTIFACT_WRITE_RESULT 2 8\n";
+    return 0;
+  }
+  if (operation == "encrypted-stage-write") {
+    const auto task = fixture(endpoint, true, "stage", "old", 4);
+    const auto& storage = task.worker_local_storage_bindings(0);
+    const std::array<OssEncryptionPolicy, 2> policies{
+        OssEncryptionPolicy("AES256"), OssEncryptionPolicy("KMS", "fixture-kms-key")};
+    const std::array<std::string, 2> paths{
+        "oss://fixture-bucket/warehouse/stage/aes.lance",
+        "oss://fixture-bucket/warehouse/stage/kms.lance"};
+    const std::array<std::string, 2> payloads{"aes!", "kms!"};
+    std::array<std::string, 2> versions;
+    {
+      auto session = openScopedOssProviderSession(storage, argv[2]);
+      for (size_t i = 0; i < policies.size(); ++i) {
+        std::istringstream source(payloads[i], std::ios::binary);
+        FileContentDigest digest;
+        digest.append(payloads[i]);
+        std::array<char, OssVersionedPutBody::kWindowBytes> scratch{};
+        OssVersionedPutBody body(source, digest.finish(), scratch, [] {});
+        versions[i] = session->putVersioned(paths[i], body, policies[i]);
+        if (versions[i] != "stage-ack-" + std::to_string(i) || !body.complete()) return 70;
+      }
+    }
+    // Independent exact readback of the original acknowledged versions only.
+    auto session = openScopedOssProviderSession(storage, argv[2]);
+    size_t calls = 0;
+    for (size_t i = 0; i < policies.size(); ++i) {
+      auto reader = session->openVersion(paths[i], versions[i], payloads[i].size(), policies[i]);
+      const ScopedRangeReadContext context{[] { return false; }, deadline(), [&] { ++calls; }};
+      const auto stat = reader->statExact(context);
+      if (stat.version != versions[i] || stat.size != payloads[i].size() || !stat.etag) return 71;
+      std::array<char, 4> observed{};
+      reader->readRange(0, observed.size(), observed.data(), context);
+      if (std::string_view(observed.data(), observed.size()) != payloads[i]) return 72;
+    }
+    if (calls != 4) return 73;
+    std::cout << "OSS_ENCRYPTED_STAGE_RESULT 2 8\n";
     return 0;
   }
   if (operation == "artifact-read") {

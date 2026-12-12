@@ -5,12 +5,16 @@ import org.pangrova.governance.api.enums.ColumnDerivationKind;
 import java.util.List;
 
 /**
- * Reference to a dataset (table) with optional column lineage.
+ * Reference to a dataset (table) with optional column lineage and exact source revision.
+ *
+ * @param sourceSnapshot exact source revision this dataset was read from, or null when the
+ *                       producing boundary does not pin one
  */
 public record DatasetRef(
     String namespace,
     String name,
-    List<ColumnLineage> columnLineage
+    List<ColumnLineage> columnLineage,
+    SourceSnapshot sourceSnapshot
 ) {
     public DatasetRef {
         columnLineage = columnLineage == null ? List.of() : List.copyOf(columnLineage);

@@ -1,0 +1,254 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+import java.util.UUID;
+
+/** Private single-version Lance publication reservation under the original settled maintenance run.
+ * This port grants neither Worker dispatch nor public COMPACT eligibility. */
+@Internal
+public interface LanceCompactionAuthority {
+    interface Provider {
+        LanceCompactionAuthority lanceCompactionAuthority();
+    }
+
+    /** The original recorded run, before any plan fingerprint or V249 stage is allocated. */
+    record PlanningAdmission(CompactionPlanningRequest request, SourceSnapshot source) {
+        public PlanningAdmission {
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(source);
+            var base = source.table();
+            var expected = version(base.tableId(), base.version(), base.revision());
+            var catalog = request.catalog();
+            if (!Admission.isExactAcceptedSource(source)
+                    || !Admission.isOriginalSelection(request.table(), expected, source)
+                    || !request.run().versionBefore().equals(expected.token()) || !base.key().equals(request.key())
+                    || !source.reference().deployment().catalog().equals(catalog.getCatalogName())
+                    || !source.reference().deployment().incarnation().equals(catalog.getCatalogIncarnationId())
+                    || source.reference().deployment().revision() != catalog.getCatalogRevision()
+                    || !source.reference().tenant().equals(request.security().getTenantId())) {
+                throw new IllegalArgumentException("Lance planning requires its original recorded run and source");
+            }
+        }
+    }
+
+    /** Bounded complete metadata-only original source before V249. No stage, mutation or read grant is allocated. */
+    StageSource openPlanningSource(PlanningAdmission admission);
+
+    /** Original accepted complete source plus the same Worker physical output session. No public qualification. */
+    Stage openStage(Admission admission, CompactionStageRequest request);
+
+    /** Bounded complete original source, not a selected read partition or an IO grant. */
+    final class StageSource {
+        private static final int MAX_WIRE_BYTES = 2 * 1024 * 1024;
+        private final AcceptedSourceSnapshotRef accepted;
+        private final List<LanceReadObjectReceipt> orderedReceipts;
+        private final String completeMembershipSha256;
+
+        private StageSource(AcceptedSourceSnapshotRef accepted, List<LanceReadObjectReceipt> orderedReceipts,
+                String completeMembershipSha256) {
+            this.accepted = accepted;
+            this.orderedReceipts = List.copyOf(orderedReceipts);
+            this.completeMembershipSha256 = completeMembershipSha256;
+        }
+
+        /** Original run-level metadata inventory, under the original catalog admission. */
+        public static StageSource complete(AcceptedSourceSnapshot reference, CompactionPlanningRequest request,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            return complete(reference, request.catalog(), closure, data);
+        }
+
+        /** Previously issued stage inventory, under that same original catalog admission. */
+        public static StageSource complete(AcceptedSourceSnapshot reference, CompactionStageRequest request,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            return complete(reference, request.catalogBinding(), closure, data);
+        }
+
+        /** Only the actual original stage authority supplies the complete durable closure. */
+        private static StageSource complete(AcceptedSourceSnapshot reference, CatalogExecutionBinding binding,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            Objects.requireNonNull(reference);
+            Objects.requireNonNull(closure);
+            data = List.copyOf(data);
+            if (!SourceRetentionIdentity.from(reference).equals(closure.publication())
+                    || data.isEmpty() || data.size() != closure.dataObjects()
+                    || data.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+                throw new IllegalArgumentException("Ordinary maintenance source exceeds its complete original cohort");
+            }
+            var scope = new CatalogObjectMembership.Scope(reference.exactRevisionScopeSha256(),
+                    reference.datasetUri());
+            var manifest = closure.manifest().toMembershipReceipt(scope);
+            if (!manifest.uri().equals(reference.datasetUri() + "/" + reference.manifestRelativePath())
+                    || manifest.bytes() != reference.manifestSize()
+                    || !Sha256Digests.equalSha256(manifest.sha256(),
+                            HexFormat.of().formatHex(reference.manifestSha256()))) {
+                throw new IllegalArgumentException("Ordinary maintenance manifest differs from the original source");
+            }
+            var membership = CatalogObjectMembership.verifyExact(scope, data.stream()
+                    .map(member -> new CatalogObjectMembership.Required(member.uri(), member.revision().sizeBytes()))
+                    .iterator(), data.iterator());
+            if (membership.objectCount(scope) != closure.dataObjects()
+                    || !Sha256Digests.equalSha256(membership.digest(scope), closure.dataMembershipSha256())) {
+                throw new IllegalArgumentException(
+                        "Ordinary maintenance receipts differ from the complete original seal");
+            }
+            var accepted = SourceSnapshotCodec.encode(reference, binding);
+            var ordered = encodeOrdered(reference, closure, data);
+            if (accepted.getSerializedSize() > MAX_WIRE_BYTES) {
+                throw new IllegalArgumentException("Ordinary maintenance wire source exceeds its bound");
+            }
+            return new StageSource(accepted, ordered, closure.dataMembershipSha256());
+        }
+
+        private static List<LanceReadObjectReceipt> encodeOrdered(AcceptedSourceSnapshot reference,
+                AcceptedSourceClosure closure, List<CatalogObjectMembership.ExactReceipt> data) {
+            var ordered = new ArrayList<LanceReadObjectReceipt>(data.size() + 1);
+            ordered.add(NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), closure.manifest()));
+            int paths = 0;
+            int bytes = 0;
+            for (var member : data) {
+                var encoded = NativeDatasetReadReceiptCodec.encodeObject(reference.datasetUri(), member);
+                paths = Math.addExact(paths, encoded.getRelativePath().length());
+                if (member.uri().equals(closure.manifest().uri())
+                        || paths > SourceExactClosureAuthority.MAX_SELECTED_PATH_BYTES) {
+                    throw new IllegalArgumentException("Ordinary maintenance source paths exceed the original bound");
+                }
+                ordered.add(encoded);
+            }
+            for (var member : ordered) bytes = Math.addExact(bytes, member.getSerializedSize());
+            if (bytes > MAX_WIRE_BYTES) {
+                throw new IllegalArgumentException("Ordinary maintenance wire source exceeds its bound");
+            }
+            return ordered;
+        }
+
+        public AcceptedSourceSnapshotRef accepted() { return accepted; }
+        /** Original manifest first, then the complete original ASCII-ordered data receipts. */
+        public List<LanceReadObjectReceipt> orderedReceipts() { return orderedReceipts; }
+        public String completeMembershipSha256() { return completeMembershipSha256; }
+    }
+
+    record Stage(StageSource source, MaintenanceStageObjectAuthority.Session objects) {
+        public Stage {
+            Objects.requireNonNull(source);
+            Objects.requireNonNull(objects);
+        }
+    }
+
+    /** Historical stage evidence, under the current original run; never reopens a live Worker stage. */
+    MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(Admission admission, long pageOrdinal,
+            CompactionStage.Receipt receipt);
+
+    /** Candidate reservation only after every original settled stage has its exact physical result and receipts. */
+    SourcePublicationReservation reserveVerifiedPublication(Admission admission,
+            CompactionMaintenance.SettlementSource settlements);
+
+    long MAX_FINAL_METADATA_BYTES = 8L * 1024 * 1024;
+
+    /** The same original complete maintenance run owns the two frozen final SDK metadata objects. */
+    FinalPublication openPublicationObjects(Admission admission, CompactionMaintenance.SettlementSource settlements);
+
+    /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */
+    record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
+            MaintenanceStageObjectAuthority.Session objects) {
+        public FinalPublication {
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(startedAt);
+            Objects.requireNonNull(objects);
+            UUID.fromString(reservation.executionId());
+        }
+
+        /** One immutable publication per original run; the complete settlement fingerprint remains the SDK tag. */
+        public UUID transactionId() { return UUID.fromString(reservation.executionId()); }
+    }
+
+    static String transactionRelativePath(SourcePublicationReservation reservation) {
+        return "_transactions/" + reservation.base().version() + "-"
+                + UUID.fromString(reservation.executionId()) + ".txn";
+    }
+
+    /** Private format metadata path, shared with the Native ordinary rewrite stage result. */
+    static String stageResultUri(String tableRoot, UUID originalAttempt) {
+        return tableRoot + "/_pangrova/maintenance/" + Objects.requireNonNull(originalAttempt) + ".rewrite";
+    }
+
+    /** The actual catalog independently reopens every original settled page and source receipt. */
+    SourcePublicationReservation reservePublication(Admission admission,
+            CompactionMaintenance.SettlementSource settlements);
+
+    /** Same opaque source token used by the Lance retained table metadata and maintenance owner. */
+    static TableVersionToken version(String tableId, long version, long revision) {
+        return TableVersionToken.of("LANCE", tableId, Long.toString(version), Long.toString(revision));
+    }
+
+    record Admission(String principal, CompactionPlan plan, SourceSnapshot source) {
+        public Admission {
+            if (principal == null || principal.isBlank()) {
+                throw new IllegalArgumentException("Lance maintenance requires its original principal");
+            }
+            Objects.requireNonNull(plan, "original plan");
+            Objects.requireNonNull(source, "original accepted source");
+            if (!isExactAcceptedSource(source) || !isOriginalSelection(plan.table(), plan.source(), source)) {
+                throw new IllegalArgumentException("Lance compaction differs from its original accepted source");
+            }
+        }
+
+        private static boolean isExactAcceptedSource(SourceSnapshot source) {
+            var table = source.table();
+            var reference = source.reference();
+            return table.version() > 0 && reference.tenant().equals(table.key().tenant())
+                    && reference.tableId().equals(table.tableId()) && reference.generation() == table.generation()
+                    && reference.datasetUri().equals(table.datasetUri()) && reference.version() == table.version()
+                    && Arrays.equals(reference.schemaSha256(), table.schemaSha256())
+                    && !reference.exactRevisionScopeSha256().isEmpty();
+        }
+
+        private static boolean isOriginalSelection(TableIdentity selected, TableVersionToken version,
+                SourceSnapshot source) {
+            var table = source.table();
+            return "LANCE".equals(selected.format()) && selected.formatTableUuid().equals(table.tableId())
+                    && selected.location().equals(table.datasetUri())
+                    && selected.schemaFingerprint().equals(HexFormat.of().formatHex(table.schemaSha256()))
+                    && version.equals(LanceCompactionAuthority.version(
+                            table.tableId(), table.version(), table.revision()));
+        }
+
+        /** This is the existing source reservation identity, not another durable run state. */
+        public String fingerprint(String settledSha256) {
+            Sha256Digests.requireSha256(settledSha256, "exact settled rewrite");
+            var reference = source.reference();
+            var digest = Sha256Digests.sha256();
+            for (String field : new String[] {"pangrova-lance-compaction-publication-v1",
+                    plan.identity().admissionSha256(), principal, reference.deployment().catalog(),
+                    reference.deployment().incarnation(), Long.toString(reference.deployment().revision()),
+                    reference.tenant(), reference.tableId(), Long.toString(reference.generation()),
+                    reference.datasetUri(), Long.toString(reference.version()), reference.membershipId(),
+                    HexFormat.of().formatHex(reference.manifestSha256()),
+                    HexFormat.of().formatHex(reference.schemaSha256()),
+                    reference.exactRevisionScopeSha256(), settledSha256}) {
+                Sha256Digests.updateUtf8Frame(digest, field);
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        }
+    }
+}

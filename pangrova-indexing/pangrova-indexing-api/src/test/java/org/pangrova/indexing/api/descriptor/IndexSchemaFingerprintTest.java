@@ -1,5 +1,7 @@
 package org.pangrova.indexing.api.descriptor;
 
+// behaviour: index.schema-eligibility
+
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
 import org.pangrova.types.RowField;

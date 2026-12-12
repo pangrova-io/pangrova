@@ -155,6 +155,8 @@ public final class LanceSchemaEvolutionCandidateProof {
             requireRenameLineage(rename, base.fields(), target.fields());
         } else if (intent.change() instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
             requireDropLineage(drop, base.fields(), target.fields());
+        } else if (intent.change() instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
+            requireNullableAdditionLineage(addition, base.fields(), target.fields());
         } else {
             throw new IllegalArgumentException("Unsupported metadata-only schema change");
         }
@@ -297,9 +299,23 @@ public final class LanceSchemaEvolutionCandidateProof {
         }
     }
 
+    /** The SDK must retain every original field in order and append precisely the allocated root. */
+    static void requireNullableAdditionLineage(SourceSchemaEvolutionIntent.AddNullableColumn addition,
+            List<FieldEvidence> base, List<FieldEvidence> candidate) {
+        requireFieldTree(base);
+        requireFieldTree(candidate);
+        if (candidate.size() != base.size() + 1 || !base.equals(candidate.subList(0, base.size()))) {
+            throw new IllegalArgumentException("Nullable addition changed the ordered retained field tree");
+        }
+        var added = candidate.get(base.size());
+        if (added.parentId() != -1 || added.id() != addition.fieldId() || !added.name().equals(addition.targetName())) {
+            throw new IllegalArgumentException("Nullable addition differs from its allocated root");
+        }
+    }
+
     private record Sibling(int parentId, String name) { }
 
-    private static void requireFieldTree(List<FieldEvidence> fields) {
+    static void requireFieldTree(List<FieldEvidence> fields) {
         if (fields.isEmpty() || fields.size() > MAX_FIELDS) {
             throw new IllegalArgumentException("Unqualified field tree bounds");
         }

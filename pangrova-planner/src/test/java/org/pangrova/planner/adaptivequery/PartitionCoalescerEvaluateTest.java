@@ -7,7 +7,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-import org.pangrova.shuffle.api.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
 import org.pangrova.shuffle.api.ShuffleCommitReceipt;
 import org.pangrova.shuffle.api.ShufflePublication;
 import org.junit.jupiter.api.Test;

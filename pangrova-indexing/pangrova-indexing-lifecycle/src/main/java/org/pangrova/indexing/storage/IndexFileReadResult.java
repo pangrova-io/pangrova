@@ -42,7 +42,12 @@ public final class IndexFileReadResult {
     /** Creates a {@link Status#PRESENT} result wrapping the read bytes. */
     public static IndexFileReadResult present(byte[] bytes) {
         Objects.requireNonNull(bytes, "bytes");
-        return new IndexFileReadResult(IndexFileReadStatus.PRESENT, bytes.clone());
+        return fromOwnedBytes(bytes.clone());
+    }
+
+    /** Transfers a fresh, private storage buffer without a redundant defensive copy. */
+    static IndexFileReadResult fromOwnedBytes(byte[] bytes) {
+        return new IndexFileReadResult(IndexFileReadStatus.PRESENT, Objects.requireNonNull(bytes, "bytes"));
     }
 
     /** Returns the canonical {@link Status#MISSING} result. */

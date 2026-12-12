@@ -43,7 +43,151 @@ Paimon and Lance connector JARs as explicit runtime dependencies. Their engine
 cores host the role-scoped connector inventory but do not depend on concrete
 format providers in production. Core tests retain the necessary provider and
 test-classifier dependencies. Standalone inherits the providers from the server
-roles; separately deployed connector plugin discovery is unchanged.
+roles; separately deployed connector plugin discovery is unchanged. Distribution
+assembly checks the actual staged runtime JARs in a fresh JVM and requires the
+bundled factories to be discoverable by the role inventory for both Coordinator
+and Worker, including the two Standalone roles. This verifies service linkage
+and role admission; it does not qualify catalog operations, Native execution,
+or independent first-party plugin installations.
+
+The Lance module also records its own Maven-resolved runtime closure at package
+time. To qualify an isolated candidate against the actual staged Standalone
+role, run the existing stager with `--qualify-isolated-lance` after packaging
+and installing the Maven cohort. This creates a temporary independent plugin
+installation, removes only the original Lance provider JAR from the candidate
+host classpath, and uses the real NARROW inventory for both roles. A positive
+Coordinator catalog metadata callback and role creation verify the host SPI
+identity, the private Jackson dependency and the exact artifact origin. The
+Worker has no managed catalog authority. Both roles verify that file, S3 and OSS
+warehouses require the standard storage binding. For each warehouse they create
+a connector, initialize the output codec and split manager, and close the
+connector in its original loader context. The
+temporary candidate is discarded. This does not change the shipped runtime
+layout, qualify a durable catalog or Native operation, or enable isolated
+first-party serving by default.
+
+The Paimon module independently records its Maven runtime closure as well.
+The stager's `--qualify-isolated-paimon` option exercises separate staged
+Coordinator, Worker and Standalone candidate inventories with the pinned
+official Paimon SDK. The Coordinator creates a schema and table in a
+temporary local filesystem catalog; the Worker and both Standalone roles
+reopen that same declaration through the normal connector metadata SPI.
+The probe also checks artifact-owned internal format service discovery and an
+SDK-authored initial schema, shared API identity, private SDK class origin,
+restored thread context and physical classloader shutdown. This qualification
+leaves the original role manifests and bundled production admission unchanged;
+it does not qualify authoritative production publication or Native execution.
+The Iceberg module uses the same independent role qualification with
+`--qualify-isolated-iceberg`, verifying every required staged Iceberg SDK
+artifact against the publisher checksum lock rather than the host inventory.
+The isolated Coordinator creates the local schema and table with official
+Iceberg Hadoop catalog support, and the independent Worker and Standalone
+inventories reopen the same persisted declaration and close their own loaders.
+The host and isolated connectors share the `CanonicalConnectorSplit` interface
+and the generated `DataSplit` message. For each staged Iceberg data split the
+qualification probe calls the host conversion used by Coordinator scheduling
+and checks the data file against the plugin's split before reading its rows.
+For Lance, the host supplies separate source-definition interfaces for ordinary
+append, managed Blob definitions and realtime initialization. The connector can
+reopen the accepted append snapshot and exact manifest receipt. The host retains
+physical slot allocation, worker issuance and publication finalization.
+
+The Worker and the connector independently match each durable Lance write
+binding to the output handle's schema profile, ordinary file plan and vector
+declarations. The connector checks this again before accepting winner
+fragments, including commits reopened after a Coordinator restart.
+
+For realtime CREATE, the Coordinator task tracker confirms when the initial
+Worker write has physically drained. Query cancellation or expiry releases
+the pending wait. Completing a caller's copy of the wait cannot authorize
+the next publication step.
+
+For an admitted original-input INSERT, Calcite validates the target columns
+against the definition held by that query, tenant and table. If the statement
+also scans the table as a source, the planner must independently bind the
+source read to an authorized publication.
+
+An admitted retained-media INSERT selects one Blob field from the accepted
+parent snapshot. The Coordinator checks the SELECT policy during planning
+and rechecks permission to read the physical field in the write authorization
+transaction. Row filters and column masks preclude this physical read. At
+commit and recovery, the Coordinator verifies the held selection against
+the original execution, connector allocation, parent snapshot and field.
+
+The combined `--qualify-isolated-catalogs` option stages both independent
+closures within the same role inventory. Both catalogs are active together;
+the probe checks the shared typed declaration and distinct private Hadoop
+class identity, closes one catalog and verifies that the other still reopens
+its persisted metadata, then closes both installed classloaders. All three
+options qualify the actual declared Java module closure, not remote
+object-store data or the full Native production path.
+
+For an explicit container qualification candidate, use the same three private
+runtime closures, role configuration templates and launcher with:
+
+```bash
+docker buildx bake -f deploy/docker/docker-bake.hcl \
+  --set pangrova.args.ISOLATED_CONNECTOR_CANDIDATE=true \
+  --set pangrova.tags=pangrova/pangrova:isolated-candidate
+```
+
+The default build argument is `false`, leaving the bundled production image
+unchanged. The candidate's copied configuration lives in
+`/opt/pangrova/config`, and each role selects its own
+`/opt/pangrova/lib/<role>/plugins` through the existing launcher. A custom
+configuration must supply its own explicit plugin directory. The candidate
+layout does not enable unqualified production or Native capabilities.
+
+After installing private connectors and when verifying a relocated release,
+the packager reopens the final ordered `classpath.list` for each role in a fresh JVM.
+It checks that the host still supplies both the FILE and object-store services
+for S3 and OSS. Worker and Standalone also require the local filesystem.
+These checks use service discovery and configuration without contacting a bucket.
+
+The separate test executable
+`org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification`
+extends this qualification to the authoritative catalog's actual private
+format-service callbacks. Launch it in the candidate Coordinator role with
+the original bundled Paimon provider artifact removed, the compiled
+integration-test support on the host classpath, and the complete independently
+resolved Paimon plugin runtime directory (including the official
+`paimon-core` and its `paimon-codegen-loader` dependency of the pinned release).
+The qualification requires the original official core to load from that
+private directory, not from the host or a substitute assembly.
+
+For a disposable local PostgreSQL endpoint, configure
+`PANGROVA_TEST_PG_URL`, `PANGROVA_TEST_PG_USER`, and
+`PANGROVA_TEST_PG_PASSWORD`. The qualification creates and migrates a new
+isolated test schema. Without an endpoint it uses the existing Testcontainers
+PostgreSQL fixture. Never provide production database or cloud credentials.
+
+```sh
+java --add-opens=java.base/java.nio=ALL-UNNAMED \
+  -cp "$QUALIFIED_COORDINATOR_TEST_CLASSPATH" \
+  org.pangrova.testing.integration.catalog.PaimonScopedServiceQualification \
+  "$QUALIFIED_PLUGIN_ROOT" /tmp/pangrova-new-qualification-directory
+```
+
+The test uses a real official OSS client against the isolated versioned TLS
+fixture, the actual PostgreSQL journal/registration transactions and two
+independent plugin inventories. It creates a table and publishes an append,
+reopens the original retained data, closes the loader, restores the persisted
+publication with a new loader, publishes a second append, and proves both
+historical and current values and retained file metadata. The narrow shared
+contract includes the public `PaimonAcceptedRequestKind` enum used in the
+retained request signature; the Paimon implementation and its SDK stay
+private. This is an explicit qualification candidate, not a change to the
+bundled production Coordinator/Worker admission or to Native qualification.
+
+To qualify the original issued Worker append adapter in the same controlled
+local test JVM, supply the installed Worker plugin root as the third argument.
+Use a **separate fresh disposable PostgreSQL database** for this invocation;
+the original two-argument qualification remains independent. Neither host
+classpath may contain the Paimon implementation or its SDK. This exercises
+the existing durable task issuance, real catalog deployment endpoint, scoped
+Worker and Coordinator loaders, JVM Arrow batches, SDK-written object receipts,
+two original append publications and historical replay. It does not execute
+the full Native engine or change the ordinary Worker admission.
 
 `ConnectorQueryAuthority` owns operation admission and drain evidence without
 depending on metadata. `.api.metadata.ConnectorMetadataScope` adds retained metadata
@@ -59,6 +203,16 @@ and `JournalWriteException` belong to `persistence-query-api`. The same-connecti
 `SourceCatalogDeployment`, `SourceTableKey`, `SourceTableState` and `SourceSnapshot`
 are standalone API values; the `ManagedSourceCatalog` extension consumes them.
 This split preserves the original validation, authority checks and SQL transaction owners.
+
+`ManagedSourceCatalog` reads schema and table names as bounded keyset pages. Every listing
+call takes an exclusive cursor plus a page bound, the port fixes `MAX_LISTING_PAGE` and
+rejects a bound outside `1..MAX_LISTING_PAGE` before any statement is prepared, and
+`schemaExists` is a dedicated single-row read rather than a listing. The PostgreSQL
+implementation orders by the stored primary key using the column's own collation, so the
+cursor predicate and the `ORDER BY` can never disagree, and it pushes a schema filter into
+SQL instead of filtering a materialized list. `LanceCatalogStore` is the only owner that
+loops those pages, so a catalog read holds at most one page of names; the SQL-facing
+`ConnectorMetadata.listTables` still returns the complete name list to Calcite.
 
 `ConnectorSplitSource.fixed(splits)` snapshots its input, returns at most the positive requested batch
 size, and supports idempotent close. `ConnectorBinaryPageCodec` uses **CUSTOM_BINARY**,
@@ -108,6 +262,10 @@ lifecycle. `PluginClassLoader` delegates public contract packages and selected
 signature types to the host. `SharedPackagePolicy` in
 `org.pangrova.connector.runtime.enums` lists these boundaries. The same
 `ConnectorFactoryRegistry` validates providers for the Coordinator and Worker.
+Factory API version 3 requires an immutable `ConnectorStorageContract` declaration
+before catalog creation. Its route matrix describes validation and binding requirements,
+not Native backend availability; the current dispatch and persistent catalog identity
+remain unchanged until the deployment-level contract integration is qualified.
 
 The host owns engine `types`, batch, connector, function and streaming contracts.
 Protocol sharing covers the AI task lifecycle port, generated v2 wire messages and
@@ -152,6 +310,46 @@ inventory. Worker closes admission, drains connector leases and shuts down
 connectors before releasing the loaders. A Worker close with an active lease
 reports the owner still in use. Release that lease and retry shutdown. Standalone
 constructs independent inventories through the two role entry points.
+Artifact-owned services resolved through the role's leased service API retain
+their role inventory until all calls and physical drains have completed, for
+both bundled and isolated providers. Closing admission does not release an
+active or unsuccessfully drained service; retry shutdown after its original
+lease has joined. Isolated providers also retain their private loader.
+The explicitly composed issued-Paimon Worker runtime now holds its original
+bundled format lease until the catalog declarations and nested page sinks have
+drained. Its returned PageSink provider uses the existing invocation scope, so
+the columnar capability, physical finish and retryable close retain the
+artifact context. Deferred reads of borrowed host authority restore the host
+context. Ordinary Worker discovery still does not admit this private format
+service, and this change does not qualify an isolated Paimon deployment.
+The Coordinator's explicitly installed authoritative Paimon SPI is likewise
+owned by a counted bundled-service lease. The existing invocation scope applies
+to the exact acquired format interface, including checked SDK errors and
+deferred verifier calls. Original append, publication, member, row and
+checkpoint callbacks execute in their captured host context. Shutdown closes
+the service after the query, module and metadata drains and before the role
+inventory; failed drain remains retryable. The host remains responsible for the
+existing durable publication and retention decisions.
+The run-owned original planning lease follows the same rule in the opposite
+direction: its retirement is committed before the plugin join. A format traversal
+whose release fails, and one the host abandoned, still retires the counted service
+grant, so a broken SDK join cannot pin the connector artifact or leave the
+maintenance run unretirable. The ordering violation is reported to that host after
+the grant is retired, and an entry still in flight continues to reject close.
+The Worker's original Lance planning session applies the same ordering to its
+three pins: the Native read owner, the counted format service and the catalog
+declaration are all attempted on every close, so a Native owner that has not
+joined its SDK read cannot strand the service grant or the declaration. The
+session reports that join failure and stays retryable until all three have
+joined.
+
+Worker's bounded access-ordered catalog cache retires only idle connector owners.
+If an idle retirement returns a retryable runtime failure, a later cache miss
+may claim one joined retry of that same owner outside the cache lock. No new
+connector is admitted until that retirement actually succeeds; an in-flight
+retirement is not entered again or counted as released. Existing catalog leases
+continue to use their own retained connectors. Fatal errors and process shutdown
+retain the existing explicit drain semantics.
 
 ### 2.4 CatalogRegistry Implementation
 
@@ -282,6 +480,12 @@ The conversion from PangrovaReadExtension (Planner layer) → SplitInfo (executi
 public class IcebergConnectorFactory implements ConnectorFactory {
     @Override public int apiVersion() { return ConnectorFactoryContract.CURRENT_API_VERSION; }
     @Override public Set<ConnectorRole> roles() { return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER); }
+    @Override public ConnectorStorageContract storageContract() {
+        return new ConnectorStorageContract(getName(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+    }
     @Override public void validateConfiguration(Map<String, String> config) { normalizeCatalogProperties(config); }
 
     @Override
@@ -367,6 +571,14 @@ fragment with `finishWithMetadata()`; the Coordinator publishes it with
 `ConnectorMetadata.finishDistributedWrite()`. CDC stages admitted ranges using
 `BoundCdcPageSinkWriter` and publishes their fragments through the same connector commit
 contract and the durable write journal.
+
+Connector implementations import `RowMutationAction` and `NativeDatasetSchemaProfile`
+from `org.pangrova.connector.api.enums`. Use `RowMutationAction.code()` for the row action
+carried by a write. `NativeDatasetSchemaProfile` identifies the declared schema semantics.
+The same package owns `DeleteMutationMode` and `MergeMutationMode`. The planner and
+coordinator use the table handle’s declared modes to choose the physical input for each write.
+The shared `org.pangrova.common.enums.CdcTargetKind` interprets the `cdc.target.kind`
+property for stream definitions and event tables.
 
 **Relationship between ClassLoader isolation and the Native layer**: Java ClassLoader isolation applies only to Java-layer Connector plugins (metadata, Split planning, transaction management). The Native-layer DataSourceFactory is registered by the `connector_type` string (such as `"iceberg"`, `"paimon"`); it is a global, stateless format reader and is not affected by Java ClassLoader isolation. When multiple Connectors need to read the Parquet format, the Native layer shares the same `ParquetFormatReader` instance and distinguishes the semantics of different lakehouse formats via `SplitInfo.connector_info` (oneof) (such as Iceberg Delete File handling vs Paimon LSM Merge). Therefore, Java-layer ClassLoader isolation and Native-layer DataSourceFactory registration are two independent dimensions that do not interfere with each other.
 
@@ -485,23 +697,35 @@ See [14 §7](./observability.md) for structured logging format.
 
 ## REST Catalog API (v1)
 
-Pangrova implements the open table format REST Catalog specification (v1), enabling compatibility with Polaris, Tabular, Spark, Trino, and any REST-catalog-compatible client.
+Pangrova serves a read and browse surface of the open table format REST Catalog
+specification (v1). A table whose connector publishes an Iceberg metadata document is
+served in the Iceberg shape, so the official Iceberg REST client can load it and read its
+metadata file; table commits are not served, so write-oriented REST catalog clients
+cannot use this API as their catalog. See
+[REST Catalog API](../getting-started/clients/rest-catalog-api.md) for the response
+shapes and the advertised endpoint list.
 
 ### Endpoints
 
 | Path | Method | Description |
 |------|--------|-------------|
-| `/v1/config` | GET | Catalog configuration |
-| `/v1/oauth/tokens` | POST | OAuth2 token exchange |
+| `/v1/config` | GET | Catalog configuration and the advertised endpoint list |
+| `/v1/oauth/tokens` | POST | Rejected: Pangrova mints no catalog access tokens |
 | `/v1/namespaces` | GET/POST | List/Create namespaces |
 | `/v1/namespaces/{ns}` | GET/HEAD/DELETE | Namespace CRUD |
+| `/v1/namespaces/{ns}/properties` | POST | Update namespace properties |
 | `/v1/namespaces/{ns}/tables` | GET/POST | List/Create tables |
-| `/v1/namespaces/{ns}/tables/{t}` | GET/HEAD/DELETE | Table CRUD |
+| `/v1/namespaces/{ns}/tables/{t}` | GET/HEAD/DELETE | Table read/existence/drop |
 | `/v1/namespaces/{ns}/views` | GET | List views |
+
+Table commit, rename, register, credential vending, metrics reporting and scan planning
+are not served and are therefore absent from the advertised endpoint list.
 
 ### Authentication
 
-OAuth2 via `/v1/oauth/tokens`: `client_credentials` and `token_exchange` grants.
+Callers present a bearer token issued by the configured identity provider. The
+Coordinator verifies those tokens and holds no signing authority, so
+`/v1/oauth/tokens` answers `501` rather than issuing a token no request could use.
 
 ### Namespace Mapping
 
@@ -513,9 +737,13 @@ OAuth2 via `/v1/oauth/tokens`: `client_credentials` and `token_exchange` grants.
 
 ### Client Configuration
 
-**Spark**: `spark.sql.catalog.pangrova.type=rest`, `uri=http://coordinator:8080`
-**Trino**: `iceberg.catalog.type=rest`, `iceberg.rest-catalog.uri=http://coordinator:8080`
-**Polaris**: `catalog.type: rest`, `uri: http://coordinator:8080`
+An official Iceberg REST client configured with a static token reads this API:
+
+```
+type: rest
+uri: http://coordinator:8080
+token: <bearer token from the identity provider>
+```
 
 ---
 

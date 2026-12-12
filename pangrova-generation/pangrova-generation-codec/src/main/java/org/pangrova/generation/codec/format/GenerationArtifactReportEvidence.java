@@ -8,6 +8,7 @@ import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.ArtifactWorkReport;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.TaskReport;
@@ -30,7 +31,8 @@ public final class GenerationArtifactReportEvidence {
 
     /** Verified metadata, not a storage receipt or an authorization to reclaim objects. */
     public record VerifiedReport(int stageId, int partitionId, int attemptId, String tabularOutputSchemaSha256,
-                                 long spillBytes, long objectStoreWriteBytes, List<GenerationOutput> outputs) {
+                                 java.util.Optional<TabularWireSchema> wireSchema, long spillBytes,
+                                 long objectStoreWriteBytes, List<GenerationOutput> outputs) {
         public VerifiedReport {
             outputs = List.copyOf(outputs);
         }
@@ -53,6 +55,32 @@ public final class GenerationArtifactReportEvidence {
 
     /** Checks original bytes, report digest and immutable execution/source identity. */
     public static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected) {
+        return verify(bytes, reportSha256, expected, GenerationArtifactReportEvidence::output);
+    }
+
+    /** Replay an ordered report under its frozen storage authority without exposing a wire type to persistence. */
+    @org.pangrova.common.api.annotation.Internal
+    public static VerifiedReport verifyOrderedReport(byte[] bytes, String reportSha256, Identity expected,
+            byte[] storedAuthority) {
+        try {
+            return verifyOrderedReportWithAuthority(bytes, reportSha256, expected,
+                    ArtifactStorageAuthority.parseFrom(storedAuthority));
+        } catch (InvalidProtocolBufferException invalidAuthority) {
+            throw new IllegalArgumentException("Invalid frozen artifact storage authority", invalidAuthority);
+        }
+    }
+
+    /** Shared codec-owned projection for the originally admitted ordered output. */
+    static VerifiedReport verifyOrderedReportWithAuthority(byte[] bytes, String reportSha256, Identity expected,
+            ArtifactStorageAuthority authority) {
+        return ArtifactStorageAuthorityContract.isOssCandidate(authority)
+                ? verify(bytes, reportSha256, expected, object -> output(object,
+                        ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object)))
+                : verify(bytes, reportSha256, expected);
+    }
+
+    private static VerifiedReport verify(byte[] bytes, String reportSha256, Identity expected,
+            java.util.function.Function<ArtifactObject, GenerationOutput> projection) {
         if (bytes == null || bytes.length == 0 || bytes.length > MAX_REPORT_BYTES) {
             throw invalid("Artifact report exceeds its durable metadata budget");
         }
@@ -71,8 +99,9 @@ public final class GenerationArtifactReportEvidence {
         var attempt = report.getAttempt();
         return new VerifiedReport(attempt.getStageId(), attempt.getPartitionId(), attempt.getAttemptId(),
                 HexFormat.of().formatHex(work.getTabularOutputSchemaSha256().toByteArray()),
-                work.getUsage().getSpillBytes(), work.getUsage().getObjectStoreWriteBytes(),
-                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList());
+                TabularWireSchema.from(work), work.getUsage().getSpillBytes(),
+                work.getUsage().getObjectStoreWriteBytes(),
+                work.getOutputsList().stream().map(projection).toList());
     }
 
     /** Shared canonical work digest used both at receipt validation and durable replay. */
@@ -89,6 +118,11 @@ public final class GenerationArtifactReportEvidence {
 
     /** Restore exactly the original report projection, including any typed provider receipt it carries. */
     public static GenerationOutput output(ArtifactObject object) {
+        return output(object, ArtifactStorageAuthorityContract.decodeTypedRevision(object));
+    }
+
+    static GenerationOutput output(ArtifactObject object,
+            java.util.Optional<org.pangrova.common.file.ExactObjectRevision> exactRevision) {
         if (object.getChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || object.getChecksum().getDigest().size() != 32) {
             throw invalid("Artifact object checksum must be SHA-256");
@@ -103,7 +137,7 @@ public final class GenerationArtifactReportEvidence {
                 object.getSourceObjectId(), object.getOrdinal(), scope, object.getSizeBytes(), object.getRowCount(),
                 HexFormat.of().formatHex(object.getChecksum().getDigest().toByteArray()),
                 object.getEncryptionKeyRef(), object.getS3VersionId(),
-                ArtifactStorageAuthorityContract.decodeTypedRevision(object));
+                exactRevision);
     }
 
     private static void requireExactReportIdentity(TaskReport report, Identity expected) {

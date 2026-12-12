@@ -3,15 +3,21 @@ package org.pangrova.persistence.catalog.postgresql.source;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.PaimonCatalogProposal;
+import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.Root;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /** Immutable lookup inside an already-authorized transaction; grants no access to either readers or writers. */
 final class JdbcPaimonAcceptedRequests {
@@ -49,6 +55,24 @@ final class JdbcPaimonAcceptedRequests {
                 if (rows.next()) throw new IllegalStateException("Ambiguous accepted Paimon snapshot");
             }
             return requirePublication(c, tableUuid, branch, revision, snapshot);
+        }
+    }
+
+    /** Resolve the unique accepted revision through the existing indexed publication relation. */
+    static PaimonRetainedPublication requireRevision(Connection c, Root expected, UUID revision) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT snapshot_id FROM paimon_catalog_publications
+                 WHERE table_uuid=? AND branch=? AND reference_revision=?
+                """)) {
+            query.setObject(1, expected.tableUuid());
+            query.setString(2, expected.branch());
+            query.setObject(3, revision);
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("No exact accepted Paimon revision");
+                long snapshot = rows.getLong(1);
+                if (rows.next()) throw new IllegalStateException("Ambiguous accepted Paimon revision");
+                return requirePublication(c, expected, revision, snapshot);
+            }
         }
     }
 
@@ -100,7 +124,37 @@ final class JdbcPaimonAcceptedRequests {
     }
 
 
-    static PaimonCatalogProposal original(Connection c, PaimonRetainedPublication proof) throws SQLException {
+    /** Restore the typed owner only through the accepted inventory projection, never through owner identity alone. */
+    static PaimonAcceptedRequest accepted(Connection c, PaimonRetainedPublication proof) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT o.write_fingerprint IS NOT NULL AS ordinary,
+                       o.compaction_fingerprint IS NOT NULL AS compact
+                  FROM paimon_accepted_publication_inventory p JOIN paimon_catalog_owners o
+                    ON o.fingerprint=p.fingerprint
+                 WHERE p.fingerprint=? AND p.table_uuid=? AND p.branch=?
+                   AND p.selected_revision=? AND p.selected_snapshot=?
+                   AND p.request_digest=? AND p.membership_digest=? AND p.member_count=?
+                """)) {
+            query.setString(1, proof.fingerprint());
+            query.setObject(2, proof.root().tableUuid());
+            query.setString(3, proof.root().branch());
+            query.setObject(4, proof.revision());
+            query.setLong(5, proof.snapshot());
+            query.setBytes(6, HexFormat.of().parseHex(proof.requestSha256()));
+            query.setBytes(7, HexFormat.of().parseHex(proof.membershipSha256()));
+            query.setLong(8, proof.memberCount());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || row.getBoolean("ordinary") == row.getBoolean("compact")) {
+                    throw new IllegalStateException("No typed accepted Paimon publication owner");
+                }
+                var kind = row.getBoolean("ordinary") ? PaimonAcceptedRequestKind.APPEND
+                        : PaimonAcceptedRequestKind.COMPACT;
+                return new PaimonAcceptedRequest(proof, original(c, proof), kind);
+            }
+        }
+    }
+
+    private static PaimonCatalogProposal original(Connection c, PaimonRetainedPublication proof) throws SQLException {
         try (var query = c.prepareStatement("SELECT parent_revision,parent_snapshot,request_wire "
                 + "FROM paimon_catalog_preparations WHERE fingerprint=? AND table_uuid=? AND branch=?")) {
             var root = proof.root();
@@ -133,9 +187,7 @@ final class JdbcPaimonAcceptedRequests {
                     if (rows.getLong("ordinal") != start + result.size()) {
                         throw new IllegalStateException("Paimon member ordinal changed");
                     }
-                    result.add(new CatalogObjectMembership.Receipt(expected.root().scope().namespaceId(),
-                            rows.getString("uri"), rows.getString("object_version"), rows.getLong("bytes"),
-                            HexFormat.of().formatHex(rows.getBytes("sha256"))));
+                    result.add(member(expected, rows));
                 }
             }
         }
@@ -143,5 +195,43 @@ final class JdbcPaimonAcceptedRequests {
             throw new IllegalStateException("Incomplete accepted Paimon membership");
         }
         return List.copyOf(result);
+    }
+
+    /** Bounded sparse ordinal lookup for the already admitted immutable SDK-selected cohort. */
+    static Map<Long, CatalogObjectMembership.Receipt> selectedMembers(Connection c,
+            PaimonRetainedPublication expected, Set<Long> ordinals) throws SQLException {
+        if (ordinals.isEmpty() || ordinals.size() > PaimonRetainedFileRead.MAX_BATCH) {
+            throw new IllegalArgumentException("Paimon selected membership must be a bounded ordinal cohort");
+        }
+        var result = new HashMap<Long, CatalogObjectMembership.Receipt>();
+        var requested = c.createArrayOf("int8", ordinals.toArray(Long[]::new));
+        try (var query = c.prepareStatement("""
+                SELECT ordinal,uri,object_version,bytes,sha256 FROM paimon_catalog_members
+                WHERE fingerprint=? AND ordinal=ANY(?)
+                """)) {
+            query.setString(1, expected.fingerprint());
+            query.setArray(2, requested);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    long ordinal = rows.getLong("ordinal");
+                    if (!ordinals.contains(ordinal) || result.putIfAbsent(ordinal, member(expected, rows)) != null) {
+                        throw new IllegalStateException("Paimon selected membership differs from requested ordinals");
+                    }
+                }
+            }
+        } finally {
+            requested.free();
+        }
+        if (result.size() != ordinals.size()) {
+            throw new IllegalStateException("Incomplete selected accepted Paimon membership");
+        }
+        return Map.copyOf(result);
+    }
+
+    private static CatalogObjectMembership.Receipt member(PaimonRetainedPublication expected, ResultSet row)
+            throws SQLException {
+        return new CatalogObjectMembership.Receipt(expected.root().scope().namespaceId(), row.getString("uri"),
+                row.getString("object_version"), row.getLong("bytes"),
+                HexFormat.of().formatHex(row.getBytes("sha256")));
     }
 }

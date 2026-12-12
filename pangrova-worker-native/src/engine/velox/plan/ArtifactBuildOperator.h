@@ -24,11 +24,12 @@
 #include "velox/exec/Operator.h"
 
 namespace pangrova::artifact {
+class ImmutableArtifactObject;
 class TabularExportWriter;
-class OrderedTabularChunkWriter;
 }
 
 namespace pangrova::memory { class ColumnarMemoryPool; }
+namespace pangrova::resource { class NativeMultipartJournalFactory; class OrderedTabularChunkWriter; }
 
 namespace pangrova::velox {
 
@@ -46,6 +47,7 @@ struct ArtifactBuildTaskContext {
   std::string storage_binding{};
   int64_t deadline_epoch_ms{0};
   uint32_t max_threads{1};
+  std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
 };
 
 enum class ArtifactBuildKind : uint8_t {
@@ -129,6 +131,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   void openExportWriter();
   bool orderedCohort() const;
   bool taskStopped() const;
+  artifact::ImmutableArtifactObject writeBuildArtifact(const std::string& path, const std::string& role);
   void appendVectors(const facebook::velox::RowVectorPtr& input);
   void buildAndPublish();
   void mergeBm25Statistics();
@@ -142,6 +145,9 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   resource::OwnerVector<uint64_t> row_positions_;
   resource::OwnerVector<float> vectors_;
   resource::OwnerVector<uint8_t> generated_validity_;
+  // Count the BM25 subset separately for the existing conservative admission
+  // calculation, while every allocation is also charged to input_memory_.
+  ArtifactInputMemory bm25_memory_;
   text::bm25::Bm25SegmentBuilder bm25_;
   resource::OwnerUnorderedSet<uint64_t> unique_row_positions_;
   int64_t dimension_{0};
@@ -152,7 +158,7 @@ class ArtifactBuildOperator final : public facebook::velox::exec::Operator {
   std::filesystem::path export_scratch_path_;
   std::unique_ptr<pangrova::artifact::TabularExportWriter> export_writer_;
   std::shared_ptr<memory::ColumnarMemoryPool> export_cohort_pool_;
-  std::unique_ptr<pangrova::artifact::OrderedTabularChunkWriter> export_cohort_writer_;
+  std::unique_ptr<pangrova::resource::OrderedTabularChunkWriter> export_cohort_writer_;
   bool published_{false};
 };
 

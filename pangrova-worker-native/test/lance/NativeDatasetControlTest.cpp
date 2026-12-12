@@ -13,7 +13,11 @@
 #include <vector>
 #include <unordered_set>
 
+#include <arrow/array/builder_nested.h>
 #include <arrow/buffer.h>
+#include <arrow/memory_pool.h>
+#include <arrow/type.h>
+#include <arrow/util/key_value_metadata.h>
 #include <arrow/c/abi.h>
 #include <arrow/c/bridge.h>
 #include <arrow/ipc/writer.h>
@@ -24,6 +28,12 @@
 #include "google/protobuf/unknown_field_set.h"
 #include "command/NativeCommandDispatcher.h"
 #include "lance/LanceBatchReader.h"
+#include "lance/LanceDatasetPublication.h"
+#include "lance/LanceBlobInputSchema.h"
+#include "lance/LanceOrdinaryVectorProjection.h"
+#include "engine/write/WriteArrowExport.h"
+#include "engine/columnar/ArrowCData.h"
+#include "engine/memory/ColumnarMemoryPool.h"
 #include "lance/LanceBatchWriter.h"
 #include "lance/LanceTestDataset.h"
 #include "lance_c_ffi.h"
@@ -71,7 +81,9 @@ proto::RuntimeCommandResponse dispatch(proto::RuntimeCommandType type, const Req
   } else {
     *binding.mutable_catalog() = request.catalog();
     binding.set_tenant_id(request.security().tenant_id());
-    binding.set_warehouse_uri(pangrova::test::LanceManagedSourceTestAuthority::warehouse().string());
+    if constexpr (!std::is_same_v<Request, proto::DatasetSchemaFingerprintRequest>) {
+      binding.set_warehouse_uri(pangrova::test::LanceManagedSourceTestAuthority::warehouse().string());
+    }
   }
   *command.add_worker_local_storage_bindings() = binding;
   const auto serialized = command.SerializeAsString();
@@ -236,6 +248,167 @@ TEST_F(NativeDatasetControlTest, ExactPgIssuanceRunsOnItsListeningSdkActorBefore
   EXPECT_EQ(rows, (std::vector<int64_t>{0, 1}));
   preparation_actor_.reset();
   EXPECT_FALSE(std::filesystem::exists(endpoint));
+}
+
+TEST_F(NativeDatasetControlTest, SchemaMetadataObservationRetainsTheSameNativePhysicalFence) {
+  auto request = schemaRequest();
+  auto ordinary = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(ordinary.success()) << ordinary.error().message();
+  proto::DatasetSchemaFingerprintResult baseline;
+  ASSERT_TRUE(ordinary.payload().UnpackTo(&baseline));
+  EXPECT_TRUE(baseline.input_arrow_schema_ipc().empty());
+
+  request.set_include_input_arrow_schema(true);
+  auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(response.success()) << response.error().message();
+  proto::DatasetSchemaFingerprintResult result;
+  ASSERT_TRUE(response.payload().UnpackTo(&result));
+  EXPECT_EQ(result.physical_schema_sha256().SerializeAsString(),
+            baseline.physical_schema_sha256().SerializeAsString());
+  EXPECT_EQ(result.input_arrow_schema_sha256().algorithm(), proto::Checksum::ALGORITHM_SHA256);
+  EXPECT_EQ(result.input_arrow_schema_sha256().digest(), digest(result.input_arrow_schema_ipc()));
+  auto observed = pangrova::lance::LanceBlobInputSchema::fromAllocation(result.input_arrow_schema_ipc(),
+      result.input_arrow_schema_sha256().digest(), arrow::default_memory_pool());
+  ASSERT_EQ(observed.schema()->num_fields(), request.schema().struct_().types_size());
+  EXPECT_EQ(observed.schema()->field(0)->name(), request.schema().names(0));
+  EXPECT_EQ(observed.schema()->field(0)->type()->id(), arrow::Type::INT64);
+}
+
+TEST_F(NativeDatasetControlTest, ManagedBlobInputObservationSeparatesOfficialTargetFromSqlRow) {
+  auto request = schemaRequest();
+  for (const auto* name : {"camera", "ordinary", "audio"}) {
+    request.mutable_schema()->add_names(name);
+    request.mutable_schema()->add_names("data");
+    request.mutable_schema()->add_names("uri");
+    auto* field = request.mutable_schema()->mutable_struct_()->add_types();
+    auto* row = field->mutable_struct_();
+    row->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    row->add_types()->mutable_binary()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    row->add_types()->mutable_string()->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+    auto* logical = request.add_column_types();
+    logical->set_canonical_sql("ROW(data VARBINARY, uri VARCHAR)");
+    *logical->mutable_substrait_type() = *field;
+  }
+  auto baseline = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(baseline.success()) << baseline.error().message();
+  proto::DatasetSchemaFingerprintResult ordinary;
+  ASSERT_TRUE(baseline.payload().UnpackTo(&ordinary));
+  request.set_include_input_arrow_schema(true);
+  request.add_managed_blob_columns("camera");
+  request.add_managed_blob_columns("audio");
+  auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(response.success()) << response.error().message();
+  proto::DatasetSchemaFingerprintResult result;
+  ASSERT_TRUE(response.payload().UnpackTo(&result));
+  EXPECT_EQ(result.physical_schema_sha256().SerializeAsString(),
+            ordinary.physical_schema_sha256().SerializeAsString());
+  EXPECT_EQ(result.managed_blob_target_schema_sha256().digest().size(), 32);
+  EXPECT_NE(result.physical_schema_sha256().digest(), result.managed_blob_target_schema_sha256().digest());
+  auto schema = pangrova::lance::LanceBlobInputSchema::fromAllocation(result.input_arrow_schema_ipc(),
+      result.input_arrow_schema_sha256().digest(), arrow::default_memory_pool());
+  for (const auto* name : {"camera", "audio"}) {
+    auto payload = schema.schema()->GetFieldByName(name);
+    ASSERT_TRUE(payload);
+    ASSERT_TRUE(payload->metadata());
+    EXPECT_EQ(payload->metadata()->Get("ARROW:extension:name").ValueOrDie(), "lance.blob.v2");
+    EXPECT_EQ(payload->type()->field(0)->type()->id(), arrow::Type::LARGE_BINARY);
+  }
+  auto unselected = schema.schema()->GetFieldByName("ordinary");
+  ASSERT_TRUE(unselected);
+  EXPECT_EQ(unselected->type()->field(0)->type()->id(), arrow::Type::BINARY);
+}
+
+TEST_F(NativeDatasetControlTest, DeclaredOrdinaryVectorSchemaAndActualBatchShareTheSamePhysicalFence) {
+  auto request = schemaRequest();
+  request.mutable_schema()->add_names("embedding");
+  auto* vector = request.add_column_types();
+  vector->set_canonical_sql("VECTOR(4)");
+  auto* list = vector->mutable_substrait_type()->mutable_list();
+  list->set_nullability(substrait::Type_Nullability_NULLABILITY_NULLABLE);
+  list->mutable_type()->mutable_fp32()->set_nullability(substrait::Type_Nullability_NULLABILITY_REQUIRED);
+  vector->add_constraints()->set_name("dimension");
+  vector->mutable_constraints(0)->set_integer_value(4);
+  vector->add_constraints()->set_name("element_type");
+  vector->mutable_constraints(1)->set_string_value("FLOAT32");
+  *request.mutable_schema()->mutable_struct_()->add_types() = vector->substrait_type();
+  const auto standard = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(standard.success()) << standard.error().message();
+  proto::DatasetSchemaFingerprintResult legacy;
+  ASSERT_TRUE(standard.payload().UnpackTo(&legacy));
+  request.set_schema_profile(proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR);
+  request.set_include_input_arrow_schema(true);
+  const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCHEMA_FINGERPRINT, request);
+  ASSERT_TRUE(response.success()) << response.error().message();
+  proto::DatasetSchemaFingerprintResult observed;
+  ASSERT_TRUE(response.payload().UnpackTo(&observed));
+  EXPECT_NE(observed.physical_schema_sha256().digest(), legacy.physical_schema_sha256().digest());
+  const auto exact = pangrova::lance::LanceBlobInputSchema::fromAllocation(observed.input_arrow_schema_ipc(),
+      observed.input_arrow_schema_sha256().digest(), arrow::default_memory_pool());
+  ASSERT_EQ(exact.schema()->field(1)->type()->id(), arrow::Type::FIXED_SIZE_LIST);
+  const auto& fixed = static_cast<const arrow::FixedSizeListType&>(*exact.schema()->field(1)->type());
+  EXPECT_EQ(fixed.list_size(), 4);
+  EXPECT_EQ(fixed.value_type()->id(), arrow::Type::FLOAT);
+  EXPECT_FALSE(fixed.value_field()->nullable());
+
+  const auto type = ROW({"id", "embedding"}, {BIGINT(), ARRAY(REAL())});
+  auto empty = std::dynamic_pointer_cast<RowVector>(BaseVector::create(type, 0, pool_.get()));
+  columnar::ArrowCData physical;
+  write::exportWriteArrowCData(empty, pool_.get(), physical);
+  const auto schema = arrow::ImportSchema(&physical.schema);
+  ASSERT_TRUE(schema.ok()) << schema.status().ToString();
+  proto::OrdinaryDatasetVectorColumn column;
+  column.set_column_ordinal(1);
+  *column.mutable_type() = request.column_types(1);
+  pangrova::lance::LanceOrdinaryVectorProjection projection(*schema, {column});
+  EXPECT_TRUE(projection.schema()->Equals(*exact.schema(), true));
+
+  arrow::Int64Builder ids;
+  auto values = std::make_shared<arrow::FloatBuilder>();
+  arrow::ListBuilder vectors(arrow::default_memory_pool(), values, (*schema)->field(1)->type());
+  for (int row : {17, 24, 31}) {
+    ASSERT_TRUE(ids.Append(row).ok());
+    if (row == 24) {
+      // A nullable Velox parent can have no physical child slots.
+      ASSERT_TRUE(vectors.AppendNull().ok());
+    } else {
+      ASSERT_TRUE(vectors.Append().ok());
+      for (int i = 0; i < 4; ++i) ASSERT_TRUE(values->Append(static_cast<float>(row + i)).ok());
+    }
+  }
+  auto rawIds = ids.Finish(); auto rawVectors = vectors.Finish();
+  ASSERT_TRUE(rawIds.ok()); ASSERT_TRUE(rawVectors.ok());
+  auto batch = arrow::RecordBatch::Make(*schema, 3, {*rawIds, *rawVectors});
+  ASSERT_EQ(static_cast<const arrow::ListArray&>(*batch->column(1)).value_length(1), 0);
+  columnar::ArrowCData output;
+  std::weak_ptr<pangrova::memory::ColumnarMemoryPool> allocatorOwner;
+  {
+    auto vectorPool = std::make_shared<pangrova::memory::ColumnarMemoryPool>(pool_);
+    allocatorOwner = vectorPool;
+    const auto bound = projection.bind(batch, vectorPool.get(), 1024 * 1024);
+    ASSERT_TRUE(bound.ok()) << bound.status().ToString();
+    ASSERT_TRUE((*bound)->schema()->Equals(*projection.schema(), true));
+    ASSERT_GT(vectorPool->bytes_allocated(), 0);
+    const auto retained = pangrova::memory::retainColumnarBatch(*bound, vectorPool);
+    ASSERT_TRUE(arrow::ExportRecordBatch(*retained, &output.array, &output.schema).ok());
+    const auto digest = lance::LanceDatasetPublication::schemaFingerprint(output.schema);
+    EXPECT_EQ(observed.physical_schema_sha256().digest(),
+        std::string(reinterpret_cast<const char*>(digest.data()), digest.size()));
+  }
+  // The writer callback has returned, but the actual exported data is live.
+  ASSERT_FALSE(allocatorOwner.expired());
+  {
+    const auto imported = arrow::ImportRecordBatch(&output.array, &output.schema);
+    ASSERT_TRUE(imported.ok()) << imported.status().ToString();
+    const auto& array = static_cast<const arrow::FixedSizeListArray&>(*(*imported)->column(1));
+    const auto& components = static_cast<const arrow::FloatArray&>(*array.values());
+    EXPECT_FALSE(array.IsNull(0));
+    EXPECT_TRUE(array.IsNull(1));
+    EXPECT_FALSE(array.IsNull(2));
+    EXPECT_EQ(components.Value(0), 17.0f);
+    EXPECT_EQ(components.Value(11), 34.0f);
+    EXPECT_FALSE(allocatorOwner.expired());
+  }
+  EXPECT_TRUE(allocatorOwner.expired());
 }
 
 TEST_F(NativeDatasetControlTest, SchemaCommandUsesExecutionTypesAndRealPhysicalArrowFingerprint) {
@@ -440,7 +613,7 @@ TEST_F(NativeDatasetControlTest, EnumeratesPinnedManifestPagesAndReadsEachPartit
   EXPECT_FALSE(dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, request).success());
 }
 
-TEST_F(NativeDatasetControlTest, MetadataCannotUseUnboundOrCrossScopeWorkerStorage) {
+TEST_F(NativeDatasetControlTest, SchemaRequiresOnlyItsExactWorkerLocalIdentity) {
   const auto request = schemaRequest();
   proto::RuntimeCommand command;
   command.mutable_protocol()->set_major(2);
@@ -457,13 +630,18 @@ TEST_F(NativeDatasetControlTest, MetadataCannotUseUnboundOrCrossScopeWorkerStora
   auto* binding = command.add_worker_local_storage_bindings();
   *binding->mutable_catalog() = request.catalog();
   binding->set_tenant_id("other-tenant");
-  binding->set_warehouse_uri(directory_.path().string());
   EXPECT_FALSE(execute().success());
   binding->set_tenant_id(request.security().tenant_id());
   binding->mutable_catalog()->set_catalog_revision(request.catalog().catalog_revision() + 1);
   EXPECT_FALSE(execute().success());
   *binding->mutable_catalog() = request.catalog();
   EXPECT_TRUE(execute().success());
+  binding->set_warehouse_uri(directory_.path().string());
+  EXPECT_FALSE(execute().success());
+  binding->clear_warehouse_uri();
+  binding->mutable_oss()->set_region("cn-hangzhou");
+  EXPECT_FALSE(execute().success());
+  binding->clear_oss();
   *command.add_worker_local_storage_bindings() = *binding;
   EXPECT_FALSE(execute().success());
 }
@@ -564,6 +742,14 @@ TEST_F(NativeDatasetControlTest, RejectsOversizedMetadataAndTooManyFragmentsBefo
   EXPECT_FALSE(oversized.success());
   EXPECT_EQ(oversized.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
   EXPECT_FALSE(std::filesystem::exists(directory_.path() / "dataset.lance" / "_versions"));
+}
+
+TEST_F(NativeDatasetControlTest, PlanPartitionReadRejectsAnUnboundedRequestBeforeFfi) {
+  proto::DatasetPlanPartitionReadRequest request;
+  const auto response = dispatch(proto::RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request);
+  EXPECT_FALSE(response.success());
+  EXPECT_EQ(response.error().error_class(), proto::ERROR_CLASS_INVALID_REQUEST);
+  EXPECT_FALSE(response.has_payload());
 }
 
 }  // namespace

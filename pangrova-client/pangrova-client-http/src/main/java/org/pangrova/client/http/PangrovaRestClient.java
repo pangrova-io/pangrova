@@ -6,14 +6,16 @@ import org.pangrova.common.concurrency.ThreadSleeper;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.client.metadata.MetadataTableInfo;
 import org.pangrova.client.http.authentication.ClientAuthentication;
+import org.pangrova.transport.client.DetachedResult;
+import org.pangrova.transport.client.DetachableResultCursor;
 import org.pangrova.transport.client.FlightResultFetcher;
-import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.query.SubmitQueryRequest;
@@ -23,6 +25,7 @@ import org.pangrova.common.client.query.SqlSessionRevisionResponse;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.client.query.SubmitQueryResponse;
 import org.pangrova.common.client.enums.CancelOutcome;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -39,6 +42,8 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 
 /**
@@ -62,6 +67,10 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     private static final long RECOVERY_INTERVAL_MS = 1_000;
     private static final String OWNER_UNAVAILABLE = "QUERY_OWNER_UNAVAILABLE";
     private static final String RECOVERY_PENDING = "QUERY_RECOVERY_PENDING";
+    /** Connection conditions where the addressed endpoint, not the request, is the suspect. */
+    private static final Set<ClientFailureCode> FAILOVER_ELIGIBLE = Set.of(ClientFailureCode.CONNECTION_TIMEOUT,
+            ClientFailureCode.REQUEST_TIMEOUT, ClientFailureCode.CONNECTION_REFUSED,
+            ClientFailureCode.DNS_RESOLUTION_FAILED, ClientFailureCode.CONNECTION_FAILED);
 
     private final PangrovaRestClientConfig config;
     private final java.util.concurrent.ConcurrentMap<String,
@@ -157,11 +166,18 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     public DatasetClient trainingDatasets() {
         return new DatasetClient(new DatasetTransport(routing, executor, responseHandler, config.requestTimeout(),
                 this::addRequestHeaders, this::serializeBody),
-                new DatasetClient.ReadAccess(this::openResult, liveStatus::datasetReader));
+                new DatasetClient.ReadAccess(this::openResult, liveStatus::datasetReader,
+                        resultFetcher::exportArrowIpc, resultFetcher::openArrowIpcSequence));
     }
     /** Reads detached diagnostic history through this existing REST owner. */
     public QueryDiagnosticsClient queryDiagnostics() {
         return new QueryDiagnosticsClient(routing, executor, responseHandler, config.requestTimeout(),
+                this::addRequestHeaders);
+    }
+
+    /** Reads durable query lineage facts from the Coordinator outbox. */
+    public LineageClient lineage() {
+        return new LineageClient(routing, executor, responseHandler, config.requestTimeout(),
                 this::addRequestHeaders);
     }
 
@@ -188,7 +204,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 SqlSessionRevisionResponse.class, routing.current(),
                 SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
         if (receipt == null || receipt.revision() != 0) {
-            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SQL_SESSION_RESPONSE.code(),
                     "Open did not return revision zero", -1);
         }
         return receipt;
@@ -214,7 +230,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         var response = executor.executeWithRetry(routing.bind(selection, builder.build()));
         responseHandler.check(response);
         if (response.statusCode() != HttpStatusCodes.NO_CONTENT || !response.body().isEmpty()) {
-            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE", "Close requires an empty receipt", -1);
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SQL_SESSION_RESPONSE.code(),
+                    "Close requires an empty receipt", -1);
         }
     }
 
@@ -249,7 +266,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
 
     private static SqlSessionRevisionResponse requireSession(SqlSessionRevisionResponse receipt, UUID expected) {
         if (receipt == null || !receipt.sessionId().equals(expected)) {
-            throw new PangrovaProtocolException("INVALID_SQL_SESSION_RESPONSE",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SQL_SESSION_RESPONSE.code(),
                     "SQL session receipt changed identity", -1);
         }
         return receipt;
@@ -294,7 +311,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             case HttpStatusCodes.OK -> CancelOutcome.ALREADY_TERMINAL;
             case HttpStatusCodes.ACCEPTED -> CancelOutcome.CANCEL_ACCEPTED;
             case HttpStatusCodes.NOT_FOUND -> CancelOutcome.NOT_FOUND;
-            default -> throw new PangrovaProtocolException("CANCEL_RESPONSE_INVALID",
+            default -> throw new PangrovaProtocolException(ClientFailureCode.INVALID_CANCEL_RESPONSE.code(),
                     "Unexpected query cancellation response status", status);
         };
         JsonNode node;
@@ -304,14 +321,14 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
                     .readValue(response.body());
         } catch (com.fasterxml.jackson.core.JsonProcessingException invalidBody) {
-            throw new PangrovaProtocolException("CANCEL_RESPONSE_INVALID",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_CANCEL_RESPONSE.code(),
                     "Query cancellation response is not valid JSON", status, invalidBody);
         }
         if (node == null || !node.isObject() || !java.util.Objects.equals(queryId, node.path("query_id").textValue())
                 || !expected.name().equals(node.path("outcome").textValue())
                 || !node.path("cancelled").isBoolean()
                 || node.path("cancelled").booleanValue() != (expected == CancelOutcome.CANCEL_ACCEPTED)) {
-            throw new PangrovaProtocolException("CANCEL_RESPONSE_INVALID",
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_CANCEL_RESPONSE.code(),
                     "Query cancellation response does not match its requested identity and status", status);
         }
         return expected;
@@ -364,15 +381,20 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         HttpResponse<String> response = executor.execute(routing.bind(selection, builder.build()));
         if (response.statusCode() != HttpStatusCodes.OK) {
             throw new PangrovaConnectionException(
-                    "HEALTH_CHECK_FAILED",
+                    ClientFailureCode.HEALTH_CHECK_FAILED.code(),
                     "Server returned " + response.statusCode(),
                     null);
         }
     }
 
     @Override
-    public ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
+    public DetachableResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
         return resultFetcher.open(endpoint, deadlineEpochMs);
+    }
+
+    @Override
+    public DetachableResultCursor resumeResult(DetachedResult authority) {
+        return resultFetcher.reopen(authority);
     }
 
     /** Streams native Arrow IPC to a caller-owned output using the existing result transport and deadline. */
@@ -458,7 +480,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class,
                     "GET " + request.path());
             if (!LiveQueryStatusTransport.coherent(status, receipt.queryId(), version)) {
-                throw new PangrovaProtocolException("QUERY_STATUS_INVALID",
+                throw new PangrovaProtocolException(ClientFailureCode.INVALID_QUERY_STATUS_RESPONSE.code(),
                         "Owner status identity, version, drain evidence or disposition mismatched",
                         response.statusCode());
             }
@@ -481,7 +503,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     }
                     ThreadSleeper.sleepQuietly(RECOVERY_INTERVAL_MS);
                     if (Thread.currentThread().isInterrupted()) {
-                        throw new PangrovaConnectionException("CONNECTION_INTERRUPTED",
+                        throw new PangrovaConnectionException(
+                                ClientFailureCode.CONNECTION_INTERRUPTED.code(),
                                 "Interrupted waiting for query retirement queryId=" + receipt.queryId(), failure);
                     }
                 }
@@ -501,7 +524,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             responseHandler.check(response);
             var status = responseHandler.deserialize(response.body(), QueryStatusResponse.class, "GET " + path);
             if (!receipt.queryId().equals(status.queryId()) || !status.recovered()) {
-                throw new PangrovaProtocolException("QUERY_RECOVERY_INVALID",
+                throw new PangrovaProtocolException(ClientFailureCode.INVALID_QUERY_RECOVERY_RESPONSE.code(),
                         "Receipt recovery requires a matching, physically drained terminal outcome",
                         response.statusCode());
             }
@@ -526,7 +549,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             try {
                 return executor.execute(routing.bind(selected, request));
             } catch (PangrovaConnectionException failure) {
-                if (queryDeadlineOwnsTimeout(failure.errorCode(), remaining, config.requestTimeout(),
+                if (queryDeadlineOwnsTimeout(failure.failureCode(), remaining, config.requestTimeout(),
                         httpOwner.client().connectTimeout())) {
                     throw statusDeadline(failure);
                 }
@@ -578,7 +601,7 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 readRecovered(selected, Long.MAX_VALUE);
                 return CancelOutcome.ALREADY_TERMINAL;
             } catch (PangrovaClientException failure) {
-                if (!"NOT_FOUND".equals(failure.errorCode())) throw failure;
+                if (!PangrovaErrorCode.REST_NOT_FOUND.name().equals(failure.errorCode())) throw failure;
                 if (original != null) throw original;
                 return CancelOutcome.NOT_FOUND;
             }
@@ -586,22 +609,20 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
     }
 
     /** A request deadline also bounds establishment of a fresh HTTP connection. */
-    static boolean queryDeadlineOwnsTimeout(String errorCode, long remainingMillis, Duration requestTimeout,
-            java.util.Optional<Duration> connectionTimeout) {
+    static boolean queryDeadlineOwnsTimeout(Optional<ClientFailureCode> code, long remainingMillis,
+            Duration requestTimeout, Optional<Duration> connectionTimeout) {
         if (remainingMillis == Long.MAX_VALUE) return false;
         Duration remaining = Duration.ofMillis(remainingMillis);
         if (remaining.compareTo(requestTimeout) > 0) return false;
-        return "REQUEST_TIMEOUT".equals(errorCode)
-                || ("CONNECTION_TIMEOUT".equals(errorCode)
+        ClientFailureCode failure = code.orElse(null);
+        return failure == ClientFailureCode.REQUEST_TIMEOUT
+                || (failure == ClientFailureCode.CONNECTION_TIMEOUT
                     && connectionTimeout.map(limit -> remaining.compareTo(limit) <= 0).orElse(true));
     }
 
     private static boolean canFailOver(PangrovaClientException failure) {
-        return failure instanceof PangrovaConnectionException && switch (failure.errorCode()) {
-            case "CONNECTION_TIMEOUT", "REQUEST_TIMEOUT", "CONNECTION_REFUSED",
-                    "DNS_RESOLUTION_FAILED", "CONNECTION_FAILED" -> true;
-            default -> false;
-        };
+        return failure instanceof PangrovaConnectionException
+                && failure.failureCode().filter(FAILOVER_ELIGIBLE::contains).isPresent();
     }
 
     // ---- internal HTTP helpers ----
@@ -629,7 +650,8 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
             return objectMapper.writeValueAsBytes(body);
         } catch (Exception e) {
             throw new PangrovaProtocolException(
-                    "SERIALIZATION_FAILED", "Failed to serialize request body for POST " + path, -1, e);
+                    ClientFailureCode.SERIALIZATION_FAILED.code(),
+                    "Failed to serialize request body for POST " + path, -1, e);
         }
     }
 

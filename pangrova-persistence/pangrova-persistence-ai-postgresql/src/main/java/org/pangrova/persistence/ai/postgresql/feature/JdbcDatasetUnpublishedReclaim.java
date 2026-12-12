@@ -32,11 +32,12 @@ final class JdbcDatasetUnpublishedReclaim {
         var original = outputs.stream().filter(output -> output.objectId().equals(persisted.objectId()))
                 .findFirst().orElseThrow(() ->
                         new IllegalStateException("Dataset reclaim lacks its original Worker object"));
-        // The SQL write owner appends the typed scope to the Worker S3 receipt. The reclaimer
-        // compares this scope to the currently authorized backend before any provider operation.
+        // Historical S3 may have received the typed scope at durable acceptance.
+        // OSS must retain the original typed provider observation in the report.
         String authority = version.export().orElseThrow().storageAuthorityBase64();
-        TabularOutputCohortContract.requirePersistedRevision(Base64.getDecoder().decode(authority), persisted);
-        var admitted = persisted.exactRevision().map(original::withExactRevision).orElse(original);
+        TabularOutputCohortContract.requireStoredRevision(Base64.getDecoder().decode(authority), persisted);
+        var admitted = original.exactRevision().isPresent()
+                ? original : persisted.exactRevision().map(original::withExactRevision).orElse(original);
         if (!admitted.equals(persisted)) {
             throw new IllegalStateException("Dataset reclaim differs from its original Worker object");
         }
@@ -66,8 +67,9 @@ final class JdbcDatasetUnpublishedReclaim {
                 var identity = new GenerationArtifactReportEvidence.Identity(execution, page, export.generation(),
                         source.id(), source.snapshot(), rows.getLong("fencing_token"),
                         rows.getLong("owner_epoch"), owner);
-                var report = GenerationArtifactReportEvidence.verify(rows.getBytes("report_bytes"),
-                        rows.getString("report_sha256"), identity);
+                var report = GenerationArtifactReportEvidence.verifyOrderedReport(rows.getBytes("report_bytes"),
+                        rows.getString("report_sha256"), identity,
+                        Base64.getDecoder().decode(export.storageAuthorityBase64()));
                 report.requirePageCoordinates(rows.getInt("stage_id"), rows.getInt("partition_id"),
                         rows.getInt("attempt_id"));
                 if (report.outputs().size() > TabularOutputCohortContract.MAX_CHUNKS_PER_PAGE) {

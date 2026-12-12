@@ -152,17 +152,15 @@ public class OpenTelemetryConfig {
 | `pangrova.coordinator.queries.submitted` | Counter | Total queries submitted |
 | `pangrova.coordinator.queries.completed` | Counter | Total queries completed successfully |
 | `pangrova.coordinator.queries.failed` | Counter | Total queries failed |
-| `pangrova.coordinator.queries.running` | UpDownCounter | Currently running queries |
+| `pangrova.coordinator.queries.running` | UpDownCounter | Accepted queries without published logical terminal effects, by `tenant_id` |
+| `pangrova.coordinator.query.duration` | Histogram | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.coordinator.queries.admission.rejections` | Counter | Rejections by admission or by the dispatch executor, grouped by `reason` |
 | `pangrova.coordinator.queries.dispatch.queue_ms` | Histogram | Time from dispatch enqueue attempt until its executor callback starts |
 | `pangrova.coordinator.stage.dispatch.latency_ms` | Histogram | Actual dispatch phase duration, by phase and success or failure |
 | `pangrova.coordinator.stage.preparation.queue_ms` | Histogram | Downstream preparation submission to start, by final outcome |
 | `pangrova.coordinator.stage.preparation.run_ms` | Histogram | Downstream preparation start to finish, by final outcome |
 | `pangrova.coordinator.stage.preparation.outcomes` | Counter | Completed, skipped, failed or rejected preparations |
-| `pangrova.coordinator.query.latency` | Histogram | Query execution latency |
-| `pangrova.coordinator.tasks.scheduled` | Counter | Total tasks scheduled |
-| `pangrova.coordinator.scheduling.latency` | Histogram | Task scheduling latency |
-| `pangrova.coordinator.workers.active` | UpDownCounter | Active Worker count |
+| `pangrova.coordinator.workers.active` | Gauge | Active Worker count |
 | `pangrova.coordinator.queries.timed_out` | Counter | Queries for which timeout won the terminal transition |
 | `pangrova.coordinator.queries.terminal_cleanup.local_release_ms` | Histogram | Terminal cleanup entry to local ownership release, including retry and wait time |
 | `pangrova.coordinator.queries.terminal_cleanup.durable_retirements` | Counter | Acknowledged durable query retirements by `path` (`local` or `recovery`) |
@@ -182,21 +180,41 @@ pending recovery, stale grant, or later observation generates no sample. The
 counter adds no database calls. A lost commit acknowledgement or a process exit
 before recording can leave a committed retirement uncounted.
 
+`queries.running` and `query.duration` are paired per query: the accepted
+submission records the increment and the single logical terminal publication
+records both the decrement and the duration. A query whose terminal effects are
+already published cannot claim the increment, and an increment that fails to
+record releases its claim, so neither instrument can drift. Both carry only the
+`tenant_id` attribute, which is always present; a session without tenant scoping
+reports `default`. Neither instrument is evidence of remote drain or physical
+worker exit.
+
 ### 3.2 Worker Metrics
 
 | Metric Name | Type | Description |
 |--------|------|------|
-| `pangrova.worker.tasks.received` | Counter | Total tasks received |
-| `pangrova.worker.tasks.completed` | Counter | Total tasks completed |
-| `pangrova.worker.tasks.failed` | Counter | Total tasks failed |
-| `pangrova.worker.tasks.running` | UpDownCounter | Currently running tasks |
-| `pangrova.worker.task.latency` | Histogram | Task execution latency |
+| `pangrova.worker.tasks.received` | Counter | Task records admitted into the task registry |
+| `pangrova.worker.tasks.completed` | Counter | Terminal transitions that reached `FINISHED` |
+| `pangrova.worker.tasks.failed` | Counter | Terminal transitions that reached `FAILED` |
+| `pangrova.worker.tasks.running` | UpDownCounter | Task records holding a running observation claim |
+| `pangrova.worker.task.duration` | Histogram | Task start to terminal instant, in seconds |
 | `pangrova.worker.memory.used` | Gauge | Current memory usage |
 | `pangrova.worker.memory.reserved` | Gauge | Reserved memory |
 | `pangrova.worker.io.bytes.read` | Counter | Total bytes read |
 | `pangrova.worker.io.bytes.written` | Counter | Total bytes written |
 | `pangrova.worker.io.rows.read` | Counter | Total rows read |
 | `pangrova.worker.io.rows.written` | Counter | Total rows written |
+
+`tasks.received` moves once per successful registration; a record retained only for
+rollback cleanup contributes nothing. `tasks.running` moves once per task record because
+the record itself holds an exactly-once observation claim, so removal, an insert-conflict
+rollback, a rejected conflicting task record and a repeated release can never leave an
+unpaired increment or decrement. Terminal observations follow the single terminal
+transition: `task.duration` is recorded for every terminal state, including cancellation,
+while `tasks.completed` and `tasks.failed` count only their own outcome. None of these
+instruments carries dimensional attributes, because a task record exposes no tenant
+accessor. None of them is evidence of remote drain or physical worker exit; the I/O
+counters are registered but still have no production recorder.
 
 ## 4. Distributed Tracing
 
@@ -561,21 +579,44 @@ Terminal query records preserve the query-owned submitting principal and resolve
 tenant for both success and failure. Anonymous rejection is explicitly attributed
 to `anonymous`, without inventing a tenant. The record persistence branch receives
 the same immutable attribution as the security event branch; it must not drop
-identity when the event backend is absent. This does not yet close the resource
-audit integration gap: terminal resource records currently lack actual stage/task
-and Native usage aggregation, and zero placeholders are not measured usage.
+identity when the event backend is absent.
 
-The unused asynchronous JdbcAuditStore (retired) implementation has been removed: no production
-constructor, factory or service registration selected it. Its private queue tests were
-removed with it; the active audit-service and shared-cache tests remain. The historical
-`query_audit_records` migration is preserved byte-for-byte, but this table is not the
-current resource-audit persistence path. The separately implemented
-`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` writes completion/split
-observations to `query_events` / `query_split_profiles`. It has PostgreSQL integration
-coverage but is not registered by current production assembly; split-completion
-publishing is also not wired in the execution path. Its callback logs and swallows
-SQL failures, so it cannot serve as a durable resource-usage audit ledger or replace
-the query journal, committed lineage facts, or publication authority.
+A terminal `QueryAuditRecord` carries only quantities the Coordinator can prove, and
+an absent counter is reported as absent rather than as zero: `stageCount` is the
+Coordinator's own registered stage count, `outputRows` exists only when a connector
+commit proved it, and the `native`-prefixed counters are measured over the Native
+attempt telemetry this Coordinator retained for the query. Telemetry retention is
+bounded in time and capacity, so those three values describe the reports kept rather
+than a whole-query claim. Quantities with no provable source are not modelled at all:
+pipeline-wide row and byte totals cannot be derived by summing per-operator counters,
+because one operator's output feeds the next, and peak memory is not summable across
+operators that coexist in one pipeline.
+
+The audit dispatcher joins the retained attempt telemetry into the frozen record at
+terminal publication, and the same join feeds the terminal query event through
+`QueryStatistics.coordinatorFacts`, so the durable ledger and the event bus always
+observe one provenance rather than two independently assembled views.
+
+`query_audit_records` is the durable audit ledger: `QueryBootstrap` selects
+`JdbcQueryAuditStore` whenever a metadata database exists (otherwise the bounded
+in-memory store, which is log-only and loses entries at its cap and on restart), and
+`LineageResource` reads the same table. V7 originally declared every resource counter
+`NOT NULL DEFAULT 0`, so storage could not represent "never measured"; V340 adds three nullable `native_*` measurements and a separate
+nullable `commit_proven_output_rows` column. The original fields, defaults, constraints,
+historical values and split-profile table remain intact. Existing legacy values are not
+retroactively promoted to proven counters; absence remains SQL NULL in the new values.
+
+The same provenance reaches the client: `/v1/query/profile/{queryId}/json` returns a
+`totals` object whose Native counters are `null` when unmeasured, and
+`QueryProfileSnapshot` preserves those nulls instead of coercing them to zero.
+
+`org.pangrova.persistence.query.postgresql.event.JdbcQueryEventListener` is a separate
+history sink, registered by the Coordinator assembly whenever a metadata database
+exists, so every terminal query event is written to `query_events` with its SQL text
+and only the counters the Coordinator proves. The listener has PostgreSQL and
+end-to-end coverage. Its callback logs and swallows SQL failures, so it cannot serve
+as a durable resource-usage audit ledger or replace the query journal, committed
+lineage facts, or publication authority.
 
 Metric getters intentionally expose the same registered live instrument, JVM collectors
 retain live management beans, and no-op instruments are stateless shared singletons.
@@ -850,9 +891,9 @@ Pangrova has two complementary audit subsystems:
 | Aspect | Security Audit ([12 §6](./security.md)) | Resource Audit (§4.5) |
 |--------|---------------------------------------------|----------------------|
 | Scope | Who did what (authentication, authorization, DDL, data access) | How much was consumed (CPU, memory, I/O, shuffle) |
-| Storage | `audit_logs` table | Structured log and bounded process-local cache |
-| Key fields | principal, clientIp, sql, success, accessedObjects | cpuTimeMs, peakMemoryBytes, spilledBytes, inputRows |
-| Owner | Security audit service / Persistence JDBC | Query audit service / Persistence Memory |
+| Storage | `audit_logs` table | `query_audit_records` when a metadata database exists, otherwise structured log and bounded process-local cache |
+| Key fields | principal, clientIp, sql, success, accessedObjects | stageCount, nativeAttemptCount, nativeCpuTimeMs, nativeSpilledBytes, outputRows, wallTimeMs |
+| Owner | Security audit service / Persistence JDBC | Query audit service / Persistence query backends |
 
 The active security events and resource records use distinct contracts. Query identifiers
 allow correlation, but the process-local resource cache is not a durable SQL join source.
@@ -958,15 +999,18 @@ All Pangrova metrics use the `pangrova_` prefix (Prometheus) or `pangrova.` pref
 | Use Case | Instrument | Example |
 |----------|-----------|---------|
 | Monotonic count | Counter | `pangrova.coordinator.queries.submitted` |
-| Request latency | Histogram | `pangrova.coordinator.query.duration` |
-| Current value | Gauge | `pangrova.worker.memory.used_bytes` |
-| Non-monotonic count | UpDownCounter | `pangrova.worker.tasks.active` |
+| Request latency | Histogram | `pangrova.coordinator.stage.preparation.run_ms` |
+| Current value | Gauge | `pangrova.worker.memory.used` |
+| Non-monotonic count | UpDownCounter | `pangrova.coordinator.queries.running` |
 
 ### Component Metrics
 
-**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `planning.duration`, `scheduling.duration`
+**Coordinator**: `queries.submitted`, `queries.completed`, `queries.failed`, `queries.running`, `query.duration`, `workers.active`
 
-**Worker**: `tasks.submitted`, `tasks.completed`, `tasks.failed`, `memory.used_bytes`, `memory.peak_bytes`, `io.read_bytes`, `io.read_rows`, `shuffle.write_bytes`
+**Worker**: `memory.used`, `memory.reserved`, `tasks.received`, `tasks.completed`, `tasks.failed`, `tasks.running`, `task.duration`
+
+`WorkerMetrics` also registers the `io.bytes.*` / `io.rows.*` counters, but no production
+path records them yet, so they are not emitted.
 
 **Native**: `velox.pipeline.duration`, `velox.operator.duration`, `velox.memory.current_bytes`, `velox.spill.bytes`
 

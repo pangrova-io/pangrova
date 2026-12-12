@@ -1,0 +1,389 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.InvalidProtocolBufferException;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageMemberRequest;
+import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.RuntimeCommandType;
+
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.Optional;
+
+/** Bounded original retired candidate observation. It creates no accepted snapshot or write grant. */
+public final class LanceBlobCandidateCodec {
+    public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
+    public static final long MAX_STAGE_BYTES = 256L * 1024 * 1024;
+    public static final long DECODED_BYTES = 16L * 1024 * 1024;
+
+    private static final int MAX_OBSERVATION_BYTES = 1024;
+    private static final int MAX_ROWS = 4096;
+    private static final int MAX_DATA_MEMBERS = 256;
+
+    private LanceBlobCandidateCodec() {}
+
+    /** Validate an issued original observer; legacy observations remain readable as historical evidence. */
+    public static void requireRequest(LanceBlobCandidateObserveRequest request) {
+        requireBaseRequest(request);
+        if (request.hasOriginalObserver()) {
+            var observer = request.getOriginalObserver();
+            var original = new OriginalObserverCall(request.toBuilder().setOriginalObserver(
+                    observer.toBuilder().clearInvocationId().clearRequestSha256()).build());
+            if (!observer.getInvocationId().matches("[0-9a-f]{32}")
+                    || observer.getRequestSha256().size() != 32
+                    || !java.security.MessageDigest.isEqual(original.sha256(),
+                            observer.getRequestSha256().toByteArray())) {
+                throw new IllegalArgumentException("Blob observation differs from its exact original issuance");
+            }
+        }
+    }
+
+    /** Original immutable observer request before the existing journal issues its one invocation ID. */
+    public static final class OriginalObserverCall {
+        private final byte[] canonical;
+
+        private OriginalObserverCall(LanceBlobCandidateObserveRequest request) {
+            requireBaseRequest(request);
+            if (!request.getUnknownFields().asMap().isEmpty() || !request.hasOriginalObserver()
+                    || !request.getOriginalObserver().hasTargetWorker()
+                    || !request.getOriginalObserver().getInvocationId().isEmpty()
+                    || !request.getOriginalObserver().getRequestSha256().isEmpty()
+                    || !request.getOriginalObserver().getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Blob observer requires its actual original Worker target");
+            }
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(
+                    request.getOriginalObserver().getTargetWorker());
+            canonical = request.toByteArray();
+        }
+
+        private LanceBlobCandidateObserveRequest request() {
+            try {
+                return LanceBlobCandidateObserveRequest.parseFrom(canonical);
+            } catch (InvalidProtocolBufferException malformed) {
+                throw new IllegalStateException("Stored original Blob observer request is malformed", malformed);
+            }
+        }
+
+        public byte[] sha256() {
+            return org.pangrova.common.crypto.Sha256Digests.sha256().digest(canonical);
+        }
+
+        /** Match the original durable candidate, producer and exact source selection. */
+        public boolean matches(org.pangrova.connector.api.metadata.SourcePublicationReservation reservation,
+                LanceBlobStageAuthority.StageGrant producer, OriginalSelection selection) {
+            var request = request();
+            var stage = request.getStage();
+            var original = producer.invocation();
+            return original.executionId().equals(stage.getExecutionId())
+                    && reservation.executionId().equals(stage.getExecutionId())
+                    && original.invocationId().equals(stage.getInvocationId())
+                    && java.security.MessageDigest.isEqual(original.requestSha256(),
+                            stage.getRequestSha256().toByteArray())
+                    && java.security.MessageDigest.isEqual(HexFormat.of().parseHex(reservation.fingerprint()),
+                            stage.getPublicationIntentSha256().toByteArray())
+                    && reservation.base().datasetUri().equals(stage.getDatasetUri())
+                    && java.security.MessageDigest.isEqual(
+                            HexFormat.of().parseHex(reservation.exactRevisionScopeSha256()),
+                            stage.getExactRevisionScopeSha256().toByteArray())
+                    && selection.wireSelection().equals(request.getSelection());
+        }
+
+        /** Confirm the original execution owner, principal and catalog deployment. */
+        public boolean ownedBy(String owner, String incarnation, long token, String tenant, String principal,
+                org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+            var request = request();
+            var stage = request.getStage();
+            return stage.getExecutionOwner().getOwnerId().equals(owner)
+                    && stage.getExecutionOwner().getOwnerIncarnation().equals(incarnation)
+                    && stage.getExecutionOwner().getFencingToken() == token
+                    && stage.getSecurity().getTenantId().equals(tenant)
+                    && stage.getSecurity().getPrincipal().equals(principal)
+                    && stage.getCatalog().getCatalogName().equals(deployment.catalog())
+                    && stage.getCatalog().getCatalogIncarnationId().equals(deployment.incarnation())
+                    && stage.getCatalog().getCatalogRevision() == deployment.revision();
+        }
+
+        /** Bind the journal-issued identifier to the immutable original request. */
+        public LanceBlobCandidateObserveRequest issue(
+                org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation) {
+            var request = request();
+            if (!invocation.executionId().equals(request.getStage().getExecutionId())
+                    || !java.security.MessageDigest.isEqual(HexFormat.of().parseHex(invocation.fingerprint()),
+                            request.getStage().getPublicationIntentSha256().toByteArray())
+                    || !java.security.MessageDigest.isEqual(invocation.requestSha256(), sha256())) {
+                throw new IllegalArgumentException("Blob observer differs from its original journal issuance");
+            }
+            return request.toBuilder().setOriginalObserver(request.getOriginalObserver().toBuilder()
+                    .setInvocationId(invocation.invocationId())
+                    .setRequestSha256(ByteString.copyFrom(invocation.requestSha256()))).build();
+        }
+    }
+
+    /** Designated independent Worker identity is captured from its actual existing registration. */
+    public static OriginalObserverCall observerCall(LanceBlobCandidateObserveRequest request,
+            org.pangrova.protocol.v2.WorkerExecutionIdentity target) {
+        return new OriginalObserverCall(request.toBuilder().setOriginalObserver(
+                org.pangrova.protocol.v2.LanceBlobObserverInvocation.newBuilder().setTargetWorker(target)).build());
+    }
+
+    /** Reopen an immutable independently joined observer result against its original journal identity. */
+    public static void requireStoredObserver(org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation,
+            LanceBlobCandidateObserveResult result) {
+        if (!result.hasOriginalObserver() || !result.getOriginalObserver().hasTargetWorker()
+                || !invocation.invocationId().equals(result.getOriginalObserver().getInvocationId())
+                || !java.security.MessageDigest.isEqual(invocation.requestSha256(),
+                        result.getOriginalObserver().getRequestSha256().toByteArray())) {
+            throw new IllegalArgumentException("Blob observation differs from its original independent receipt");
+        }
+        org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(
+                result.getOriginalObserver().getTargetWorker());
+    }
+
+    /** Validate one original qualified candidate and exact member receipts. */
+    private static void requireBaseRequest(LanceBlobCandidateObserveRequest request) {
+        var stage = request.getStage();
+        LanceBlobStageControlCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE,
+                stage);
+        var selection = request.getSelection();
+        if (!request.hasSelection() || !selection.hasInventory() || !selection.hasManifest()
+                || !selection.hasTransaction() || selection.getRetirementResponseSha256().size() != 32
+                || selection.getMetadataBudgetBytes() < 64 * 1024
+                || selection.getMetadataBudgetBytes() > MAX_METADATA_BYTES
+                || selection.getInventory().getMembersCount() != selection.getDataAndMediaCount() + 2
+                || selection.getDataAndMediaCount() == 0 || selection.getDataAndMediaCount() > MAX_DATA_MEMBERS) {
+            throw new IllegalArgumentException("Invalid bounded original retired Blob candidate");
+        }
+        var parent = selection.hasAppendBase()
+                ? Optional.of(LanceBlobAppendParent.decode(selection.getAppendBase(), stage.getCatalog(),
+                        stage.getDatasetUri(), HexFormat.of().formatHex(stage.getExactRevisionScopeSha256()
+                                .toByteArray())))
+                : Optional.<LanceBlobAppendParent>empty();
+        requireInventory(selection.getInventory(), stage.getPublicationIntentSha256(), parent);
+        if (parent.isPresent()) {
+            var prior = parent.orElseThrow();
+            if (!prior.snapshot().tenant().equals(stage.getSecurity().getTenantId())
+                    || prior.members().size() + selection.getDataAndMediaCount() > MAX_DATA_MEMBERS
+                    || selection.getDataAndMediaList().stream()
+                            .mapToLong(member -> member.getRevision().getSizeBytes())
+                            .reduce(prior.memberBytes(), Math::addExact) > MAX_STAGE_BYTES) {
+                throw new IllegalArgumentException("Blob APPEND candidate exceeds its original accepted cohort");
+            }
+            var oldPaths = prior.members().stream().map(CatalogObjectMembership.ExactReceipt::uri)
+                    .collect(java.util.stream.Collectors.toSet());
+            if (selection.getDataAndMediaList().stream().anyMatch(member ->
+                    oldPaths.contains(stage.getDatasetUri() + "/" + member.getRelativePath()))) {
+                throw new IllegalArgumentException("Blob APPEND cannot replace an original accepted object");
+            }
+        }
+        if (selection.hasRetainedMedia()) {
+            var media = selection.getRetainedMedia();
+            var old = parent.orElseThrow();
+            if (!media.getExecutionId().equals(stage.getExecutionId())
+                    || !media.getSelection().getAcceptedSnapshot().equals(old.wire().getSnapshot())
+                    || media.getSelection().getFieldId() != old.wire().getBlobFieldId()
+                    || media.getRangeLength() <= 0
+                    || media.getRangeLength() > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
+                    || selection.getInventory().getRows() != old.rows() + 1) {
+                throw new IllegalArgumentException("Blob candidate differs from its original retained-media row");
+            }
+            if (stage.getDatasetUri().startsWith("oss://")) {
+                NativeLanceBlobCodec.requireQualifiedOssSelection(media.getSelection(), stage.getCatalog());
+                NativeLanceBlobCodec.requirePlan(media.getSelection(), media.getOriginalPlan());
+                if (!old.wire().getReceipts().getObjectsList().contains(media.getPayload())
+                        || !old.wire().getReceipts().getObjectsList().containsAll(
+                                media.getSelection().getDescriptorObjectsList())
+                        || !old.wire().getReceipts().getManifest().equals(media.getSelection().getManifest())) {
+                    throw new IllegalArgumentException(
+                            "Original OSS observed held range differs from its exact parent");
+                }
+            }
+            NativeDatasetReadReceiptCodec.digest(media.getRangeSha256());
+        }
+        requireMembers(request);
+    }
+
+    private static void requireInventory(LanceBlobStageInventory inventory, ByteString intent,
+            Optional<LanceBlobAppendParent> parent) {
+        if (inventory.getTransactionUuid().size() != 16 || inventory.getTimestampNanos() <= 0
+                || inventory.getPhysicalSchemaSha256().size() != 32 || inventory.getSemanticSchemaSha256().size() != 32
+                || !inventory.getPublicationIntentSha256().equals(intent)
+                || inventory.getInventorySha256().size() != 32 || !LanceBlobStageEvidence.qualifiedField(inventory)
+                || inventory.getRows() <= 0 || inventory.getRows() > MAX_ROWS
+                || inventory.getVersion() != Math.addExact(parent.map(value -> value.snapshot().version())
+                        .orElse(0L), 1)
+                || parent.map(value -> inventory.getRows() <= value.rows()
+                        || !inventory.getPhysicalSchemaSha256().equals(value.wire().getSnapshot()
+                                .getPhysicalSchemaSha256().getDigest())
+                        || !inventory.getSemanticSchemaSha256().equals(value.wire().getSemanticSchemaSha256())
+                        || inventory.getBlobFieldIds(0) != value.wire().getBlobFieldId()).orElse(false)) {
+            throw new IllegalArgumentException("Invalid bounded original retired Blob inventory");
+        }
+    }
+
+    private static void requireMembers(LanceBlobCandidateObserveRequest request) {
+        var selection = request.getSelection();
+        var inventory = selection.getInventory();
+        var data = selection.getDataAndMediaList().iterator();
+        long metadataBytes = 0;
+        long dataBytes = 0;
+        int manifests = 0;
+        int transactions = 0;
+        ByteString prior = ByteString.EMPTY;
+        for (int ordinal = 0; ordinal < inventory.getMembersCount(); ordinal++) {
+            var member = inventory.getMembers(ordinal);
+            if (ByteString.unsignedLexicographicalComparator().compare(prior, member.getRelativePathBytes()) >= 0) {
+                throw new IllegalArgumentException("Retired candidate differs from original SDK ordinal order");
+            }
+            prior = member.getRelativePathBytes();
+            LanceReadObjectReceipt receipt;
+            switch (member.getRole()) {
+                case MANIFEST -> {
+                    receipt = selection.getManifest();
+                    manifests++;
+                    metadataBytes = Math.addExact(metadataBytes, member.getSizeBytes());
+                }
+                case TRANSACTION -> {
+                    receipt = selection.getTransaction();
+                    transactions++;
+                    metadataBytes = Math.addExact(metadataBytes, member.getSizeBytes());
+                }
+                case DATA, MEDIA -> {
+                    if (!data.hasNext()) throw new IllegalArgumentException("Missing retired candidate data");
+                    receipt = data.next();
+                    dataBytes = Math.addExact(dataBytes, member.getSizeBytes());
+                }
+                default -> throw new IllegalArgumentException("Unknown original candidate member role");
+            }
+            requireReceipt(request, ordinal, receipt);
+        }
+        if (data.hasNext() || manifests != 1 || transactions != 1
+                || metadataBytes > selection.getMetadataBudgetBytes() || dataBytes <= 0 || dataBytes > MAX_STAGE_BYTES
+                || metadataBytes + dataBytes != inventory.getTotalBytes()) {
+            throw new IllegalArgumentException("Incomplete bounded retired candidate member closure");
+        }
+    }
+
+    private static void requireReceipt(LanceBlobCandidateObserveRequest request, int ordinal,
+            LanceReadObjectReceipt receipt) {
+        var inventory = request.getSelection().getInventory();
+        var member = inventory.getMembers(ordinal);
+        var decoded = NativeDatasetReadReceiptCodec.decodeObject(request.getStage().getDatasetUri(), receipt);
+        if (!receipt.getRelativePath().equals(member.getRelativePath())
+                || !NativeDatasetReadReceiptCodec.checksum(decoded.sha256()).getDigest().equals(member.getSha256())) {
+            throw new IllegalArgumentException("Retired candidate receipt differs from original SDK member");
+        }
+        LanceBlobStageMemberCodec.requireRequest(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY,
+                LanceBlobStageMemberRequest.newBuilder().setStage(request.getStage()).setOrdinal(ordinal)
+                        .setMember(member).setInventorySha256(inventory.getInventorySha256())
+                        .setAcknowledgedRevision(receipt.getRevision()).build());
+    }
+
+    /**
+     * The original retired candidate is immutable. Catalog owners compare this projection without
+     * importing generated wire types; only the wire command caller needs the encoded selection.
+     */
+    public static final class OriginalSelection {
+        private final LanceBlobCandidateSelection wire;
+
+        private OriginalSelection(LanceBlobCandidateSelection wire) {
+            this.wire = wire;
+        }
+
+        public LanceBlobCandidateSelection wireSelection() { return wire; }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof OriginalSelection selection && wire.equals(selection.wire);
+        }
+
+        @Override
+        public int hashCode() { return wire.hashCode(); }
+    }
+
+    /** Stable selection reconstructed solely from the original durable stage and RETIRE proof. */
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement) {
+        return selection(candidate, grant, retirement, Optional.empty());
+    }
+
+    /** Freeze precisely the original durable candidate and, for APPEND, its accepted parent evidence. */
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent) {
+        return selection(candidate, grant, retirement, parent, Optional.empty());
+    }
+
+    /** Retain the exact input witness for the independently observed appended media row. */
+    public static OriginalSelection selection(LanceBlobStageEvidence.Candidate candidate,
+            LanceBlobStageEvidence.Expected grant, byte[] retirement, Optional<LanceBlobAppendParent> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media) {
+        var builder = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
+                .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
+                .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(grant.metadataBytes())
+                .setRetirementResponseSha256(ProtocolChecksums.sha256(retirement).getDigest());
+        parent.ifPresent(value -> builder.setAppendBase(value.wire()));
+        media.ifPresent(builder::setRetainedMedia);
+        return new OriginalSelection(builder.build());
+    }
+
+    /** Reopen canonical original response bytes, preserving its precise selected candidate. */
+    public static LanceBlobCandidateObserveResult requireOriginalResult(OriginalSelection selection,
+            byte[] original) {
+        if (original == null || original.length == 0 || original.length > MAX_OBSERVATION_BYTES) {
+            throw new IllegalArgumentException("Original Blob candidate observation exceeds its bound");
+        }
+        try {
+            var result = LanceBlobCandidateObserveResult.parseFrom(original);
+            if (!Arrays.equals(original, result.toByteArray()) || !result.getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Noncanonical original Blob candidate observation");
+            }
+            return requireObservation(selection.wireSelection(), result);
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Malformed original Blob candidate observation", malformed);
+        }
+    }
+
+    /** Reopen the original bounded observation as catalog evidence, without exposing response-wire decoding. */
+    public static LanceBlobStageAuthority.ObservedCandidate observeOriginal(LanceBlobStageEvidence.Candidate candidate,
+            String observerEndpoint, OriginalSelection selection, byte[] original) {
+        return new LanceBlobStageAuthority.ObservedCandidate(candidate, observerEndpoint,
+                requireOriginalResult(selection, original));
+    }
+
+    /** Require the independently joined observation of the original complete candidate. */
+    public static LanceBlobCandidateObserveResult requireResult(LanceBlobCandidateObserveRequest request,
+            LanceBlobCandidateObserveResult result) {
+        requireRequest(request);
+        if (request.hasOriginalObserver() != result.hasOriginalObserver()
+                || (request.hasOriginalObserver()
+                        && !request.getOriginalObserver().equals(result.getOriginalObserver()))) {
+            throw new IllegalArgumentException("Blob observation does not join its original observer invocation");
+        }
+        return requireObservation(request.getSelection(), result);
+    }
+
+    private static LanceBlobCandidateObserveResult requireObservation(LanceBlobCandidateSelection selection,
+            LanceBlobCandidateObserveResult result) {
+        var inventory = selection.getInventory();
+        if (!result.getSdkJoined()
+                || !result.getSelectionSha256().equals(ProtocolChecksums.sha256(selection.toByteArray()).getDigest())
+                || !result.getInventorySha256().equals(inventory.getInventorySha256())
+                || !result.getPhysicalSchemaSha256().equals(inventory.getPhysicalSchemaSha256())
+                || !result.getSemanticSchemaSha256().equals(inventory.getSemanticSchemaSha256())
+                || result.getRows() != inventory.getRows() || !LanceBlobStageEvidence.qualifiedField(inventory)
+                || result.getFieldRowsCount() != inventory.getBlobFieldIdsCount()) {
+            throw new IllegalArgumentException(
+                    "SDK candidate observation differs from its original retained selection");
+        }
+        var field = result.getFieldRows(0);
+        if (!field.hasFieldId() || field.getFieldId() != inventory.getBlobFieldIds(0)
+                || field.getRowsSha256().size() != 32 || !field.getUnknownFields().asMap().isEmpty()) {
+            throw new IllegalArgumentException("SDK candidate field rows differ from the original inventory field");
+        }
+        return result;
+    }
+}

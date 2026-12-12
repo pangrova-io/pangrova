@@ -26,6 +26,7 @@ import java.util.List;
  */
 final class IcebergFragmentParser {
     static final String CDC_MERGE = "CDC_MERGE";
+    static final String CDC_INSERT = "CDC_INSERT";
 
     private static final ObjectMapper SHARED_MAPPER = new ObjectMapper(
             JsonFactory.builder().disable(JsonFactory.Feature.CHARSET_DETECTION).build());
@@ -67,6 +68,39 @@ final class IcebergFragmentParser {
         }
         return new IcebergCollectedFragments(
                 resolvedOperation, List.copyOf(allDataFiles), List.copyOf(allDeleteFiles));
+    }
+
+    /** Reopen the original ordinary descriptor after its accepted CAS, not a task-level row counter. */
+    static List<DataFile> committedOriginalDataFiles(PartitionSpec spec, IcebergOutputTableHandle handle,
+            byte[] fragment, IcebergPublicationOperation operation) {
+        var root = parseFragment(fragment, handle);
+        requireOriginalOrdinary(root, handle, operation);
+        var files = new ArrayList<DataFile>();
+        collectDataFiles(spec, operation == IcebergPublicationOperation.APPEND ? root : root.path("dataFiles"), files);
+        return List.copyOf(files);
+    }
+
+    /** Reopen the exact original RowDelta fragment without borrowing ordinary MERGE semantics. */
+    static IcebergCollectedFragments committedOriginalCdcFiles(PartitionSpec spec,
+            IcebergOutputTableHandle handle, byte[] fragment) {
+        var root = parseFragment(fragment, handle);
+        if (IcebergOutputTableHandle.MODE_INSERT.equals(handle.writeMode())) {
+            if (!root.isObject() || root.size() != 2 || !CDC_INSERT.equals(root.path("operation").asText())
+                    || !root.path("dataFiles").isArray()) {
+                throw new IllegalArgumentException("Original Iceberg INSERT CDC requires its single DATA list");
+            }
+            var data = new ArrayList<DataFile>();
+            collectDataFiles(spec, root.path("dataFiles"), data);
+            return new IcebergCollectedFragments(CDC_INSERT, List.copyOf(data), List.of());
+        }
+        if (!root.isObject() || root.size() != 3 || !CDC_MERGE.equals(root.path("operation").asText())
+                || !root.path("dataFiles").isArray() || !root.path("deleteFiles").isArray()) {
+            throw new IllegalArgumentException("Original Iceberg CDC requires its exact two lists");
+        }
+        var data = new ArrayList<DataFile>();
+        var deletes = new ArrayList<DeleteFile>();
+        collectCdcFiles(spec, root, data, deletes);
+        return new IcebergCollectedFragments(CDC_MERGE, List.copyOf(data), List.copyOf(deletes));
     }
 
     private static void requireOriginalOrdinary(JsonNode root, IcebergOutputTableHandle handle,

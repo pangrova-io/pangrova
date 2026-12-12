@@ -14,6 +14,7 @@
 package org.pangrova.coordinator.query.audit;
 
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.governance.api.lineage.SourceSnapshot;
 import org.pangrova.planner.analysis.PlannedQuery;
 import org.pangrova.planner.api.lineage.ColumnDerivation;
 import org.pangrova.query.api.lineage.QueryLineageMetadata;
@@ -22,55 +23,38 @@ import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
 
 /**
- * Captures query lineage info (source/target tables) and column names from compiled plans.
+ * Holds, for the lifetime of each query, the logical lineage of its compiled plan and the exact
+ * source revisions its dispatched splits pinned.
  *
- * <p>Concurrency strategy: bounded ConcurrentHashMap (max 10000 entries) with
- * TTL-based eviction via ScheduledExecutorService. Entries not removed within
- * the TTL (e.g. query failure skipping cleanup) are automatically evicted to
- * prevent unbounded memory growth.</p>
+ * <p>Lifetime: an entry is created when the compiled plan is bound to the query owner and released
+ * when the terminal audit fact is emitted — the same window during which
+ * {@code QueryStateMachine} retains the authoritative lineage metadata. Nothing here is a cache:
+ * entries are never time-expired or shed under pressure, so a query that runs for hours publishes
+ * every revision it read instead of silently publishing a weaker lineage.</p>
+ *
+ * <p>Size follows the number of queries the coordinator has not finished.
+ * {@link #MAX_TRACKED_QUERIES} only raises a saturation warning for operators because a query that
+ * never reached its terminal audit path would mean a lifecycle bug elsewhere; it never changes what
+ * a query publishes.</p>
  */
 @ThreadSafe
-public final class QueryLineageCapture {
+public final class QueryLineageCapture implements SourceSnapshotObserver {
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryLineageCapture.class);
 
-    static final int MAX_ENTRIES = 10_000;
-    static final long DEFAULT_TTL_MS = 600_000L; // 10 minutes
-    private static final long EVICTION_INTERVAL_MS = 60_000L; // 1 minute
+    static final int MAX_TRACKED_QUERIES = 10_000;
 
-    private final ConcurrentHashMap<String, TimestampedEntry<QueryLineageInfo>> lineageInfoMap =
-            new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<String, TimestampedEntry<List<String>>> columnNamesMap =
-            new ConcurrentHashMap<>();
-    private final long ttlMs;
+    private final ConcurrentHashMap<String, List<String>> columnNamesMap = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, SourceObservations> observationsMap = new ConcurrentHashMap<>();
 
-    private record TimestampedEntry<T>(T value, long createdAtMs) {}
-
-    public QueryLineageCapture() {
-        this.ttlMs = DEFAULT_TTL_MS;
-    }
-
-    /** Creates a bounded lineage cache with the specified entry time to live. */
-    public QueryLineageCapture(long ttlMs) {
-        if (ttlMs <= 0) {
-            throw new IllegalArgumentException("ttlMs must be positive, got: " + ttlMs);
-        }
-        this.ttlMs = ttlMs;
-    }
-
-    /**
-     * Starts periodic eviction of expired entries.
-     * Must be called once during bootstrap with a shared scheduler.
-     */
-    public void startEviction(ScheduledExecutorService scheduler) {
-        scheduler.scheduleWithFixedDelay(
-                this::evictExpired,
-                EVICTION_INTERVAL_MS, EVICTION_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    /** Per-query physical source identities and the revisions their dispatched splits pinned. */
+    private static final class SourceObservations {
+        private final Map<String, String> logicalToPhysical = new ConcurrentHashMap<>();
+        private final Map<String, SourceSnapshot> byPhysicalSource = new ConcurrentHashMap<>();
     }
 
     /**
@@ -80,118 +64,110 @@ public final class QueryLineageCapture {
      */
     public void captureColumnNames(String queryId, List<String> preOptNames,
                                    PlannedQuery plannedQuery) {
-        if (!checkCapacity("columnNames")) {
-            return;
-        }
         List<String> names = (preOptNames != null && !preOptNames.isEmpty())
                 ? preOptNames
                 : plannedQuery.columnNames();
-        columnNamesMap.put(queryId, new TimestampedEntry<>(names, System.currentTimeMillis()));
+        columnNamesMap.put(queryId, names);
     }
 
     /**
-     * Captures lineage info from a compiled query plan.
-     * Source tables come from table references (scans); write targets come from
-     * the DML write target if present.
+     * Captures lineage from a compiled query plan and registers its sources for revision joining.
+     * Source tables come from table references (scans); write targets come from the DML write
+     * target if present.
      */
-    public org.pangrova.query.api.lineage.QueryLineageMetadata captureLineageInfo(
-            String queryId, String sql, PlannedQuery plannedQuery) {
+    public QueryLineageMetadata captureLineageInfo(String queryId, PlannedQuery plannedQuery) {
         List<String> sources = new ArrayList<>();
         List<String> targets = new ArrayList<>();
+        Map<String, String> logicalToPhysical = new ConcurrentHashMap<>();
         for (List<String> ref : plannedQuery.tableReferences()) {
             var physical = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(ref);
-            sources.add(plannedQuery.physicalToLogicalDynamicTables()
-                    .getOrDefault(physical, physical).toString());
+            var logical = plannedQuery.physicalToLogicalDynamicTables()
+                    .getOrDefault(physical, physical).toString();
+            logicalToPhysical.put(logical, physical.toString());
+            sources.add(logical);
         }
         plannedQuery.dmlWriteTarget().ifPresent(t ->
                 targets.add(String.join(".", t.qualifiedTableName())));
-        List<ColumnDerivation> columnDerivations = extractColumnDerivations(plannedQuery);
-        var info = new QueryLineageInfo(sql, sources, targets, columnDerivations);
-        if (checkCapacity("lineageInfo")) {
-            lineageInfoMap.put(queryId, new TimestampedEntry<>(info, System.currentTimeMillis()));
-        }
-        return metadata(info);
+        register(queryId).logicalToPhysical.putAll(logicalToPhysical);
+        return metadata(sources, targets, plannedQuery.columnLineage());
     }
 
-    private static QueryLineageMetadata metadata(QueryLineageInfo info) {
-        var inputs = info.sourceTables().stream().map(name ->
+    /**
+     * Records the exact revision one dispatched split pinned for its source. One query reads one
+     * revision per source, so a second distinct revision for the same source is an execution
+     * contract violation rather than a lineage detail to reconcile.
+     */
+    @Override
+    public void observe(String queryId, String sourceId, String connectorId, String identity) {
+        if (queryId == null || sourceId == null || sourceId.isEmpty() || identity == null || identity.isEmpty()) {
+            return;
+        }
+        var observations = register(queryId);
+        var snapshot = new SourceSnapshot(connectorId, identity);
+        var existing = observations.byPhysicalSource.putIfAbsent(sourceId, snapshot);
+        if (existing != null && !existing.equals(snapshot)) {
+            throw new IllegalStateException("Query " + queryId + " dispatched two source revisions for "
+                    + sourceId + ": " + existing.identity() + " and " + snapshot.identity());
+        }
+    }
+
+    /** Attaches the observed source revisions to the matching input datasets of a captured lineage. */
+    public QueryLineageMetadata withObservedSnapshots(String queryId, QueryLineageMetadata metadata) {
+        var observations = observationsMap.get(queryId);
+        if (observations == null || observations.byPhysicalSource.isEmpty()) {
+            return metadata;
+        }
+        var inputs = metadata.inputs().stream().map(dataset -> {
+            var physical = observations.logicalToPhysical.getOrDefault(dataset.name(), dataset.name());
+            var snapshot = observations.byPhysicalSource.get(physical);
+            return snapshot == null ? dataset : new QueryLineageMetadata.Dataset(
+                    dataset.namespace(), dataset.name(), dataset.columns(), snapshot);
+        }).toList();
+        if (!inputs.isEmpty() && inputs.stream().allMatch(d -> d.sourceSnapshot() == null)) {
+            // A revision the captured plan cannot name would publish lineage that looks complete but
+            // is not, so the join miss is reported instead of dropped.
+            LOG.warn("event=lineage_snapshot_join_miss queryId={} observed={} inputs={}",
+                    queryId, observations.byPhysicalSource.size(), metadata.inputs().size());
+        }
+        return new QueryLineageMetadata(inputs, metadata.outputs());
+    }
+
+    private SourceObservations register(String queryId) {
+        if (observationsMap.size() >= MAX_TRACKED_QUERIES && !observationsMap.containsKey(queryId)) {
+            LOG.warn("event=lineage_registry_saturated trackedQueries={}", observationsMap.size());
+        }
+        return observationsMap.computeIfAbsent(queryId, key -> new SourceObservations());
+    }
+
+    private static QueryLineageMetadata metadata(List<String> sources, List<String> targets,
+                                                 List<ColumnDerivation> columns) {
+        var inputs = sources.stream().map(name ->
                 new QueryLineageMetadata.Dataset(
-                        "pangrova", name, List.of())).toList();
-        var columns = info.columnDerivations().stream().map(column ->
+                        "pangrova", name, List.of(), null)).toList();
+        var outputColumns = columns.stream().map(column ->
                 new QueryLineageMetadata.Column(column.outputColumn(),
                         column.sourceColumns().stream().map(source ->
                                 new QueryLineageMetadata.SourceColumn(
                                         "pangrova", source.table(), source.column())).toList(),
                         column.expression())).toList();
-        var outputs = info.targetTables().stream().map(name ->
+        var outputs = targets.stream().map(name ->
                 new QueryLineageMetadata.Dataset(
-                        "pangrova", name, columns)).toList();
+                        "pangrova", name, outputColumns, null)).toList();
         return new QueryLineageMetadata(inputs, outputs);
     }
 
-    private List<ColumnDerivation> extractColumnDerivations(PlannedQuery plannedQuery) {
-        return plannedQuery.columnLineage();
-    }
-
-    /** Returns and removes captured lineage info for a query. */
-    public QueryLineageInfo removeLineageInfo(String queryId) {
-        TimestampedEntry<QueryLineageInfo> entry = lineageInfoMap.remove(queryId);
-        return entry != null ? entry.value() : null;
-    }
-
-    /** Returns captured lineage info without removing it. */
-    public QueryLineageInfo peekLineageInfo(String queryId) {
-        TimestampedEntry<QueryLineageInfo> entry = lineageInfoMap.get(queryId);
-        return entry != null ? entry.value() : null;
+    /** Releases the observed source revisions of a query whose terminal audit fact was emitted. */
+    public void releaseLineage(String queryId) {
+        observationsMap.remove(queryId);
     }
 
     /** Returns and removes captured column names for a query. */
     public List<String> removeColumnNames(String queryId) {
-        TimestampedEntry<List<String>> entry = columnNamesMap.remove(queryId);
-        return entry != null ? entry.value() : null;
+        return columnNamesMap.remove(queryId);
     }
 
-    /** Current number of tracked lineage entries (for monitoring). */
-    public int lineageSize() {
-        return lineageInfoMap.size();
-    }
-
-    /** Current number of tracked column name entries (for monitoring). */
-    public int columnNamesSize() {
-        return columnNamesMap.size();
-    }
-
-    private boolean checkCapacity(String mapName) {
-        int totalSize = lineageInfoMap.size() + columnNamesMap.size();
-        if (totalSize >= MAX_ENTRIES) {
-            LOG.warn("event=lineage_capture_full map={} size={} maxEntries={}",
-                    mapName, totalSize, MAX_ENTRIES);
-            return false;
-        }
-        return true;
-    }
-
-    private void evictExpired() {
-        long now = System.currentTimeMillis();
-        int evicted = 0;
-        evicted += evictMap(lineageInfoMap, now);
-        evicted += evictMap(columnNamesMap, now);
-        if (evicted > 0) {
-            LOG.info("event=lineage_ttl_eviction evictedEntries={} remainingLineage={} remainingColumns={}",
-                    evicted, lineageInfoMap.size(), columnNamesMap.size());
-        }
-    }
-
-    private <T> int evictMap(ConcurrentHashMap<String, TimestampedEntry<T>> map, long now) {
-        int count = 0;
-        var it = map.entrySet().iterator();
-        while (it.hasNext()) {
-            var entry = it.next();
-            if (now - entry.getValue().createdAtMs() > ttlMs) {
-                it.remove();
-                count++;
-            }
-        }
-        return count;
+    /** Queries whose lineage is still tracked; the registry grows only if a query misses its release. */
+    int trackedQueries() {
+        return observationsMap.size();
     }
 }

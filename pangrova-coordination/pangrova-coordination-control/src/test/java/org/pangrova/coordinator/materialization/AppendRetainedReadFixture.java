@@ -17,8 +17,6 @@ import org.pangrova.execution.api.stage.MaterializationReadScope.AppendMember;
 import org.pangrova.materialization.api.domain.AttemptId;
 import org.pangrova.materialization.api.domain.CommandId;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
-import org.pangrova.materialization.api.domain.ReaderId;
-import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.refresh.RefreshContext;
@@ -91,10 +89,8 @@ final class AppendRetainedReadFixture {
         var baseSource = new SourceRef("iceberg", physical.catalog(), physical.schema(), physical.table());
         var targetSelected = fixture.selectedAt(SOURCE.schema(), SOURCE.table(), input.target());
         var beforeSelected = fixture.selectedAt(SOURCE.schema(), SOURCE.table(), input.before());
-        var baseSelected = fixture.selectedAt(baseSource.schema(), baseSource.table(), input.baseSnapshot());
         String tenant = fixture.actor().tenantId();
         var observed = provider.describeExactSelected(SOURCE, tenant, targetSelected, before.policyFingerprint());
-        var baseObserved = provider.describeExactSelected(baseSource, tenant, baseSelected, before.policyFingerprint());
         var id = AttemptId.random();
         try (var drain = MaterializationRetainedExecutionDrainFixture.open(fixture.db(), mode)) {
             var next = AffectedKeyInsertReadFenceIntegrationTest.reserve(repository, fixture,
@@ -104,15 +100,16 @@ final class AppendRetainedReadFixture {
                             context.destination()),
                     new AffectedKeyInsertReadFenceIntegrationTest.ReservationFence(context.epoch(), drain.incarnation(),
                             Optional.empty(), CommandId.random()), List.of());
-            repository.pinReader(new ReaderPin(published.id(), ReaderId.refreshAttempt(id),
-                    "materialization-attempt:" + id.value(), Instant.now().plusSeconds(900), Instant.now()));
-            var pins = drain.acquireInterval(fixture, next, published, List.of(
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            RetainedReadRole.TARGET, SOURCE, observed, targetSelected),
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(
-                            RetainedReadRole.BEFORE, SOURCE, before, beforeSelected),
-                    new MaterializationRetainedExecutionDrainFixture.SelectedInput(RetainedReadRole.BASE_PHYSICAL, baseSource,
-                            baseObserved, baseSelected)));
+            var logicalBase = RetainedIncrementalReadFixture.originalBase(fixture, published);
+            var baseSelected = logicalBase.read();
+            assertThat(logicalBase.source()).isEqualTo(baseSource);
+            assertThat(baseSelected.snapshotId().orElseThrow()).isEqualTo(input.baseSnapshot());
+            var baseObserved = logicalBase.token();
+            assertThat(baseObserved.policyFingerprint()).isNotEqualTo(before.policyFingerprint());
+            var pins = drain.acquireInterval(fixture, next, published);
+            assertThat(pins.get(RetainedReadRole.BASE_PHYSICAL).snapshot().hasSameShape(baseObserved)).isTrue();
+            assertThat(pins.get(RetainedReadRole.BEFORE).snapshot()).isEqualTo(before);
+            assertThat(pins.get(RetainedReadRole.TARGET).snapshot()).isEqualTo(observed);
             var change = provider.changeSet(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET), ChangeSetMode.APPEND_ONLY);
             var proof = provider.verify(pins.get(RetainedReadRole.BEFORE), pins.get(RetainedReadRole.TARGET), change);
             assertThat(proof.complete()).isTrue();
@@ -126,7 +123,8 @@ final class AppendRetainedReadFixture {
                     .strategy(RefreshKind.INCREMENTAL_APPEND_ONLY.strategyId());
             var plan = strategy.plan(new RefreshContext(context.definition(), Optional.of(published),
                     next.attempt().sourceVector(), context.destination(), Map.of(SOURCE, change), Optional.of(proof),
-                    CoordinatorMaterializationPlanner.partitionAlignment(original)));
+                    CoordinatorMaterializationPlanner.partitionAlignment(original), Optional.of(new org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds.Base(
+                            published.id(), published.producingAttempt()))));
             strategy.verify(plan, proof);
             var baseRead = new MaterializationAdmissionEvidence.BaseRead(published, pins.get(RetainedReadRole.BASE_PHYSICAL),
                     pins.get(RetainedReadRole.BEFORE));
@@ -151,7 +149,7 @@ final class AppendRetainedReadFixture {
             var allocated = RetainedMaterializationSchedulerFixture.interval(
                     new RetainedMaterializationSchedulerFixture.Input(fixture, next, context.definition(), plan,
                             provider, pins.get(RetainedReadRole.TARGET), context.admissions()), baseRead,
-                    fixture.authority(physical), included, excluded, result -> {
+                    fixture.sourceAuthority(), included, excluded, result -> {
                         verifyScope(result, fixture, input, key, physical, context.destination(), plan.canonicalSql(),
                                 beforeSelected.sourceIdentity(), targetSelected.sourceIdentity());
                         drain.issue(result);
@@ -211,7 +209,7 @@ final class AppendRetainedReadFixture {
                         key, new SnapshotRange(input.middle(), input.target())));
         var alternative = fixture.compile("INSERT INTO "
                         + RefreshSql.qualified(destination) + " " + planSql,
-                wrongRead, fixture.authority(physical));
+                wrongRead, fixture.sourceAuthority());
         assertThatThrownBy(() -> RetainedScanEvidence.requireInsertInput(
                 result.scope().readScope(), alternative.plan(), alternative.compiler()))
                 .hasMessageContaining("exact source binding");

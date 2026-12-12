@@ -68,6 +68,14 @@
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-protocol</artifactId>
         </dependency>
+        <!-- The recorded Native exporter capture is owned by pangrova-protocol and published through its test jar. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-protocol</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>native-capture</classifier>
+        </dependency>
         <!-- Optional SDK implementation behind the framework-free result test fixture API. -->
         <dependency>
             <groupId>org.apache.arrow</groupId>

@@ -30,13 +30,18 @@ import java.util.concurrent.TimeUnit;
  * data files at each snapshot and computing set differences. When the
  * starting snapshot has been expired, throws {@link SnapshotExpiredException}.</p>
  *
- * <p>The diff cache is bounded by {@code maximumSize(10_000)} and entries expire
- * after {@code 5 minutes} of no access, preventing unbounded memory growth.</p>
+ * <p>The diff cache has a 64 MiB estimated retained-metadata budget, at most
+ * 10,000 entries, and a 5-minute idle expiry. Large exact deltas still return
+ * their complete result; they need not remain resident in the cache.</p>
  */
 public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata {
 
     static final long MAXIMUM_SIZE = 10_000;
+    static final long MAXIMUM_WEIGHT = 64L * 1024 * 1024;
     static final long EXPIRE_AFTER_ACCESS_MINUTES = 5;
+    private static final long MINIMUM_ENTRY_WEIGHT = (MAXIMUM_WEIGHT + MAXIMUM_SIZE - 1) / MAXIMUM_SIZE;
+    private static final long ESTIMATED_ENTRY_OVERHEAD = 128;
+    private static final long ESTIMATED_FILE_OVERHEAD = 64;
 
     private final Table table;
     private final Cache<String, SnapshotFileDelta> diffCache;
@@ -50,11 +55,32 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
         this.diffCache = diffCache;
     }
 
-    private static Cache<String, SnapshotFileDelta> buildDefaultCache() {
+    static Cache<String, SnapshotFileDelta> buildDefaultCache() {
         return Caffeine.newBuilder()
-                .maximumSize(MAXIMUM_SIZE)
+                .maximumWeight(MAXIMUM_WEIGHT)
+                .weigher(PaimonSnapshotAwareMetadata::estimatedWeight)
                 .expireAfterAccess(EXPIRE_AFTER_ACCESS_MINUTES, TimeUnit.MINUTES)
                 .build();
+    }
+
+    /** Estimate only retained metadata, not the size in bytes of the referenced data files. */
+    private static int estimatedWeight(String key, SnapshotFileDelta delta) {
+        long weight = ESTIMATED_ENTRY_OVERHEAD + stringWeight(key);
+        for (var file : delta.added()) {
+            weight += ESTIMATED_FILE_OVERHEAD + stringWeight(file.path()) + stringWeight(file.format());
+            if (weight >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        }
+        for (String path : delta.removed()) {
+            weight += stringWeight(path);
+            if (weight >= Integer.MAX_VALUE) return Integer.MAX_VALUE;
+        }
+        // Preserve the former entry count ceiling even for tiny or empty deltas.
+        return (int) Math.min(Integer.MAX_VALUE, Math.max(MINIMUM_ENTRY_WEIGHT, weight));
+    }
+
+    private static long stringWeight(String value) {
+        // Include an object/list-slot allowance and conservatively charge UTF-16 characters.
+        return ESTIMATED_FILE_OVERHEAD + 2L * value.length();
     }
 
     @Override
@@ -78,6 +104,15 @@ public final class PaimonSnapshotAwareMetadata implements SnapshotAwareMetadata 
         return collectDataFiles(snapshotId).values().stream()
                 .sorted(Comparator.comparing(SnapshotDataFile::path))
                 .toList();
+    }
+
+    @Override
+    public boolean snapshotAppliesDeletes(String snapshotId) {
+        validateSnapshotExists(snapshotId);
+        if (!(table instanceof FileStoreTable store)) {
+            return true;
+        }
+        return !store.schema().primaryKeys().isEmpty();
     }
 
     @Override

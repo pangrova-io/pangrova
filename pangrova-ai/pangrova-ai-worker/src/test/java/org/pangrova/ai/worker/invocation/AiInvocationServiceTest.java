@@ -16,7 +16,7 @@ package org.pangrova.ai.worker.invocation;
 import org.pangrova.ai.api.enums.AiFailureCategory;
 import org.pangrova.ai.api.enums.AiExecutionMode;
 import org.pangrova.ai.api.enums.AiOperation;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -245,6 +245,22 @@ class AiInvocationServiceTest {
                 assertThat(failure.category()).isEqualTo(AiFailureCategory.PROVIDER_RESPONSE_INVALID));
     }
 
+    /**
+     * The plan-time deployment binding is the Worker's promise. Rotating the
+     * serving configuration afterwards must refuse rather than silently follow.
+     */
+    @Test
+    void refusesInvocationWhenTheAdmittedDeploymentNoLongerMatchesTheLiveConfiguration() {
+        var request = request(AiOperation.TEXT_GENERATION, 1);
+        var driftedService = models.service(
+                (ignoredRequest, ignoredCapability) -> { }, AiInvocationObserver.noop(),
+                (ignoredModel, ignoredOperation) -> new byte[32]);
+        assertThatThrownBy(() -> invoke(driftedService, request))
+                .isInstanceOfSatisfying(AiInvocationException.class, failure ->
+                        assertThat(failure.category()).isEqualTo(AiFailureCategory.CAPABILITY_MISMATCH))
+                .hasMessageContaining("no longer serves the deployment binding");
+    }
+
     private void assertFailure(AiInvocationRequest request, AiFailureCategory category, String message) {
         assertThatThrownBy(() -> invoke(service(), request))
                 .isInstanceOfSatisfying(AiInvocationException.class, failure -> {
@@ -272,7 +288,8 @@ class AiInvocationServiceTest {
             AiExecutionContext context) {
         var identity = models.binding(request.operation(), taskId, context.maxProviderItems());
         var binding = new BoundAiInvocation(identity.invocationId(), identity.modelId(), identity.modelVersion(),
-                identity.modelSignatureSha256(), identity.operation(), identity.idempotencyBase(),
+                identity.modelSignatureSha256(), identity.modelBindingContractSha256(),
+                identity.operation(), identity.idempotencyBase(),
                 identity.requestConstraints(), context.maxProviderConcurrency(), context.maxProviderItems(),
                 context.maxProviderAttempts(), context.maxProviderRequestBytes(), context.maxProviderResponseBytes(),
                 context.maxMediaBytes(), identity.outputVectorDimension());

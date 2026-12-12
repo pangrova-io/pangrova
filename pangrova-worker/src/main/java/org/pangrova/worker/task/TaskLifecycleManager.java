@@ -1,18 +1,18 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.worker.enums.TaskState;
 import org.pangrova.worker.exception.NativeOperationRetiredException;
 
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.worker.result.ResultTransport;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.shuffle.api.ShuffleServerHandle;
-import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.pangrova.worker.task.memory.TaskMemoryRequestor;
 import org.pangrova.worker.shuffle.NativeShuffleProducerRegistrar;
 import org.slf4j.Logger;
@@ -41,7 +41,6 @@ final class TaskLifecycleManager {
 
     private final TaskManagerContext deps;
     private final TaskMemoryRequestor memoryRequestor;
-    private final TaskMemoryAllocator memoryAllocator;
     private final TaskStatusCollector statusCollector;
     private final TaskCompletionMonitor completionMonitor;
     private final NativeShuffleProducerRegistrar shuffleProducers;
@@ -55,11 +54,9 @@ final class TaskLifecycleManager {
 
     TaskLifecycleManager(TaskManagerContext deps,
                          TaskMemoryRequestor memoryRequestor,
-                         TaskMemoryAllocator memoryAllocator,
                          TaskStatusCollector statusCollector) {
         this.deps = deps;
         this.memoryRequestor = memoryRequestor;
-        this.memoryAllocator = memoryAllocator;
         this.statusCollector = statusCollector;
         this.completionMonitor = new TaskCompletionMonitor(deps, statusCollector);
         this.shuffleProducers = deps.shuffleProducers();
@@ -79,7 +76,7 @@ final class TaskLifecycleManager {
     }
 
     /**
-     * Reserves the exact serialized-buffer admission budget before the task is
+     * Reserves exact serialized-buffer and JVM compaction admission budgets before the task is
      * visible or receives HTTP success. Canonical Native memory is a hard
      * per-task growth limit charged by the Native allocation callback, not
      * pre-reserved resident memory. A rejected task has no Native executor.
@@ -88,8 +85,8 @@ final class TaskLifecycleManager {
         memoryRequestor.requestMemoryForTask(info.memoryAccount());
         try {
             memoryRequestor.requestBufferMemory(info.memoryAccount());
-        } catch (RuntimeException failure) {
-            memoryRequestor.releaseTaskMemory(info.memoryAccount());
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, () -> memoryRequestor.releaseTaskMemory(info.memoryAccount()));
             throw failure;
         }
     }
@@ -217,6 +214,8 @@ final class TaskLifecycleManager {
             if (info.isWriteTask() && !info.isWorkerExecuted() && receipt != null
                     && receipt.report().getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED
                     && state != TaskState.CANCELLING && state != TaskState.CANCELLED && state != TaskState.FAILED) {
+                org.pangrova.protocol.write.NativeWriteMetadataReceipts.requireIfPresent(
+                        info.request().taskRequest(), receipt.report(), fragment);
                 info.setCommitMetadata(fragment);
             }
         });
@@ -390,11 +389,11 @@ final class TaskLifecycleManager {
      * or synchronization is required.</p>
      */
     void releaseMemoryIfNeeded(TaskInfo info) {
-        if (memoryRequestor == null) {
-            return;
-        }
-        memoryRequestor.releaseTaskMemory(info.memoryAccount());
-        memoryRequestor.releaseBufferMemory(info.memoryAccount());
+        var account = info.memoryAccount();
+        ResourceCloser.closeAll(null,
+                ResourceCloser.present(memoryRequestor, owner -> owner.releaseTaskMemory(account)),
+                ResourceCloser.present(memoryRequestor, owner -> owner.releaseBufferMemory(account)),
+                ResourceCloser.present(quotaEnforcer, owner -> owner.releaseTask(info.taskId())));
         LOG.debug("event=task_memory_released taskId={} queryId={}",
                 info.taskId(), info.queryId());
     }
@@ -407,13 +406,6 @@ final class TaskLifecycleManager {
             traceTaskExecute(taskId, info);
         });
         requireNotCancelled(info);
-        // Propagate memory limit before startTask(), which launches a
-        // background thread that calls NativeMemoryGovernor::
-        // createTaskPool() → addRootPool(). If propagateMemoryLimitToNative
-        // runs concurrently (it reads from the same MemoryManager via
-        // usedMemory()/getTotalBytes()), the concurrent read+write can
-        // corrupt the native engine's internal F14 hash table.
-        propagateMemoryLimitToNative(info);
         return handle;
     }
 
@@ -551,12 +543,6 @@ final class TaskLifecycleManager {
             span.setAttribute("stageId", info.stageId());
         }
         span.end();
-    }
-
-    private void propagateMemoryLimitToNative(TaskInfo info) {
-        if (memoryAllocator != null && !info.isWorkerExecuted()) {
-            memoryAllocator.propagateMemoryLimitToNative(info.memoryAccount(), info.executorHandle());
-        }
     }
 
     /**

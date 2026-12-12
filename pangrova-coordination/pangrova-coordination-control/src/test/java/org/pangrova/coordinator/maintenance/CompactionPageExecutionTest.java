@@ -27,6 +27,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatIllegalStateException;
+import org.pangrova.coordinator.query.statement.CompactionPageExecution;
 
 class CompactionPageExecutionTest {
     private static final CompactionPlan PLAN = new CompactionPlan(
@@ -52,6 +53,77 @@ class CompactionPageExecutionTest {
         assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
                 "issue:2", "stage:2", "settle:2");
         assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+    }
+
+    @Test
+    void synchronousPlanWithoutTraversalKeepsOriginalPointCursorRecovery() {
+        var fixture = new Fixture();
+        var first = new ArrayList<CompactionPageAuthority.State>();
+        var statistics = fixture.execution().advancePlan(PLAN, fixture::requireAuthority, first::add);
+        assertThat(statistics).contains(new CompactionWorkStatistics(2, 3, 6, 1500, 64, 3, 768));
+        assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+        var replay = new ArrayList<CompactionPageAuthority.State>();
+        assertThat(fixture.execution().advancePlan(PLAN, fixture::requireAuthority, replay::add))
+                .isEqualTo(statistics);
+        assertThat(replay).containsExactlyElementsOf(first);
+        assertThat(fixture.planReads).isEqualTo(2);
+        assertThat(fixture.actualStages).isEqualTo(3);
+    }
+
+    @Test
+    void deferredVisitYieldsOneIssuedPageAndResumesOnlyWhenItsOriginalReceiptsAreAvailable() {
+        var fixture = new Fixture();
+        var pending = CompactionPageExecution.withDeferredStages(fixture, fixture,
+                (issued, requireAuthority) -> Optional.empty());
+        assertThat(pending.advanceAvailable(FIRST, fixture::requireAuthority)).isEmpty();
+        var exactIssued = fixture.records.get(FIRST).issued();
+        assertThat(fixture.records.get(FIRST).settled()).isEmpty();
+        assertThat(fixture.records).doesNotContainKey(SECOND);
+        assertThat(fixture.events).containsExactly("issue:0");
+
+        var resumed = CompactionPageExecution.withDeferredStages(fixture, fixture,
+                (issued, requireAuthority) -> {
+                    assertThat(issued).isEqualTo(exactIssued);
+                    return Optional.of(fixture.stageOrReplay(issued, requireAuthority));
+                });
+        var result = resumed.advanceAvailable(FIRST, fixture::requireAuthority).orElseThrow();
+        assertThat(result.issued()).isEqualTo(exactIssued);
+        assertThat(result.issued().page().next()).contains(SECOND);
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0");
+        assertThat(fixture.actualStages).isEqualTo(2);
+        assertThat(pending.advanceAvailable(FIRST, fixture::requireAuthority)).contains(result);
+    }
+
+    @Test
+    void deferredBatchReportsSettledPrefixAndYieldsExactPendingPage() {
+        var fixture = new Fixture();
+        var deferred = CompactionPageExecution.withDeferredStages(fixture, fixture, (issued, fence) ->
+                issued.page().cursor().equals(SECOND) ? Optional.empty()
+                        : Optional.of(fixture.stageOrReplay(issued, fence)));
+        var firstVisit = deferred.advanceAvailableBatch(FIRST, 8, Duration.ofSeconds(30),
+                fixture::requireAuthority);
+        assertThat(firstVisit.pending()).isTrue();
+        assertThat(firstVisit.next()).contains(SECOND);
+        assertThat(firstVisit.completedPages()).isEqualTo(1);
+        assertThat(firstVisit.statistics()).contains(new CompactionWorkStatistics(1, 2, 4, 1000, 64, 2, 512));
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0", "issue:2");
+
+        var pending = deferred.advanceAvailableBatch(SECOND, 8, Duration.ofSeconds(30), fixture::requireAuthority);
+        assertThat(pending.pending()).isTrue();
+        assertThat(pending.completedPages()).isZero();
+        assertThat(pending.next()).contains(SECOND);
+        assertThat(fixture.actualStages).isEqualTo(2);
+
+        var resumed = CompactionPageExecution.withDeferredStages(fixture, fixture,
+                (issued, fence) -> Optional.of(fixture.stageOrReplay(issued, fence)));
+        var complete = resumed.advanceAvailableBatch(SECOND, 8, Duration.ofSeconds(30), fixture::requireAuthority);
+        assertThat(complete.pending()).isFalse();
+        assertThat(complete.next()).isEmpty();
+        assertThat(complete.completedPages()).isEqualTo(1);
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
+                "issue:2", "stage:2", "settle:2");
         assertThat(fixture.actualStages).isEqualTo(3);
     }
 
@@ -293,8 +365,8 @@ class CompactionPageExecutionTest {
         }
 
         @Override
-        public CompactionPlan plan(ConnectorMaintenanceRun run, CompactionPlan.Budget budget,
-                Runnable requireAuthority) {
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+                CompactionPlan.Budget budget, Runnable requireAuthority) {
             requireAuthority.run();
             return PLAN;
         }

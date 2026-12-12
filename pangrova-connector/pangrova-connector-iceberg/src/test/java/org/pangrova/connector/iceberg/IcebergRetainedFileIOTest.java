@@ -40,7 +40,7 @@ import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.UploadedPart;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture.Request;
 import org.pangrova.testing.testkit.file.ReadOnlyObjectStoreAccessor;
@@ -591,7 +591,7 @@ class IcebergRetainedFileIOTest {
         };
     }
 
-    private static OssVersionedObjectFixture versionedWire(SSLContext tls) throws IOException {
+    static OssVersionedObjectFixture versionedWire(SSLContext tls) throws IOException {
         return new OssVersionedObjectFixture(tls, bytes -> {
             var crc = new CRC64();
             crc.update(bytes, 0, bytes.length);

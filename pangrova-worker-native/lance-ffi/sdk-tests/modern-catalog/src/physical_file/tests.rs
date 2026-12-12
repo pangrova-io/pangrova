@@ -223,6 +223,141 @@ fn actual_modern_v2_0_writer_reader_preserve_old_wire_grammar_projection_and_c_d
 }
 
 #[test]
+fn actual_physical_versions_project_literal_media_field_names_in_requested_order() {
+    runtime().block_on(async {
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("frame", DataType::Int64, false)),
+            Arc::new(Int64Array::from(vec![101, 102, 103])) as arrow_array::ArrayRef,
+        )]);
+        let expected = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from(vec![1, 2, 3])) as arrow_array::ArrayRef),
+            ("media`label", Arc::new(StringArray::from(vec!["rgb", "depth", "sound"]))),
+            ("payload,raw", Arc::new(StringArray::from(vec!["near", "far", "quiet"]))),
+            ("sample", Arc::new(nested)),
+        ]).unwrap();
+        for version in [ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1] {
+            let stage = crate::physical_stage::FileStage::new(
+                &std::env::temp_dir(), FILE_BOUND as u64,
+            ).unwrap();
+            let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+                stage.bounded_store(Arc::new(LocalFileSystem::new())),
+            ));
+            let path = stage.object().clone();
+            let mut writer = versions::create_writer(
+                version,
+                store.create(&path).await.unwrap(),
+                Schema::try_from(expected.schema().as_ref()).unwrap(),
+                FileWriterOptions {
+                    data_cache_bytes: Some(IO_BUDGET),
+                    max_page_bytes: Some(IO_BUDGET),
+                    keep_original_array: Some(false),
+                },
+            ).unwrap();
+            writer.write_batch(&expected).await.unwrap();
+            let summary = writer.finish().await.unwrap();
+            assert_eq!(summary.num_rows, 3);
+            let reader = open_exact_file(
+                receipt(store.inner.clone(), &path).await,
+                version, 3,
+                Some(legacy_digest(expected.schema().as_ref()).unwrap()),
+                METADATA_BUDGET,
+            ).await.unwrap();
+
+            let projection = ["payload,raw", "sample", "media`label"];
+            let batches = read_projected(&reader, &projection, 1..3, 1)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let expected = expected.project(&[2, 3, 1]).unwrap().slice(1, 2);
+            assert_eq!(batches.len(), 2);
+            for (index, batch) in batches.iter().enumerate() {
+                assert_eq!(batch.num_rows(), 1);
+                assert_eq!(batch.num_columns(), projection.len());
+                for (ordinal, name) in projection.iter().enumerate() {
+                    assert_eq!(batch.schema().field(ordinal).name().as_str(), *name);
+                    assert_eq!(
+                        batch.column(ordinal).to_data(),
+                        expected.column(ordinal).slice(index, 1).to_data(),
+                    );
+                }
+            }
+            drop(reader);
+            stage.close().unwrap();
+        }
+    });
+}
+
+#[cfg(feature = "snapshot-reader")]
+#[test]
+fn contiguous_accepted_offsets_preserve_official_physical_values_and_page_bounds() {
+    runtime().block_on(async {
+        let row_count = 4608_u32;
+        let expected = RecordBatch::try_from_iter(vec![
+            ("id", Arc::new(Int64Array::from_iter_values(0..i64::from(row_count))) as arrow_array::ArrayRef),
+            ("label", Arc::new(StringArray::from_iter((0..row_count).map(|row| {
+                (row % 13 != 0).then(|| format!("frame-{row}-λ"))
+            })))),
+            ("embedding", Arc::new(FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+                (0..row_count).map(|row| (row % 37 != 0).then(|| {
+                    vec![Some(row as f32 / 16.0), Some(-(row as f32) / 8.0), Some(0.25)]
+                })), 3,
+            ))),
+        ]).unwrap();
+        for version in [
+            ConcreteFileVersion::V2_0, ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2,
+        ] {
+            let stage = crate::physical_stage::FileStage::new(
+                &std::env::temp_dir(), FILE_BOUND as u64,
+            ).unwrap();
+            let store = crate::storage_sdk::scoped_lance_store(Arc::new(
+                stage.bounded_store(Arc::new(LocalFileSystem::new())),
+            ));
+            let path = stage.object().clone();
+            let mut writer = versions::create_writer(
+                version,
+                store.create(&path).await.unwrap(),
+                Schema::try_from(expected.schema().as_ref()).unwrap(),
+                FileWriterOptions {
+                    data_cache_bytes: Some(IO_BUDGET),
+                    max_page_bytes: Some(64 * 1024),
+                    keep_original_array: Some(false),
+                },
+            ).unwrap();
+            writer.write_batch(&expected).await.unwrap();
+            let summary = writer.finish().await.unwrap();
+            assert_eq!(summary.num_rows, u64::from(row_count));
+            let reader = open_exact_file(
+                receipt(store.inner.clone(), &path).await,
+                version, u64::from(row_count), None, METADATA_BUDGET,
+            ).await.unwrap();
+            // Cross a real SDK decoder page, a non-zero start, a bounded
+            // 4096-row page, the final row, and an ordinary scattered cohort.
+            for offsets in [
+                vec![0], (33..1057).collect(), (511..4607).collect(),
+                vec![row_count - 1], vec![1, 13, 1024, 1027, 4096, row_count - 1],
+            ] {
+                let original = reader.read_stream(
+                    ReadBatchParams::Indices(arrow_array::UInt32Array::from(offsets.clone())),
+                    1024, 1, FilterExpression::no_filter(),
+                ).await.unwrap();
+                let oracle_schema = original.schema();
+                let oracle = original.try_collect::<Vec<_>>().await.unwrap();
+                let (schema, current) = read_accepted_indices(&reader, &offsets).await.unwrap();
+                let current = current.try_collect::<Vec<_>>().await.unwrap();
+                assert_eq!(schema, oracle_schema);
+                assert!(current.iter().all(|batch| batch.num_rows() > 0 && batch.num_rows() <= 1024));
+                assert_eq!(current.iter().map(RecordBatch::num_rows).sum::<usize>(), offsets.len());
+                let actual = arrow_select::concat::concat_batches(&schema, &current).unwrap();
+                let prior = arrow_select::concat::concat_batches(&schema, &oracle).unwrap();
+                assert_eq!(actual, prior);
+                let ids = actual.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                assert_eq!(ids.values().as_ref(), offsets.iter().map(|row| i64::from(*row)).collect::<Vec<_>>());
+            }
+            drop(reader);
+            stage.close().unwrap();
+        }
+    });
+}
+
+#[test]
 fn modern_writer_abort_does_not_publish_fixture_object() {
     runtime().block_on(async {
         let stage = crate::physical_stage::FileStage::new(

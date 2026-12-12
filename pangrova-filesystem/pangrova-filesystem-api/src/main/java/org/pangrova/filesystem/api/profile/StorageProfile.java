@@ -36,8 +36,16 @@ public record StorageProfile(
         Map<String, String> options
 ) {
 
+    private static final int MAX_KEY_REFERENCE_LENGTH = 2048;
+
     /** Non-secret expected ownership of an S3 bucket, not a credential or a grant. */
     public static final String EXPECTED_BUCKET_OWNER = "expected-bucket-owner";
+
+    /** Opt-in for ordered artifact output only; it never enables a provider or grants write authority. */
+    public static final String ARTIFACT_WRITE_MODE = "artifact-write-mode";
+    public static final String VERIFIED_MULTIPART = "verified-multipart-v1";
+    public static final String SSE_TYPE = "sse-type";
+    public static final String SSE_KEY = "sse-kms-key-id";
 
     public StorageProfile {
         Objects.requireNonNull(name, "name must not be null");
@@ -52,8 +60,35 @@ public record StorageProfile(
                 && (type != StorageType.S3 || !options.get(EXPECTED_BUCKET_OWNER).matches("[0-9]{12}"))) {
             throw new IllegalArgumentException("Expected bucket owner requires a canonical S3 account id");
         }
+        if (options.containsKey(ARTIFACT_WRITE_MODE)) validateArtifactWriteMode(type, options);
         // An explicitly declared route cannot be ignored by a legacy provider caller.
         if (options.containsKey(StorageAddressingMode.OPTION)) resolveAddressing(type, endpoint, options);
+    }
+
+    /** Declaration only: a qualifying output and independent provider checks remain mandatory. */
+    public boolean requestsVerifiedMultipart() {
+        return VERIFIED_MULTIPART.equals(options.get(ARTIFACT_WRITE_MODE));
+    }
+
+    private static void validateArtifactWriteMode(StorageType type, Map<String, String> options) {
+        if (!VERIFIED_MULTIPART.equals(options.get(ARTIFACT_WRITE_MODE))) {
+            throw new IllegalArgumentException("Unknown artifact write mode");
+        }
+        String algorithm = options.get(SSE_TYPE);
+        String key = options.getOrDefault(SSE_KEY, "");
+        // Validate the declaration shape, not SDK qualification, placement or access.
+        boolean providerKms = switch (type) {
+            case S3 -> "aws:kms".equals(algorithm);
+            case OSS -> "KMS".equals(algorithm);
+            default -> throw new IllegalArgumentException("Verified multipart requires an object-store profile");
+        };
+        boolean validEncryption = "AES256".equals(algorithm) ? key.isEmpty() : providerKms && !key.isBlank();
+        if ((type == StorageType.S3 && !options.containsKey(EXPECTED_BUCKET_OWNER))
+                || !validEncryption
+                || key.length() > MAX_KEY_REFERENCE_LENGTH || key.chars().anyMatch(c -> Character.isWhitespace(c)
+                || Character.isISOControl(c))) {
+            throw new IllegalArgumentException("Verified multipart requires explicit original storage settings");
+        }
     }
 
     /** Returns true only for an unambiguous object URL within this profile's scope. */

@@ -70,8 +70,12 @@ public final class JdbcTableControlStore
             + "last_synced_at=EXCLUDED.last_synced_at, "
             + "last_maintained_at=EXCLUDED.last_maintained_at "
             // Monotonic guard: a writer that read an older revision must not be
-            // able to undo a newer state (for example revert QUARANTINED to ACTIVE).
-            + "WHERE table_control_registry.metadata_revision < EXCLUDED.metadata_revision";
+            // able to undo a newer state (for example revert QUARANTINED to ACTIVE)
+            // or bind the record back to an older catalog revision of the same incarnation.
+            + "WHERE table_control_registry.metadata_revision < EXCLUDED.metadata_revision "
+            + "AND (table_control_registry.catalog_incarnation_id IS DISTINCT FROM EXCLUDED.catalog_incarnation_id "
+            + "OR table_control_registry.catalog_revision IS NULL OR EXCLUDED.catalog_revision IS NULL "
+            + "OR table_control_registry.catalog_revision <= EXCLUDED.catalog_revision)";
 
     private static final String FIND_LIVE = "SELECT " + COLUMNS + " FROM table_control_registry "
             + "WHERE state <> 'DROPPED' AND table_id IN (SELECT table_id "
@@ -111,6 +115,10 @@ public final class JdbcTableControlStore
 
     private static final String LIST_ALL = "SELECT " + COLUMNS
             + " FROM table_control_registry ORDER BY catalog_name, schema_name, table_name";
+
+    private static final String REGISTRY = "SELECT " + COLUMNS + " FROM table_control_registry ";
+    private static final String FIRST_PAGE = REGISTRY + "ORDER BY table_id LIMIT ?";
+    private static final String NEXT_PAGE = REGISTRY + "WHERE table_id > ? ORDER BY table_id LIMIT ?";
 
     private static final String INSERT_INVALIDATION =
             "INSERT INTO invalidation_log (cache_key, invalidation_type, created_at, updated_at) "
@@ -190,6 +198,16 @@ public final class JdbcTableControlStore
         return query(LIST_ALL, ps -> { }, this::mapAll);
     }
 
+    @Override
+    public List<TableControlRecord> listAfter(Optional<UUID> after, int limit) {
+        TableControlStore.requirePageLimit(limit);
+        return after.isEmpty() ? query(FIRST_PAGE, ps -> ps.setInt(1, limit), this::mapAll)
+                : query(NEXT_PAGE, ps -> {
+                    ps.setObject(1, after.orElseThrow());
+                    ps.setInt(2, limit);
+                }, this::mapAll);
+    }
+
     /**
      * Writes the control record and its cache invalidation in one transaction.
      * Peers only learn about an ownership or version change after both commit, so
@@ -222,6 +240,88 @@ public final class JdbcTableControlStore
             throw new IllegalArgumentException("Fresh stable registration requires exact physical authority");
         }
         writeRevision(connection, INSERT, record, Optional.empty());
+    }
+
+    @Override
+    public boolean hasPendingOriginalCreate(UUID tableId) {
+        return query("""
+                SELECT 1 FROM write_commit_reserved_objects s
+                JOIN write_commit_journal w ON w.query_id=s.execution_id AND w.commit_fingerprint=s.fingerprint
+                WHERE s.control_table_id=? AND w.write_mode='CREATE_TABLE' AND w.state='PENDING'
+                LIMIT 1
+                """, ps -> ps.setObject(1, tableId), ResultSet::next);
+    }
+
+    @Override
+    public void reserveOriginalCreate(Connection connection, TableControlRecord record,
+            String executionId, String fingerprint, String tenant) throws SQLException {
+        requireOriginalCreateRegistration(connection, record);
+        try (var read = connection.prepareStatement("""
+                SELECT 1 FROM write_commit_journal
+                WHERE query_id=? AND commit_fingerprint=? AND tenant_id=? AND catalog_name=?
+                  AND table_name=? AND principal=? AND write_mode='CREATE_TABLE'
+                  AND state='PENDING' AND base_snapshot_id=-1 AND NOT publication_started
+                """)) {
+            read.setString(1, executionId);
+            read.setString(2, fingerprint);
+            read.setString(3, tenant);
+            read.setString(4, record.catalog());
+            read.setString(5, record.schema() + "." + record.table());
+            read.setString(6, record.ownerPrincipal());
+            try (var rows = read.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("No original pending CREATE registration intent");
+            }
+        }
+        writeRevision(connection, INSERT, record, Optional.empty());
+    }
+
+    @Override
+    public void activateOriginalCreate(Connection connection, TableControlRecord expected,
+            String executionId, String fingerprint, String tenant) throws SQLException {
+        requireOriginalCreateRegistration(connection, expected);
+        var current = lockRegistration(connection, expected);
+        try (var read = connection.prepareStatement("""
+                SELECT 1 FROM write_commit_receipts w
+                JOIN write_commit_reserved_objects s ON s.fingerprint=w.commit_fingerprint
+                WHERE w.query_id=? AND w.commit_fingerprint=? AND w.tenant_id=? AND w.catalog_name=?
+                  AND w.table_name=? AND w.write_mode='CREATE_TABLE' AND w.state='COMMITTED'
+                  AND w.published_version IS NULL AND w.manifest_sha256 IS NULL AND s.execution_id=w.query_id
+                  AND s.control_table_id=? AND s.state='VERIFIED' AND s.format_table_uuid::text=?
+                  AND s.catalog_incarnation=? AND s.catalog_revision=? AND s.table_root=?
+                  AND s.base_snapshot=-1 AND s.issued_event IS NULL AND s.issued_slot IS NULL
+                  AND 1=(SELECT count(*) FROM write_commit_reserved_objects original
+                         WHERE original.fingerprint=w.commit_fingerprint)
+                """)) {
+            read.setString(1, executionId);
+            read.setString(2, fingerprint);
+            read.setString(3, tenant);
+            read.setString(4, expected.catalog());
+            read.setString(5, expected.schema() + "." + expected.table());
+            read.setObject(6, expected.tableId());
+            read.setString(7, expected.formatTableUuid());
+            read.setString(8, expected.catalogIncarnationId());
+            read.setLong(9, expected.catalogRevision());
+            read.setString(10, expected.formatLocation());
+            try (var rows = read.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original CREATE has no verified committed seed");
+            }
+        }
+        var active = current.toBuilder().state(TableControlState.ACTIVE)
+                .metadataRevision(Math.incrementExact(current.metadataRevision())).build();
+        writeRevision(connection, UPSERT, active, Optional.empty());
+    }
+
+    private static void requireOriginalCreateRegistration(Connection connection, TableControlRecord record)
+            throws SQLException {
+        if (connection.getAutoCommit() || record.state() != TableControlState.QUARANTINED
+                || record.ownershipMode() != OwnershipMode.MANAGED
+                || record.provenance() != TableControlProvenance.CREATED || record.metadataRevision() != 1
+                || record.catalogIncarnationId() == null || record.catalogRevision() == null
+                || record.formatTableUuid() == null || record.formatTableUuid().isBlank()
+                || record.formatLocation() == null || record.formatLocation().isBlank()
+                || record.ownerPrincipal() == null || record.ownerPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Original CREATE requires its exact isolated initial registration");
+        }
     }
 
     private void saveTransaction(TableControlRecord record,

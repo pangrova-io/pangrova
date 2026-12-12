@@ -1,0 +1,1239 @@
+//! Private exact-selected scalar index execution. The official SDK owns
+//! query planning and semantics, while the original retained receipt scope
+//! owns every physical read. No connector capability or C ABI is added.
+use super::*;
+
+use datafusion_common::ScalarValue;
+use arrow_array::UInt64Array;
+use lance::{dataset::{builder::DatasetBuilder, rowids::row_addrs_to_row_ids, TakeBuilder}, index::DatasetIndexInternalExt, session::Session, Dataset};
+use lance_index::{metrics::NoOpMetricsCollector, scalar::{SargableQuery, SearchResult}, IndexType};
+use lance_file::reader::FileReaderOptions;
+
+pub(crate) const MAX_QUERY_ROWS: u64 = 4096;
+pub(super) const MAX_QUERY_FRAGMENTS: usize = 64;
+const SDK_IO_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Immutable manifest facts only. Physical coverage is not proof that the
+/// SDK returns the correct visible values: the original independent observer
+/// must still verify every admitted typed row and exact stored object.
+struct IndexCoverageFacts {
+    covered_rows: u64,
+    uncovered_fragments: Vec<(u32, u64)>,
+}
+
+fn exact_index_coverage<'a>(
+    fragments: &[(u32, u64)],
+    segments: impl IntoIterator<Item = (uuid::Uuid, &'a roaring::RoaringBitmap)>,
+) -> Result<IndexCoverageFacts> {
+    let mut original = BTreeMap::new();
+    for &(id, rows) in fragments {
+        if original.insert(id, rows).is_some() {
+            return Err(invalid("Index coverage repeats an original fragment"));
+        }
+    }
+    if original.is_empty() || original.len() > MAX_QUERY_FRAGMENTS {
+        return Err(invalid("Index coverage exceeds its bounded original fragment cohort"));
+    }
+    let mut segment_ids = HashSet::new();
+    let mut covered = HashSet::new();
+    let mut covered_rows = 0u64;
+    for (segment, bitmap) in segments {
+        if !segment_ids.insert(segment) || segment_ids.len() > MAX_QUERY_FRAGMENTS
+            || bitmap.is_empty() || bitmap.len() > original.len() as u64 {
+            return Err(invalid("Index coverage differs from an exact bounded segment cohort"));
+        }
+        for fragment in bitmap.iter() {
+            let rows = original.get(&fragment)
+                .ok_or_else(|| invalid("Index segment refers outside the original manifest"))?;
+            if !covered.insert(fragment) {
+                return Err(invalid("Index segments repeat an original fragment"));
+            }
+            covered_rows = covered_rows.checked_add(*rows)
+                .ok_or_else(|| invalid("Index coverage physical row count overflow"))?;
+        }
+    }
+    let uncovered_fragments = original.into_iter()
+        .filter(|(id, _)| !covered.contains(id)).collect();
+    Ok(IndexCoverageFacts { covered_rows, uncovered_fragments })
+}
+
+#[cfg(test)]
+mod coverage_tests {
+    use super::*;
+    use roaring::RoaringBitmap;
+
+    #[test]
+    fn reports_original_fragment_rows_for_disjoint_and_uncovered_segments() {
+        // A complete historical segment and its independent append segment
+        // describe exact, non-contiguous immutable fragment IDs.  The next
+        // original fragment is intentionally not indexed yet.
+        let original = [(19, 3), (4, 9), (38, 7), (7, 5)];
+        let first = RoaringBitmap::from_iter([4, 7]);
+        let second = RoaringBitmap::from_iter([19]);
+        let third = RoaringBitmap::from_iter([38]);
+        let a = uuid::Uuid::from_u128(1);
+        let b = uuid::Uuid::from_u128(2);
+        let c = uuid::Uuid::from_u128(3);
+        let partial = exact_index_coverage(&original, [(a, &first), (b, &second)]).unwrap();
+        assert_eq!(partial.covered_rows, 17);
+        assert_eq!(partial.uncovered_fragments, vec![(38, 7)]);
+        let complete = exact_index_coverage(&original, [(a, &first), (b, &second), (c, &third)]).unwrap();
+        assert_eq!(complete.covered_rows, 24);
+        assert!(complete.uncovered_fragments.is_empty());
+    }
+}
+// Keep both bounded SDK row-domain conversion and the independently validated
+// stable scope within the caller's decoded reservation. A current physical
+// address is not itself the stable ID, even for one immutable snapshot.
+pub(super) const STABLE_IDENTITY_ROW_BYTES: usize = 256;
+
+// Private row-address set is bound to exactly the selected immutable
+// generation. The bounded result may be paged without rediscovering or
+// reopening another index.
+pub(crate) struct IndexedRowAddresses {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) segment_uuid: uuid::Uuid,
+    addresses: Vec<u64>,
+    row_ids: Vec<u64>,
+    scope: AcceptedIndexQuery,
+    decoded_budget: usize,
+}
+
+pub(crate) struct IndexedRowAddressPage<'a> {
+    pub(crate) total_matches: usize,
+    pub(crate) addresses: &'a [u64],
+    // Internal private evidence; a logical SQL projection must not expose hidden row IDs implicitly.
+    pub(crate) stable_row_ids: Option<&'a [u64]>,
+    pub(crate) next_offset: Option<usize>,
+}
+
+/// Actual projected native rows with the same selected immutable address
+/// ordering. The Arrow batch includes the official physical row-address
+/// column, verified against its sealed result selection.
+pub(crate) struct IndexedRowBatchPage {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) total_matches: usize,
+    pub(crate) batch: RecordBatch,
+    pub(crate) next_offset: Option<usize>,
+}
+
+impl IndexedRowAddresses {
+    pub(crate) fn page(
+        &self,
+        manifest_sha256: [u8; 32],
+        offset: usize,
+        page_size: usize,
+    ) -> Result<IndexedRowAddressPage<'_>> {
+        if manifest_sha256 != self.manifest_sha256 || offset > self.addresses.len()
+            || page_size == 0 || page_size > MAX_INDEX_PAGE_SEGMENTS
+        {
+            return Err(invalid("Invalid accepted index row address page"));
+        }
+        let end = offset.saturating_add(page_size).min(self.addresses.len());
+        Ok(IndexedRowAddressPage {
+            total_matches: self.addresses.len(),
+            addresses: &self.addresses[offset..end],
+            stable_row_ids: self.scope.stable.then_some(&self.row_ids[offset..end]),
+            next_offset: (end < self.addresses.len()).then_some(end),
+        })
+    }
+
+    pub(crate) fn logical_projection_schema(&self, columns: &[&str]) -> Result<SchemaRef> {
+        if columns.is_empty() || columns.len() > MAX_FIELDS
+            || columns.contains(&lance_core::ROW_ADDR) || columns.contains(&lance_core::ROW_ID)
+        {
+            return Err(invalid("Invalid bounded index result projection"));
+        }
+        let projection = select_schema(self.scope.dataset.manifest(), columns)?;
+        let logical_schema = Schema::from(&projection);
+        if logical_schema.fields().iter().any(|field| field.data_type() != &DataType::Int64) {
+            return Err(invalid("Selected index result projection requires admitted fixed-width fields"));
+        }
+        Ok(Arc::new(logical_schema))
+    }
+
+    /// Read a bounded fixed-width logical projection of this same query's
+    /// actual sealed addresses. Keep one SDK/store owner and aggregate I/O
+    /// budget across all result pages; do not re-open the source or execute
+    /// the search again when the consumer advances its cursor.
+    pub(crate) async fn read_page(
+        &self,
+        manifest_sha256: [u8; 32],
+        offset: usize,
+        page_size: usize,
+        columns: &[&str],
+    ) -> Result<IndexedRowBatchPage> {
+        if page_size == 0 || page_size > MAX_INDEX_PAGE_SEGMENTS
+            || columns.is_empty() || columns.len() > MAX_FIELDS
+            || columns.contains(&lance_core::ROW_ADDR)
+        {
+            return Err(invalid("Invalid bounded index result projection"));
+        }
+        let logical_schema = self.logical_projection_schema(columns)?;
+        let projection = select_schema(self.scope.dataset.manifest(), columns)?;
+        // One signed Int64 per projected field plus the physical uint64
+        // address, with a conservative byte allowance for validity masks.
+        let row_bytes = (columns.len() + 1) * (std::mem::size_of::<i64>() + 1);
+        let admitted_rows = page_size.min(self.decoded_budget / row_bytes);
+        if admitted_rows == 0 {
+            return Err(invalid("Selected index result exceeds its decoded byte budget"));
+        }
+        let page = self.page(manifest_sha256, offset, admitted_rows)?;
+        self.scope.manifest_object.verify().await?;
+        let mut fields = logical_schema.fields().iter().cloned().collect::<Vec<_>>();
+        fields.push(Arc::new(Field::new(lance_core::ROW_ADDR, DataType::UInt64, false)));
+        let output_schema = Arc::new(Schema::new_with_metadata(fields, logical_schema.metadata().clone()));
+        let batch = if page.addresses.is_empty() {
+            RecordBatch::new_empty(output_schema)
+        } else {
+            let batch = TakeBuilder::try_new_from_ids(
+                Arc::new(self.scope.dataset.clone()),
+                self.row_ids[offset..offset + page.addresses.len()].to_vec(),
+                projection.into(),
+            )?.with_row_address(true).execute().await?;
+            let actual = batch.column_by_name(lance_core::ROW_ADDR)
+                .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid("SDK index result lacks its physical address identity"))?;
+            if batch.num_rows() != page.addresses.len()
+                || actual.null_count() != 0
+                || actual.values().as_ref() != page.addresses
+                || batch.num_columns() != output_schema.fields().len()
+            {
+                return Err(invalid("SDK index result differs from the exact accepted address page"));
+            }
+            // Preserve exact requested logical ordering and field metadata,
+            // while validating the SDK returned each typed field.
+            let arrays = output_schema.fields().iter().map(|field| {
+                batch.column_by_name(field.name())
+                    .filter(|column| column.data_type() == field.data_type())
+                    .cloned()
+                    .ok_or_else(|| invalid("SDK index result differs from its typed projection"))
+            }).collect::<Result<Vec<_>>>()?;
+            RecordBatch::try_new(output_schema, arrays)?
+        };
+        if batch.get_array_memory_size() > self.decoded_budget {
+            return Err(invalid("SDK index result exceeds its decoded byte budget"));
+        }
+        Ok(IndexedRowBatchPage {
+            version: self.version,
+            manifest_sha256,
+            segment_uuid: self.segment_uuid,
+            total_matches: page.total_matches,
+            batch,
+            next_offset: page.next_offset,
+        })
+    }
+
+}
+
+/// Distinct official search contract. These are format-level semantics, not
+/// an admission/qualification token and never an alias for a scalar predicate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OfficialSearchKind {
+    IvfFlatL2 { dimensions: i32 },
+    Utf8Bm25SimpleEnglishV15,
+}
+
+#[derive(Clone, Copy)]
+enum IndexCohort {
+    ScalarI64,
+    Search(OfficialSearchKind),
+}
+
+/// Digest of the SDK's actual typed index details. The external contract
+/// carries only this stable frame, never SDK-owned protobuf types.
+pub(crate) fn official_index_details_sha256(index: &IndexMetadata) -> Result<[u8; 32]> {
+    let details = index.index_details.as_ref()
+        .ok_or_else(|| invalid("Official index lacks typed metadata"))?;
+    let mut hash = Sha256::new();
+    for frame in [b"pangrova-lance-official-index-details-v1".as_slice(),
+        details.type_url.as_bytes(), details.value.as_slice()] {
+        let bytes = u32::try_from(frame.len())
+            .map_err(|_| invalid("Official index metadata frame exceeds its bound"))?;
+        hash.update(bytes.to_be_bytes());
+        hash.update(frame);
+    }
+    Ok(hash.finalize().into())
+}
+
+impl OfficialSearchKind {
+    pub(super) fn require_field(self, field: &arrow_schema::Field) -> Result<()> {
+        let supported = match self {
+            Self::IvfFlatL2 { dimensions } => dimensions > 0 && dimensions <= 4096
+                && matches!(field.data_type(), DataType::FixedSizeList(item, actual)
+                    if *actual == dimensions && item.data_type() == &DataType::Float32),
+            Self::Utf8Bm25SimpleEnglishV15 => field.data_type() == &DataType::Utf8
+                && field.metadata().is_empty(),
+        };
+        if !supported {
+            return Err(invalid("Official search field differs from its original typed index specification"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn bm25_params() -> lance_index::scalar::InvertedIndexParams {
+        // This intentionally names one pinned SDK analyzer profile. No
+        // user-defined tokenizer, dynamic implementation, or fuzzy option
+        // is part of this first exact row-granularity cohort.
+        lance_index::scalar::InvertedIndexParams::default()
+    }
+
+    pub(super) fn require_metadata(self, segment: &IndexMetadata) -> Result<()> {
+        use lance_index::pb::{VectorIndexDetails, VectorMetricType, vector_index_details::Compression};
+        use lance_index::pbold::InvertedIndexDetails;
+        if segment.results_are_row_addrs() || segment.clustering_id.is_some() {
+            return Err(invalid("Official search index must retain its stable row-ID domain"));
+        }
+        let details = segment.index_details.as_ref()
+            .ok_or_else(|| invalid("Official search segment has no typed index metadata"))?;
+        match self {
+            Self::IvfFlatL2 { .. } => {
+                let metadata = details.to_msg::<VectorIndexDetails>()
+                    .map_err(|error| invalid(error.to_string()))?;
+                if metadata.metric_type != VectorMetricType::L2 as i32
+                    || metadata.hnsw_index_config.is_some()
+                    || !matches!(metadata.compression, Some(Compression::Flat(_)))
+                {
+                    return Err(invalid("Official vector segment is not the admitted IVF_FLAT L2 kind"));
+                }
+            }
+            Self::Utf8Bm25SimpleEnglishV15 => {
+                let actual = details.to_msg::<InvertedIndexDetails>()
+                    .map_err(|error| invalid(error.to_string()))?;
+                let expected = InvertedIndexDetails::try_from(&Self::bm25_params())?;
+                if actual != expected {
+                    return Err(invalid("Official BM25 segment differs from its pinned tokenizer and document profile"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A request enters this type only after its original private query owner
+/// validates the immutable snapshot, member receipts and operation profile.
+pub(crate) enum OfficialSearchQuery {
+    VectorL2 { values: Vec<f32>, k: usize },
+    Bm25Match { text: String, limit: usize },
+}
+
+pub(crate) struct OfficialSearchResult {
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) batch: RecordBatch,
+}
+
+impl OfficialSearchKind {
+    fn require_values(self, array: &dyn Array) -> Result<()> {
+        if array.null_count() != 0 {
+            return Err(invalid("First complete official search cohort requires non-null field values"));
+        }
+        match self {
+            Self::IvfFlatL2 { dimensions } => {
+                let vectors = array.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+                    .ok_or_else(|| invalid("Official vector field is not fixed-size"))?;
+                if vectors.value_length() != dimensions {
+                    return Err(invalid("Official vector dimension changed within the accepted source"));
+                }
+                for row in 0..vectors.len() {
+                    let value = vectors.value(row);
+                    let vector = value.as_any().downcast_ref::<arrow_array::Float32Array>()
+                        .ok_or_else(|| invalid("Official vector field is not F32"))?;
+                    if vector.null_count() != 0 || vector.values().iter().any(|value| !value.is_finite()) {
+                        return Err(invalid("Official vector field contains a non-finite or null coordinate"));
+                    }
+                }
+            }
+            Self::Utf8Bm25SimpleEnglishV15 => {
+                if array.as_any().downcast_ref::<arrow_array::StringArray>().is_none() {
+                    return Err(invalid("Official full-text cohort requires plain UTF8 rows"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl OfficialSearchQuery {
+    fn require_kind(&self, kind: OfficialSearchKind, rows: u64) -> Result<usize> {
+        let hits = match (self, kind) {
+            (Self::VectorL2 { values, k }, OfficialSearchKind::IvfFlatL2 { dimensions })
+                if values.len() == dimensions as usize && values.iter().all(|value| value.is_finite()) => *k,
+            (Self::Bm25Match { text, limit }, OfficialSearchKind::Utf8Bm25SimpleEnglishV15)
+                if !text.trim().is_empty() && text.len() <= 8192 => *limit,
+            _ => return Err(invalid("Official search operation differs from its original typed index kind")),
+        };
+        if hits == 0 || hits > rows as usize {
+            return Err(invalid("Official search top-k/limit exceeds its bounded accepted population"));
+        }
+        Ok(hits)
+    }
+}
+
+pub(crate) struct ExactIndexPlan {
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) rows: u64,
+    pub(crate) objects: Vec<PartitionObjectRequirement>,
+    segment_name: String,
+    pub(crate) field_name: String,
+    pub(crate) index_details_sha256: Option<[u8; 32]>,
+    segment_address_domain: bool,
+    stable: bool,
+    fragments: Vec<(u32, u64)>,
+    index_paths: Vec<Path>,
+}
+
+pub(crate) type ScalarIndexPlan = ExactIndexPlan;
+
+struct AcceptedIndexQuery {
+    dataset: Dataset,
+    owner: Arc<ExactReadOnlyStore>,
+    manifest_object: ExactObject,
+    index_paths: Vec<Path>,
+    field_name: String,
+    segment_name: String,
+    segment_uuid: uuid::Uuid,
+    fragments: Vec<(u32, u64)>,
+    rows: u64,
+    stable: bool,
+    segment_address_domain: bool,
+}
+
+impl AcceptedIndexQuery {
+    fn require_index_consumption(&self) -> Result<()> {
+        for path in &self.index_paths {
+            if self.owner.read_selected_bytes(path)? {
+                return Ok(());
+            }
+        }
+        Err(invalid("Selected scalar query did not consume its exact index bytes"))
+    }
+}
+
+impl SnapshotReadSession {
+    /// Select the single complete segment for this requested field, not
+    /// the first segment in the dataset. Other independent field indexes
+    /// remain ordinary declarations and are never granted read receipts.
+    /// Keep both passes bounded by the original immutable metadata pages.
+    async fn select_single_field_segment(
+        &self,
+        manifest_sha256: [u8; 32],
+        field_id: i32,
+    ) -> Result<(usize, &IndexMetadata)> {
+        let mut selected = None;
+        let mut offset = 0;
+        loop {
+            let page = self.index_inventory_page(
+                manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
+            ).await?;
+            for (relative, segment) in page.segments.iter().enumerate() {
+                // System remapping/visibility indices are an unqualified
+                // dependency of this first bounded stable scalar cohort.
+                if self.manifest.uses_stable_row_ids() && lance_index::is_system_index(segment) {
+                    return Err(invalid("Stable scalar query has unqualified system index dependencies"));
+                }
+                if !segment.fields.contains(&field_id) {
+                    continue;
+                }
+                if segment.fields.as_slice() != [field_id] || !segment.covering_fields.is_empty() || selected.is_some() {
+                    return Err(invalid("Selected scalar field does not have one unambiguous segment"));
+                }
+                selected = Some((offset + relative, segment));
+            }
+            let Some(next) = page.next_offset else { break; };
+            offset = next;
+        }
+        let (ordinal, segment) = selected
+            .ok_or_else(|| invalid("Selected scalar field has no complete index segment"))?;
+
+        // The key field can be independent of the other dataset indexes,
+        // but the requested logical index itself must still have exactly
+        // one contributor. Do not query a subset of similarly named
+        // or physically aliased segments.
+        offset = 0;
+        loop {
+            let page = self.index_inventory_page(
+                manifest_sha256, offset, MAX_INDEX_PAGE_SEGMENTS,
+            ).await?;
+            if page.segments.iter().enumerate().any(|(relative, other)|
+                offset + relative != ordinal && (other.name == segment.name || other.uuid == segment.uuid))
+            {
+                return Err(invalid("Selected scalar logical index has more than one segment contributor"));
+            }
+            let Some(next) = page.next_offset else { break; };
+            offset = next;
+        }
+        Ok((ordinal, segment))
+    }
+
+    pub(crate) fn require_scalar_projection(&self, columns: &[&str]) -> Result<()> {
+        if columns.is_empty() || columns.len() > MAX_FIELDS
+            || columns.contains(&lance_core::ROW_ADDR) || columns.contains(&lance_core::ROW_ID)
+        {
+            return Err(invalid("Invalid exact scalar projection"));
+        }
+        let projection = select_schema(&self.manifest, columns)?;
+        if Schema::from(&projection).fields().iter().any(|field| field.data_type() != &DataType::Int64) {
+            return Err(invalid("Exact scalar projection requires admitted fixed-width fields"));
+        }
+        Ok(())
+    }
+
+    // First exact search projection: the actual searched field and bounded
+    // ordinary fixed-width values. The SDK score is emitted separately.
+    pub(crate) fn require_official_projection(&self, field_name: &str, columns: &[&str]) -> Result<SchemaRef> {
+        if columns.is_empty() || columns.len() > MAX_FIELDS || columns.iter().any(|column|
+            matches!(*column, lance_core::ROW_ADDR | lance_core::ROW_ID | "_distance" | "_score"))
+        {
+            return Err(invalid("Invalid original official search projection"));
+        }
+        let projection = select_schema(&self.manifest, columns)?;
+        let schema = Schema::from(&projection);
+        if schema.fields().iter().any(|field| field.name() != field_name &&
+            !matches!(field.data_type(), DataType::Int64 | DataType::Float32 |
+                DataType::Float64 | DataType::Boolean))
+        {
+            return Err(invalid("Original search projection requires bounded ordinary fields"));
+        }
+        Ok(Arc::new(schema))
+    }
+
+    /// Original metadata-only planning against the accepted immutable manifest.
+    /// It chooses one complete scalar segment and reports its finite physical
+    /// dependencies. These are requirements, never fresh provider receipts.
+    pub(crate) async fn plan_indexed_i64(
+        &self, manifest_sha256: [u8; 32], field_id: i32,
+    ) -> Result<ScalarIndexPlan> {
+        self.plan_exact_index(manifest_sha256, field_id, IndexCohort::ScalarI64).await
+    }
+
+    pub(crate) async fn plan_official_search(
+        &self, manifest_sha256: [u8; 32], field_id: i32, kind: OfficialSearchKind,
+    ) -> Result<ExactIndexPlan> {
+        self.plan_exact_index(manifest_sha256, field_id, IndexCohort::Search(kind)).await
+    }
+
+    async fn plan_exact_index(
+        &self, manifest_sha256: [u8; 32], field_id: i32, cohort: IndexCohort,
+    ) -> Result<ExactIndexPlan> {
+        if !self.manifest.base_paths.is_empty()
+            || self.manifest.branch.is_some()
+            || self.manifest.has_managed_blobs()
+            || self.manifest.fragments.is_empty()
+            || self.manifest.fragments.len() > MAX_QUERY_FRAGMENTS
+        {
+            return Err(invalid("Selected scalar query requires its bounded ordinary snapshot"));
+        }
+        let stable = self.manifest.uses_stable_row_ids();
+        if matches!(cohort, IndexCohort::Search(_)) && !stable {
+            return Err(invalid("Official search requires an original stable-row snapshot"));
+        }
+        if stable && (self.manifest.reader_feature_flags | self.manifest.writer_feature_flags)
+            & (lance_table::feature_flags::FLAG_FRAG_REUSE_WITH_STABLE_ROW_IDS
+                | lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX) != 0
+        {
+            return Err(invalid("Stable scalar query requires an ordinary unremapped snapshot"));
+        }
+        let (_, segment) = self.select_single_field_segment(manifest_sha256, field_id).await?;
+        if segment.base_id.is_some()
+            || segment.dataset_version > self.manifest.version
+            || (stable && segment.index_details.is_none())
+        {
+            return Err(invalid("Selected index differs from the accepted scalar field"));
+        }
+        let field = self.manifest.schema.fields.iter()
+            .find(|field| field.id == field_id)
+            .ok_or_else(|| invalid("Selected scalar field is absent from the accepted schema"))?;
+        let schema = self.schema();
+        let arrow = schema.field_with_name(&field.name)?;
+        if field.name.is_empty()
+            || !field.name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(invalid("Selected index field has an unsupported identifier"));
+        }
+        match cohort {
+            IndexCohort::ScalarI64 if arrow.data_type() != &DataType::Int64 =>
+                return Err(invalid("Selected scalar query requires a supported integer field")),
+            IndexCohort::Search(kind) => {
+                kind.require_field(arrow)?;
+                kind.require_metadata(segment)?;
+            }
+            _ => {}
+        }
+
+        let mut fragments = Vec::with_capacity(self.manifest.fragments.len());
+        let mut rows = 0u64;
+        let mut requirements = BTreeMap::new();
+        for fragment in self.manifest.fragments.iter() {
+            if fragment.deletion_file.is_some() || !fragment.overlays.is_empty() {
+                return Err(invalid("Selected scalar query does not admit mutation/remap state"));
+            }
+            let physical_rows = fragment.physical_rows
+                .ok_or_else(|| invalid("Selected scalar scope lacks exact physical rows"))? as u64;
+            rows = rows.checked_add(physical_rows)
+                .ok_or_else(|| invalid("Selected scalar scope row count exceeds its bound"))?;
+            if rows > self.row_budget.min(MAX_QUERY_ROWS) {
+                return Err(invalid("Selected scalar scope exceeds its decoded row budget"));
+            }
+            fragments.push((u32::try_from(fragment.id)
+                .map_err(|_| invalid("Selected scalar scope fragment id is out of range"))?, physical_rows));
+            for file in fragment.files.iter() {
+                let path = self.objects.file_path(&self.manifest, file)?;
+                let expected = file.file_size_bytes.get().map(|size| size.get());
+                if requirements.insert(path, expected).is_some() {
+                    return Err(invalid("Selected scalar scope repeats a physical data object"));
+                }
+            }
+        }
+        if rows == 0 {
+            return Err(invalid("Selected scalar query requires a nonempty physical population"));
+        }
+        if stable && (rows as usize).checked_mul(STABLE_IDENTITY_ROW_BYTES)
+            .is_none_or(|bytes| bytes >= self.decoded_budget)
+        {
+            return Err(invalid("Stable scalar identity exceeds its original decoded reservation"));
+        }
+        let coverage = segment.fragment_bitmap.as_ref()
+            .ok_or_else(|| invalid("Selected scalar segment has unknown coverage"))?;
+        let facts = exact_index_coverage(&fragments, [(segment.uuid, coverage)])?;
+        if facts.covered_rows != rows || !facts.uncovered_fragments.is_empty() {
+            return Err(invalid("Selected scalar segment does not cover the whole snapshot"));
+        }
+
+        let declared_files = segment.files.as_ref().filter(|files|
+            !files.is_empty() && files.len() <= MAX_INDEX_FILE_PAGE)
+            .ok_or_else(|| invalid("Selected scalar index file declarations are unavailable or unbounded"))?;
+        let mut index_paths = Vec::with_capacity(declared_files.len());
+        for file in declared_files {
+            let path = self.objects.index_file_path(&self.manifest, segment, file)?;
+            if file.size_bytes == 0 || requirements.insert(path.clone(), Some(file.size_bytes)).is_some() {
+                return Err(invalid("Selected scalar scope repeats an invalid index object"));
+            }
+            index_paths.push(path);
+        }
+        // The old exact query's bound includes its manifest owner. Keep the
+        // same aggregate receipt limit and bound the serialized path metadata.
+        if requirements.len() >= MAX_PARTITION_REQUIREMENTS {
+            return Err(invalid("Selected scalar query exceeds its exact receipt budget"));
+        }
+        let mut path_bytes = 0usize;
+        let objects = requirements.into_iter().map(|(path, expected_bytes)| {
+            path_bytes = path_bytes.checked_add(path.as_ref().len())
+                .filter(|bytes| *bytes <= MAX_PARTITION_REQUIREMENT_BYTES)
+                .ok_or_else(|| invalid("Selected scalar dependency paths exceed their bound"))?;
+            Ok(PartitionObjectRequirement { base: None, path, expected_bytes })
+        }).collect::<Result<Vec<_>>>()?;
+        self.manifest_object.verify().await?;
+        Ok(ExactIndexPlan {
+            segment_uuid: segment.uuid, segment_name: segment.name.clone(), field_name: field.name.clone(),
+            index_details_sha256: match cohort {
+                IndexCohort::ScalarI64 => None,
+                IndexCohort::Search(_) => Some(official_index_details_sha256(&segment)?),
+            },
+            segment_address_domain: segment.results_are_row_addrs(), stable, fragments, rows, objects, index_paths,
+        })
+    }
+
+    /// Freeze the exact same manifest-only session after planning, using only
+    /// the original selected members which belong to its existing joined task.
+    /// No unrelated object callback may be opened before this plan is checked.
+    pub(crate) fn hydrate_scalar_exact(self: Arc<Self>, task: &Arc<JoinedReadTask>,
+        planned: &ScalarIndexPlan, selected: HashMap<(Option<u32>, Path), ExactObject>) -> Result<Arc<Self>> {
+        self.hydrate_index_exact(task, planned, selected)
+    }
+
+    pub(crate) fn hydrate_index_exact(self: Arc<Self>, task: &Arc<JoinedReadTask>,
+        planned: &ExactIndexPlan, selected: HashMap<(Option<u32>, Path), ExactObject>) -> Result<Arc<Self>> {
+        if !self.objects.receipts.is_empty() || self.stable_rows.get().is_some()
+            || selected.len() != planned.objects.len()
+            || planned.objects.iter().any(|required| selected.get(&(required.base, required.path.clone()))
+                .is_none_or(|receipt| receipt.location() != &required.path
+                    || required.expected_bytes.is_some_and(|size| size != receipt.size())))
+        {
+            return Err(invalid("Exact scalar hydration differs from manifest-only selected dependencies"));
+        }
+        require_joined_read_sources(task, &self.manifest_object, selected.values())?;
+        let mut session = Arc::try_unwrap(self)
+            .map_err(|_| invalid("Original scalar planning session already has an execution owner"))?;
+        session.objects.receipts = selected;
+        Ok(Arc::new(session))
+    }
+
+    /// Actual query execution reuses the same official manifest requirements
+    /// above. Only the original exact provider receipts can hydrate them.
+    async fn open_indexed_i64(&self, manifest_sha256: [u8; 32], field_id: i32) -> Result<AcceptedIndexQuery> {
+        self.open_exact_index(manifest_sha256, field_id, IndexCohort::ScalarI64).await
+    }
+
+    async fn open_exact_index(&self, manifest_sha256: [u8; 32], field_id: i32,
+        cohort: IndexCohort) -> Result<AcceptedIndexQuery> {
+        let plan = self.plan_exact_index(manifest_sha256, field_id, cohort).await?;
+        let mut objects = HashMap::with_capacity(plan.objects.len() + 1);
+        objects.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
+        for requirement in &plan.objects {
+            let receipt = self.objects.require(requirement.base, &requirement.path)?;
+            if requirement.expected_bytes.is_some_and(|size| size != receipt.size()) {
+                return Err(invalid("Selected scalar declaration differs from its original exact receipt"));
+            }
+            if plan.index_paths.contains(&requirement.path) {
+                // Index metadata is not an authority for a new observation.
+                // Check the exact original version supplied by its owner.
+                receipt.verify().await?;
+            }
+            objects.insert(requirement.path.clone(), receipt.clone());
+        }
+        self.manifest_object.verify().await?;
+        let base = self.objects.root(None)?.clone();
+        let location = ManifestLocation {
+            version: self.manifest.version,
+            path: self.manifest_object.location().clone(),
+            size: Some(self.manifest_object.size()),
+            naming_scheme: ManifestNamingScheme::V1,
+            e_tag: None,
+            identity: Some(self.membership.id().to_owned()),
+            last_modified: None,
+        };
+        let resolver = Arc::new(crate::modern_managed_read::CatalogReadResolver::new(
+            base.clone(), location,
+        ));
+        // The one bounded receipt inventory backs the entire SDK operation,
+        // including index metadata, index payload and any exact data reads.
+        let owner = Arc::new(ExactReadOnlyStore::with_inventory(objects, self.metadata_budget)?);
+        let sdk = Arc::new(crate::storage_sdk::scoped_lance_store(owner.clone()));
+        // BM25 verifies every posting against the original rows. Its prewarm
+        // needs a resident cache within the same admitted decoded-byte grant.
+        let index_cache = match cohort {
+            IndexCohort::Search(OfficialSearchKind::Utf8Bm25SimpleEnglishV15) => self.decoded_budget / 4,
+            _ => 0,
+        };
+        let session = Arc::new(Session::new(index_cache, SDK_IO_BYTES as usize, Default::default()));
+        let dataset = DatasetBuilder::load_by_uri(
+            session,
+            Some(self.manifest.clone()),
+            Some(FileReaderOptions {
+                read_chunk_size: SDK_IO_BYTES,
+                batch_size_bytes: Some(SDK_IO_BYTES),
+                ..Default::default()
+            }),
+            "pangrova-exact://selected/".to_owned(),
+            Some(self.manifest.version),
+            sdk,
+            base,
+            resolver,
+            None,
+            None,
+        ).await?;
+        if dataset.version_id() != self.manifest.version
+            || dataset.manifest().tag != self.manifest.tag
+        {
+            return Err(invalid("SDK scalar query differs from the accepted snapshot"));
+        }
+        Ok(AcceptedIndexQuery {
+            dataset,
+            owner,
+            manifest_object: self.manifest_object.clone(),
+            index_paths: plan.index_paths,
+            field_name: plan.field_name,
+            segment_name: plan.segment_name,
+            segment_uuid: plan.segment_uuid,
+            fragments: plan.fragments,
+            rows: plan.rows, stable: plan.stable, segment_address_domain: plan.segment_address_domain,
+        })
+    }
+
+    async fn original_index_population(&self, scope: &AcceptedIndexQuery) -> Result<(Vec<u64>, Vec<u64>)> {
+        // Enumerate only the already bounded accepted physical population,
+        // not an arbitrary/full-fragment bitmap supplied by the index. Use the
+        // official row-domain conversion and independently match the accepted
+        // row-lineage owner before comparing a stable row-ID domain result.
+        let mut population = Vec::with_capacity(scope.rows as usize);
+        for &(fragment, rows) in &scope.fragments {
+            for offset in 0..rows {
+                population.push((u64::from(fragment) << 32) | offset);
+            }
+        }
+        let row_ids = if scope.stable {
+            let official = row_addrs_to_row_ids(&scope.dataset, population.iter().copied().map(Some)).await?;
+            let exact = self.stable_scope().await?;
+            if exact.visible_rows() != scope.rows || official.len() != population.len() {
+                return Err(invalid("Stable index domain differs from the accepted physical population"));
+            }
+            official.into_iter().zip(&population).map(|(id, address)| {
+                let id = id.ok_or_else(|| invalid("Official index row lacks a stable identity"))?;
+                if u64::from(exact.resolve(id)?.address()) != *address {
+                    return Err(invalid("Official index row differs from its accepted stable identity"));
+                }
+                Ok(id)
+            }).collect::<Result<Vec<_>>>()?
+        } else {
+            population.clone()
+        };
+        Ok((population, row_ids))
+    }
+
+    /// Exact bounded source population used by the official vector/FTS
+    /// builder and by a separately reopened candidate observer. The source
+    /// field's typed values and stable identity are not inferred from INDEX.
+    pub(super) async fn read_official_search_source(
+        &self, dataset: &Dataset, field_name: &str, kind: OfficialSearchKind,
+        expected_rows: u64,
+    ) -> Result<RecordBatch> {
+        let mut scanner = dataset.scan();
+        scanner.project(&[field_name])?.with_row_id().with_row_address()
+            .batch_size(128).batch_size_bytes(SDK_IO_BYTES);
+        let batch = scanner.try_into_batch().await?;
+        if batch.num_rows() as u64 != expected_rows
+            || batch.get_array_memory_size() > self.decoded_budget / 4 {
+            return Err(invalid("Official index source differs from its bounded original population"));
+        }
+        let field = batch.column_by_name(field_name)
+            .ok_or_else(|| invalid("Official search source lacks its admitted field"))?;
+        let ids = batch.column_by_name(lance_core::ROW_ID)
+            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Official search source has no stable row IDs"))?;
+        let addresses = batch.column_by_name(lance_core::ROW_ADDR)
+            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Official search source has no original row addresses"))?;
+        let original = self.stable_scope().await?;
+        let mut seen = HashSet::with_capacity(batch.num_rows());
+        if ids.null_count() != 0 || addresses.null_count() != 0
+            || original.visible_rows() != expected_rows {
+            return Err(invalid("Official search source lacks a complete stable row population"));
+        }
+        for row in 0..batch.num_rows() {
+            if !seen.insert(ids.value(row))
+                || u64::from(original.resolve(ids.value(row))?.address()) != addresses.value(row) {
+                return Err(invalid("Official search source differs from its accepted stable identity"));
+            }
+        }
+        kind.require_values(field.as_ref())?;
+        Ok(batch)
+    }
+
+    // The exact provider proof is the neutral plan plus stable scope, while
+    // vector distances and BM25 result scores are always the official SDK's.
+    pub(crate) async fn query_official_search(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
+        kind: OfficialSearchKind, query: &OfficialSearchQuery,
+    ) -> Result<OfficialSearchResult> {
+        self.query_official_search_projected(manifest_sha256, field_id, expected_segment, kind, query, None).await
+    }
+
+    pub(crate) async fn query_official_search_projected(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
+        kind: OfficialSearchKind, query: &OfficialSearchQuery, columns: Option<&[&str]>,
+    ) -> Result<OfficialSearchResult> {
+        let scope = self.open_exact_index(manifest_sha256, field_id, IndexCohort::Search(kind)).await?;
+        let projected_schema = columns.map(|columns| self.require_official_projection(&scope.field_name, columns))
+            .transpose()?;
+        if !scope.stable || scope.segment_address_domain || scope.segment_uuid != expected_segment {
+            return Err(invalid("Official search query differs from its original stable segment"));
+        }
+        let max_hits = query.require_kind(kind, scope.rows)?;
+        // Inspect the real physical vector index, not the declared Any
+        // metadata alone. This first exact IVF_FLAT contract searches every
+        // row of one partition (no ANN omission or implicit fallback).
+        if matches!(kind, OfficialSearchKind::IvfFlatL2 { .. }) {
+            let logical = scope.dataset.open_logical_vector_index(
+                &scope.field_name, &scope.segment_name,
+            ).await?;
+            if logical.num_rows_per_segment() != vec![(scope.segment_uuid, scope.rows)]
+                || logical.as_ivf().map_or(true, |ivf|
+                    ivf.num_partitions_per_segment() != vec![(scope.segment_uuid, 1)])
+                || scope.dataset.vector_index_types(&scope.field_name, &[scope.segment_uuid]).await?
+                    != vec![IndexType::IvfFlat] {
+                return Err(invalid("Official vector search lacks one complete physical IVF_FLAT segment"));
+            }
+        }
+        let mut scanner = scope.dataset.scan();
+        let score_name = match query {
+            OfficialSearchQuery::VectorL2 { values, k } => {
+                let vector = arrow_array::Float32Array::from(values.clone());
+                scanner.nearest(&scope.field_name, &vector, *k)?
+                    .with_index_segments(vec![scope.segment_uuid])?
+                    .nprobes(1).distance_metric("l2".try_into()
+                        .map_err(|error| invalid(format!("Official L2 metric unavailable: {error}")))?);
+                lance_index::vector::DIST_COL
+            }
+            OfficialSearchQuery::Bm25Match { text, limit } => {
+                use lance_index::scalar::FullTextSearchQuery;
+                scanner.full_text_search(FullTextSearchQuery::new(text.clone())
+                    .with_column(scope.field_name.clone())?
+                    .limit(Some(*limit as i64)).wand_factor(Some(1.0)))?;
+                "_score"
+            }
+        };
+        // Select the SDK score explicitly alongside the original field. The
+        // Native projection reuses the same stable IDs and row addresses.
+        scanner.project(&[scope.field_name.as_str(), score_name])?
+            .disable_scoring_autoprojection().with_row_id().with_row_address()
+            .with_fragments(self.manifest.fragments.iter().cloned().collect())
+            .batch_size(128).batch_size_bytes(SDK_IO_BYTES);
+        let batch = scanner.try_into_batch().await?;
+        scope.require_index_consumption()?;
+        let ids = batch.column_by_name(lance_core::ROW_ID)
+            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Official search result lacks original row IDs"))?;
+        let addresses = batch.column_by_name(lance_core::ROW_ADDR)
+            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Official search result lacks original row addresses"))?;
+        let scores = batch.column_by_name(score_name)
+            .and_then(|array| array.as_any().downcast_ref::<arrow_array::Float32Array>())
+            .ok_or_else(|| invalid("Official search result lacks the typed SDK score"))?;
+        if batch.num_rows() > max_hits || batch.get_array_memory_size() > self.decoded_budget / 4
+            || ids.null_count() != 0 || addresses.null_count() != 0 || scores.null_count() != 0 {
+            return Err(invalid("Official search result exceeds its admitted typed result bound"));
+        }
+        let expected = self.stable_scope().await?;
+        let mut seen = HashSet::with_capacity(batch.num_rows());
+        let mut prior_score = None;
+        for row in 0..batch.num_rows() {
+            let score = scores.value(row);
+            if !score.is_finite() || score < 0.0 || !seen.insert(ids.value(row))
+                || u64::from(expected.resolve(ids.value(row))?.address()) != addresses.value(row) {
+                return Err(invalid("Official search result differs from original stable row evidence"));
+            }
+            if let Some(prior) = prior_score {
+                let sorted = match query {
+                    OfficialSearchQuery::VectorL2 { .. } => prior <= score,
+                    OfficialSearchQuery::Bm25Match { .. } => prior >= score,
+                };
+                if !sorted { return Err(invalid("Official search ranking differs from its SDK order")); }
+            }
+            prior_score = Some(score);
+        }
+        if matches!(query, OfficialSearchQuery::VectorL2 { .. }) && batch.num_rows() != max_hits {
+            return Err(invalid("Complete official IVF_FLAT query returned an incomplete top-k"));
+        }
+        let mut output = None;
+        if batch.num_rows() != 0 {
+            let mut read_fields = columns.map(|columns| columns.to_vec()).unwrap_or_default();
+            if !read_fields.contains(&scope.field_name.as_str()) { read_fields.push(&scope.field_name); }
+            let projection = select_schema(&self.manifest, &read_fields)?;
+            let original = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
+                ids.values().to_vec(), projection.into())?.with_row_address(true).execute().await?;
+            let original_addresses = original.column_by_name(lance_core::ROW_ADDR)
+                .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+                .ok_or_else(|| invalid("Original search readback lacks physical row addresses"))?;
+            let values = original.column_by_name(&scope.field_name)
+                .ok_or_else(|| invalid("Original search readback lacks its field"))?;
+            let actual = batch.column_by_name(&scope.field_name)
+                .ok_or_else(|| invalid("Official search result lacks its field"))?;
+            if original.get_array_memory_size() > self.decoded_budget / 4
+                || original_addresses.null_count() != 0 || original_addresses.values().as_ref() != addresses.values().as_ref()
+                || values.to_data() != actual.to_data() {
+                return Err(invalid("Official search field differs from its exact original readback"));
+            }
+            kind.require_values(values.as_ref())?;
+            if let OfficialSearchQuery::VectorL2 { values: query, .. } = query {
+                let vectors = values.as_any().downcast_ref::<arrow_array::FixedSizeListArray>()
+                    .ok_or_else(|| invalid("Official vector readback lacks fixed-size values"))?;
+                for row in 0..vectors.len() {
+                    let value = vectors.value(row);
+                    let vector = value.as_any().downcast_ref::<arrow_array::Float32Array>()
+                        .ok_or_else(|| invalid("Official vector readback lacks F32 values"))?;
+                    let exact = vector.values().iter().zip(query).map(|(value, target)| {
+                        let difference = f64::from(*value) - f64::from(*target);
+                        difference * difference
+                    }).sum::<f64>();
+                    let score = f64::from(scores.value(row));
+                    if !exact.is_finite() || (exact - score).abs() > 1.0e-5 * exact.max(1.0) {
+                        return Err(invalid("Official IVF_FLAT distance differs from its original F32 values"));
+                    }
+                }
+            }
+            if let Some(schema) = projected_schema.as_ref() {
+                let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+                fields.push(Arc::new(Field::new(score_name, DataType::Float32, false)));
+                let mut arrays = schema.fields().iter().map(|field|
+                    original.column_by_name(field.name()).cloned()
+                        .ok_or_else(|| invalid("Official search lacks its original projected field")))
+                    .collect::<Result<Vec<_>>>()?;
+                arrays.push(batch.column_by_name(score_name).unwrap().clone());
+                let projected = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?;
+                if projected.get_array_memory_size() > self.decoded_budget / 4 {
+                    return Err(invalid("Official search projection exceeds its original decoded budget"));
+                }
+                output = Some(projected);
+            }
+        } else if let Some(schema) = projected_schema {
+            let mut fields = schema.fields().iter().cloned().collect::<Vec<_>>();
+            fields.push(Arc::new(Field::new(score_name, DataType::Float32, false)));
+            output = Some(RecordBatch::new_empty(Arc::new(Schema::new(fields))));
+        }
+        Ok(OfficialSearchResult { segment_uuid: scope.segment_uuid, batch: output.unwrap_or(batch) })
+    }
+
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn observe_official_search_coverage(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
+        kind: OfficialSearchKind,
+    ) -> Result<u64> {
+        let scope = self.open_exact_index(manifest_sha256, field_id, IndexCohort::Search(kind)).await?;
+        if !scope.stable || scope.segment_address_domain || scope.segment_uuid != expected_segment {
+            return Err(invalid("Observed official index differs from its original stable row segment"));
+        }
+        let original = self.read_official_search_source(&scope.dataset, &scope.field_name, kind, scope.rows).await?;
+        let original_ids = original.column_by_name(lance_core::ROW_ID)
+            .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Original complete source lacks stable IDs"))?;
+        match kind {
+            OfficialSearchKind::IvfFlatL2 { dimensions } => {
+                // Verify the actual official segment can return every source
+                // row in one exhaustive exact L2 query. Distances are checked
+                // against readback in the same immutable provider scope.
+                let query = OfficialSearchQuery::VectorL2 {
+                    values: vec![0.0; dimensions as usize], k: scope.rows as usize,
+                };
+                drop(scope);
+                let actual = self.query_official_search(manifest_sha256, field_id, expected_segment,
+                    kind, &query).await?;
+                let ids = actual.batch.column_by_name(lance_core::ROW_ID)
+                    .and_then(|array| array.as_any().downcast_ref::<UInt64Array>())
+                    .ok_or_else(|| invalid("Official vector observation lacks stable IDs"))?;
+                let expected = original_ids.values().iter().copied().collect::<HashSet<_>>();
+                if ids.values().iter().copied().collect::<HashSet<_>>() != expected {
+                    return Err(invalid("Official vector index lacks the complete original stable population"));
+                }
+                Ok(original.num_rows() as u64)
+            }
+            OfficialSearchKind::Utf8Bm25SimpleEnglishV15 => {
+                use lance_index::{
+                    prefilter::NoFilter,
+                    scalar::inverted::{
+                        InvertedIndex, document_tokenizer::DocType,
+                        query::{FtsSearchParams, Operator, Tokens},
+                    },
+                };
+                let index = scope.dataset.open_scalar_index(
+                    &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
+                ).await?;
+                let inverted = index.as_any().downcast_ref::<InvertedIndex>()
+                    .ok_or_else(|| invalid("Observed official BM25 segment is not an actual inverted index"))?;
+                if index.index_type() != IndexType::Inverted || index.results_are_row_addresses()
+                    || index.statistics()?.get("num_docs").and_then(|value| value.as_u64()) != Some(scope.rows) {
+                    return Err(invalid("Official BM25 physical document population differs from its original rows"));
+                }
+                let text = original.column_by_name(&scope.field_name)
+                    .and_then(|array| array.as_any().downcast_ref::<arrow_array::StringArray>())
+                    .ok_or_else(|| invalid("Original BM25 source lacks its UTF8 field"))?;
+                // Independent official analyzer over the original values;
+                // compare the exact stable-ID posting set for each admitted
+                // token. Bound the vocabulary and every retained association
+                // using the same original decoded memory grant.
+                let mut tokenizer = OfficialSearchKind::bm25_params().build()?;
+                let mut expected = BTreeMap::<String, HashSet<u64>>::new();
+                let mut bytes = 0usize;
+                for row in 0..text.len() {
+                    let mut docs = tokenizer.token_streams_for_doc(text.value(row))?;
+                    if docs.len() != 1 {
+                        return Err(invalid("Official BM25 source changed its row document granularity"));
+                    }
+                    let document = docs.pop()
+                        .ok_or_else(|| invalid("Official tokenizer returned no row document"))?;
+                    for token in document {
+                        bytes = bytes.checked_add(token.text.len() + 64)
+                            .filter(|size| *size <= self.decoded_budget / 4)
+                            .ok_or_else(|| invalid("Official BM25 observation exceeds its admitted token memory"))?;
+                        expected.entry(token.text).or_default().insert(original_ids.value(row));
+                        if expected.len() > MAX_QUERY_ROWS as usize {
+                            return Err(invalid("Official BM25 initial observation vocabulary exceeds its bound"));
+                        }
+                    }
+                }
+                // Force the actual physical official index's postings to be
+                // opened, even if the entire original corpus tokenizes empty.
+                index.prewarm().await?;
+                for (term, expected_ids) in expected {
+                    let tokens = Tokens::try_from_parts(vec![term], vec![0], vec![0], DocType::Text)?;
+                    let params = FtsSearchParams::new()
+                        .with_limit(Some(scope.rows as usize)).with_wand_factor(1.0);
+                    let (ids, scores) = inverted.bm25_search(
+                        Arc::new(tokens), Arc::new(params), Operator::Or,
+                        Arc::new(NoFilter), Arc::new(NoOpMetricsCollector), None,
+                    ).await?;
+                    if ids.len() != scores.len() || ids.len() != expected_ids.len()
+                        || ids.into_iter().collect::<HashSet<_>>() != expected_ids
+                        || scores.iter().any(|score| !score.is_finite() || *score < 0.0) {
+                        return Err(invalid("Official BM25 postings differ from their original stable row corpus"));
+                    }
+                }
+                scope.require_index_consumption()?;
+                Ok(scope.rows)
+            }
+        }
+    }
+
+    /// Independent positive publication observation. Compare every original
+    /// fixed-width value and its exact physical/row identity to the official
+    /// single BTree search result, including nulls. The bounded population and
+    /// same original joined read owner are retained across all distinct values.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn observe_scalar_i64_coverage(
+        &self, manifest_sha256: [u8; 32], field_id: i32, expected_segment: uuid::Uuid,
+    ) -> Result<u64> {
+        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        if !scope.stable || !scope.segment_address_domain || scope.segment_uuid != expected_segment {
+            return Err(invalid("Scalar observation requires its original stable full BTree"));
+        }
+        let index = scope.dataset.open_scalar_index(
+            &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
+        ).await?;
+        if index.index_type() != IndexType::BTree || !index.results_are_row_addresses() {
+            return Err(invalid("Scalar observation differs from the official BTree row domain"));
+        }
+        let (population, row_ids) = self.original_index_population(&scope).await?;
+        let projection = select_schema(scope.dataset.manifest(), &[scope.field_name.as_str()])?;
+        let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
+            row_ids, projection.into())?.with_row_address(true).execute().await?;
+        let addresses = batch.column_by_name(lance_core::ROW_ADDR)
+            .and_then(|value| value.as_any().downcast_ref::<UInt64Array>())
+            .ok_or_else(|| invalid("Scalar observation lacks original physical address evidence"))?;
+        let values = batch.column_by_name(&scope.field_name)
+            .and_then(|value| value.as_any().downcast_ref::<Int64Array>())
+            .ok_or_else(|| invalid("Scalar observation lacks its original typed field"))?;
+        if batch.num_rows() != population.len() || addresses.null_count() != 0
+            || addresses.values().as_ref() != population.as_slice()
+            || batch.get_array_memory_size() > self.decoded_budget {
+            return Err(invalid("Scalar observation differs from its complete bounded population"));
+        }
+        let mut groups = BTreeMap::<Option<i64>, Vec<u64>>::new();
+        for (offset, address) in population.iter().enumerate() {
+            let value = (!values.is_null(offset)).then(|| values.value(offset));
+            groups.entry(value).or_default().push(*address);
+        }
+        let mut covered = 0u64;
+        for (value, expected) in groups {
+            let query = match value {
+                Some(value) => SargableQuery::Equals(ScalarValue::Int64(Some(value))),
+                None => SargableQuery::IsNull(),
+            };
+            let SearchResult::Exact(result) = index.search(&query, &NoOpMetricsCollector).await? else {
+                return Err(invalid("Scalar observation did not return a complete exact result"));
+            };
+            if result.len() != Some(expected.len() as u64)
+                || expected.iter().any(|address| !result.selected(*address)) {
+                return Err(invalid("Official BTree coverage differs from original visible values"));
+            }
+            covered = covered.checked_add(expected.len() as u64)
+                .ok_or_else(|| invalid("Scalar coverage count overflow"))?;
+        }
+        scope.require_index_consumption()?;
+        if covered != scope.rows {
+            return Err(invalid("Scalar candidate coverage differs from the original accepted population"));
+        }
+        Ok(covered)
+    }
+
+    /// Official exact named/UUID-scoped integer scalar count.
+    pub(crate) async fn count_indexed_i64(
+        &self,
+        manifest_sha256: [u8; 32],
+        field_id: i32,
+        value: i64,
+    ) -> Result<u64> {
+        if self.manifest.uses_stable_row_ids() {
+            // The stable count is the verified exact selected identity set,
+            // not an unqualified remapping or physical-address shortcut.
+            return Ok(self.indexed_i64_addresses(manifest_sha256, field_id, value).await?.addresses.len() as u64);
+        }
+        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        let fragment_ids = scope.fragments.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        // The only predicate inputs are the accepted simple field name and
+        // a typed i64 value; the native call never accepts arbitrary SQL.
+        let filter = format!("`{}` = {value}", scope.field_name);
+        let count = scope.dataset.count_indexed_rows(
+            &scope.segment_name, &filter, Some(&[scope.segment_uuid]), Some(&fragment_ids),
+        ).await?;
+        scope.require_index_consumption()?;
+        if count > scope.rows {
+            return Err(invalid("Selected scalar count exceeds its accepted row scope"));
+        }
+        Ok(count)
+    }
+
+    /// Direct official scalar segment search. No scanner can choose an
+    /// alternate index or silently fall back to an ordinary scan.
+    /// The pinned SDK's lower-level query interface is confined to this
+    /// private module; no SDK result type or API crosses the Native boundary.
+    pub(crate) async fn indexed_i64_addresses(
+        &self,
+        manifest_sha256: [u8; 32],
+        field_id: i32,
+        value: i64,
+    ) -> Result<IndexedRowAddresses> {
+        let scope = self.open_indexed_i64(manifest_sha256, field_id).await?;
+        let index = scope.dataset.open_scalar_index(
+            &scope.field_name, &scope.segment_uuid, &NoOpMetricsCollector,
+        ).await?;
+        if scope.stable && (!matches!(index.index_type(), IndexType::BTree | IndexType::Bitmap)
+            || index.results_are_row_addresses() != scope.segment_address_domain)
+        {
+            return Err(invalid("Stable scalar index lacks its qualified official row identity domain"));
+        }
+        let query = SargableQuery::Equals(ScalarValue::Int64(Some(value)));
+        let SearchResult::Exact(selection) = index.search(&query, &NoOpMetricsCollector).await?
+        else {
+            return Err(invalid("Selected scalar query did not return an exact result"));
+        };
+        scope.require_index_consumption()?;
+        let matches = selection.len()
+            .filter(|count| *count <= scope.rows)
+            .ok_or_else(|| invalid("Selected scalar result lacks a bounded exact cardinality"))?;
+        let (population, row_ids) = self.original_index_population(&scope).await?;
+        let mut addresses = Vec::with_capacity(matches as usize);
+        let mut selected_ids = Vec::with_capacity(matches as usize);
+        for (address, id) in population.into_iter().zip(row_ids) {
+            let query_id = if scope.segment_address_domain { address } else { id };
+            if selection.selected(query_id) {
+                addresses.push(address);
+                selected_ids.push(id);
+            }
+        }
+        if addresses.len() as u64 != matches {
+            return Err(invalid("Selected scalar result differs from accepted physical rows"));
+        }
+        let decoded_budget = if scope.stable {
+            self.decoded_budget - scope.rows as usize * STABLE_IDENTITY_ROW_BYTES
+        } else { self.decoded_budget };
+
+        // Re-read the selected key values using the same exact SDK scope
+        // before returning row addresses. The index is not an independent
+        // data authority, even when its declared result is exact.
+        if !addresses.is_empty() {
+            let projection = select_schema(&self.manifest, &[scope.field_name.as_str()])?;
+            let read_rows = MAX_INDEX_PAGE_SEGMENTS.min(decoded_budget / (2 * std::mem::size_of::<i64>() + 2));
+            if read_rows == 0 {
+                return Err(invalid("Selected scalar projection lacks a decoded byte budget"));
+            }
+            for (chunk, ids) in addresses.chunks(read_rows).zip(selected_ids.chunks(read_rows)) {
+                let batch = TakeBuilder::try_new_from_ids(Arc::new(scope.dataset.clone()),
+                    ids.to_vec(), projection.clone().into())?.with_row_address(true).execute().await?;
+                let actual = batch.column_by_name(lance_core::ROW_ADDR)
+                    .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+                    .ok_or_else(|| invalid("Selected scalar key lacks its original physical address"))?;
+                let values = batch.column_by_name(&scope.field_name)
+                    .and_then(|column| column.as_any().downcast_ref::<Int64Array>())
+                    .ok_or_else(|| invalid("Selected scalar result lacks its integer projection"))?;
+                if batch.num_rows() != chunk.len()
+                    || batch.get_array_memory_size() > decoded_budget
+                    || actual.null_count() != 0 || actual.values().as_ref() != chunk
+                    || (0..values.len()).any(|row| values.is_null(row) || values.value(row) != value)
+                {
+                    return Err(invalid("Selected scalar values differ from the exact index result"));
+                }
+            }
+        }
+        Ok(IndexedRowAddresses {
+            version: self.manifest.version,
+            manifest_sha256,
+            segment_uuid: scope.segment_uuid,
+            addresses,
+            row_ids: selected_ids,
+            scope,
+            decoded_budget,
+        })
+    }
+}

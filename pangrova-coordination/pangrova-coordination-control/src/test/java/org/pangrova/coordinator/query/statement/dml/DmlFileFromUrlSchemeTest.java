@@ -38,7 +38,7 @@ class DmlFileFromUrlSchemeTest {
 
     private static ColumnValue evalFileFromUrl(String url) {
         FunctionCall call = new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                List.<Expression>of(Literal.ofString(url)));
+                List.<Expression>of(Literal.ofString(url)), false, java.util.Optional.empty());
         return DmlExpressionEvaluator.extractLiteralColumnValue(call);
     }
 

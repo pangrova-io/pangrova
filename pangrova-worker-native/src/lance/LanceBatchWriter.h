@@ -53,6 +53,7 @@ struct LanceWriterConfig {
   // Exact Lance snapshot used to create the transaction. CREATE requires 0;
   // APPEND and OVERWRITE require a non-zero version.
   uint64_t expectedReadVersion = 0;
+  bool realtimeEventSchema = false;
   // Canonical AcceptedSourceSnapshotRef bytes; no independently copied authority fields.
   std::string acceptedBaseSnapshot;
 

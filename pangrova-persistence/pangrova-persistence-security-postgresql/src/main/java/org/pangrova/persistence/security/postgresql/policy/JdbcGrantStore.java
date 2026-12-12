@@ -30,7 +30,7 @@ import java.util.Set;
 public final class JdbcGrantStore extends JdbcPolicyStoreBase implements GrantStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcGrantStore.class);
-    private static final String SELECT_GRANTS =
+    static final String SELECT_GRANTS =
             "SELECT grant_id, role_name, privilege, object_type, catalog_name, schema_name, "
                     + "table_name, column_name, with_grant_option, cascade_revoke, granted_by, granted_at "
                     + "FROM security_grants";

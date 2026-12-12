@@ -3,6 +3,8 @@ package org.pangrova.protocol.catalog;
 import com.google.protobuf.ByteString;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.Hydrated;
@@ -18,6 +20,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
+import java.util.Objects;
 
 /**
  * Canonical private retained read transport. The existing exact closure
@@ -28,6 +31,30 @@ public final class NativeDatasetReadReceiptCodec {
     private static final HexFormat HEX = HexFormat.of();
 
     private NativeDatasetReadReceiptCodec() {}
+
+    /** Serialize only the original exact selected cohort, shared by typed index readers. */
+    static LancePartitionReadReceipts encodeSelected(AcceptedSourceSnapshot source,
+            SelectedMembers selected, List<Required> required) {
+        Objects.requireNonNull(selected);
+        var closure = selected.closure();
+        var scope = new CatalogObjectMembership.Scope(source.exactRevisionScopeSha256(), source.datasetUri());
+        var actual = CatalogObjectMembership.verifyExact(scope, required.iterator(), selected.receipts().iterator());
+        if (!closure.publication().equals(SourceRetentionIdentity.from(source))
+                || !Sha256Digests.equalSha256(actual.digest(scope), selected.selectedMembershipSha256())) {
+            throw new IllegalArgumentException("Selected receipt differs from its original accepted authority");
+        }
+        var wire = LancePartitionReadReceipts.newBuilder()
+                .setManifest(NativeDatasetReadReceiptCodec.encodeObject(source.datasetUri(), closure.manifest()))
+                .setSelectedMembershipSha256(
+                        NativeDatasetReadReceiptCodec.checksum(selected.selectedMembershipSha256()))
+                .setCompleteDataObjects(closure.dataObjects())
+                .setCompleteMembershipSha256(NativeDatasetReadReceiptCodec.checksum(closure.dataMembershipSha256()));
+        selected.receipts().forEach(receipt -> wire.addObjects(
+                NativeDatasetReadReceiptCodec.encodeObject(source.datasetUri(), receipt)));
+        var result = wire.build();
+        NativeDatasetReadReceiptCodec.decodeSelection(result, source, Optional.of(required));
+        return result;
+    }
 
     /** Bind exact original selected receipts to an already resolved partition. */
     public static ScanPartitionDetail bind(ScanPartitionDetail partition, Hydrated hydrated) {
@@ -90,7 +117,11 @@ public final class NativeDatasetReadReceiptCodec {
 
     private static SelectedReadReceipts decodeSelection(ScanPartitionDetail partition,
             AcceptedSourceSnapshot snapshot, Optional<List<Required>> required) {
-        var wire = partition.getExactReadReceipts();
+        return decodeSelection(partition.getExactReadReceipts(), snapshot, required);
+    }
+
+    static SelectedReadReceipts decodeSelection(LancePartitionReadReceipts wire,
+            AcceptedSourceSnapshot snapshot, Optional<List<Required>> required) {
         if (!wire.getUnknownFields().asMap().isEmpty() || !wire.hasManifest()
                 || wire.getObjectsCount() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
                 || wire.getCompleteDataObjects() < wire.getObjectsCount()
@@ -177,7 +208,7 @@ public final class NativeDatasetReadReceiptCodec {
         }
     }
 
-    private static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
+    static LanceReadObjectReceipt encodeObject(String root, ExactReceipt receipt) {
         String prefix = root + "/";
         if (!receipt.uri().startsWith(prefix)) {
             throw new IllegalArgumentException("Read receipt lies outside its original source root");
@@ -189,7 +220,7 @@ public final class NativeDatasetReadReceiptCodec {
                 .setContentSha256(checksum(receipt.sha256())).build();
     }
 
-    private static ExactReceipt decodeObject(String root, LanceReadObjectReceipt receipt) {
+    static ExactReceipt decodeObject(String root, LanceReadObjectReceipt receipt) {
         if (!receipt.getUnknownFields().asMap().isEmpty() || !receipt.hasRevision()) {
             throw new IllegalArgumentException("Read receipt lacks its original exact revision");
         }
@@ -198,12 +229,12 @@ public final class NativeDatasetReadReceiptCodec {
                 ObjectRevisionCodec.decode(receipt.getRevision()), digest(receipt.getContentSha256()));
     }
 
-    private static Checksum checksum(String sha256) {
+    static Checksum checksum(String sha256) {
         return Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                 .setDigest(ByteString.copyFrom(HEX.parseHex(sha256))).build();
     }
 
-    private static String digest(Checksum checksum) {
+    static String digest(Checksum checksum) {
         if (!checksum.getUnknownFields().asMap().isEmpty()
                 || checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || checksum.getDigest().size() != 32) {

@@ -102,7 +102,8 @@ public final class PrivilegeStatementTasks {
     private static PrivilegeScope scope(String kind, Identifier target, QuerySession session) {
         var type = PrivilegeObjectType.valueOf(kind.toUpperCase(Locale.ROOT));
         var parts = target.parts();
-        if (type == PrivilegeObjectType.CATALOG || type == PrivilegeObjectType.STORAGE_PROFILE) {
+        if (type == PrivilegeObjectType.CATALOG || type == PrivilegeObjectType.STORAGE_PROFILE
+                || type == PrivilegeObjectType.MODEL) {
             if (parts.size() != 1) throw new IllegalArgumentException(kind + " requires one exact name");
             return new PrivilegeScope(type, parts.get(0), null, null);
         }

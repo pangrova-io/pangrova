@@ -1,13 +1,16 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.exception.PangrovaClientException;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.DetachableResultCursor;
+import org.pangrova.transport.client.ResultSchemaIdentity;
 
 import java.time.Instant;
 import java.util.List;
@@ -33,6 +36,7 @@ public final class DatasetReadCursor implements ResultCursor {
     private final QueryObservation.StatusReader statuses;
     private final Runnable release;
     private final List<ColumnDescriptor> columns;
+    private final ResultSchemaIdentity schemaIdentity;
     private ResultCursor source;
     private long position;
     private Object[] finalRow;
@@ -42,7 +46,7 @@ public final class DatasetReadCursor implements ResultCursor {
     private boolean closed;
 
     DatasetReadCursor(DatasetVersionStatus version, DatasetRangeRequest range, String readId, Instant expires,
-            List<String> projection, ResultCursor source, QueryObservation observation,
+            List<String> projection, DetachableResultCursor source, QueryObservation observation,
             QueryObservation.StatusReader statuses, Runnable release) {
         this.version = Objects.requireNonNull(version);
         this.range = range;
@@ -53,6 +57,7 @@ public final class DatasetReadCursor implements ResultCursor {
         this.statuses = Objects.requireNonNull(statuses);
         this.release = Objects.requireNonNull(release);
         this.columns = List.copyOf(source.columns());
+        this.schemaIdentity = Objects.requireNonNull(source.schemaIdentity());
         if (!columns.stream().map(ColumnDescriptor::name).toList().equals(projection)) {
             throw DatasetReadWire.invalid("Dataset stream schema differs from its exact published projection");
         }
@@ -73,6 +78,8 @@ public final class DatasetReadCursor implements ResultCursor {
 
     @Override
     public List<ColumnDescriptor> columns() { return columns; }
+
+    public ResultSchemaIdentity schemaIdentity() { return schemaIdentity; }
 
     /** False proves clean EOF, successful live terminal status and accepted close intent. */
     @Override
@@ -146,7 +153,7 @@ public final class DatasetReadCursor implements ResultCursor {
         closeSource();
         checkActive();
         QueryStatusResponse status = observation.awaitStatus(statuses, QueryWaitTarget.TERMINAL);
-        if (!"FINISHED".equals(status.state())) {
+        if (status.lifecycleState() != QueryLifecycleState.FINISHED) {
             throw new PangrovaClientException("DATASET_READ_FAILED", "Dataset read did not finish successfully");
         }
         checkActive();

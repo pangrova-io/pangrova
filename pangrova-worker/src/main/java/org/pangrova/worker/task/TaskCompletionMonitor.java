@@ -1,6 +1,8 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
 
 import org.pangrova.worker.enums.NativeTaskFailureCategory;
@@ -122,6 +124,13 @@ public final class TaskCompletionMonitor {
      */
     private void captureTerminalMetadata(TaskInfo info, long handle) {
         if (info.executorHandle() == 0) {
+            if (isCompactionStage(info.request().taskRequest())) {
+                var stage = info.initialTerminalTaskEvidence();
+                if (stage == null) {
+                    throw new IllegalStateException("Compaction released without its original staged output");
+                }
+                CompactionStageCodec.requireStageReport(info.request().taskRequest(), stage.report());
+            }
             var released = requireReleasedReport(info);
             if (released.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
                 throw new IllegalStateException(
@@ -131,9 +140,14 @@ public final class TaskCompletionMonitor {
         }
         var evidence = readTerminalEvidence(info, handle);
         var parsed = evidence.report();
+        var request = info.request().taskRequest();
+        boolean compactionStage = isCompactionStage(request);
+        if (compactionStage && parsed.getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
+            CompactionStageCodec.requireStageReport(request, parsed);
+        }
         info.setTerminalTaskEvidence(evidence);
-        boolean workerExecuted = isWorkerExecuted(info.request().taskRequest());
-        if (!workerExecuted) {
+        boolean workerExecuted = isWorkerExecuted(request);
+        if (!workerExecuted && !parsed.hasCompactionStageReceipt()) {
             captureTaskStats(info, handle, parsed);
         }
         if (parsed.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
@@ -231,6 +245,10 @@ public final class TaskCompletionMonitor {
 
     private static void validateCanonicalTaskReport(org.pangrova.protocol.v2.TaskRequest request,
             org.pangrova.protocol.v2.TaskReport parsed) {
+        if (isCompactionStage(request) && parsed.hasCompactionStageReceipt()) {
+            CompactionStageCodec.requireStageReport(request, parsed);
+            return;
+        }
         if (isWorkerExecuted(request)) {
             requireWorkerExecutedReport(request, parsed);
             return;
@@ -285,9 +303,12 @@ public final class TaskCompletionMonitor {
                 "Worker-executed canonical TaskReport violates its JVM completion authority");
     }
 
+    static boolean isCompactionStage(org.pangrova.protocol.v2.TaskRequest request) {
+        return request.getTaskKind() == TaskKind.TASK_KIND_COMPACT_STAGE;
+    }
+
     static boolean isWorkerExecuted(org.pangrova.protocol.v2.TaskRequest request) {
-        return request.getTaskKind()
-                == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST;
+        return request.getTaskKind() == TaskKind.TASK_KIND_CDC_INGEST || isCompactionStage(request);
     }
 
     void onTaskCompleted(
@@ -358,10 +379,12 @@ public final class TaskCompletionMonitor {
             TaskLifecycleManager.LifecycleCallback callback,
             Exception cause,
             boolean nativeUnsupported) {
+        // Publish the classification before FAILED is observable by the independent admission-seal path.
+        if (info.request() != null) retainFailure(info, cause, nativeUnsupported);
         if (info.getState() == TaskState.FAILED
                 || callback.transition(taskId, TaskState.FAILED)) {
             callback.clearCoordinatorIndex(info);
-            reportErrorStatus(info, cause, nativeUnsupported);
+            if (statusCollector != null) statusCollector.reportClassifiedFailure(info);
         } else {
             reportCancelledAfterRelease(info, callback);
         }
@@ -548,30 +571,20 @@ public final class TaskCompletionMonitor {
         }
     }
 
-    private void reportErrorStatus(TaskInfo info, Exception cause, boolean nativeUnsupported) {
-        String errorCode =
-                nativeUnsupported
-                        ? PangrovaErrorCode.NATIVE_FALLBACK_REQUIRED.getCode()
-                        : "INTERNAL_ERROR";
-        ErrorDetail error = nativeFailureDetail(info);
-        var admission = admissionFailure(cause);
-        if (error == null && admission != null) {
-            if (statusCollector != null) {
-                statusCollector.reportWorkerTerminalFailure(info, admission.executionError());
-            }
+    private static void retainFailure(TaskInfo info, Exception cause, boolean nativeUnsupported) {
+        var nativeFailure = nativeFailureDetail(info);
+        if (nativeFailure != null) {
+            info.retainFailure(nativeFailure);
             return;
         }
-        if (error == null) {
-            error =
-                    new ErrorDetail(
-                            errorCode, cause.getClass().getSimpleName(), cause.getMessage());
+        var admission = admissionFailure(cause);
+        if (admission != null) {
+            info.retainFailure(admission.executionError());
+            return;
         }
-        if (statusCollector != null) {
-            // A Native report may be absent, malformed, or describe a different
-            // state (for example FINISHED before stats capture failed). The
-            // Worker owns its failure and reports conservative zero coverage.
-            statusCollector.reportWorkerTerminalStatus(info, "FAILED", error);
-        }
+        String code = nativeUnsupported ? PangrovaErrorCode.NATIVE_FALLBACK_REQUIRED.getCode() : "INTERNAL_ERROR";
+        info.retainFailure(org.pangrova.protocol.task.WorkerTerminalTaskReports.classifyWorkerFailure(
+                new ErrorDetail(code, cause.getClass().getSimpleName(), cause.getMessage())));
     }
 
     private static org.pangrova.shuffle.nativewire.exception.ShuffleChannelAdmissionException
@@ -586,7 +599,7 @@ public final class TaskCompletionMonitor {
         return null;
     }
 
-    private static ErrorDetail nativeFailureDetail(TaskInfo info) {
+    private static org.pangrova.protocol.v2.ExecutionError nativeFailureDetail(TaskInfo info) {
         var evidence = info.terminalTaskEvidence();
         if (evidence == null || info.request() == null) return null;
         var status = evidence.report();
@@ -596,8 +609,7 @@ public final class TaskCompletionMonitor {
                 || status.getError().getCode().isBlank()) {
             return null;
         }
-        var nativeError = status.getError();
-        return new ErrorDetail(nativeError.getCode(), nativeError.getErrorClass().name(), nativeError.getMessage());
+        return status.getError();
     }
 
     static boolean isNativeUnsupportedFeature(Exception cause) {

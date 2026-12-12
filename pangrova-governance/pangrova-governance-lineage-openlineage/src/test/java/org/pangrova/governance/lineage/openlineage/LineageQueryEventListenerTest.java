@@ -1,5 +1,7 @@
 package org.pangrova.governance.lineage.openlineage;
 
+// behaviour: lineage.query-event-cardinality
+
 import org.pangrova.governance.api.enums.ColumnDerivationKind;
 
 import org.pangrova.governance.runtime.lineage.LineageEventEmitter;
@@ -112,7 +114,7 @@ class LineageQueryEventListenerTest {
     @Test
     void terminalCapturesDottedDatasetNamesAndActualDerivationKinds() throws Exception {
         String source = "catalog.schema.quoted.table";
-        var input = new QueryLineageMetadata.Dataset("pangrova", source, List.of());
+        var input = new QueryLineageMetadata.Dataset("pangrova", source, List.of(), null);
         var reference = new QueryLineageMetadata.SourceColumn("pangrova", source, "amount.with.dot");
         var output = new QueryLineageMetadata.Dataset("pangrova", "catalog.schema.target", List.of(
                 new QueryLineageMetadata.Column("direct", List.of(reference),
@@ -120,7 +122,7 @@ class LineageQueryEventListenerTest {
                 new QueryLineageMetadata.Column("computed", List.of(reference),
                         ColumnDerivationKind.TRANSFORM),
                 new QueryLineageMetadata.Column("total", List.of(reference),
-                        ColumnDerivationKind.AGGREGATE)));
+                        ColumnDerivationKind.AGGREGATE)), null);
         var emitter = new LineageEventEmitter(backend.transport());
         var listener = new LineageQueryEventListener(emitter);
         try {

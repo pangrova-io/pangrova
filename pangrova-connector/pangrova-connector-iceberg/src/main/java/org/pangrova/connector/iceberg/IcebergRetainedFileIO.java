@@ -10,6 +10,7 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogWriteObjectReservation;
+import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
 
 import java.io.IOException;
 import java.io.InvalidObjectException;
@@ -18,6 +19,7 @@ import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
 import java.io.Serial;
 import java.util.Map;
+import java.util.LinkedHashMap;
 import java.util.Objects;
 
 /** Private, retained-only local Iceberg SDK view. No current-object, write, delete or public catalog route. */
@@ -28,7 +30,11 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     private final transient ObjectLocation location;
     private final transient ObjectStoreAccessorProvider owner;
     private final transient ObjectStoreAccessor accessor;
+    private static final int MAX_PLANNING_RECEIPTS = 64;
+    private static final float PLANNING_CACHE_LOAD_FACTOR = 0.75f;
     private final transient Map<String, ExactObjectRevision> members;
+    private final transient IcebergCompactionAdmission.MetadataMembers metadataMembers;
+    private final transient LinkedHashMap<String, ExactObjectRevision> metadataCache;
     private final transient IcebergExactObjectScope scope;
     private final transient int windowBytes;
     private final transient int maxStreams;
@@ -42,7 +48,21 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
             Map<String, ExactObjectRevision> members, int windowBytes, int maxStreams) {
         Objects.requireNonNull(owner, "owner");
         try {
-            return new IcebergRetainedFileIO(warehouse, location, owner, members, windowBytes, maxStreams);
+            return new IcebergRetainedFileIO(warehouse, location, owner, members, null, windowBytes, maxStreams);
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeOnFailure(failure, owner);
+            throw failure;
+        }
+    }
+
+    /** The official SDK metadata traversal uses the original retained membership point owner. */
+    static IcebergRetainedFileIO openPlanning(String warehouse, ObjectLocation location,
+            ObjectStoreAccessorProvider owner, IcebergCompactionAdmission.MetadataMembers metadataMembers,
+            int windowBytes, int maxStreams) {
+        Objects.requireNonNull(owner, "owner");
+        try {
+            return new IcebergRetainedFileIO(warehouse, location, owner, Map.of(),
+                    Objects.requireNonNull(metadataMembers), windowBytes, maxStreams);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeOnFailure(failure, owner);
             throw failure;
@@ -50,7 +70,8 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     }
 
     private IcebergRetainedFileIO(String warehouse, ObjectLocation location, ObjectStoreAccessorProvider owner,
-            Map<String, ExactObjectRevision> members, int windowBytes, int maxStreams) {
+            Map<String, ExactObjectRevision> members, IcebergCompactionAdmission.MetadataMembers metadataMembers,
+            int windowBytes, int maxStreams) {
         this.location = Objects.requireNonNull(location, "location");
         this.owner = owner;
         scope = new IcebergExactObjectScope(warehouse, location, owner);
@@ -58,7 +79,10 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
         this.windowBytes = windowBytes;
         this.maxStreams = maxStreams;
         this.members = Map.copyOf(members);
-        if (this.members.isEmpty()) {
+        this.metadataMembers = metadataMembers;
+        this.metadataCache = metadataMembers == null ? null : new LinkedHashMap<>(MAX_PLANNING_RECEIPTS,
+                PLANNING_CACHE_LOAD_FACTOR, true);
+        if (this.members.isEmpty() == (metadataMembers == null)) {
             throw new IllegalArgumentException("Retained Iceberg view has no admitted objects");
         }
         for (var member : this.members.entrySet()) {
@@ -78,7 +102,7 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     synchronized void requireRetainedMembers(CatalogWriteObjectReservation.Plan plan,
             Map<String, CatalogObjectMembership.Receipt> expected) {
         requireOpen();
-        if (expected.size() != members.size()) {
+        if (metadataMembers != null || expected.size() != members.size()) {
             throw new IllegalArgumentException("Iceberg retained view differs from the original membership");
         }
         for (var entry : expected.entrySet()) {
@@ -120,9 +144,39 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
     public InputFile newInputFile(String path) {
         requireOpen();
         String relative = scope.relative(path);
-        var revision = members.get(path);
+        var revision = metadataMembers == null ? members.get(path) : planningMember(path, relative);
         if (revision == null) throw new IllegalArgumentException("Iceberg file is outside the retained object set");
         return new IcebergExactInputFile(path, relative, revision, location, accessor, windowBytes, this);
+    }
+
+    private ExactObjectRevision planningMember(String path, String relative) {
+        if (!relative.startsWith("metadata/") || relative.length() <= "metadata/".length()) {
+            throw new IllegalArgumentException("Iceberg planning may only read original retained metadata");
+        }
+        synchronized (this) {
+            requireOpen();
+            var cached = metadataCache.get(path);
+            if (cached != null) return cached;
+        }
+        // A point lookup shares the same bounded read resource owner and must leave before close.
+        try (var lookup = retainRead()) {
+            var receipt = Objects.requireNonNull(metadataMembers.require(path));
+            if (!path.equals(receipt.uri()) || !location.revisionScopeSha256().equals(receipt.namespaceId())) {
+                throw new IllegalStateException("Iceberg planning member differs from its original retained URI");
+            }
+            var revision = location.exactRevision(relative, receipt.version(), receipt.bytes());
+            scope.require(path, revision);
+            synchronized (this) {
+                requireOpen();
+                metadataCache.put(path, revision);
+                if (metadataCache.size() > MAX_PLANNING_RECEIPTS) {
+                    var oldest = metadataCache.keySet().iterator();
+                    oldest.next();
+                    oldest.remove();
+                }
+            }
+            return revision;
+        }
     }
 
     @Override
@@ -158,6 +212,7 @@ final class IcebergRetainedFileIO implements IcebergOriginalFileIO, IcebergExact
         if (active != 0) throw new IllegalStateException("Retained Iceberg stream owners have not drained");
         if (!retired) {
             retired = true;
+            if (metadataCache != null) metadataCache.clear();
             try {
                 owner.close();
             } catch (RuntimeException | Error failure) {

@@ -125,7 +125,7 @@ class PaimonScopedSplitExecutionTest {
                     metadata.getTableHandle(session, new SchemaTableName("db", "rows")));
             assertThat(binding.statistics().rowCount()).isEqualTo(2);
             write(table, 99);
-            var manager = new PaimonSplitManager(catalog, registry);
+            var manager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
             var source = manager.getSplits(ConnectorTransactionHandle.empty(), session, binding.handle(),
                     DynamicFilter.ALL, Constraint.EMPTY);
             var splits = new ArrayList<org.pangrova.connector.api.metadata.ConnectorSplit>();

@@ -48,6 +48,20 @@ public final class ColumnarBatch implements ReadableBatch {
     }
 
     /**
+     * Borrows an already decoded synchronous Arrow batch. The caller retains
+     * all vector and allocator ownership; closing only invalidates this view.
+     * The caller must keep the original root open until the view has closed.
+     */
+    public static ColumnarBatch borrow(VectorSchemaRoot root) {
+        Objects.requireNonNull(root, "Original Arrow root");
+        int rows = root.getRowCount();
+        if (rows < 0 || root.getFieldVectors().stream().anyMatch(vector -> vector.getValueCount() != rows)) {
+            throw new IllegalArgumentException("Borrowed Arrow root differs from its row count");
+        }
+        return new ColumnarBatch(null, root);
+    }
+
+    /**
      * Opens exactly one plain batch, validating framing and advertised dimensions
      * before a sink sees any values. Empty input is malformed; a zero-row batch
      * must still carry its schema and EOS. Input position and limit are unchanged.

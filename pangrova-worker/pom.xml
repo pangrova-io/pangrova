@@ -29,6 +29,7 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-shuffle-pangrova</artifactId><scope>test</scope></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-indexing-api</artifactId></dependency>
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-file</artifactId></dependency>
+        <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-generation-api</artifactId></dependency>
   <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-security-api</artifactId></dependency>
 
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-connector-api</artifactId></dependency>
@@ -283,9 +284,10 @@
                             <classifier>native-fixtures</classifier>
                             <includes>
                                 <include>org/pangrova/testing/nativefixture/**</include>
-                                <include>org/pangrova/worker/task/WorkerIncarnationControlFixture.class</include>
-                                <include>org/pangrova/worker/catalog/PaimonRetainedWorkerReadFixture.class</include>
-                                <include>org/pangrova/worker/catalog/ExactSourceFileReader.class</include>
+                                <include>org/pangrova/worker/task/WorkerIncarnationControlFixture*.class</include>
+                                <include>org/pangrova/worker/catalog/PaimonRetainedWorkerReadFixture*.class</include>
+                                <include>org/pangrova/worker/catalog/PaimonIssuedWorkerFixture*.class</include>
+                                <include>org/pangrova/worker/catalog/ExactSourceFileReader*.class</include>
                             </includes>
                             <archive>
                                 <manifestEntries>

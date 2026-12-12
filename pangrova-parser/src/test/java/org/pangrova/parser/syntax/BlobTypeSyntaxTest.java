@@ -28,7 +28,7 @@ class BlobTypeSyntaxTest {
         assertThat(create.columns()).hasSize(3);
         assertThat(create.columns().get(1).name()).isEqualTo("image");
         assertThat(create.columns().get(1).type()).isEqualTo(
-                new org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType(
+                org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType.of(
                         org.pangrova.parser.api.enums.BaseType.BLOB));
     }
 
@@ -65,7 +65,7 @@ class BlobTypeSyntaxTest {
                 "CREATE TABLE t (id BIGINT, data blob)");
         CreateTableStatement create = (CreateTableStatement) stmt;
         assertThat(create.columns().get(1).type()).isEqualTo(
-                new org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType(
+                org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType.of(
                         org.pangrova.parser.api.enums.BaseType.BLOB));
     }
 
@@ -74,7 +74,7 @@ class BlobTypeSyntaxTest {
         CreateTableStatement create = (CreateTableStatement) parser.parse(
                 "CREATE TABLE files (id BIGINT, content VARBINARY)");
         assertThat(create.columns().get(1).type())
-                .isEqualTo(new DataTypeSpec.PrimitiveType(BaseType.VARBINARY));
+                .isEqualTo(DataTypeSpec.PrimitiveType.of(BaseType.VARBINARY));
         assertThat(parser.parse("SELECT CAST(NULL AS VARBINARY) AS content"))
                 .isInstanceOf(Query.class);
     }

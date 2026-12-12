@@ -11,7 +11,7 @@ import org.pangrova.scheduler.speculation.SpeculativeTaskLauncher;
 import org.pangrova.coordinator.CanonicalTaskRequestTestFixture;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.coordinator.task.TaskCancelRetrier;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;

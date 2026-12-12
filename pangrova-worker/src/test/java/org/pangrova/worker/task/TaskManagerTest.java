@@ -6,14 +6,10 @@ import net.jqwik.api.ForAll;
 import net.jqwik.api.Property;
 import net.jqwik.api.constraints.IntRange;
 
-import org.pangrova.protocol.execution.PlanFragment;
-import org.pangrova.protocol.execution.PlanNodeId;
-import org.pangrova.execution.api.identity.QueryId;
-import org.pangrova.protocol.execution.TaskDescriptor;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 
-import java.util.Collections;
-import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -52,7 +48,7 @@ class TaskManagerTest {
             pool.submit(() -> {
                 try {
                     startBarrier.await();
-                    String id = manager.submitTask(buildDescriptor());
+                    String id = manager.submitTask(buildRequest(manager));
                     taskIds.add(id);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -91,7 +87,7 @@ class TaskManagerTest {
             pool.submit(() -> {
                 try {
                     startBarrier.await();
-                    String id = manager.submitTask(buildDescriptor());
+                    String id = manager.submitTask(buildRequest(manager));
                     taskIds.add(id);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
@@ -112,26 +108,17 @@ class TaskManagerTest {
         }
     }
 
-    private static TaskDescriptor buildDescriptor() {
-        return new TaskDescriptor(
-                new QueryId("test-query"),
-                new TestPlanFragment(),
-                List.of(),
-                Map.of(), 0, 0, "COMPUTE", org.pangrova.protocol.execution.TaskResourceLimit.NONE);
-    }
+    private static final java.util.concurrent.atomic.AtomicInteger TASK_COUNTER =
+            new java.util.concurrent.atomic.AtomicInteger();
 
-    /**
-     * Minimal PlanFragment implementation for testing — no real plan logic needed.
-     */
-    private static final class TestPlanFragment implements PlanFragment {
-        @Override
-        public PlanNodeId getId() {
-            return new PlanNodeId("test-node");
-        }
-
-        @Override
-        public List<PlanNodeId> getChildFragmentIds() {
-            return Collections.emptyList();
-        }
+    private static SubmitTaskRequest buildRequest(TaskManager manager) {
+        var base = CanonicalTaskRequestTestFixture.builder(
+                "task-" + TASK_COUNTER.incrementAndGet(), "test-query", 0, 0,
+                TaskKind.TASK_KIND_READ,
+                "plan".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return SubmitTaskRequest.from(base
+                .setAttempt(base.getAttempt().toBuilder()
+                        .setWorkerExecutionIdentity(manager.workerExecutionIdentity().toProto()))
+                .build());
     }
 }

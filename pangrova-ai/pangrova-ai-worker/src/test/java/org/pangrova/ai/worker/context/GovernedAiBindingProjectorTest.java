@@ -22,7 +22,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class GovernedAiBindingProjectorTest {
     @Test
     void embeddingBindingHasOneCompleteCanonicalProjectionAndNoCallerSelectedOperation() {
-        var expected = new BoundAiInvocation("invocation", "model", "v1", new byte[32], AiOperation.EMBEDDING,
+        var expected = new BoundAiInvocation("invocation", "model", "v1", new byte[32], "b".repeat(32).getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                AiOperation.EMBEDDING,
                 "task:invocation", new AiRequestConstraints(900, 100, 128, 256), 3, 8, 11, 1024, 2048, 0, 384);
         assertThat(GovernedAiBindingProjector.fromAdmitted(binding())).isEqualTo(expected).hasSameHashCodeAs(expected);
         assertThat(GovernedAiBindingProjector.fromAdmitted(binding().toBuilder().setResources(binding().getResources()
@@ -55,11 +56,25 @@ class GovernedAiBindingProjectorTest {
         assertThat(actual.maxProviderAttempts()).isEqualTo(11);
     }
 
+    @Test
+    void deploymentContractMustBePresentAndDistinctFromThePublicSignature() {
+        var binding = binding();
+        assertThatThrownBy(() -> GovernedAiBindingProjector.fromAdmitted(
+                binding.toBuilder().setModel(binding.getModel().toBuilder()
+                        .clearBindingContractSha256()).build()))
+                .isInstanceOf(AiInvocationException.class);
+        assertThatThrownBy(() -> GovernedAiBindingProjector.fromAdmitted(
+                binding.toBuilder().setModel(binding.getModel().toBuilder().setBindingContractSha256(
+                        binding.getModel().getModel().getSignatureSha256())).build()))
+                .isInstanceOf(AiInvocationException.class);
+    }
+
     private static OperatorBinding binding() {
         return OperatorBinding.newBuilder().setPlanNodeId("invocation")
                 .setCapability(BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
                 .setModel(ModelBinding.newBuilder().setModel(VersionedRef.newBuilder().setId("model")
                         .setVersion("v1").setSignatureSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32)))
                         .setOutputType(VectorLogicalType.create(384)).setRequestLimits(ModelRequestLimits.newBuilder()
                                 .setMaxInputTokens(900).setMaxOutputTokens(100).setMaxRequestBytes(128).setMaxResponseBytes(256)))
                 .setResources(OperatorResourceRequirement.newBuilder().setProviderConcurrency(3).setProviderItems(8)

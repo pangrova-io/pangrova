@@ -4,6 +4,8 @@
 // Lifecycle: PENDING → RUNNING → FLUSHING → FINISHED/FAILED/CANCELLED
 // Terminal states are monotonic — no further transitions once reached.
 #include "engine/executor/driver/TaskExecutor.h"
+#include "engine/executor/driver/SelectedSourceReads.h"
+#include "lance/SelectedLanceReadUnit.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -11,7 +13,6 @@
 
 #include "jni/RuntimeInitializer.h"
 #include "pangrova/protocol/v2/result.pb.h"
-#include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/runner/VeloxTaskRunner.h"
 
 // Logging for dynamic filter column index out-of-bounds warnings.
@@ -22,6 +23,114 @@ namespace pangrova::executor {
 
 const std::string& TaskExecutor::callbackContext() const { return config_.callback_context; }
 bool TaskExecutor::isResultTask() const { return config_.is_result_task; }
+
+void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
+  using namespace protocol::v2;
+  struct StorageOwner final {
+    std::shared_ptr<const ObjectStoreExecutionBinding> storage;
+    std::shared_ptr<const lance::LanceStorageContext> authority;
+  };
+  std::unordered_map<std::string, StorageOwner> owners;
+  for (auto& split : config.splits) {
+    if (split.file_format != pangrova::split::FileFormatType::LANCE) continue;
+    FileSplitDetail detail;
+    if (!detail.ParseFromString(split.lance_read_unit)) {
+      throw std::invalid_argument("Invalid original parsed Lance read unit");
+    }
+    const bool scalar = detail.has_lance_scalar_index();
+    const bool official = detail.has_lance_official_index();
+    const bool history = detail.has_lance_realtime_history();
+    if (!scalar && !official && !history && (!detail.has_scan_partition() ||
+        !detail.scan_partition().has_exact_read_receipts())) continue;
+    const auto& partition = detail.scan_partition();
+    const auto& lookup = detail.lance_scalar_index();
+    const auto& ranked = detail.lance_official_index();
+    const auto& events = detail.lance_realtime_history();
+    const auto& accepted = scalar ? lookup.accepted_snapshot()
+        : official ? ranked.accepted_snapshot() : history ? events.stage().accepted_base()
+        : partition.accepted_snapshot();
+    const bool read = config.task_type == TASK_KIND_READ && config.operator_bindings.empty();
+    const bool retainedCompute = config.task_type == TASK_KIND_SHUFFLE_WRITE &&
+        config.operator_bindings.empty() && !config.is_result_task && config.shuffle_execution.has_value() &&
+        config.num_shuffle_partitions > 0 && config.control_epoch != 0 && config.attempt_id != 0 &&
+        config.fencing_token != 0;
+    bool exportPartition = false;
+    if (config.task_type == TASK_KIND_BACKGROUND_EXPORT && config.operator_bindings.size() == 1) {
+      const auto& binding = config.operator_bindings.begin()->second;
+      const auto& output = binding.output_artifact();
+      exportPartition = binding.has_output_artifact() && output.has_tabular_output_schema() &&
+          output.execution_kind() == ARTIFACT_EXECUTION_KIND_EXPORT &&
+          output.work_kind() == ARTIFACT_WORK_KIND_RELATIONAL_PARTITION;
+    }
+    if ((scalar ? (!read || !split.selected_scalar_qualified || !lookup.has_accepted_snapshot()
+                          || !lookup.has_exact_read_receipts())
+                : official ? (!read || !split.selected_official_index_qualified || split.official_read_intent.empty()
+                    || !ranked.has_accepted_snapshot() || !ranked.has_exact_read_receipts())
+                : history ? (!read || !split.selected_realtime_history_qualified ||
+                    !events.has_stage() || !events.stage().has_accepted_base() || !events.has_manifest())
+                : ((!read && !exportPartition && !retainedCompute) || !partition.has_accepted_snapshot()))
+        || split.selected_lance || !accepted.has_catalog() ||
+        accepted.tenant_id() != config.tenant_id || config.tenant_id.empty() ||
+        accepted.dataset_uri() != split.file_path || std::to_string(accepted.version()) != split.source_snapshot ||
+        (!scalar && !official && !history && split.data_object_id != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":" +
+            std::to_string(partition.partition_id())) || split.start_offset != 0 || split.length != 0 ||
+        config.deadline_epoch_ms <= 0 || config.resource_limit.max_object_store_read_bytes <= 0 ||
+        config.resource_limit.max_memory_bytes <= 0 || config.owner_id.empty() ||
+        config.owner_incarnation.empty() || config.owner_fencing_token == 0) {
+      throw std::invalid_argument("Selected Lance read requires its original admitted task and bounded grant");
+    }
+    // The parser supplied this canonical Worker-local storage binding from
+    // the actual resolved deployment. Reuse one local owner per exact binding.
+    auto found = owners.find(split.storage_binding);
+    if (found == owners.end()) {
+      auto storage = std::make_shared<ObjectStoreExecutionBinding>();
+      if (!storage->ParseFromString(split.storage_binding) || !storage->has_s3() ||
+          storage->tenant_id() != config.tenant_id || !storage->has_catalog()) {
+        throw std::invalid_argument("Selected Lance read requires its original local S3 storage");
+      }
+      auto authority = std::make_shared<const lance::LanceStorageContext>(split.storage_binding);
+      found = owners.emplace(split.storage_binding, StorageOwner{std::move(storage), std::move(authority)}).first;
+    }
+    if (found->second.storage->catalog().SerializeAsString() != accepted.catalog().SerializeAsString()) {
+      throw std::invalid_argument("Selected Lance read differs from its original resolved catalog");
+    }
+    if (scalar) {
+      if (!found->second.storage->has_qualified_lance_scalar_read()) {
+        throw std::invalid_argument("Original scalar local admission evidence is absent");
+      }
+      auto unit = lance::SelectedLanceReadUnit::fromOriginalS3Scalar(
+          lookup, found->second.storage, found->second.authority);
+      if (unit->dataObjectId() != split.data_object_id) {
+        throw std::invalid_argument("Original scalar selected identity differs");
+      }
+      split.selected_lance = std::move(unit);
+    } else if (official) {
+      if (!found->second.storage->has_qualified_lance_official_index_read()) {
+        throw std::invalid_argument("Original official local admission evidence is absent");
+      }
+      auto unit = lance::SelectedLanceReadUnit::fromOriginalS3Official(
+          ranked, found->second.storage, found->second.authority);
+      if (unit->dataObjectId() != split.data_object_id) {
+        throw std::invalid_argument("Original official selected identity differs");
+      }
+      split.selected_lance = std::move(unit);
+    } else if (history) {
+      if (!found->second.storage->has_qualified_lance_realtime_history_read()) {
+        throw std::invalid_argument("Original retained event local read evidence is absent");
+      }
+      auto unit = lance::SelectedLanceReadUnit::fromOriginalS3History(
+          events, found->second.storage, found->second.authority);
+      if (unit->dataObjectId() != split.data_object_id) {
+        throw std::invalid_argument("Original retained event selection identity differs");
+      }
+      split.selected_lance = std::move(unit);
+    } else {
+      split.selected_lance = lance::SelectedLanceReadUnit::fromOriginalS3(
+          partition, found->second.storage, found->second.authority);
+    }
+  }
+}
+
 
 TaskExecutor::TaskExecutor(TaskExecutorConfig config)
     : config_(std::move(config)),
@@ -78,6 +187,11 @@ void TaskExecutor::bindHandle(int64_t executor_handle, const TaskFailureReporter
 }
 
 void TaskExecutor::cancel() {
+  stopExecution();
+  if (config_.is_result_task) execution_driver_->discardResultOutput();
+}
+
+void TaskExecutor::stopExecution() {
   sealShuffleStarts();
   stopDeadlineWatchdog();
   if (lifecycle_.isTerminal()) return;
@@ -113,7 +227,7 @@ void TaskExecutor::releaseInternal() {
   if (lifecycle_.state() != ExecutorState::FINISHED) {
     router_.abortShuffle();
   }
-  cancel();
+  stopExecution();
   if (execution_driver_) {
     execution_driver_->join();
   }
@@ -355,41 +469,6 @@ void TaskExecutor::injectDynamicFilter(const protocol::v2::RuntimeFilterBinding&
   execution_driver_->injectDynamicFilter(binding);
 }
 
-void TaskExecutor::updateMemoryLimit(int64_t new_limit_bytes) {
-  // Velox SharedArbitrator capacity is fixed at initialization and cannot
-  // be dynamically resized. Instead, we use memory pressure signaling:
-  // when the new limit is lower than current usage, trigger AsyncDataCache
-  // shrink to free cached data and reduce memory footprint.
-  auto* memGovernor = pangrova::jni::globalVeloxMemoryGovernor();
-  if (!memGovernor) {
-    return;
-  }
-
-  int64_t current_used = memGovernor->usedMemory();
-
-#if __has_include(<glog/logging.h>)
-  LOG(INFO) << "memory_limit_update"
-            << " task_id=" << config_.task_id
-            << " trace_id=" << trace_id_
-            << " new_limit_bytes=" << new_limit_bytes
-            << " current_used_bytes=" << current_used
-            << " total_capacity_bytes=" << memGovernor->totalMemory();
-#endif
-
-  if (new_limit_bytes > 0 && current_used > new_limit_bytes) {
-    // Current usage exceeds the new limit — signal memory pressure
-    // to AsyncDataCache to evict cached data and free memory.
-    auto* cache = pangrova::jni::globalAsyncDataCache();
-    if (cache) {
-      double usage_pct = (memGovernor->totalMemory() > 0)
-          ? (static_cast<double>(current_used) /
-             static_cast<double>(memGovernor->totalMemory()) * 100.0)
-          : 100.0;
-      memGovernor->signalMemoryPressure(cache, usage_pct);
-    }
-  }
-}
-
 void TaskExecutor::setTraceId(const std::string& trace_id) {
   trace_id_ = trace_id;
   config_.trace_id = trace_id;
@@ -411,6 +490,10 @@ pangrova::shuffle::SerializedShuffleQueue* TaskExecutor::serializedShuffleQueue(
 
 observability::NativeMetricsCollector& TaskExecutor::metricsCollector() {
   return metrics_collector_;
+}
+
+std::optional<std::string> TaskExecutor::writeOutputMetadataDigest() const {
+  return execution_driver_ ? execution_driver_->writeOutputMetadataDigest() : std::nullopt;
 }
 
 std::optional<protocol::v2::NativeObjectReadStats> TaskExecutor::objectReadStats() const {

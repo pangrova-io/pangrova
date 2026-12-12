@@ -24,7 +24,7 @@ public record GenerationPage(
         kind = Objects.requireNonNull(kind, "kind must not be null");
         splits = List.copyOf(splits);
         dependencyPageIds = List.copyOf(dependencyPageIds);
-        requireUniqueInputs(splits, dependencyPageIds);
+        requireUniqueInputs(kind, splits, dependencyPageIds);
         requireInputsForKind(kind, splits, dependencyPageIds);
     }
 
@@ -42,9 +42,14 @@ public record GenerationPage(
     }
 
     private static void requireUniqueInputs(
-            List<GenerationSplit> splits, List<String> dependencyPageIds) {
+            GenerationPageKind kind, List<GenerationSplit> splits, List<String> dependencyPageIds) {
         if (splits.isEmpty() && dependencyPageIds.isEmpty()) return;
-        if (new HashSet<>(sourceObjectIds(splits)).size() != splits.size()
+        // A relational page can own distinct logical reads of the same physical object.
+        // Its source allocation codec checks the exact source/object pair before dispatch.
+        var identities = kind.isRelational() ? splits.stream()
+                .map(split -> split.splitSha256().toLowerCase(java.util.Locale.ROOT)).toList()
+                : sourceObjectIds(splits);
+        if (new HashSet<>(identities).size() != splits.size()
                 || new HashSet<>(dependencyPageIds).size() != dependencyPageIds.size()
                 || dependencyPageIds.stream().anyMatch(id -> id == null || id.isBlank())) {
             throw new IllegalArgumentException("artifact page inputs must have unique identities");

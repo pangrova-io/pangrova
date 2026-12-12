@@ -2,22 +2,24 @@ package org.pangrova.table.api.maintenance;
 
 import org.pangrova.common.api.annotation.Internal;
 
-import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 
-/**
- * Provides the set of table names that are candidates for maintenance operations.
- *
- * <p>Implementations may query a metadata catalog, read from a configuration file,
- * or derive the list from active streaming pipelines.</p>
- */
+/** Bounded, ordered discovery of candidates; eligibility is rechecked at execution. */
 @FunctionalInterface
 @Internal
 public interface MaintenanceTableSource {
 
-    /**
-     * Returns the current set of table names eligible for maintenance.
-     *
-     * @return collection of fully-qualified table names
-     */
-    Collection<String> listManagedTables();
+    /** Stable catalog id of the last record examined, even when every record was ineligible. */
+    record Page(List<String> candidates, Optional<UUID> nextAfter) {
+        public Page {
+            candidates = List.copyOf(candidates);
+            Objects.requireNonNull(nextAfter, "nextAfter");
+        }
+    }
+
+    /** Empty nextAfter ends this pass. Mutations behind the cursor are revisited on the next pass. */
+    Page scanAfter(Optional<UUID> after, int limit);
 }

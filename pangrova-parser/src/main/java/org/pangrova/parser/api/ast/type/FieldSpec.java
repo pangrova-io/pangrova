@@ -16,9 +16,9 @@ public record FieldSpec(String name, DataTypeSpec type) {
     }
 
     /**
-     * Returns the canonical string representation of this field (e.g. "city VARCHAR").
+     * Returns the canonical string representation with a delimited field name.
      */
     public String toCanonicalString() {
-        return name + " " + type.toCanonicalString();
+        return "\"" + name.replace("\"", "\"\"") + "\" " + type.toCanonicalString();
     }
 }

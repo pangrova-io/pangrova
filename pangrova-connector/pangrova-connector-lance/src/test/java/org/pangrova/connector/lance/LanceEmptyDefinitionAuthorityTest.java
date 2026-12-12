@@ -45,6 +45,46 @@ class LanceEmptyDefinitionAuthorityTest extends ContainerTestBase {
         verify(MigratedPostgres.create(), warehouse);
     }
 
+    @Test
+    void explicitEventDefinitionIsMetadataButNotAnOrdinaryDataSnapshot() throws Exception {
+        verifyEventDeclaration(MigratedPostgres.create(), warehouse);
+    }
+
+    static void verifyEventDeclaration(DataSource source, Path warehouse) throws Exception {
+        String catalog = "event_definition";
+        var store = new LanceCatalogStore(authority(source, warehouse, catalog));
+        var session = LanceSplitManagerTest.session("tenant-a");
+        var metadata = new LanceMetadata(catalog, warehouse.toString(), () -> store, Optional.empty());
+        var splits = new LanceSplitManager(Optional.empty(), () -> store, catalog, warehouse.toString());
+        var table = new SchemaTableName("db", "events");
+        store.createSchema(catalog, "tenant-a", table.schema());
+        var columns = org.pangrova.connector.api.metadata.RealtimeCdcEventSchema.columns().stream()
+                .map(column -> new LanceColumn(column.name(), column.type(),
+                        org.pangrova.types.mapping.PangrovaTypeConverter.toType(column.type()).getTypeSignature()))
+                .toList();
+        var names = columns.stream().map(LanceColumn::name).toList();
+        var properties = Map.of(org.pangrova.common.enums.CdcTargetKind.PROPERTY,
+                org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE.name());
+        // This is the durable, metadata-only original v0 definition, not a fabricated Native publication.
+        byte[] fence = org.pangrova.common.crypto.Sha256Digests.sha256().digest(
+                String.join(",", names).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var original = new LanceTableHandle(catalog, "tenant-a", table, "event-table-id",
+                warehouse.resolve("events.lance").toString(), columns, properties, fence, 0, 1, 0);
+        store.create(original);
+        var handle = metadata.getTableHandle(session, table);
+        assertThat(metadata.getTableMetadata(session, handle).columns()).containsExactlyElementsOf(names);
+        assertThat(metadata.getColumnHandles(session, handle).keySet()).containsExactlyInAnyOrderElementsOf(names);
+        assertThat(metadata.realtimeEventBaseVersion(session, handle)).isZero();
+        assertThat(metadata.retainedRealtimeHistoryBase(session, handle)).isEmpty();
+        assertThatThrownBy(() -> metadata.bindRead(session, handle))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("retained shard selection");
+        assertThatThrownBy(() -> metadata.getTableStatistics(session, handle))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("retained shard selection");
+        assertThatThrownBy(() -> splits.getSplits(ConnectorTransactionHandle.empty(), session, handle,
+                DynamicFilter.ALL, Constraint.EMPTY))
+                .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("retained shard selection");
+    }
+
     static void verify(DataSource source, Path warehouse) throws Exception {
         String catalog = "empty_definition";
         var store = new LanceCatalogStore(authority(source, warehouse, catalog));

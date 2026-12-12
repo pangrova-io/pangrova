@@ -1,44 +1,47 @@
-use std::env;
-use std::fs;
-use std::path::PathBuf;
-
+// Native callback fixture links only in the explicitly requested fixture
+// target. The ordinary SDK graph has no C++ fixture dependency.
 fn main() {
-    // These shared sources are compiled by both SDK crates. Declare their
-    // owner markers for rustc's checked cfg vocabulary, but the legacy crate
-    // never selects the modern reader/writer implementations.
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_semantic_output)");
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_local_stage_output)");
     println!("cargo:rustc-check-cfg=cfg(pangrova_sdk_modern_storage)");
-    let crate_root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo manifest root"));
-    let protocol = crate_root.join("../../pangrova-protocol/src/main/proto");
-    let imports = crate_root.join("../../pangrova-protocol/src/main/proto-imports");
-    let directory = protocol.join("pangrova/protocol/v2");
-    let mut inputs: Vec<PathBuf> = fs::read_dir(&directory)
-        .expect("Canonical Pangrova v2 sources are required; mirrored Rust protocols are forbidden")
-        .map(|entry| entry.expect("Canonical protocol directory entry").path())
-        .filter(|path| {
-            path.extension()
-                .is_some_and(|extension| extension == "proto")
-        })
-        .collect();
-    inputs.sort();
-    assert!(
-        !inputs.is_empty(),
-        "Canonical Pangrova v2 protocol tree is empty"
-    );
-    println!("cargo:rerun-if-changed={}", protocol.display());
-    println!("cargo:rerun-if-changed={}", imports.display());
-    println!("cargo:rerun-if-env-changed=PROTOC");
-    println!("cargo:rerun-if-env-changed=PROTOC_INCLUDE");
+    #[cfg(feature = "native-read-abi")]
+    generate_canonical_protocol();
+    if std::env::var_os("CARGO_FEATURE_SNAPSHOT_READER").is_some() {
+        println!("cargo:rustc-cfg=pangrova_sdk_semantic_output");
+    }
+    if std::env::var_os("CARGO_FEATURE_STAGED_WRITER").is_some() {
+        println!("cargo:rustc-cfg=pangrova_sdk_local_stage_output");
+    }
+    println!("cargo:rerun-if-env-changed=PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS");
+    if std::env::var_os("CARGO_FEATURE_NATIVE_OWNER_FIXTURES").is_none() {
+        return;
+    }
+    let path = std::env::var_os("PANGROVA_JOINED_OWNER_FIXTURE_LINK_ARGS")
+        .expect("actual Native fixture link arguments");
+    let arguments = std::fs::read_to_string(&path).expect("read actual Native fixture link arguments");
+    println!("cargo:rerun-if-changed={}", std::path::Path::new(&path).display());
+    for argument in arguments.lines().filter(|line| !line.is_empty()) {
+        let input = argument.strip_prefix("-L").unwrap_or(argument);
+        if std::path::Path::new(input).is_absolute() {
+            println!("cargo:rerun-if-changed={input}");
+        }
+        println!("cargo:rustc-link-arg={argument}");
+    }
+}
+
+#[cfg(feature = "native-read-abi")]
+fn generate_canonical_protocol() {
+    println!("cargo:rustc-cfg=pangrova_sdk_modern_storage");
+    let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")
+        .expect("Cargo manifest root")).join("../..");
+    let descriptor = root.join(".pangrova/scripts/proto-descriptors/canonical-v2.descriptor");
+    println!("cargo:rerun-if-changed={}", descriptor.display());
+    println!("cargo:rerun-if-changed={}", root.join("pangrova-protocol/src/main/proto").display());
+    println!("cargo:rerun-if-changed={}", root.join("pangrova-protocol/src/main/proto-imports").display());
     let mut config = prost_build::Config::new();
     config.include_file("canonical.rs");
-    // Deterministic map ordering preserves Java/C++ canonical provenance hashes.
     config.btree_map(["."]);
-    config.file_descriptor_set_path(
-        PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"))
-            .join("canonical_v2.descriptor.bin"),
-    );
-    config
-        .compile_protos(&inputs, &[protocol, imports])
-        .expect("Generate Rust messages from the sole canonical Pangrova v2 protocol tree");
+    config.file_descriptor_set_path(descriptor).skip_protoc_run()
+        .compile_protos(&[] as &[std::path::PathBuf], &[] as &[std::path::PathBuf])
+        .expect("Generate Rust messages from the checked canonical Pangrova v2 descriptor");
 }

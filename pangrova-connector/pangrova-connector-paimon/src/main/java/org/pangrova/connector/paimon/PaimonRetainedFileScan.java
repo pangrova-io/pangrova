@@ -13,6 +13,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -24,6 +25,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HexFormat;
@@ -114,7 +116,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     public synchronized org.pangrova.connector.api.metadata.table.ConnectorReadSelection readSelection() {
         requireActiveOwner();
         if (selection == null) {
-            var selected = PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.ordered().size());
+            var selected = PaimonRetainedReadSelection.from(publication, prepared.table(), prepared.statistics());
             requireActiveOwner();
             selection = selected;
         }
@@ -149,10 +151,42 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     public synchronized PaimonRetainedFileRead.Candidate nativeCandidate(Split expected,
             SourceCatalogDeclaration catalog) {
         requireActiveOwner();
-        var file = requireFile(expected);
-        var candidate = new PaimonRetainedFileRead.Candidate(file.ordinal(), nativeDescriptor(file, catalog));
+        var candidate = nativeCandidate(requireFile(expected), catalog);
         requireActiveOwner();
         return candidate;
+    }
+
+    /**
+     * Reconcile and transfer at most one immutable descriptor cohort at a time.
+     * The live retained owner and checkpoint surround each metadata operation, including the callback.
+     * A failed or incomplete visit never certifies the SDK's complete inventory.
+     */
+    synchronized void visitNativeCandidates(SourceCatalogDeclaration catalog, Runnable checkpoint,
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) {
+        Objects.requireNonNull(checkpoint);
+        Objects.requireNonNull(visitor);
+        var ordered = prepared.ordered();
+        requireActiveOwner();
+        for (int start = 0; start < ordered.size(); start += PaimonRetainedFileRead.MAX_BATCH) {
+            checkpoint.run();
+            requireActiveOwner();
+            int end = Math.min(ordered.size(), start + PaimonRetainedFileRead.MAX_BATCH);
+            var batch = new ArrayList<PaimonRetainedFileRead.Candidate>(end - start);
+            for (int index = start; index < end; index++) {
+                checkpoint.run();
+                batch.add(nativeCandidate(requireFile(ordered.get(index)), catalog));
+            }
+            checkpoint.run();
+            visitor.accept(List.copyOf(batch));
+            checkpoint.run();
+            requireActiveOwner();
+        }
+        checkpoint.run();
+        requireActiveOwner();
+    }
+
+    private PaimonRetainedFileRead.Candidate nativeCandidate(File file, SourceCatalogDeclaration catalog) {
+        return new PaimonRetainedFileRead.Candidate(file.ordinal(), nativeDescriptor(file, catalog));
     }
 
     private org.pangrova.protocol.v2.DataSplit nativeDescriptor(File file, SourceCatalogDeclaration catalog) {
@@ -198,7 +232,7 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     }
 
     static DataSplit singleFile(DataSplit original, DataFileMeta selected) {
-        // Paimon 1.4.1's public DataSplit builder preserves the same physical
+        // The official SDK's public DataSplit builder preserves the same physical
         // partition/bucket context as filterDataFile, without rescanning every
         // sibling file on each completed-file checkpoint. No deletion file is admitted.
         return DataSplit.builder().withSnapshot(original.snapshotId()).withPartition(original.partition())
@@ -231,7 +265,8 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
     /** The accepted inventory's canonical URI order is also the immutable PG ordinal order. */
     private record IndexedReceipt(CatalogObjectMembership.Receipt receipt, long ordinal) {}
 
-    private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId) {
+    private record Prepared(FileStoreTable table, ReadBuilder builder, List<Split> ordered, Map<String, File> byId,
+            TableStatistics statistics) {
         Prepared {
             ordered = List.copyOf(ordered);
             byId = Map.copyOf(byId);
@@ -239,12 +274,17 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
 
         static Prepared of(FileStoreTable table, ReadBuilder builder, List<File> files) {
             var index = new HashMap<String, File>();
+            long rows = 0;
+            long bytes = 0;
             for (var file : files) {
+                rows = Math.addExact(rows, file.identity().rows());
+                bytes = Math.addExact(bytes, file.metadata().fileSize());
                 if (index.putIfAbsent(file.identity().id(), file) != null) {
                     throw new IllegalStateException("Duplicate Paimon retained file identity");
                 }
             }
-            return new Prepared(table, builder, files.stream().map(File::identity).toList(), index);
+            return new Prepared(table, builder, files.stream().map(File::identity).toList(), index,
+                    new TableStatistics(rows, bytes, files.size(), Map.of()));
         }
     }
 
@@ -255,6 +295,12 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
         checkpoint.run();
         var bound = PaimonRetainedSchema.open(input.head(), accepted.accepted().root().schemaFingerprint(), snapshot,
                 input.io(), PaimonManifestClosure.Budget.maximum());
+        return prepare(accepted, input, location, checkpoint, snapshot, bound);
+    }
+
+    private static Prepared prepare(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            ObjectLocation location, Runnable checkpoint, Snapshot snapshot, PaimonRetainedSchema.Bound bound)
+            throws IOException {
         checkpoint.run();
         var verified = PaimonCatalogAppendSession.requireAcceptedClosure(accepted, input, snapshot, bound, checkpoint);
         checkpoint.run();
@@ -266,6 +312,18 @@ public final class PaimonRetainedFileScan implements AutoCloseable {
                 checkpoint);
         checkpoint.run();
         return Prepared.of(table, builder, splits);
+    }
+
+    /** Borrow an already-open original input; its caller retains the close and owner obligations. */
+    static void readAcceptedRows(PaimonAcceptedRequest accepted, PaimonCatalogAppendSession.AcceptedInput input,
+            ObjectLocation location, Snapshot snapshot, PaimonRetainedSchema.Bound bound,
+            Consumer<PaimonRetainedPublication> owner, Consumer<InternalRow> rows) throws Exception {
+        var publication = accepted.accepted();
+        owner.accept(publication);
+        var scan = new PaimonRetainedFileScan(input, prepare(accepted, input, location, () -> {}, snapshot, bound),
+                publication, owner);
+        for (var split : scan.splits()) scan.read(split, rows);
+        owner.accept(publication);
     }
 
     private static List<File> reconcile(PaimonRetainedPublication accepted, Snapshot snapshot,

@@ -43,7 +43,7 @@ public final class TestConnectorHandleFactory implements ConnectorHandleFactory 
     @Override
     public CatalogHandle create(CatalogDescriptor descriptor) {
         ConnectorFactory factory = resolveFactory(descriptor.provider());
-        Connector connector = factory.create(descriptor.name(), descriptor.properties(),
+        Connector connector = factory.create(descriptor.name(), descriptor.providerProperties(),
                 new CatalogContext(controlPlanes.apply(descriptor),
                         sourceCatalogs.apply(descriptor)));
         LOG.info("Created test connector '{}' via provider '{}'",

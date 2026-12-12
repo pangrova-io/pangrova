@@ -1,6 +1,19 @@
 package org.pangrova.coordinator.streaming;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import com.google.protobuf.ByteString;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.IcebergCdcIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.OriginalSdkWriteAdmission;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ConnectorWriteBinding;
+import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
+import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.coordinator.CanonicalTaskRequestTestFixture;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
@@ -17,6 +30,8 @@ import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.persistence.query.api.exception.JournalWriteException;
 
 import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -24,8 +39,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerCdcTaskDispatcherTest {
 
-    @Test
-    void registersAndDispatchesTheExactCdcTask() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void registersAndDispatchesTheExactCdcTask(boolean originalSdk) {
         var tracker = new CoordinatorTaskTracker();
         var dispatched = new AtomicReference<SubmitTaskRequest>();
         var committed = new AtomicReference<List<TaskStateEvent>>();
@@ -52,6 +68,12 @@ class WorkerCdcTaskDispatcherTest {
                     assertThat(event.issuance().workerHttpPort()).isEqualTo(worker.httpPort());
                     assertThat(event.issuance().admissionSeal())
                             .isEqualTo(CanonicalTaskAdmissionSeals.create(request.taskRequest()).toByteArray());
+                    if (originalSdk) {
+                        var original = original(request.taskRequest());
+                        assertThat(event.issuance().physicalWrite().outputLocations())
+                                .containsExactlyElementsOf(original.allocation().uris());
+                    }
+
                 });
                 dispatched.set(request);
                 return new org.pangrova.execution.task.DispatchResult(
@@ -69,13 +91,15 @@ class WorkerCdcTaskDispatcherTest {
                     int parallelism, int concurrentStages, WorkerInfo selectedWorker) {
                 return org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
                         .setGrantId("grant").setCpuSlots(1)
-                        .setNativeMemoryBytes(1_048_576).build();
+                        .setNativeMemoryBytes(1_048_576).setSpillBytes(32_768)
+                        .setObjectStoreReadBytes(131_072).setObjectStoreWriteBytes(16_384).build();
             }
         };
         var adapter = new WorkerCdcTaskDispatcher(transport, selector, tracker, facts -> {
             journal.appendTaskIssuancesSync(facts);
             committed.set(facts);
-        });
+        }, request -> originalSdk ? Optional.of(original(request)) : Optional.empty(),
+                request -> originalSdk, originalSdk ? 24_576 : 0);
         var builder = CanonicalTaskRequestTestFixture.builder(
                 "task-1", "query-1", 0, 0, TaskKind.TASK_KIND_CDC_INGEST,
                 new byte[0])
@@ -83,8 +107,10 @@ class WorkerCdcTaskDispatcherTest {
                 .setSecurity(org.pangrova.protocol.v2.SecurityContext.newBuilder()
                         .setTenantId("tenant-a").setPrincipal("test-user"))
                 .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
-                        .setGrantId("task-1:grant").setCpuSlots(1).setNativeMemoryBytes(1_048_576))
-                .setCdcIngest(CdcTaskRequestsTest.binding());
+                        .setGrantId("task-1:grant").setCpuSlots(1).setNativeMemoryBytes(1_048_576)
+                        .setJvmHeapBytes(1_048_576))
+                .setCdcIngest(originalSdk ? CdcTaskRequestsTest.binding().toBuilder().setWrite(output()).build()
+                        : CdcTaskRequestsTest.binding());
         builder.setAttempt(builder.getAttempt().toBuilder().clearWorkerExecutionIdentity());
 
         adapter.dispatch(builder.build());
@@ -93,6 +119,17 @@ class WorkerCdcTaskDispatcherTest {
         assertThat(dispatched.get().taskRequest().getAttempt().getControlEpoch()).isEqualTo(19);
         assertThat(dispatched.get().taskRequest().getAttempt().getWorkerExecutionIdentity())
                 .isEqualTo(worker().workerExecutionIdentity().toProto());
+        var actual = dispatched.get().taskRequest().getResourceGrant();
+        if (originalSdk) {
+            assertThat(actual.getNativeMemoryBytes()).isEqualTo(524_288);
+            assertThat(actual.getJvmHeapBytes()).isEqualTo(524_288);
+            assertThat(actual.getSpillBytes()).isEqualTo(24_576);
+            assertThat(actual.getObjectStoreReadBytes()).isEqualTo(131_072);
+            assertThat(actual.getObjectStoreWriteBytes()).isEqualTo(16_384);
+            assertThat(actual.getGrantId()).isEqualTo("task-1:grant");
+        } else {
+            assertThat(actual).isEqualTo(builder.getResourceGrant());
+        }
         assertThat(tracker.getTaskRequest("task-1")).isSameAs(dispatched.get());
         assertThat(tracker.getTaskState("query-1", "task-1").name()).isEqualTo("SCHEDULED");
 
@@ -102,6 +139,27 @@ class WorkerCdcTaskDispatcherTest {
                 .hasMessageContaining("journal is closed");
         assertThat(tracker.getTaskRequest("rejected-task")).isNull();
         assertThat(dispatched.get().taskRequest().getAttempt().getTaskId()).isEqualTo("task-1");
+    }
+
+    private static final String CATALOG_ID = "00000000-0000-0000-0000-000000000003";
+
+    private static WriteOutputBinding output() {
+        var payload = ByteString.copyFromUtf8("original-cdc-merging-output");
+        return WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
+                .setCatalog(CatalogExecutionBinding.newBuilder().setConnectorProvider("iceberg")
+                        .setCatalogName("lake").setCatalogIncarnationId(CATALOG_ID).setCatalogRevision(1))
+                .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setPayload(payload)
+                        .setPayloadChecksum(ProtocolChecksums.sha256(payload)))).build();
+    }
+
+    private static OriginalSdkWriteAdmission.IcebergCdc original(org.pangrova.protocol.v2.TaskRequest task) {
+        var source = task.getCdcIngest();
+        var base = new IcebergIssuedWrite(CanonicalTaskAdmissionSeals.create(task),
+                new SourceCatalogDeployment("lake", CATALOG_ID, 1), "tenant-a", "db", "items",
+                UUID.fromString(source.getTargetTableUuid()), source.getBaseSnapshotId(), StorageType.S3,
+                new CatalogObjectMembership.Scope("a".repeat(64), "s3://fixture-bucket/warehouse/db/items"),
+                IcebergIssuedWrite.originalOutputHandleSha256(source.getWrite().toByteArray()));
+        return new OriginalSdkWriteAdmission.IcebergCdc(IcebergCdcIssuedWrite.forTask(base, task));
     }
 
     private static WorkerInfo worker() {

@@ -416,6 +416,14 @@ ArtifactRetrievalPlanner::prepare(
     const std::function<void()>& checkpoint) {
   pangrova::plan::validateSubstraitVersion(plan);
   auto preparation = std::make_shared<ArtifactRetrievalPreparation>();
+  // The existing pre-execution task owner also covers actual cold/warm
+  // artifact materialization. The cache does not retain this owner or charge
+  // any scratch to a verified hit or a joined follower.
+  const auto materialize = [&](const proto::ArtifactObject& object, uint64_t remaining) {
+    auto* owner = scratchOwner ? &scratchOwner() : nullptr;
+    return resource::ImmutableArtifactCache::instance().materialize(
+        object, remaining, task_budget, {}, {}, {}, owner);
+  };
 
   std::vector<proto::RetrievalSourceDetail> details;
   for (const auto& relation : plan.relations()) {
@@ -521,13 +529,14 @@ ArtifactRetrievalPlanner::prepare(
               pangrova::capability::bm25ArtifactFormat().SerializeAsString()) {
         throw std::runtime_error("BM25 retrieval binding is incomplete");
       }
+      if (checkpoint) checkpoint();
       Bm25Query query = parseBm25Query(detail.invocation());
+      if (checkpoint) checkpoint();
       requireBm25ArtifactProperties(artifact);
       auto bm25_artifacts = buildBm25Artifacts(artifact);
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto corpus_file = ImmutableArtifactCache::instance().materialize(
-          *bm25_artifacts.corpus_stats, remaining, task_budget);
+      auto corpus_file = materialize(*bm25_artifacts.corpus_stats, remaining);
       preparation->downloaded_bytes += corpus_file.downloaded_bytes;
       auto corpus_stats = text::bm25::Bm25CorpusStatsCache::instance().getOrLoad(
           corpus_file.local_path);
@@ -540,9 +549,10 @@ ArtifactRetrievalPlanner::prepare(
       std::optional<text::bm25::Bm25PreparedQuery> prepared_query;
       if (bundles.size() > 1) {
         prepared_query.emplace(text::bm25::Bm25PreparedQuery::prepare(
-            query.tokens, query.k1, query.b, corpus_stats));
+            query.tokens, query.k1, query.b, corpus_stats, checkpoint));
       }
       for (const auto& ranges : groups) {
+        if (checkpoint) checkpoint();
         const auto& split = node_splits[ranges.front()];
         auto bundle_it = bundles.find(split.data_object_id);
         if (bundle_it == bundles.end()) {
@@ -552,13 +562,11 @@ ArtifactRetrievalPlanner::prepare(
         const auto& bundle = bundle_it->second;
         remaining = max_object_store_read_bytes -
             std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-        auto postings = ImmutableArtifactCache::instance().materialize(
-            *bundle.postings, remaining, task_budget);
+        auto postings = materialize(*bundle.postings, remaining);
         preparation->downloaded_bytes += postings.downloaded_bytes;
         remaining = max_object_store_read_bytes -
             std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-        auto locators = ImmutableArtifactCache::instance().materialize(
-            *bundle.locators, remaining, task_budget);
+        auto locators = materialize(*bundle.locators, remaining);
         preparation->downloaded_bytes += locators.downloaded_bytes;
 
         auto segment = text::bm25::Bm25SegmentCache::instance().getOrLoad(
@@ -567,24 +575,27 @@ ArtifactRetrievalPlanner::prepare(
           throw std::runtime_error(
               "BM25 segment metadata differs from its binding");
         }
-        auto row_positions = RowLocatorSidecar::readPhysicalRowPositions(
-            locators.local_path, bundle.locators->row_count());
+        auto& ranking_owner = scratchOwner ? scratchOwner() : resource::standaloneHeapResource();
+        auto row_positions = RowLocatorSidecar::readOwnedPhysicalRowPositions(
+            locators.local_path, bundle.locators->row_count(), ranking_owner, checkpoint);
         auto candidates = prepared_query
             ? segment->searchPhysicalRows(
-                *prepared_query, detail.exact_rescore_limit(), row_positions)
+                *prepared_query, detail.exact_rescore_limit(), row_positions, ranking_owner, checkpoint)
             : segment->searchPhysicalRows(
                 query.tokens, detail.exact_rescore_limit(), query.k1, query.b,
-                *corpus_stats, row_positions);
+                *corpus_stats, row_positions, ranking_owner, checkpoint);
         std::vector<uint64_t> positions;
         split::RetrievalCandidateRows::Scores scores;
         positions.reserve(candidates.size());
         scores.reserve(candidates.size());
         for (const auto& candidate : candidates) {
+          if (checkpoint && positions.size() % 256 == 0) checkpoint();
           if (candidate.document >= row_positions.size()) throw std::runtime_error("BM25 candidate has no row locator");
           auto position = row_positions[candidate.document];
           positions.push_back(position);
           scores.emplace(position, candidate.score);
         }
+        if (checkpoint) checkpoint();
         shareCandidates(node_splits, ranges, std::move(positions), std::move(scores));
         preparation->leases.push_back(std::move(postings));
         preparation->leases.push_back(std::move(locators));
@@ -594,6 +605,7 @@ ArtifactRetrievalPlanner::prepare(
         throw std::runtime_error(
             "BM25 binding contains objects outside this task partition");
       }
+      if (checkpoint) checkpoint();
       preparation->leases.push_back(std::move(corpus_file));
       preparation->split_overrides.emplace(
           detail.plan_node_id(), std::move(node_splits));
@@ -667,22 +679,19 @@ ArtifactRetrievalPlanner::prepare(
       checkpoint();
       uint64_t remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto graph = ImmutableArtifactCache::instance().materialize(
-          *bundle.graph, remaining, task_budget);
+      auto graph = materialize(*bundle.graph, remaining);
       preparation->downloaded_bytes += graph.downloaded_bytes;
       remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto vectors = ImmutableArtifactCache::instance().materialize(
-          *bundle.vectors, remaining, task_budget);
+      auto vectors = materialize(*bundle.vectors, remaining);
       preparation->downloaded_bytes += vectors.downloaded_bytes;
       remaining = max_object_store_read_bytes -
           std::min(max_object_store_read_bytes, preparation->downloaded_bytes);
-      auto locators = ImmutableArtifactCache::instance().materialize(
-          *bundle.locators, remaining, task_budget);
+      auto locators = materialize(*bundle.locators, remaining);
       preparation->downloaded_bytes += locators.downloaded_bytes;
 
       int64_t node_count = 0;
-      std::vector<int64_t> candidate_nodes;
+      pangrova::resource::OwnerVector<int64_t> candidate_nodes(&scratchOwner());
       if (hnsw) {
         auto index = vector::hnsw::HnswIndexCache::instance().getOrLoad(
             graph.local_path, dimension);
@@ -694,7 +703,7 @@ ArtifactRetrievalPlanner::prepare(
         }
         node_count = index->size();
         auto approximate = index->search(
-            query.data(), detail.candidate_limit(), search_parameter);
+            query.data(), detail.candidate_limit(), search_parameter, scratchOwner(), checkpoint);
         candidate_nodes.reserve(approximate.size());
         for (const auto& candidate : approximate) {
           candidate_nodes.push_back(candidate.node_id);
@@ -711,7 +720,7 @@ ArtifactRetrievalPlanner::prepare(
         }
         node_count = index->size();
         auto approximate = index->search(
-            query.data(), detail.candidate_limit(), search_parameter);
+            query.data(), detail.candidate_limit(), search_parameter, scratchOwner(), checkpoint);
         candidate_nodes.reserve(approximate.size());
         for (const auto& candidate : approximate) {
           candidate_nodes.push_back(candidate.node_id);
@@ -719,7 +728,7 @@ ArtifactRetrievalPlanner::prepare(
       }
       auto candidates = VectorCandidateRescorer::select(
           vectors.local_path, locators.local_path, static_cast<uint64_t>(node_count),
-          vectors.size_bytes, candidate_nodes, query, metric, detail.exact_rescore_limit(),
+          vectors.size_bytes, std::move(candidate_nodes), query, metric, detail.exact_rescore_limit(),
           scratchOwner(), checkpoint);
       std::vector<uint64_t> positions;
       positions.reserve(candidates.size());

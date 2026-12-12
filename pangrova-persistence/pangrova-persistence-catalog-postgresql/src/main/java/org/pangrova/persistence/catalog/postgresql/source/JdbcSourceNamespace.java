@@ -49,14 +49,86 @@ final class JdbcSourceNamespace {
             throws SQLException {
         if (!datasetUri.startsWith("s3://")) return "";
         requireCurrent(connection, deployment, datasetUri);
-        return revisionScope(connection, deployment, datasetUri, AcceptedSourceSnapshot.REVISION_PROFILE);
+        return s3RevisionLocation(connection, deployment, datasetUri, AcceptedSourceSnapshot.REVISION_PROFILE)
+                .revisionScopeSha256();
+    }
+
+    /**
+     * Non-secret projection of an actual locked managed catalog route. This is an immutable
+     * data identity only: it does not create a source, issue an object lease, establish a
+     * provider version or qualify Native production. The existing public managed route
+     * selection above remains S3-only until its actual provider cohort is admitted.
+     */
+    static ObjectLocation projectManagedRevisionLocation(Connection connection, SourceCatalogDeployment deployment,
+            String tenant, String datasetUri) throws SQLException {
+        JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
+        if (datasetUri.startsWith("s3://")) {
+            requireCurrent(connection, deployment, datasetUri);
+            return s3RevisionLocation(connection, deployment, datasetUri, AcceptedSourceSnapshot.REVISION_PROFILE);
+        }
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+        if (!"lance".equals(declaration.provider()) || !datasetUri.startsWith("oss://")) {
+            throw new IllegalArgumentException("Managed revision projection requires the original remote provider");
+        }
+        StorageObjectScope.object("oss", declaration.properties().get("warehouse"), datasetUri);
+        return ossRevisionLocation(AcceptedSourceSnapshot.REVISION_PROFILE, declaration.properties(), datasetUri);
+    }
+
+    /** Project the same ordinary original remote provider, without credentials or a new qualification. */
+    static ObjectLocation projectOrdinaryWriteLocation(Connection connection, SourceCatalogDeployment deployment,
+            String tenant, String datasetUri) throws SQLException {
+        var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
+        if (provider == StorageType.S3) {
+            JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
+            var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+            if (!"lance".equals(declaration.provider())) {
+                throw new IllegalArgumentException("Ordinary S3 requires its original Lance catalog");
+            }
+            requireCurrent(connection, deployment, datasetUri);
+            return s3RevisionLocation(connection, deployment, datasetUri, AcceptedSourceSnapshot.REVISION_PROFILE);
+        }
+        return projectManagedOssWriteLocation(connection, deployment, tenant, datasetUri);
+    }
+
+    /** Pure original managed OSS write-route identity, shared by independent authorized release owners. */
+    static ObjectLocation projectManagedOssWriteLocation(Connection connection,
+            SourceCatalogDeployment deployment,
+            String tenant, String datasetUri) throws SQLException {
+        JdbcCatalogWriteGuard.requireCatalog(connection, tenant, deployment);
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+        if (!"lance".equals(declaration.provider()) || !datasetUri.startsWith("oss://")) {
+            throw new IllegalArgumentException("Managed write requires its explicitly declared OSS route");
+        }
+        var properties = declaration.properties();
+        StorageObjectScope.object("oss", properties.get("warehouse"), datasetUri);
+        var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(properties);
+        return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, datasetUri,
+                properties.get(NATIVE_OSS_PREFIX + "endpoint"), properties.get(NATIVE_OSS_PREFIX + "region"),
+                Map.of(), options);
     }
 
     static String externalRevisionScope(Connection connection, SourceCatalogDeployment deployment, String datasetUri)
             throws SQLException {
         requireCurrentExternal(connection, deployment, datasetUri);
         return datasetUri.startsWith("oss://") ? externalOssRevisionScope(connection, deployment, datasetUri)
-                : revisionScope(connection, deployment, datasetUri, ExternalLanceObservation.PROFILE);
+                : s3RevisionLocation(connection, deployment, datasetUri, ExternalLanceObservation.PROFILE)
+                        .revisionScopeSha256();
+    }
+
+    /** The metadata-only host observes literal objects in the configured distinct root, not a managed table. */
+    static String externalMetadataRevisionScope(Connection connection, SourceCatalogDeployment deployment,
+            String externalRoot, String metadataUri) throws SQLException {
+        requireCurrentExternal(connection, deployment, metadataUri);
+        if (StorageObjectScope.requireRemoteProvider(externalRoot) == StorageType.S3) {
+            StorageObjectScope.object("s3", externalRoot, metadataUri);
+            return s3RevisionLocation(connection, deployment, externalRoot, JdbcExternalTableMetadata.PROFILE)
+                    .revisionScopeSha256();
+        }
+        StorageObjectScope.object("oss", externalRoot, metadataUri);
+        var declaration = JdbcCatalogWriteGuard.currentDeclaration(connection, deployment);
+        var route = CatalogStorageRoutingContract.externalOssMetadataRoute(declaration.properties());
+        return ObjectLocation.forRoot(JdbcExternalTableMetadata.PROFILE, StorageType.OSS, externalRoot,
+                route.endpoint(), route.region(), Map.of(), route.options()).revisionScopeSha256();
     }
 
     private static String externalOssRevisionScope(Connection connection, SourceCatalogDeployment deployment,
@@ -73,15 +145,19 @@ final class JdbcSourceNamespace {
                 route.put(NATIVE_OSS_PREFIX + key.substring(EXTERNAL_OSS_PREFIX.length()), value);
             }
         });
-        CatalogStorageRoutingContract.requireOssRouting(route);
-        var mode = CatalogStorageRoutingContract.ossAddressing(route);
-        return ObjectLocation.forRoot(ExternalLanceObservation.PROFILE, StorageType.OSS, datasetUri,
-                route.get(NATIVE_OSS_PREFIX + "endpoint"), route.get(NATIVE_OSS_PREFIX + "region"), Map.of(),
-                Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
-                        StorageAddressingMode.OPTION, mode.literal())).revisionScopeSha256();
+        return ossRevisionLocation(ExternalLanceObservation.PROFILE, route, datasetUri).revisionScopeSha256();
     }
 
-    private static String revisionScope(Connection connection, SourceCatalogDeployment deployment,
+    private static ObjectLocation ossRevisionLocation(String profile, Map<String, String> route, String datasetUri) {
+        CatalogStorageRoutingContract.requireOssRouting(route);
+        var mode = CatalogStorageRoutingContract.ossAddressing(route);
+        return ObjectLocation.forRoot(profile, StorageType.OSS, datasetUri,
+                route.get(NATIVE_OSS_PREFIX + "endpoint"), route.get(NATIVE_OSS_PREFIX + "region"), Map.of(),
+                Map.of("path-style-access", Boolean.toString(mode.pathStyle()),
+                        StorageAddressingMode.OPTION, mode.literal()));
+    }
+
+    private static ObjectLocation s3RevisionLocation(Connection connection, SourceCatalogDeployment deployment,
             String datasetUri, String profile) throws SQLException {
         try (var statement = connection.prepareStatement("""
                 SELECT properties->>'native.storage.s3.endpoint',
@@ -110,8 +186,7 @@ final class JdbcSourceNamespace {
                     throw new SecurityException("Managed source requires explicit immutable S3 routing");
                 }
                 return ObjectLocation.forRoot(profile, StorageType.S3,
-                        datasetUri, endpoint, region, Map.of(), Map.of("path-style-access", pathStyle))
-                        .revisionScopeSha256();
+                        datasetUri, endpoint, region, Map.of(), Map.of("path-style-access", pathStyle));
             }
         }
     }
@@ -141,7 +216,7 @@ final class JdbcSourceNamespace {
             statement.setLong(3, deployment.revision());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new SecurityException("Current external source deployment is unavailable");
-                var managed = location(result.getString(1));
+                var managed = externalLocation(result.getString(1));
                 var external = externalLocation(result.getString(2));
                 var dataset = externalLocation(datasetUri);
                 if ((sameStorage(managed, external)

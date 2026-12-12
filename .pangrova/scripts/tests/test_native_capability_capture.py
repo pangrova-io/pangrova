@@ -23,19 +23,25 @@ class CaptureTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.source = self.file("build-input.txt", b"committed source")
+        subprocess.run(["git", "-C", str(self.root), "add", self.source.name], check=True)
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Fixture",
-                        "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture"],
+                        "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture"],
                        check=True)
         source = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
         self.env = {"GITHUB_SHA": source, "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "2",
                     "PANGROVA_E2E_IMAGE_ID": "sha256:" + "e" * 64, "SECRET": "not retained"}
         self.native = self.file("libpangrova_native.so", b"unit-only-native")
         self.args = SimpleNamespace(kind="function-catalogue", platform="linux-x86_64",
-                                    inventory=self.file("actual-native-catalogue.bin", b"unit-only-output"),
+                                    inventory=self.root / "actual-native-catalogue.bin",
                                     native_library=self.native,
-                                    exporter=self.file("pangrova_function_export", b"unit-only-executable"),
+                                    exporter=self.root / "pangrova_function_export",
                                     test_report=None, runtime_manifest=None, image_provenance=None,
                                     output=self.root / "capture.json")
+        self.exporter_script('test "$1" = --catalogue; printf unit-only-output')
+
+    def exporter_script(self, body):
+        self.args.exporter.write_text('#!/bin/sh\nset -eu\n' + body + '\n')
         self.args.exporter.chmod(0o700)
 
     def file(self, name, value):
@@ -73,14 +79,49 @@ class CaptureTest(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.record()
 
-    def test_empty_or_different_source_never_records(self):
-        self.args.inventory.write_bytes(b"")
-        with self.assertRaises(ValueError):
-            self.record()
+    def test_exporter_never_certifies_existing_bytes(self):
         self.args.inventory.write_bytes(b"unit-only-output")
-        self.env["GITHUB_SHA"] = "f" * 40
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "freshly captured"):
             self.record()
+        self.assertFalse(self.args.output.exists())
+        self.assertEqual(self.args.inventory.read_bytes(), b"unit-only-output")
+
+    def test_exporter_rejects_partial_or_empty_process_output(self):
+        for body, error in [("printf partial; exit 7", subprocess.CalledProcessError),
+                            (":", ValueError)]:
+            with self.subTest(body=body):
+                self.exporter_script(body)
+                with self.assertRaises(error):
+                    self.record()
+                self.assertFalse(self.args.output.exists())
+                self.assertFalse(self.args.inventory.exists())
+                self.assertEqual(list(self.root.glob(".native-catalogue-*")), [])
+
+    def test_different_commit_or_modified_tracked_source_never_records(self):
+        original = self.env["GITHUB_SHA"]
+        self.env["GITHUB_SHA"] = "f" * 40
+        with self.assertRaisesRegex(ValueError, "checkout differs"):
+            self.record()
+        self.env["GITHUB_SHA"] = original
+        self.source.write_bytes(b"modified source")
+        with self.assertRaisesRegex(ValueError, "tracked checkout differs"):
+            self.record()
+        self.assertFalse(self.args.output.exists())
+        self.assertFalse(self.args.inventory.exists())
+
+    def test_exporter_rejects_build_product_change_during_capture(self):
+        self.exporter_script('printf output; printf changed >> "$(dirname "$0")/libpangrova_native.so"')
+        with self.assertRaisesRegex(ValueError, "changed during capture"):
+            self.record()
+        self.assertFalse(self.args.output.exists())
+        self.assertFalse(self.args.inventory.exists())
+
+    def test_exporter_rejects_tracked_source_change_during_capture(self):
+        self.exporter_script('printf output; printf changed >> "$(dirname "$0")/build-input.txt"')
+        with self.assertRaisesRegex(ValueError, "tracked checkout differs"):
+            self.record()
+        self.assertFalse(self.args.output.exists())
+        self.assertFalse(self.args.inventory.exists())
 
     def test_worker_verifies_report_and_packaged_provenance(self):
         self.worker()

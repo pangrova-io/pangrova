@@ -18,9 +18,17 @@ import org.pangrova.table.maintenance.TableControlMaintenanceService;
 import org.pangrova.table.api.ownership.TableControlRecord;
 import org.pangrova.table.ownership.TableControlService;
 import org.pangrova.table.api.enums.TableControlState;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
+import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.clustering.ClusteringMaintenance;
@@ -32,10 +40,13 @@ import org.pangrova.parser.api.ast.statement.SetClusteringOrderStatement;
 import org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
+import org.pangrova.connector.api.enums.RetentionBound;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.coordination.api.lease.LeaseEntry;
@@ -47,6 +58,8 @@ import org.slf4j.LoggerFactory;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -86,6 +99,19 @@ public final class ControlledTableMaintenance {
     private final Clock clock;
     private volatile WorkerReclusterDispatcher reclusterDispatcher;
     private volatile org.pangrova.coordinator.query.audit.TableControlAuditEmitter audit;
+    private volatile CompactionPageAuthority compactionAuthority;
+
+    // The process owns host installation and shutdown; both callers borrow the same qualification and execution.
+    private volatile WorkerCompactionExecution workerCompaction;
+
+    /** Installs the same qualified Worker host used by scheduled maintenance. */
+    public synchronized void installWorkerCompaction(WorkerCompactionRunHost host) {
+        if (workerCompaction != null || compactionAuthority != null) {
+            throw new IllegalStateException("A compaction execution owner is already installed");
+        }
+        java.util.Objects.requireNonNull(host).install();
+        workerCompaction = host;
+    }
 
     public ControlledTableMaintenance(CatalogRegistry catalogs,
             TableControlMaintenanceService policyService, DistributedLease lease,
@@ -115,6 +141,16 @@ public final class ControlledTableMaintenance {
     /** Provides staging for SQL RECLUSTER on a process with authenticated Workers. */
     public void setReclusterDispatcher(WorkerReclusterDispatcher dispatcher) {
         reclusterDispatcher = java.util.Objects.requireNonNull(dispatcher, "dispatcher");
+    }
+
+    /**
+     * Explicit synchronous candidate composition. Production bootstrap must not wire
+     * this local-stage path to the durable Worker authority before qualification.
+     */
+    synchronized void setCompactionPageAuthority(
+            CompactionPageAuthority authority) {
+        if (workerCompaction != null) throw new IllegalStateException("Worker compaction already installed");
+        this.compactionAuthority = java.util.Objects.requireNonNull(authority, "compaction authority");
     }
 
     /** Runs the operation, returning the connector's result rows. */
@@ -245,6 +281,7 @@ public final class ControlledTableMaintenance {
         var held = acquireClusteringLease(target).orElseThrow(() ->
                 new AccessDeniedException("Table maintenance is already in progress for " + target.name()));
         try (var guard = new MaintenanceLeaseGuard(lease, held, leaseTtl)) {
+            requireNoPendingWorkerCompaction(target.record());
             var authority = guardedClustering(target, guard);
             authority.run();
             return action.execute(authority);
@@ -308,6 +345,59 @@ public final class ControlledTableMaintenance {
         return completed;
     }
 
+    /** Read an exact durable Worker compaction receipt through the governed CALL boundary. */
+    public List<TypedRow> readCompactionStatus(QualifiedTableName ref, Optional<UUID> runId, QuerySession context) {
+        if (context.userIdentity() == null || context.tenantId() == null || context.tenantId().isBlank()) {
+            throw new AccessDeniedException("Authenticated compaction history requires a tenant");
+        }
+        var descriptor = catalogs.getCatalog(ref.catalog()).getDescriptor();
+        if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(context.tenantId())) {
+            throw new AccessDeniedException("Compaction history is not available for this catalog tenant");
+        }
+        var control = catalogs.tableControl();
+        var record = requireControlled(control, ref, MaintenanceOperation.COMPACT);
+        var session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
+        var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
+        var handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        var identity = metadata.getTableIdentity(session, handle).orElseThrow(() ->
+                new AccessDeniedException("Compaction status requires the registered table identity"));
+        control.requireRetainedReadIdentity(record, identity, "COMPACTION STATUS");
+        var rows = policyService.findWorkerCompactionStatus(record.tableId(), context.tenantId(), runId)
+                .stream().map(status -> {
+                    var run = status.run();
+                    var observed = status.observation();
+                    var page = observed.flatMap(WorkerCompactionStatus.Observation::latestPage);
+                    var published = run.state() == MaintenanceRunState.SUCCEEDED
+                            ? CompactionPublicationMetrics.fromDetails(run.details())
+                            : Optional.<CompactionPublicationMetrics>empty();
+                    return TypedRow.builder().putString("table", ref.toString())
+                            .putString("task_id", run.runId().toString()).putString("state", run.state().name())
+                            .putString("operation", run.operation().name()).putString("mode", run.mode())
+                            .putString("source_version", run.versionBefore())
+                            .putString("published_version", run.versionAfter().isEmpty() ? null : run.versionAfter())
+                            .putRaw("files_compacted", published.map(CompactionPublicationMetrics::inputFilesReplaced)
+                                    .orElse(null))
+                            .putRaw("files_produced", published.map(CompactionPublicationMetrics::outputFilesPublished)
+                                    .orElse(null))
+                            .putString("started_at", run.startedAt().toString())
+                            .putString("finished_at", run.finishedAt() == null ? null : run.finishedAt().toString())
+                            .putString("execution_state", observed.map(o -> o.executionState().name()).orElse(null))
+                            .putRaw("original_lease_live",
+                                    observed.flatMap(WorkerCompactionStatus.Observation::originalLeaseLive)
+                                            .orElse(null))
+                            .putRaw("latest_page", page.map(WorkerCompactionStatus.Page::ordinal).orElse(null))
+                            .putRaw("page_groups", page.map(WorkerCompactionStatus.Page::groups).orElse(null))
+                            .putRaw("page_issued_groups", page.map(WorkerCompactionStatus.Page::issued).orElse(null))
+                            .putRaw("page_drained_groups", page.map(WorkerCompactionStatus.Page::drained).orElse(null))
+                            .putRaw("page_settled_groups", page.map(WorkerCompactionStatus.Page::settled).orElse(null))
+                            .putRaw("page_settled", page.map(WorkerCompactionStatus.Page::pageSettled).orElse(null))
+                            .putString("recovery_disposition", status.recoveryDisposition().orElse(null))
+                            .build();
+                }).toList();
+        control.requireReadOwner(record, "COMPACTION STATUS");
+        return rows;
+    }
+
     /** CALL uses the same ownership, policy, lease and identity boundary as maintenance SQL. */
     public List<TypedRow> executeProcedure(String procedure, QualifiedTableName ref,
             Map<String, String> arguments, QuerySession context) {
@@ -329,11 +419,75 @@ public final class ControlledTableMaintenance {
      */
     public List<TypedRow> executeAutomatic(MaintenanceOperation operation,
             QualifiedTableName ref) {
-        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of());
+        return executeAutomatic(operation, ref, () -> { });
+    }
+
+    /** Scheduled producer retains its actual deadline/stop check through every new physical action. */
+    public List<TypedRow> executeAutomatic(MaintenanceOperation operation, QualifiedTableName ref,
+            Runnable requireActive) {
+        return execute(operation, ref, systemContext(ref), MODE_AUTOMATIC, Map.of(), requireActive);
+    }
+
+    /**
+     * Discovers presently executable automatic operations without admitting a run.
+     * The current connector declaration, maintenance policy and installed Worker
+     * qualification are independent evidence; none implies the other.
+     */
+    public Set<MaintenanceOperation> automaticOperations(QualifiedTableName ref,
+            Set<MaintenanceOperation> candidates) {
+        var control = catalogs.tableControl();
+        if (candidates.isEmpty() || !control.enabled()) return Set.of();
+        var record = control.find(ref.catalog(), ref.schema(), ref.table())
+                .filter(value -> value.state() == TableControlState.ACTIVE
+                        && value.ownershipMode() != OwnershipMode.OBSERVED);
+        if (record.isEmpty()) return Set.of();
+        var table = record.orElseThrow();
+        var policy = policyService.policyFor(table);
+        var session = SessionContextConverter.toConnectorSession(systemContext(ref), ref.catalog(), ref.schema());
+        var metadata = ConnectorTableLookup.getMetadata(catalogs, ref.catalog(), session);
+        var handle = metadata.getTableHandle(session, new SchemaTableName(ref.schema(), ref.table()));
+        if (handle == null) return Set.of();
+        var source = new WorkerCompactionStatement.Source(ref, table, metadata, session, handle);
+        var capabilities = metadata.getTableCapabilities(session, handle);
+        var supported = EnumSet.noneOf(MaintenanceOperation.class);
+        for (var operation : candidates) {
+            if (policy.allows(operation) && allowsAutomatic(control, source, capabilities, operation)) {
+                supported.add(operation);
+            }
+        }
+        return Set.copyOf(supported);
+    }
+
+    private boolean allowsAutomatic(TableControlService control, WorkerCompactionStatement.Source source,
+            TableCapabilities capabilities, MaintenanceOperation operation) {
+        boolean declared = capabilities.allowsMaintenanceOperation(operation.name());
+        if (!operation.isCompaction()) return declared;
+        if (locallyDeclaredCompaction(source, capabilities, operation)) return true;
+        var host = workerCompaction;
+        if (host == null) return false;
+        // A Worker-only compaction may be scheduled only by its actual qualified
+        // deployment. Never infer it from a local connector capability or policy.
+        var descriptor = catalogs.getCatalog(source.name().catalog()).getDescriptor();
+        String tenant = source.session().getProperties().getOrDefault("tenant_id", "");
+        if (!descriptor.allowedTenants().isEmpty() && !descriptor.allowedTenants().contains(tenant)) return false;
+        return WorkerCompactionStatement.bind(catalogs, control, source, operation, MODE_AUTOMATIC)
+                .filter(host::qualifiesForScheduling).isPresent();
+    }
+
+    private static boolean locallyDeclaredCompaction(WorkerCompactionStatement.Source source,
+            TableCapabilities capabilities, MaintenanceOperation operation) {
+        return capabilities.allowsMaintenanceOperation(operation.name())
+                && !source.metadata().requiresQualifiedWorkerCompaction(source.session(), source.handle());
     }
 
     private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
             QuerySession context, String mode, Map<String, String> arguments) {
+        return execute(operation, ref, context, mode, arguments, () -> { });
+    }
+
+    private List<TypedRow> execute(MaintenanceOperation operation, QualifiedTableName ref,
+            QuerySession context, String mode, Map<String, String> arguments, Runnable requireActive) {
+        requireActive.run();
         TableControlService control = catalogs.tableControl();
         TableControlRecord record = requireControlled(control, ref, operation);
         TableMaintenancePolicy policy = policyService.policyFor(record);
@@ -342,15 +496,47 @@ public final class ControlledTableMaintenance {
                     + record.qualifiedName() + " (" + record.ownershipMode()
                     + "); enabled operations: " + policy.enabledOperations());
         }
-        Map<String, String> connectorArguments = connectorArguments(ref, record, operation, policy, arguments);
-
         ConnectorSession session = SessionContextConverter.toConnectorSession(
                 context, ref.catalog(), ref.schema());
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
                 catalogs, ref.catalog(), session);
         ConnectorTableHandle handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
+        boolean automatic = MODE_AUTOMATIC.equals(mode);
+        var automaticSource = new WorkerCompactionStatement.Source(ref, record, metadata, session, handle);
+        var automaticCapabilities = automatic ? metadata.getTableCapabilities(session, handle)
+                : TableCapabilities.UNSUPPORTED;
+        if (automatic && !allowsAutomatic(control, automaticSource, automaticCapabilities, operation)) {
+            // Only a capability decision before any lease/run/connector execution is a skip.
+            // Failures after issuance keep their original durable outcome and always propagate.
+            return List.of();
+        }
+        Map<String, String> connectorArguments = connectorArguments(
+                ref, metadata, session, handle, operation, policy, arguments);
         String actor = context.userIdentity() == null ? "" : context.userIdentity().principal();
+        var host = workerCompaction;
+        requireActive.run();
+        if (operation.isCompaction() && host != null) {
+            var distributed = executeWorkerCompaction(host, operation, mode, context, ref, record,
+                    policy, metadata, session, handle, control, requireActive);
+            if (distributed.isPresent()) return distributed.orElseThrow();
+        }
+        if (automatic && operation.isCompaction()
+                && !locallyDeclaredCompaction(automaticSource, automaticCapabilities, operation)) {
+            // A qualified Worker may become unavailable since discovery. If it
+            // declined before admission, a missing local declaration is still
+            // not permission to switch to a connector procedure.
+            requireNoPendingWorkerCompaction(record);
+            return List.of();
+        }
+        if (operation.isCompaction() && metadata.requiresQualifiedWorkerCompaction(session, handle)) {
+            // This table has no local rewrite path. An unqualified deployment is not a
+            // local maintenance attempt, and an old pending run must retain its recovery.
+            requireNoPendingWorkerCompaction(record);
+            throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
+                    operation + " requires a qualified independent Worker deployment for " + ref);
+        }
 
+        requireActive.run();
         String leaseKey = "table-maintenance:" + record.tableId();
         if (lease == null) {
             throw new AccessDeniedException(operation + " requires a distributed lease; "
@@ -376,6 +562,9 @@ public final class ControlledTableMaintenance {
         Throwable primaryFailure = null;
         LeaseEntry held = acquired.orElseThrow();
         try (var ownership = new MaintenanceLeaseGuard(lease, held, leaseTtl)) {
+            // A prior distributed run may have unresolved physical ownership even after
+            // its table lease expired. Do not start another operation or local fallback.
+            requireNoPendingWorkerCompaction(record);
             String versionBefore = observeVersion(metadata, session, handle);
             var admission = operation.isCompaction() ? ConnectorMaintenanceRun.admission(
                     session.getProperties().getOrDefault("tenant_id", ""), held.holderId(), held.epoch())
@@ -386,19 +575,44 @@ public final class ControlledTableMaintenance {
             boolean executionStarted = false;
             try {
                 requireStableVersion(record, policy, metadata, session, ref, versionBefore);
-                control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
-                        operation.name());
+                var admittedIdentity = metadata.getTableIdentity(session, handle);
+                control.requireActiveIdentity(record, admittedIdentity, operation.name());
                 ownership.requireHeld();
 
+                requireActive.run();
                 executionStarted = true;
                 var selectedRun = new ConnectorMaintenanceRun(record.tableId(), run.runId(), held.holderId(),
                         held.epoch(), versionBefore);
-                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun);
-                versionAfter = observeVersionFresh(metadata, session, ref);
+                rows = executeConnector(metadata, session, operation, connectorArguments, selectedRun, handle,
+                        admittedIdentity.orElseThrow(), () -> {
+                            requireActive.run();
+                            ownership.requireHeld();
+                        });
+                if (operation.isCompaction()) {
+                    durable = policyService.confirmedTerminal(run).orElse(null);
+                }
+                if (durable != null && durable.state() != MaintenanceRunState.SUCCEEDED) {
+                    throw new IllegalStateException("Compaction output conflicts with its durable terminal receipt");
+                }
+                // A retained format may commit the exact catalog pointer and run together.
+                // Its terminal version is authoritative, not a mutable later observation.
+                versionAfter = durable == null ? observeVersionFresh(metadata, session, ref) : durable.versionAfter();
                 control.requireActiveIdentity(record, metadata.getTableIdentity(session, handle),
                         operation.name());
                 ownership.requireHeld();
             } catch (RuntimeException failure) {
+                if (operation.isCompaction() && executionStarted) {
+                    // An uncertain format publication is not evidence for an opposite terminal write.
+                    if (durable == null) {
+                        try {
+                            durable = policyService.confirmedTerminal(run).orElse(null);
+                        } catch (RuntimeException confirmationFailure) {
+                            if (confirmationFailure != failure) failure.addSuppressed(confirmationFailure);
+                            throw failure;
+                        }
+                    }
+                    if (durable != null) throw failure;
+                }
                 boolean rejected = !executionStarted && failure instanceof AccessDeniedException;
                 settleFailure(run, rejected ? MaintenanceRunState.SKIPPED : MaintenanceRunState.FAILED,
                         context, ref, failure);
@@ -408,8 +622,10 @@ public final class ControlledTableMaintenance {
             // The physical procedure and its authority checks have returned.
             // A terminal persistence exception may be an unknown acknowledgement.
             // No exception from here on is evidence for an opposite terminal write.
-            durable = policyService.finishRun(run, MaintenanceRunState.SUCCEEDED, versionAfter,
-                    Map.of("rows", String.valueOf(rows.size())));
+            if (durable == null) {
+                durable = policyService.finishRun(run, MaintenanceRunState.SUCCEEDED, versionAfter,
+                        Map.of("rows", String.valueOf(rows.size())));
+            }
             auditTerminal(context, ref, durable, null);
             try {
                 refreshControlVersion(control, record, versionAfter);
@@ -437,6 +653,37 @@ public final class ControlledTableMaintenance {
         } finally {
             releaseMaintenanceLease(held, primaryFailure, durable);
         }
+    }
+
+    private Optional<List<TypedRow>> executeWorkerCompaction(WorkerCompactionExecution host,
+            MaintenanceOperation operation, String mode, QuerySession context, QualifiedTableName ref,
+            TableControlRecord record, TableMaintenancePolicy policy, ConnectorMetadata metadata,
+            ConnectorSession session, ConnectorTableHandle handle, TableControlService control,
+            Runnable requireActive) {
+        var target = WorkerCompactionStatement.bind(catalogs, control,
+                new WorkerCompactionStatement.Source(ref, record, metadata, session, handle), operation, mode,
+                requireActive);
+        if (target.isEmpty()) {
+            requireNoPendingWorkerCompaction(record);
+            return Optional.empty();
+        }
+        requireStableVersion(record, policy, metadata, session, ref, target.orElseThrow().version());
+        return host.execute(target.orElseThrow()).map(outcome -> {
+            var run = outcome.run();
+            auditTerminal(context, ref, run, null);
+            try {
+                refreshControlVersion(control, record, run.versionAfter());
+            } catch (RuntimeException failure) {
+                throw new MaintenancePostSettlementException(run, "table version observation", failure);
+            }
+            return WorkerCompactionStatement.rows(outcome);
+        });
+    }
+
+    private void requireNoPendingWorkerCompaction(TableControlRecord record) {
+        policyService.findPendingWorkerCompaction(record.tableId()).ifPresent(pending -> {
+            throw new IllegalStateException("Worker compaction requires original run recovery: " + pending.runId());
+        });
     }
 
     private void settleFailure(TableMaintenanceRun run, MaintenanceRunState state,
@@ -520,19 +767,35 @@ public final class ControlledTableMaintenance {
     }
 
     private Map<String, String> connectorArguments(QualifiedTableName ref,
-            TableControlRecord record, MaintenanceOperation operation,
-            TableMaintenancePolicy policy, Map<String, String> requested) {
+            ConnectorMetadata metadata, ConnectorSession session, ConnectorTableHandle handle,
+            MaintenanceOperation operation, TableMaintenancePolicy policy, Map<String, String> requested) {
         Map<String, String> args = new LinkedHashMap<>();
         args.put("arg0", ref.schema() + "." + ref.table());
+        List<RetentionBound> bounds = List.of();
+        Optional<SnapshotExpirationArgumentPolicy.CountWindow> countWindow = Optional.empty();
         int maximumArguments = 1;
         if (operation.isOrphanCleanup()) {
+            bounds = List.of(RetentionBound.MAXIMUM_EXPIRATION_CUTOFF);
             Instant cutoff = clock.instant().minus(policy.orphanFileAge());
             args.put("arg1", String.valueOf(cutoff.toEpochMilli()));
             args.put("arg2", "false");
             maximumArguments = 3;
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
-            appendExpirationArguments(args, record, policy);
-            maximumArguments = 4;
+            var argumentPolicy = metadata.snapshotExpirationArgumentPolicy(session, handle)
+                    .orElseThrow(() -> new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
+                            "expire_snapshots is not supported for " + ref));
+            bounds = argumentPolicy.retentionArguments();
+            countWindow = argumentPolicy.countWindow();
+            for (int i = 0; i < bounds.size(); i++) {
+                String policyLimit = switch (bounds.get(i)) {
+                    case MINIMUM_RETAIN_COUNT -> String.valueOf(policy.retainLast());
+                    case MAXIMUM_EXPIRATION_CUTOFF ->
+                        String.valueOf(clock.instant().minus(policy.snapshotRetention()).toEpochMilli());
+                };
+                args.put("arg" + (i + 1), policyLimit);
+            }
+            maximumArguments = bounds.size() + 2;
+            args.put("arg" + (maximumArguments - 1), "false");
         }
         for (String key : requested.keySet()) {
             if (!args.containsKey(key)) {
@@ -545,40 +808,42 @@ public final class ControlledTableMaintenance {
                 continue;
             }
             String value = requested.get(key);
-            validateRetentionArgument(operation, record.format(), index,
-                    index == maximumArguments - 1, value, args.get(key));
+            if (index == maximumArguments - 1) {
+                if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
+                    throw new IllegalArgumentException("dry_run must be true or false");
+                }
+            } else if (!bounds.get(index - 1).permits(Long.parseLong(value), Long.parseLong(args.get(key)))) {
+                throw new AccessDeniedException(operation + " argument " + index
+                        + " violates the table maintenance retention policy");
+            }
             args.put(key, value);
         }
-        if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS && "PAIMON".equalsIgnoreCase(record.format())
-                && Long.parseLong(args.get("arg1")) < Long.parseLong(args.get("arg2"))) {
-            throw new IllegalArgumentException("retain_max must be at least retain_min");
-        }
+        countWindow.ifPresent(window -> {
+            if (Long.parseLong(args.get("arg" + window.maximumPosition()))
+                    < Long.parseLong(args.get("arg" + window.minimumPosition()))) {
+                throw new IllegalArgumentException("retain_max must be at least retain_min");
+            }
+        });
         return args;
     }
 
-    private static void validateRetentionArgument(MaintenanceOperation operation, String format,
-            int index, boolean dryRun, String value, String policyLimit) {
-        if (dryRun) {
-            if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
-                throw new IllegalArgumentException("dry_run must be true or false");
-            }
-            return;
-        }
-        long number = Long.parseLong(value);
-        long limit = Long.parseLong(policyLimit);
-        boolean count = operation == MaintenanceOperation.EXPIRE_SNAPSHOTS
-                && (index == 1 || "PAIMON".equalsIgnoreCase(format));
-        if (count ? number < limit || number > Integer.MAX_VALUE : number > limit) {
-            throw new AccessDeniedException(operation + " argument " + index
-                    + " violates the table maintenance retention policy");
-        }
-    }
-
     private List<TypedRow> executeConnector(ConnectorMetadata metadata, ConnectorSession session,
-            MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run) {
+            MaintenanceOperation operation, Map<String, String> args, ConnectorMaintenanceRun run,
+            ConnectorTableHandle handle, TableIdentity admittedIdentity, Runnable requireAuthority) {
+        requireAuthority.run();
         List<TypedRow> rows;
         if (operation.isCompaction()) {
-            rows = metadata.executeCompaction(session, args, run);
+            var authority = this.compactionAuthority;
+            var connector = authority == null ? Optional.<CompactionMaintenance>empty()
+                    : CompactionMaintenanceProvider.resolve(metadata, session, handle, run);
+            if (connector.isPresent()) {
+                rows = executeDistributedCompaction(connector.orElseThrow(), authority, run,
+                        admittedIdentity, requireAuthority);
+            } else {
+                // The established guarded connector operation remains the only installed
+                // path. A partial distributed qualification is not a fallback after dispatch.
+                rows = metadata.executeCompaction(session, args, run);
+            }
         } else if (operation.isOrphanCleanup()) {
             rows = metadata.executeProcedure(session, "remove_orphan_files", args);
         } else if (operation == MaintenanceOperation.EXPIRE_SNAPSHOTS) {
@@ -593,32 +858,41 @@ public final class ControlledTableMaintenance {
         return rows == null ? List.of() : rows;
     }
 
-    /**
-     * Both connectors expose {@code expire_snapshots}, but their arguments differ:
-     * Iceberg accepts a retain count plus a time horizon, while Paimon retains a
-     * snapshot-count window. Sending one connector's arguments to the other would
-     * either fail validation or expire more history than the policy allows.
-     */
-    private void appendExpirationArguments(Map<String, String> args,
-            TableControlRecord record, TableMaintenancePolicy policy) {
-        String format = record.format() == null
-                ? "" : record.format().toUpperCase(java.util.Locale.ROOT);
-        if ("PAIMON".equals(format)) {
-            args.put("arg1", String.valueOf(policy.retainLast()));
-            args.put("arg2", String.valueOf(policy.retainLast()));
-            args.put("arg3", "false");
-            return;
-        }
-        if ("ICEBERG".equals(format)) {
-            long olderThan = clock.instant().minus(policy.snapshotRetention()).toEpochMilli();
-            args.put("arg1", String.valueOf(policy.retainLast()));
-            args.put("arg2", String.valueOf(olderThan));
-            args.put("arg3", "false");
-            return;
-        }
-        throw new PangrovaException(PangrovaErrorCode.PARSER_UNSUPPORTED_FEATURE,
-                "expire_snapshots is not supported for format " + record.format()
-                        + " on " + record.qualifiedName());
+    private List<TypedRow> executeDistributedCompaction(CompactionMaintenance connector,
+            CompactionPageAuthority authority, ConnectorMaintenanceRun run,
+            TableIdentity admittedIdentity, Runnable requireLease) {
+        var budget = new CompactionPlan.Budget(
+                64, 8 * 1024 * 1024, 1024, Long.MAX_VALUE, Long.MAX_VALUE, 1024, Long.MAX_VALUE);
+        var plan = connector.plan(run, admittedIdentity, budget, requireLease);
+        CompactionPageExecution.StageExecutor localStage = (issued, requireActive) -> {
+            var receipts = new ArrayList<CompactionStage.Receipt>();
+            for (var attempt : issued.attempts()) {
+                receipts.add(connector.stage(attempt, requireActive));
+            }
+            return receipts;
+        };
+        var execution = new CompactionPageExecution(connector, authority, localStage);
+
+        // Seal the exact sequence of durable outcomes returned by advance, not an inventory
+        // retained in coordinator heap. Publication replays and verifies that whole sequence.
+        var settlements = new CompactionSettlementReplay(plan);
+        var statistics = execution.advancePlan(plan, requireLease, settlements::append);
+
+        // The connector still owns atomic publication and its transaction-size constraints.
+        requireLease.run();
+        var publication = connector.publish(plan, settlements.seal(authority).open(requireLease), requireLease);
+        return List.of(TypedRow.builder()
+                .putString("result", "COMPACT")
+                .putRaw("pages", statistics.map(CompactionWorkStatistics::pages).orElse(null))
+                .putRaw("groups", statistics.map(CompactionWorkStatistics::groups).orElse(null))
+                .putRaw("input_files", statistics.map(CompactionWorkStatistics::estimatedInputFiles).orElse(null))
+                .putRaw("input_bytes", statistics.map(CompactionWorkStatistics::estimatedInputBytes).orElse(null))
+                .putRaw("output_files", statistics.map(CompactionWorkStatistics::stagedOutputFiles).orElse(null))
+                .putRaw("output_bytes", statistics.map(CompactionWorkStatistics::stagedOutputBytes).orElse(null))
+                .putLong("published_input_files", publication.inputFilesReplaced())
+                .putLong("published_output_files", publication.outputFilesPublished())
+                .putString("already_published", Boolean.toString(publication.alreadyPublished()))
+                .build());
     }
 
     private QuerySession systemContext(QualifiedTableName ref) {

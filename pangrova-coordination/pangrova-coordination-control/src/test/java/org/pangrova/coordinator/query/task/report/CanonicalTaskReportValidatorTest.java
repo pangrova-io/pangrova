@@ -510,7 +510,7 @@ class CanonicalTaskReportValidatorTest {
         ArtifactWriteBinding target = artifactTarget();
         OperatorBinding model = OperatorBinding.newBuilder()
                 .setPlanNodeId("model-invocation")
-                .setModel(ModelBinding.newBuilder().setServiceId("model-service"))
+                .setModel(ModelBinding.newBuilder())
                 .build();
         OperatorBinding sink = OperatorBinding.newBuilder()
                 .setPlanNodeId("artifact-build")

@@ -31,14 +31,12 @@ public final class CoordinatorIndexingConfiguration {
                 config.getInt(IndexingOptions.BUILD_THREAD_POOL_SIZE),
                 config.getInt(IndexingOptions.BUILD_PARALLELISM),
                 config.getInt(IndexingOptions.BUILD_BATCH_FLUSH_SIZE),
-                config.getInt(IndexingOptions.BUILD_MAX_CONCURRENT_PER_TENANT));
+                config.getInt(IndexingOptions.BUILD_MAX_CONCURRENT_PER_TENANT),
+                config.getInt(IndexingOptions.BUILD_MAX_PENDING));
         var cache = cacheBytes < 0 ? CacheConfig.DEFAULT : new CacheConfig(cacheBytes);
         var eval = new EvalConfig(
                 config.getInt(IndexingOptions.EVAL_PARALLELISM),
-                config.getLong(IndexingOptions.EVAL_TIMEOUT_MS),
-                config.getInt(IndexingOptions.EVAL_CIRCUIT_FAILURE_THRESHOLD),
-                config.getInt(IndexingOptions.EVAL_CIRCUIT_OPEN_SECONDS),
-                config.getBoolean(IndexingOptions.EVAL_INCLUDE_STALE));
+                config.getLong(IndexingOptions.EVAL_TIMEOUT_MS));
         var gc = new GcConfig(
                 config.getInt(IndexingOptions.GC_INTERVAL_MINUTES),
                 config.getInt(IndexingOptions.GC_GRACE_PERIOD_MINUTES));

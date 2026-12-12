@@ -6,14 +6,26 @@ import io.substrait.proto.FetchRel;
 import io.substrait.proto.FilterRel;
 import io.substrait.proto.FunctionArgument;
 import io.substrait.proto.Plan;
+import io.substrait.proto.ProjectRel;
+import io.substrait.proto.RelCommon;
 import io.substrait.proto.Rel;
+import io.substrait.proto.RelRoot;
 import io.substrait.proto.SortField;
 import io.substrait.proto.SortRel;
 import io.substrait.proto.Type;
 import io.substrait.proto.SimpleExtensionDeclaration;
 import io.substrait.proto.SimpleExtensionURN;
 import java.util.List;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Set;
+import java.util.Optional;
+import io.substrait.proto.NamedStruct;
+import org.pangrova.protocol.function.catalog.FunctionCatalogView;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
 import org.pangrova.planner.generation.PhysicalRowLocatorPlanAugmenter;
+import org.pangrova.planner.generation.PhysicalRowLocatorProjection;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.function.declaration.FunctionBindingDeclarations;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
@@ -27,6 +39,9 @@ import org.pangrova.protocol.v2.FunctionKind;
 final class PhysicalLocatorPagePlan {
     static final int MAX_PAGE_ROWS = 4096;
     static final long BEFORE_FIRST = -1;
+    private static final Set<String> PAGE_RELATIONS = Set.of(
+            "ReadRel", "FilterRel", "ProjectRel", "SortRel", "FetchRel");
+    private static final Set<String> PAGE_EXPRESSIONS = Set.of("FieldReference", "ScalarFunction", "Literal");
     private static final String COMPARISON = FunctionBindingDeclarations.canonicalUrn(
             FunctionKind.FUNCTION_KIND_SCALAR, "comparison", "gt");
     private static final String SIGNATURE = "gt:i64_i64";
@@ -57,11 +72,95 @@ final class PhysicalLocatorPagePlan {
                 List.of(source.catalogName(), source.schemaName(), source.tableName()));
     }
 
+    /**
+     * Admission uses the selected Worker's real ordinary relation/function inventory. This checks
+     * the page transformation, not a format-specific locator qualification or public serving capability.
+     * Native admission remains authoritative for the complete protected plan and exact source.
+     */
+    static boolean supportsPage(CapabilityInventory inventory) {
+        if (!inventory.getSupportedSubstraitRelTypesList().containsAll(PAGE_RELATIONS)
+                || !inventory.getSupportedSubstraitExpressionTypesList().containsAll(PAGE_EXPRESSIONS)) {
+            return false;
+        }
+        try {
+            var catalog = new FunctionCatalogView(inventory);
+            var function = catalog.definition(FunctionKind.FUNCTION_KIND_SCALAR, COMPARISON, "gt").getRef();
+            if (!catalog.isAvailable(function)) return false;
+            var position = Type.newBuilder().setI64(Type.I64.newBuilder()
+                    .setNullability(Type.Nullability.NULLABILITY_REQUIRED)).build();
+            var inputs = NamedStruct.newBuilder().addNames("position").addNames("after")
+                    .setStruct(Type.Struct.newBuilder().addTypes(position).addTypes(position)).build();
+            var binding = catalog.bindScalar(function, inputs, Set.of(1), Optional.empty());
+            return binding.binding().output().hasBool();
+        } catch (IllegalArgumentException failure) {
+            return false;
+        }
+    }
+
+    /** Final application projection, separate from all original protected source expressions and the locator. */
+    record Projection(List<String> columns, List<Integer> ordinals) {
+        Projection {
+            columns = List.copyOf(columns);
+            ordinals = List.copyOf(ordinals);
+        }
+
+        static Projection resolve(List<String> original, List<String> selected) {
+            if (selected.isEmpty() || selected.size() > original.size()) {
+                throw new IllegalArgumentException("Physical page requires a bounded Dataset projection");
+            }
+            var available = new HashMap<String, Integer>();
+            for (int index = 0; index < original.size(); index++) {
+                if (available.put(original.get(index), index) != null) {
+                    throw new IllegalArgumentException("Dataset output column names must be unique");
+                }
+            }
+            var ordinals = new ArrayList<Integer>(selected.size());
+            for (String column : selected) {
+                Integer ordinal = available.remove(column);
+                if (ordinal == null) {
+                    throw new IllegalArgumentException("Unknown or repeated physical Dataset output column");
+                }
+                ordinals.add(ordinal);
+            }
+            return new Projection(selected, ordinals);
+        }
+
+        /** Logical column indexes are still unshifted; DatasetReadPageTasks prepends the locator. */
+        List<ResultColumnLogicalType> logicalTypes(List<ResultColumnLogicalType> original) {
+            var byIndex = new HashMap<Integer, ResultColumnLogicalType>();
+            for (var type : original) byIndex.put(type.getColumnIndex(), type);
+            var selected = new ArrayList<ResultColumnLogicalType>();
+            for (int index = 0; index < ordinals.size(); index++) {
+                var type = byIndex.get(ordinals.get(index));
+                if (type != null) selected.add(type.toBuilder().setColumnIndex(index).build());
+            }
+            return List.copyOf(selected);
+        }
+    }
+
     byte[] page(long afterExclusive, int maxRows) {
+        var schema = SubstraitRelationLayout.rootSchema(template.getRelations(0).getRoot());
+        var original = SubstraitRelationLayout.topLevelNames(schema);
+        return page(afterExclusive, maxRows, original.subList(1, original.size()));
+    }
+
+    byte[] page(long afterExclusive, int maxRows, List<String> columns) {
         if (afterExclusive < BEFORE_FIRST || maxRows <= 0 || maxRows > MAX_PAGE_ROWS) {
             throw new IllegalArgumentException("Physical locator page bounds are invalid");
         }
         var root = template.getRelations(0).getRoot();
+        var schema = SubstraitRelationLayout.rootSchema(root);
+        var full = SubstraitRelationLayout.topLevelNames(schema);
+        var original = full.subList(1, full.size());
+        var selected = Projection.resolve(original, columns);
+        boolean subset = !selected.columns().equals(original);
+        var ordinals = new ArrayList<Integer>(selected.ordinals().size() + 1);
+        ordinals.add(0);
+        selected.ordinals().forEach(index -> ordinals.add(Math.addExact(index, 1)));
+        // Prune only where the original protected map and exact output schema can be preserved.
+        var narrowed = subset && !template.hasAdvancedExtensions() && template.getUnknownFields().asMap().isEmpty()
+                ? PhysicalRowLocatorProjection.narrow(root, ordinals) : Optional.<RelRoot>empty();
+        root = narrowed.orElse(root);
         var key = SubstraitRelationLayout.rootFieldReference(0);
         var after = Expression.newBuilder().setScalarFunction(Expression.ScalarFunction.newBuilder()
                 .setFunctionReference(comparisonAnchor)
@@ -79,6 +178,13 @@ final class PhysicalLocatorPagePlan {
         var fetch = Rel.newBuilder().setFetch(FetchRel.newBuilder().setInput(sort)
                 .setOffsetExpr(literal(0)).setCountExpr(literal(maxRows)));
         var pageRoot = root.toBuilder().setInput(fetch);
+        if (subset && narrowed.isEmpty()) {
+            // Unproven source narrowing retains the original scan and projects only its final outputs.
+            var projected = SubstraitRelationLayout.projectSchema(schema, ordinals);
+            pageRoot.setInput(Rel.newBuilder().setProject(ProjectRel.newBuilder().setInput(fetch)
+                    .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder()
+                            .addAllOutputMapping(ordinals))))).clearNames().addAllNames(projected.getNamesList());
+        }
         return template.toBuilder().setRelations(0, template.getRelations(0).toBuilder().setRoot(pageRoot))
                 .build().toByteArray();
     }

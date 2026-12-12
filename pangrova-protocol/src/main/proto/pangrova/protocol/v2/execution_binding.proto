@@ -110,6 +110,9 @@ message ArtifactStorageAuthority {
   // Optional v2 control-plane receipt scope, derived from the exact authorized filesystem route.
   // Legacy authorities omit it; Native still reports the actual immutable write version.
   bytes exact_revision_scope_sha256 = 4;
+  // Explicit provider-qualified artifact candidate. Existing S3 authorities use
+  // require_s3_version and never reinterpret another provider's version as S3.
+  ExactObjectRevisionRef.Provider exact_revision_provider = 5;
 }
 
 // Explicit terminal TABULAR_EXPORT publication shape. Default stays the
@@ -153,18 +156,24 @@ message ArtifactWriteBinding {
   // Frozen canonical logical schema of all ordered TABULAR_EXPORT chunks.
   // Distinct from ArtifactFormatRef.schema_sha256 (format ABI signature).
   substrait.NamedStruct tabular_output_schema = 23;
+  // Set by the existing relational partition binder for terminal partition zero only.
+  bool include_tabular_arrow_schema_ipc = 24;
 }
 
 message ModelBinding {
   VersionedRef model = 1;
-  string service_id = 2;
-  string credential_ref = 3;
-  string route_policy_version = 4;
+  reserved 2, 3, 4;
+  reserved "service_id", "credential_ref", "route_policy_version";
   // Exact result contract copied from the selected ModelAvailability. Native
   // validates it before executing a governed callback and validates every
   // returned value against it.
   LogicalType output_type = 5;
   ModelRequestLimits request_limits = 6;
+  // Deployment binding digest copied from the selected ModelCapabilityContract.
+  // The Worker recomputes it from its live serving configuration and refuses a
+  // governed invocation when they differ, so a durable plan cannot execute
+  // against a deployment whose provider route or credential reference moved.
+  bytes binding_contract_sha256 = 7;
 }
 
 // Per physical provider request constraints, not token usage or a task ledger.
@@ -388,6 +397,16 @@ message OperatorResourceRequirement {
   uint64 provider_items = 14;
 }
 
+// Original per-attempt partition of the Native memory and spill grants for a COMPACT sort.
+// Presence is explicit: ordinary rewrites never consume one of these reservations.
+message CompactionNativeSortReservation {
+  uint64 host_arrow_bytes = 1;
+  uint64 velox_memory_bytes = 2;
+  uint64 sdk_spool_bytes = 3;
+  uint64 velox_spill_bytes = 4;
+  uint32 driver_slots = 5;
+}
+
 message StageResourceGrant {
   string grant_id = 1;
   uint32 cpu_slots = 2;
@@ -412,6 +431,7 @@ message StageResourceGrant {
   uint64 provider_request_bytes = 20;
   uint64 provider_response_bytes = 21;
   uint64 provider_items = 22;
+  CompactionNativeSortReservation compaction_native_sort = 23;
 }
 
 // Fixed-size evidence carried independently of service-supplied read frames.

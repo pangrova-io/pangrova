@@ -100,7 +100,9 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 - The definition revision, its captured session defaults, and the definer
   identity are immutable; a later refresh re-plans the stored definition under
-  the same authority.
+  the same authority. The candidate schema and Native INSERT use those same
+  defaults. An unqualified source resolves in the definition schema, not the
+  caller's current schema when they issue `ALTER ... REFRESH`.
 - An attempt belongs to one query execution. A retry with the same command
   identity reconciles the reserved attempt instead of launching native work
   again, and a settled attempt returns its original commit evidence.
@@ -129,10 +131,15 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
 state, target lag, and published generation. The maintenance tick is
-leader-gated. Scheduled refreshes run on a dedicated executor, independently
+leader-gated. Scheduled refreshes claim independent due schedules in a bounded pool
+(four concurrent callbacks by default, including queued admissions), independently
 of the control-plane executor that processes attempt reconciliation, source-pin
-sweeping, and GC in that order. A due claim returns the persisted schedule row
-from its versioned update, including database timestamp precision. The ordinary
+sweeping, and GC in that order. A new callback rechecks the elected epoch before
+its claim and before refresh admission. If leadership ends after claiming but
+before entry, the existing lease remains for ordinary expiry and replay; no
+refresh outcome is invented. Shutdown seals admission and joins entered callbacks.
+A due claim returns the persisted schedule row from its versioned update,
+including database timestamp precision. The ordinary
 sweeper has no eligible holds without positive original authority; the original retained-read release lifecycle
 remains distinct and exact. Recovery resumes from the published head rather
 than treating a process timeout as a release receipt.
@@ -141,9 +148,37 @@ The scheduler distinguishes that callback outcome from durable schedule
 settlement and reports a lost claim without recording success, backoff or
 deferral for the stale lease. Reclaiming the same due window reuses its command
 identity and reconciles any already-published generation.
-The reconciliation scan reads each attempt together with its persisted commit
-evidence. Attempts without evidence remain eligible for reconciliation; an
-expired execution lease does not discard evidence already recorded by a writer.
+The reconciliation scan visits at most 64 active attempt IDs per maintenance tick,
+including live or otherwise ineligible rows, before reading exact commit evidence
+for eligible attempts. V291 persists an immutable-ID sweep cursor and upper bound;
+a failure on one attempt cannot indefinitely prevent later attempts from being
+visited. A restarted Coordinator resumes the acknowledged cursor, and an incomplete
+page can be reobserved. The cursor is scheduling state only: existing execution
+fences, exact publication evidence, recovery probes and original physical drain
+obligations remain authoritative. Attempts without evidence remain eligible for
+reconciliation under the existing recovery conditions; an expired execution lease
+does not discard evidence already recorded by a writer.
+
+### Distributed recovery scheduler
+
+The `MaterializationRecoveryScheduler` wraps the `MaterializationReconciler` with
+a recovery-pass entry point and cross-node Worker failure detection. It is
+designed for leader-coordinator invocation; role wiring remains separate. It provides:
+
+- **Reconciliation pass**: uses one authoritative repository observation to recover
+  attempts left unsettled by crashes or lost acknowledgements.
+- **Cross-node failure detection**: identifies BUILDING attempts whose execution
+  anchor is no longer live (Worker crashed mid-refresh) and surfaces them for
+  reconciliation rather than waiting for the grace period.
+- **Quarantine recovery**: live-anchor quarantined attempts are eligible after the
+  configured grace period; dead-anchor attempts are eligible immediately.
+
+The scheduler reports outcomes through `DistributedRecoveryReport`, which combines
+the standard reconciliation counters (examined, adopted, superseded, abandoned,
+quarantined, failed) with dead-worker detection counts. Recovery never re-runs the
+data plane: an attempt with exact evidence is published under a fresh fence; an
+attempt proven uncommitted is abandoned; ambiguous outcomes remain quarantined for
+the next pass.
 
 Validation that needs a real catalog and native workers runs through the
 Docker-based end-to-end suite in CI; unit and JDBC integration tests cover the
@@ -199,6 +234,13 @@ change set. Its canonical evidence binds the source, tenant, shape, exact
 endpoints and typed grouping values. Missing history, duplicate identifiers,
 equality deletes and exceeded proof bounds are rejected. Existing numeric
 snapshot tokens remain unchanged; they cannot authorize this proof.
+
+When an affected-key or snapshot CDC strategy is admitted, the refresh attempt
+passes its planned aggregate column mapping to the catalog's connector. The
+proof uses directly exposed **source** grouping columns, not projection aliases.
+A missing or different grouping, mismatched retained endpoint, or unsupported
+per-source capability stops planning before SQL execution. This routing alone
+does not qualify either strategy for a production connector.
 
 All change-set verification now receives the two actual retained endpoint
 values from the attempt, not only a serialized plan. The connector checks
@@ -386,7 +428,15 @@ Native incremental dispatch or real multi-Worker/cloud execution is qualified
 by these local SDK/PostgreSQL fixtures.
 
 The elected Coordinator's existing materialization maintenance loop also
-processes original V204-positive retained-read releases. It shares the
+processes original V204-positive retained-read releases. Each generation GC
+pass removes at most 1,024 expired query-lease rows, separately from physical
+generation collection; refresh-attempt reader pins are never removed by this
+expiry sweep. The existing generation collector visits at most 16 ordered
+metadata pages (at most 1,024 potential collection rows per page), subject to
+the configured collection count. A durable cursor advances even through protected
+rows or ordinary failed drops; it revisits them next sweep. Every physical drop
+still uses the original retention, reference, ledger and collection checks.
+The maintenance log distinguishes visited rows from eligible generations. It shares the
 existing per-tick capacity with ordinary source-pin reclamation (alternating
 the extra slot for an odd capacity). The retained member cursor is bounded
 and advances past a failed member, wrapping on a later tick. Pending pages

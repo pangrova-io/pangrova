@@ -22,13 +22,17 @@ import java.util.UUID;
 final class SyncCompletionRows {
     private static final int ERROR_MESSAGES_PARAMETER = 11;
     private static final int DURATION_PARAMETER = 12;
-    private static final String INSERT_COLUMNS = "(run_id,catalog_name,incarnation_id,revision,expected_checkpoint,"
-            + "next_checkpoint,sync_type,sync_time,changes_applied,errors,error_messages,duration_ms) "
-            + "VALUES (?,?,?,?,?,?,?,?,?,?,?::jsonb,?)";
+    private static final String REQUEST_COLUMNS = "run_id,catalog_name,incarnation_id,revision,expected_checkpoint,"
+            + "next_checkpoint,sync_type,sync_time,changes_applied,errors,error_messages,duration_ms";
+    private static final String INSERT_COLUMNS = "(" + REQUEST_COLUMNS + ") VALUES (?,?,?,?,?,?,?,?,?,?,?::jsonb,?)";
     private static final String INSERT_INTENT = "INSERT INTO metadata_sync_intents" + INSERT_COLUMNS;
     private static final String INSERT_RECEIPT = "INSERT INTO metadata_sync_runs" + INSERT_COLUMNS;
-    private static final String SELECT_INTENT = "SELECT * FROM metadata_sync_intents WHERE run_id=?";
-    private static final String SELECT_RECEIPT = "SELECT * FROM metadata_sync_runs WHERE run_id=?";
+    private static final String SELECT_INTENT = "SELECT " + REQUEST_COLUMNS
+            + " FROM metadata_sync_intents WHERE run_id=?";
+    private static final String SELECT_RECEIPT = "SELECT " + REQUEST_COLUMNS
+            + " FROM metadata_sync_runs WHERE run_id=?";
+    private static final String SELECT_PENDING = "SELECT " + REQUEST_COLUMNS
+            + " FROM metadata_sync_intents WHERE catalog_name=? AND state='PENDING'";
 
 
     private SyncCompletionRows() {}
@@ -70,16 +74,24 @@ final class SyncCompletionRows {
         };
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setObject(1, runId);
-            try (ResultSet rows = statement.executeQuery()) {
-                if (!rows.next()) {
-                    return Optional.empty();
-                }
-                return Optional.of(decode(rows));
-            }
+            return readCompletion(statement);
         }
     }
 
-    static MetadataSyncCompletion decode(ResultSet rows) throws SQLException {
+    static Optional<MetadataSyncCompletion> readPending(Connection connection, String catalog) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(SELECT_PENDING)) {
+            statement.setString(1, catalog);
+            return readCompletion(statement);
+        }
+    }
+
+    private static Optional<MetadataSyncCompletion> readCompletion(PreparedStatement statement) throws SQLException {
+        try (ResultSet rows = statement.executeQuery()) {
+            return rows.next() ? Optional.of(decode(rows)) : Optional.empty();
+        }
+    }
+
+    private static MetadataSyncCompletion decode(ResultSet rows) throws SQLException {
         var scope = new CatalogDeploymentIdentity(rows.getString("catalog_name"),
                 rows.getString("incarnation_id"), rows.getLong("revision"));
         List<String> errors;

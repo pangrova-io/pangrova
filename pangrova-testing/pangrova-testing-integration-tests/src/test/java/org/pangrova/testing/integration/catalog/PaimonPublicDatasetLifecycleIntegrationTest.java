@@ -40,6 +40,17 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.CanonicalJsonMapper;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.connector.api.plugin.ConnectorContext;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
+import org.pangrova.connector.paimon.PaimonConnectorFactory;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog;
+import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
+import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
+import java.sql.Connection;
+import java.util.UUID;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -48,12 +59,13 @@ import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
+import org.pangrova.metadata.api.enums.CatalogDeploymentUse;
 import org.pangrova.metadata.api.enums.CatalogType;
+import org.pangrova.common.enums.StorageType;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.metadata.connector.DefaultConnectorSession;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonRetainedPublications;
-import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
@@ -88,16 +100,105 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
                 verify(db, directory, fixture.wire().endpoint()));
     }
 
+    @Test
+    @Timeout(180)
+    void historicalGenerationHoldsItsExactAcceptedSdkOutput() throws Exception {
+        var db = MigratedPostgres.create();
+        S3SdkWireFixture.exercise(directory, "fixture-bucket", fixture ->
+                verifyGeneration(db, directory, fixture.wire().endpoint()));
+    }
+
+    static void verifyGeneration(DataSource db, Path directory, String endpoint) throws Exception {
+        var descriptor = descriptor(endpoint, StorageType.S3, CatalogDeploymentUse.SERVING);
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(descriptor);
+        var proof = publishPaimon(db, directory, descriptor).publication();
+        verifyGenerationOutput(db, descriptor, proof);
+    }
+
+    @Test
+    @Timeout(180)
+    void privateOssSnapshotKeepsItsOriginalMemberUntilRetirementAcknowledgement() throws Exception {
+        var db = MigratedPostgres.create();
+        OssSdkWireFixture.exerciseDefaultTrust(directory, "paimon-dataset-oss", fixture -> {
+            verifyPrivateOss(db, directory, fixture.wire().endpoint());
+            assertThat(fixture.wire().requests()).anyMatch(request -> "PUT".equals(request.method()));
+            assertThat(fixture.wire().requests()).anyMatch(request ->
+                    "GET".equals(request.method()) && request.query() != null
+                            && request.query().startsWith("versionId="));
+        });
+    }
+
+    static void verifyPrivateOss(DataSource db, Path directory, String endpoint) throws Exception {
+        var paimon = descriptor(endpoint, StorageType.OSS, CatalogDeploymentUse.PRIVATE_RETAINED_METADATA);
+        new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(paimon);
+        var published = publishPaimon(db, directory, paimon);
+        var proof = published.publication();
+        var retained = new JdbcPaimonRetainedPublications(db);
+        var root = proof.root();
+        var key = new Key(new TrainingDatasetId("tenant", "lake", "ml", "private_oss"), 1);
+        var owner = SnapshotPinOwner.forTrainingDataset(Sha256Digests.sha256Hex(key.toString()));
+        var hold = new DatasetSourceHold(new Source("lake.db.docs", Long.toString(proof.snapshot()), "PAIMON",
+                root.tableUuid().toString(), root.scope().tableRoot(), root.schemaFingerprint()), digest(paimon),
+                proof.reference().readIdentity(), owner.id());
+        var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        var retention = now.plusSeconds(60);
+        var output = outputSchema();
+        var definition = new Definition(key, hold.source(), output.getNamesList(),
+                Base64.getEncoder().encodeToString(output.toByteArray()), Sha256Digests.sha256Hex(output.toByteArray()),
+                retention, hold.owner(), TrainingDatasetReadStrategy.SNAPSHOT, hold.catalogSha256(), true, false);
+        var members = List.of(hold);
+        var logical = logical(key, members, output, now, retention);
+        var intent = new Intent("owner", new DeferredAuthorizationScope(List.of(permission("lake", "db", "docs"),
+                new TablePermission(new QualifiedTableName("lake", "ml", "private_oss"), Set.of(), Privilege.ALTER,
+                        AuthorizedReadMode.NONE, PolicySnapshot.empty())), Optional.empty()));
+        var store = PaimonDatasetReferenceTests.store(db, intent, "tenant");
+        assertThat(store.createWithSources(logical, definition, members, false, now).state())
+                .isEqualTo(TrainingDatasetState.DEFINED);
+        assertThat(store.reservePublication(key, intent, now).pinState()).isEqualTo(TrainingDatasetPinState.INTENDED);
+        assertThat(store.confirmSourceHold(key, intent, hold, held -> retained.pin(proof, owner), now).pinState())
+                .isEqualTo(TrainingDatasetPinState.PINNED);
+        var restarted = PaimonDatasetReferenceTests.store(db, intent, "tenant");
+        assertThat(restarted.sourceHolds(key)).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.PINNED));
+        assertThat(retained.restore(proof.reference(), owner)).isEqualTo(proof);
+        assertThat(published.sdkRows(db, owner)).containsExactly(7L);
+        String manifest = restarted.inspectSnapshotPlanning(key, intent, now, receipt -> {
+            assertThat(receipt.members()).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.PINNED));
+            assertThat(receipt.version().readManifestSha256()).isEmpty();
+            return receipt.manifestSha256();
+        });
+        assertThat(manifest).isEqualTo(TrainingDatasetLifecycleStore.snapshotCandidateManifestSha256(
+                definition, logical, intent, DeferredAuthorizationScopeCodec.sha256(intent.authorizationScope()), members));
+        assertThat(restarted.retire(key, now).state()).isEqualTo(TrainingDatasetState.RETIRING);
+        assertThat(restarted.claimSourceReleases(key, now)).isEmpty();
+        var claim = restarted.claimSourceReleases(key, retention.plusSeconds(1)).get(0);
+        assertThat(claim.hold()).isEqualTo(hold);
+        assertThat(claim.action()).isEqualTo(TrainingDatasetReleaseAction.UNPIN_CONFIRMED);
+        var recovered = PaimonDatasetReferenceTests.store(db, intent, "tenant");
+        assertThat(recovered.claimSourceReleases(key, retention.plusSeconds(2))).containsExactly(claim);
+        retained.revoke(proof, owner);
+        assertThat(recovered.acknowledgeSourceRelease(claim, retention.plusSeconds(2)).state())
+                .isEqualTo(TrainingDatasetState.RETIRED);
+        assertThat(recovered.sourceHolds(key)).containsExactly(new SourceHoldStatus(hold, TrainingDatasetPinState.RELEASED));
+        assertThat(recovered.claimSourceReleases(key, retention.plusSeconds(2))).isEmpty();
+    }
+
+    private static CatalogDescriptor descriptor(String endpoint, StorageType storageType, CatalogDeploymentUse use) {
+        String provider = storageType.name().toLowerCase(java.util.Locale.ROOT);
+        String prefix = "native.storage." + provider + ".";
+        return new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
+                Map.of("warehouse", provider + "://fixture-bucket/warehouse", "metastore", "pangrova",
+                        prefix + "endpoint", endpoint, prefix + "region",
+                        storageType == StorageType.OSS ? "cn-hangzhou" : "us-west-1",
+                        prefix + "path-style-access", "true", prefix + "tls-enabled", "true",
+                        prefix + "access-key", "fixture", prefix + "secret-key", "fixture"),
+                "", Set.of("tenant"), java.util.UUID.randomUUID().toString(), 1, use);
+    }
+
     static void verify(DataSource db, Path directory, String endpoint) throws Exception {
         var descriptors = new PostgresCatalogDeploymentRepository(db);
-        var paimon = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "paimon", CatalogState.ACTIVE,
-                Map.of("warehouse", "s3://fixture-bucket/warehouse", "metastore", "pangrova",
-                        "native.storage.s3.endpoint", endpoint, "native.storage.s3.region", "us-west-1",
-                        "native.storage.s3.path-style-access", "true", "native.storage.s3.tls-enabled", "true",
-                        "native.storage.s3.access-key", "fixture", "native.storage.s3.secret-key", "fixture"),
-                "", Set.of("tenant"));
+        var paimon = descriptor(endpoint, StorageType.S3, CatalogDeploymentUse.SERVING);
         descriptors.saveCatalogDescriptor(paimon);
-        var proof = publishPaimon(db, directory, paimon);
+        var proof = publishPaimon(db, directory, paimon).publication();
         var retained = new JdbcPaimonRetainedPublications(db);
         var warehouse = Files.createDirectory(directory.resolve("iceberg"));
         var ice = new CatalogDescriptor("ice", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
@@ -129,10 +230,7 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
             var members = List.of(first, second);
             var now = Instant.now().truncatedTo(ChronoUnit.MICROS);
             var retention = now.plusSeconds(60);
-            var output = NamedStruct.newBuilder().addNames("id").setStruct(Type.Struct.newBuilder()
-                    .setNullability(Type.Nullability.NULLABILITY_REQUIRED).addTypes(Type.newBuilder()
-                            .setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE))))
-                    .build();
+            var output = outputSchema();
             var definition = new Definition(key, first.source(), output.getNamesList(),
                     Base64.getEncoder().encodeToString(output.toByteArray()),
                     Sha256Digests.sha256Hex(output.toByteArray()),
@@ -187,6 +285,13 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         }
     }
 
+    private static NamedStruct outputSchema() {
+        return NamedStruct.newBuilder().addNames("id").setStruct(Type.Struct.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED).addTypes(Type.newBuilder()
+                        .setI64(Type.I64.newBuilder().setNullability(Type.Nullability.NULLABILITY_NULLABLE))))
+                .build();
+    }
+
     private static Table appendIceberg(HadoopCatalog catalog) throws Exception {
         catalog.createNamespace(Namespace.of("db"));
         var schema = new Schema(Types.NestedField.optional(1, "id", Types.LongType.get()));
@@ -202,7 +307,55 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
         return table;
     }
 
-    private static PaimonRetainedPublication publishPaimon(DataSource db, Path directory,
+    private static void verifyGenerationOutput(DataSource db, CatalogDescriptor descriptor,
+            PaimonRetainedPublication old) {
+        // The actual accepted SDK publication is already historical; its producing digest and version are unchanged.
+        var source = new JdbcManagedSourceCatalog(db, old.root().deployment(), ignored -> {
+            throw new AssertionError("Metadata retention requires no new execution owner");
+        }, (c, execution, owner, incarnation, fence) -> {
+            throw new AssertionError("Metadata retention creates no mutation grant");
+        }, new CurrentModelAuthority() {
+            @Override public List<ModelSnapshot> observe(Connection c, String user, Set<String> names) {
+                throw new AssertionError();
+            }
+            @Override public void requireCurrent(Connection c, String user, List<ModelSnapshot> expected) {
+                throw new AssertionError();
+            }
+        }, (c, user, scope) -> { throw new AssertionError(); });
+        var connector = new PaimonConnectorFactory().create(descriptor.name(), descriptor.properties(),
+                new ConnectorContext() {
+                    @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() {
+                        return Optional.empty();
+                    }
+                    @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() {
+                        return Optional.of(source);
+                    }
+                });
+        try {
+            var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("owner", "lake",
+                    old.root().schema(), "UTC", "en", Map.of(), "tenant", "", "generation-retention"));
+            var name = new SchemaTableName(old.root().schema(), old.root().table());
+            var metadata = connector.getMetadata(session);
+            var hold = metadata.generationOutputRetention(session).orElseThrow();
+            var owner = SnapshotPinOwner.forMaterializationGeneration(UUID.randomUUID(), UUID.randomUUID());
+            var receipt = new RetainedGenerationOutput.Receipt(name, old.snapshot(), old.fingerprint(),
+                    old.requestSha256(), owner);
+            hold.acquire(receipt);
+            hold.acquire(receipt);
+            var selection = hold.restore(receipt).orElseThrow();
+            assertThat(selection.version()).isEqualTo(old.snapshot());
+            assertThat(selection.readIdentity()).isEqualTo(old.reference().readIdentity());
+            var selected = metadata.getTableHandle(session, name).withTimeTravelSnapshot(Long.toString(old.snapshot()));
+            hold.requireSelection(receipt, metadata.bindRead(session, selected));
+            hold.release(receipt);
+            hold.release(receipt);
+            assertThat(hold.restore(receipt)).isEmpty();
+        } finally {
+            connector.shutdown();
+        }
+    }
+
+    private static PaimonIssuedWorkerIntegrationTest.Published publishPaimon(DataSource db, Path directory,
             CatalogDescriptor paimon) throws Exception {
         var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lake", paimon.incarnationId(),
                 paimon.revision()), paimon.provider(), paimon.properties(), paimon.allowedTenants());
@@ -210,7 +363,7 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
                 Files.createDirectory(directory.resolve("drafts")));
         assertThat(published.get(0).sdkRows(db)).containsExactly(7L);
         assertThat(published.get(1).sdkRows(db)).containsExactly(7L, 9L);
-        return published.get(0).publication();
+        return published.get(0);
     }
 
     private static String digest(CatalogDescriptor descriptor) {
@@ -225,20 +378,20 @@ class PaimonPublicDatasetLifecycleIntegrationTest {
 
     private static TrainingDatasetVersion logical(Key key, List<DatasetSourceHold> holds, NamedStruct schema,
             Instant now, Instant retention) {
-        var union = SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL);
-        for (var hold : holds) {
-            union.addInputs(Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
-                    .setNamedTable(ReadRel.NamedTable.newBuilder()
-                            .addAllNames(List.of(hold.source().id().split("\\."))))));
-        }
+        var reads = holds.stream().map(hold -> Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(ReadRel.NamedTable.newBuilder().addAllNames(List.of(hold.source().id().split("\\.")))))
+                .build()).toList();
+        var input = reads.size() == 1 ? reads.get(0) : Rel.newBuilder()
+                .setSet(SetRel.newBuilder().setOp(SetRel.SetOp.SET_OP_UNION_ALL).addAllInputs(reads)).build();
         byte[] plan = Plan.newBuilder().addRelations(PlanRel.newBuilder().setRoot(RelRoot.newBuilder()
-                .setInput(Rel.newBuilder().setSet(union)).addAllNames(schema.getNamesList()))).build().toByteArray();
-        var snapshots = Map.of(holds.get(0).source().id(), holds.get(0).source().snapshot(),
-                holds.get(1).source().id(), holds.get(1).source().snapshot());
+                .setInput(input).addAllNames(schema.getNamesList()))).build().toByteArray();
+        var snapshots = new java.util.TreeMap<String, String>();
+        holds.forEach(hold -> snapshots.put(hold.source().id(), hold.source().snapshot()));
         var types = Map.of("id", "BIGINT");
         var lineage = holds.stream().map(hold -> hold.source().id()).toList();
         String definition = CanonicalJsonMapper.writeValueAsStringUnchecked(Map.of("source_query",
-                "SELECT id FROM ice.db.labels UNION ALL SELECT id FROM lake.db.docs", "source_snapshots", snapshots,
+                String.join(" UNION ALL ", holds.stream().map(hold -> "SELECT id FROM " + hold.source().id()).toList()),
+                "source_snapshots", snapshots,
                 "schema", types, "lineage", lineage, "retention_until_epoch_ms", retention.toEpochMilli(),
                 "read_strategy", "SNAPSHOT"));
         return new TrainingDatasetVersion(key.id(), key.version(), "owner", snapshots, Map.of(), null,

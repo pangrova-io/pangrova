@@ -1,6 +1,8 @@
 package org.pangrova.filesystem.s3.object;
 
-import org.pangrova.testing.testkit.file.S3UploadWire;
+// behaviour: storage.canonical-object-key
+// behaviour: storage.reserved-object-write
+
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.sun.net.httpserver.HttpsConfigurator;
@@ -12,6 +14,8 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
+import org.pangrova.testing.testkit.file.S3UploadWire;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
@@ -19,13 +23,10 @@ import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
-import java.io.InputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetSocketAddress;
 import java.net.URI;
-import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.S3Configuration;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.HexFormat;
@@ -33,6 +34,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.S3Configuration;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -198,11 +202,13 @@ class S3ExactConditionalCreateTest {
                     new ByteArrayInputStream(OLD), -1, null)).isInstanceOf(PangrovaException.class);
             assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "missing-input",
                     null, 1, null)).isInstanceOf(NullPointerException.class);
+            assertThatThrownBy(() -> fixture.accessor.putReservedRevision(fixture.location, "nested/key name",
+                    new ByteArrayInputStream(OLD), OLD.length, null)).isInstanceOf(IllegalArgumentException.class);
             assertThat(fixture.calls).isEmpty();
 
-            var receipt = fixture.accessor.putReservedRevision(fixture.location, "nested/key name",
+            var receipt = fixture.accessor.putReservedRevision(fixture.location, "nested/key-name",
                     new ByteArrayInputStream(OLD), OLD.length, null);
-            assertThat(receipt).isEqualTo(fixture.location.exactRevision("nested/key name", VERSION, OLD.length));
+            assertThat(receipt).isEqualTo(fixture.location.exactRevision("nested/key-name", VERSION, OLD.length));
             assertThat(fixture.calls).containsExactly("GET versioning", "PUT null");
         }
     }
@@ -304,13 +310,13 @@ class S3ExactConditionalCreateTest {
                         javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
                 managers.init(trust);
                 var profile = fixture.location.profile();
-                var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true,
+                var builder = S3ClientRoutes.syncBuilder(profile.region(), URI.create(profile.endpoint()), true,
                         StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "secret")));
                 ObjectStoreS3ClientPolicy.configure(builder);
                 builder.httpClientBuilder(software.amazon.awssdk.http.apache5.Apache5HttpClient.builder()
                         .tlsTrustManagersProvider(managers::getTrustManagers));
                 var source = new RepeatedInput(1024 * 1024 + 1);
-                try (var client = S3SdkClients.openSync(builder, profile); var input = noMark(source)) {
+                try (var client = S3ClientRoutes.openSync(builder, profile); var input = noMark(source)) {
                     var accessor = S3ObjectStoreAccessor.forScopedClient(client, profile);
                     var receipt = accessor.putReservedRevision(fixture.location, "tls-object", input, 1024 * 1024, null);
                     assertThat(receipt.versionId()).isEqualTo(VERSION);

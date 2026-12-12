@@ -1,7 +1,11 @@
 package org.pangrova.query.lifecycle;
 
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
@@ -16,7 +20,23 @@ import org.pangrova.query.lifecycle.TenantAdmissionPort.LocalUsage;
 
 /** Owns local query membership, including retained terminal states and outstanding physical cleanup. */
 public final class QueryRegistry {
+    /** Largest offset a bounded projection may retain candidates for. */
+    public static final int MAX_PAGE_OFFSET = 10_000;
+
     private static final LocalUsage EMPTY_TENANT_USAGE = new LocalUsage(0, 0);
+    private static final Comparator<Map.Entry<String, QueryStateMachine>> NEWEST_FIRST =
+            Comparator.<Map.Entry<String, QueryStateMachine>, Instant>comparing(
+                    entry -> entry.getValue().getCreatedAt())
+                    .reversed()
+                    .thenComparing(Map.Entry::getKey);
+
+    /** Bounded, deterministically ordered projection of local query membership. */
+    public record QueryPage(List<Map.Entry<String, QueryStateMachine>> entries, int totalMatches) {
+        public QueryPage {
+            entries = List.copyOf(entries);
+        }
+    }
+
     private final ConcurrentHashMap<String, LocalUsage> tenantUsage;
     private final ConcurrentHashMap<String, QueryStateMachine> queries = new ConcurrentHashMap<>();
     // Initializers may call external services. Reserve the identity outside shared map operations.
@@ -104,6 +124,41 @@ public final class QueryRegistry {
 
     public Map<String, QueryStateMachine> snapshot() {
         return Map.copyOf(queries);
+    }
+
+    /**
+     * Returns at most {@code limit} matching entries after {@code offset}, newest first with the
+     * query id as tie-break so repeated calls page the same order. Only {@code offset + limit}
+     * candidates are retained, so this projection never scales its residency with registry size.
+     */
+    public QueryPage page(Predicate<QueryStateMachine> filter, int offset, int limit) {
+        if (offset < 0 || offset > MAX_PAGE_OFFSET) {
+            throw new IllegalArgumentException("Query page offset must be within 0.." + MAX_PAGE_OFFSET);
+        }
+        if (limit < 1) {
+            throw new IllegalArgumentException("Query page limit must be positive");
+        }
+        int capacity = offset + limit;
+        var retained = new PriorityQueue<Map.Entry<String, QueryStateMachine>>(capacity, NEWEST_FIRST.reversed());
+        int total = 0;
+        for (var entry : queries.entrySet()) {
+            if (!filter.test(entry.getValue())) {
+                continue;
+            }
+            total++;
+            var candidate = Map.entry(entry.getKey(), entry.getValue());
+            if (retained.size() < capacity) {
+                retained.add(candidate);
+            } else if (NEWEST_FIRST.compare(candidate, retained.peek()) < 0) {
+                retained.poll();
+                retained.add(candidate);
+            }
+        }
+        var ordered = new ArrayList<>(retained);
+        ordered.sort(NEWEST_FIRST);
+        int from = Math.min(offset, ordered.size());
+        int to = Math.min(from + limit, ordered.size());
+        return new QueryPage(ordered.subList(from, to), total);
     }
 
     /** Returns the current local occupancy directly by tenant. */

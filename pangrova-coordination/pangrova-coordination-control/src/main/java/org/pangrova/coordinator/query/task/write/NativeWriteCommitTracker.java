@@ -4,6 +4,7 @@ import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.common.file.CopyFileCommitClaim;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 
@@ -170,6 +171,16 @@ public class NativeWriteCommitTracker {
         return completedState(reservations.get(queryId));
     }
 
+    /** The ordinary file authority uses the original state associated with its issued execution. */
+    public org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original originalOrdinaryFile(
+            org.pangrova.protocol.v2.TaskRequest task) {
+        var state = peekWriteState(task.getAttempt().getQueryOrJobId());
+        if (state == null) {
+            throw new IllegalStateException("No original ordinary file write is registered");
+        }
+        return state.ordinaryFileOriginal(task);
+    }
+
     /**
      * Removes write state without returning it (cleanup on query failure/cancellation).
      */
@@ -313,6 +324,18 @@ public class NativeWriteCommitTracker {
         }
     }
 
+    /** Only the original accepted winning Native task may contribute a synchronous generated manifest. */
+    public boolean addSynchronousCommitFragment(String queryId, org.pangrova.protocol.v2.TaskRequest request,
+            org.pangrova.protocol.rest.task.TaskStatusReport report, byte[] metadata) {
+        var state = peekWriteState(queryId);
+        if (state == null || !state.synchronousWrite()) return false;
+        if (request == null) {
+            throw new IllegalArgumentException("Synchronous INSERT requires the exact registered Native request");
+        }
+        state.addSynchronousFragment(request, report, metadata);
+        return true;
+    }
+
     /**
      * Holds the write context and collected commit metadata fragments for a single query.
      */
@@ -327,6 +350,8 @@ public class NativeWriteCommitTracker {
         private final CopyFileCommitClaim copyFile;
         private final CdcSourceCommitIdentity cdcSource;
         private final List<byte[]> fragments = new ArrayList<>();
+        private final boolean synchronousWrite;
+        private WriteAuthorizationReceipt completedSynchronousReceipt;
         private volatile long lastUpdateTimeMs;
 
         WriteCommitState(String catalogName, ConnectorOutputTableHandle outputHandle,
@@ -339,6 +364,8 @@ public class NativeWriteCommitTracker {
             this.session = session;
             this.writeOutputBinding = writeOutputBinding.clone();
             this.authorizationReceipt = authorizationReceipt;
+            this.synchronousWrite = authorizationReceipt.declaration().hasGeneratedColumns()
+                    && DeferredAuthorizationScopeCodec.synchronousWrite(authorizationReceipt).isPresent();
             this.allocationIntent = allocationIntent;
             this.copyFile = copyFile;
             this.cdcSource = cdcSource;
@@ -346,8 +373,40 @@ public class NativeWriteCommitTracker {
         }
 
         synchronized void addFragment(byte[] fragment) {
+            if (synchronousWrite) {
+                throw new IllegalArgumentException("Synchronous INSERT fragments require their Native completion");
+            }
             fragments.add(fragment);
             lastUpdateTimeMs = System.currentTimeMillis();
+        }
+
+        private boolean synchronousWrite() { return synchronousWrite; }
+
+        private synchronized void addSynchronousFragment(org.pangrova.protocol.v2.TaskRequest request,
+                org.pangrova.protocol.rest.task.TaskStatusReport report, byte[] fragment) {
+            byte[] owned = java.util.Objects.requireNonNull(fragment, "fragment").clone();
+            var completed = SynchronousGeneratedWriteCompletion.observe(authorizationReceipt, session,
+                    writeOutputBinding, request, report, owned);
+            if (completedSynchronousReceipt != null) {
+                if (!completedSynchronousReceipt.equals(completed) || fragments.size() != 1
+                        || !java.util.Arrays.equals(fragments.get(0), owned)) {
+                    throw new IllegalArgumentException("Conflicting synchronous generated write completion");
+                }
+                return;
+            }
+            if (!fragments.isEmpty()) throw new IllegalStateException("Synchronous INSERT has unrelated output");
+            completedSynchronousReceipt = completed;
+            fragments.add(owned);
+            lastUpdateTimeMs = System.currentTimeMillis();
+        }
+
+        /** The original scope gains only its actual winning write proof before durable PENDING. */
+        public synchronized WriteAuthorizationReceipt commitAuthorizationReceipt() {
+            if (!synchronousWrite) return authorizationReceipt;
+            if (completedSynchronousReceipt == null) {
+                throw new IllegalStateException("Synchronous INSERT has no actual Native output receipt");
+            }
+            return completedSynchronousReceipt;
         }
 
         /** Returns the timestamp of the last fragment addition or creation. */
@@ -375,6 +434,18 @@ public class NativeWriteCommitTracker {
         public WriteAuthorizationReceipt authorizationReceipt() { return authorizationReceipt; }
 
         public WriteAllocationIntent allocationIntent() { return allocationIntent; }
+
+        /** Exact ordinary metadata from this original admitted host; the Catalog independently rechecks it. */
+        private org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original ordinaryFileOriginal(
+                org.pangrova.protocol.v2.TaskRequest task) {
+            if (!"INSERT".equals(allocationIntent.sqlWriteMode()) || copyFile != null || cdcSource != null
+                    || !session.getUser().equals(task.getSecurity().getPrincipal())
+                    || !task.getSecurity().getTenantId().equals(session.getProperties().get("tenant_id"))) {
+                throw new IllegalArgumentException("Original ordinary file host differs from its admitted write");
+            }
+            return new org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original(task.toByteArray(),
+                    writeOutputBinding, outputHandle.nativeDatasetFileSource().orElseThrow(), authorizationReceipt);
+        }
 
         public CopyFileCommitClaim copyFile() { return copyFile; }
 

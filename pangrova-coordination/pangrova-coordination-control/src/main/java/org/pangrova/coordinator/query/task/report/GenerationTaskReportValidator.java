@@ -168,7 +168,7 @@ final class GenerationTaskReportValidator {
             }
         }
         cohort.ifPresent(contract -> contract.requireOutputs(target.getWorkUnitId(),
-                work.getOutputsList().stream().map(GenerationArtifactReportEvidence::output).toList()));
+                work.getOutputsList().stream().map(contract::projectReportOutput).toList()));
         if (!actualSources.equals(expectedSources)) {
             throw invalid("artifact report source coverage differs from its work page");
         }
@@ -239,10 +239,18 @@ final class GenerationTaskReportValidator {
                                 .ARTIFACT_EMPTY_PARTITION_POLICY_ALLOW_ZERO_ROWS)
                 && isSha256(object.getChecksum())
                 && object.getEncryptionKeyRef().equals(target.getEncryptionKeyRef())
-                && validS3Version(object, target);
+                && validStorageVersion(object, target);
     }
 
-    private static boolean validS3Version(ArtifactObject object, ArtifactWriteBinding target) {
+    private static boolean validStorageVersion(ArtifactObject object, ArtifactWriteBinding target) {
+        if (target.hasStorageAuthority()
+                && ArtifactStorageAuthorityContract.isOssCandidate(target.getStorageAuthority())) {
+            return target.getTabularOutputCohort()
+                    == org.pangrova.protocol.v2.TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                    && ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(
+                    target.getStorageAuthority(), object).isPresent()
+                    && object.getSizeBytes() <= ArtifactStorageAuthorityContract.MAX_VERSIONED_OBJECT_BYTES;
+        }
         String version = object.getS3VersionId();
         ArtifactStorageAuthorityContract.requireTypedRevision(target.getStorageAuthority(), object);
         if (target.hasStorageAuthority()) {

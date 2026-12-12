@@ -125,12 +125,7 @@ void PangrovaArbitrator::removePool(
   const uint64_t reclaimable = capacity > used ? capacity - used : 0;
   uint64_t freed = 0;
   if (reclaimable > 0) {
-    freed = shrinkPool(pool, reclaimable);
-    if (freed > 0) {
-      listener_->allocationChanged(-static_cast<int64_t>(freed));
-      total_shrunk_bytes_.fetch_add(
-          static_cast<int64_t>(freed), std::memory_order_relaxed);
-    }
+    freed = returnCapacity(shrinkPool(pool, reclaimable));
   }
 
   PANGROVA_LOG(INFO) << "event=pangrova_arbitrator_pool_removed"
@@ -139,66 +134,152 @@ void PangrovaArbitrator::removePool(
                    << " pool_count=" << remaining_pools;
 }
 
-void PangrovaArbitrator::commitCapacity(
+bool PangrovaArbitrator::commitCapacity(
     facebook::velox::memory::MemoryPool* pool, int64_t granted, uint64_t requested) {
-  bool committed;
+  bool committed = false;
   try {
-    committed = growPool(pool, static_cast<uint64_t>(granted), requested);
+    if (granted > 0 && static_cast<uint64_t>(granted) == requested) {
+      committed = growPool(pool, static_cast<uint64_t>(granted), requested);
+    }
   } catch (...) {
-    listener_->allocationChanged(-granted);
-    grow_failures_.fetch_add(1, std::memory_order_relaxed);
+    returnExternalCredit(granted);
     throw;
   }
   if (!committed) {
-    listener_->allocationChanged(-granted);
-    grow_failures_.fetch_add(1, std::memory_order_relaxed);
-    VELOX_MEM_POOL_CAP_EXCEEDED(fmt::format(
-        "Task pool rejected capacity growth: pool={} granted_bytes={} requested_bytes={} "
-        "capacity_bytes={} max_capacity_bytes={} used_bytes={} reserved_bytes={}",
-        pool->name(), granted, requested, pool->capacity(), pool->maxCapacity(),
-        pool->usedBytes(), pool->reservedBytes()));
+    // Another Driver may have consumed capacity since the observation.
+    // This external grant was never committed to the root.
+    returnExternalCredit(granted);
+    return false;
   }
   grow_successes_.fetch_add(1, std::memory_order_relaxed);
   total_grown_bytes_.fetch_add(granted, std::memory_order_relaxed);
+  return true;
+}
+
+bool PangrovaArbitrator::reserveFromSelf(
+    facebook::velox::memory::MemoryPool* pool, uint64_t requested) {
+  // Already-accounted root capacity, e.g. after another Driver releases.
+  if (!growPool(pool, 0, requested)) return false;
+  grow_successes_.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+void PangrovaArbitrator::returnExternalCredit(int64_t bytes) {
+  VELOX_CHECK_GT(bytes, 0);
+  // A logical shrink has retired exact credit. If the external owner cannot
+  // confirm that credit, do not advertise it as capacity available to retry.
+  VELOX_CHECK_EQ(listener_->allocationChanged(-bytes), bytes,
+      "External capacity release did not confirm its exact retired credit");
+}
+
+uint64_t PangrovaArbitrator::returnCapacity(uint64_t actualBytes) {
+  if (actualBytes == 0) return 0;
+  VELOX_CHECK_LE(actualBytes, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+  returnExternalCredit(static_cast<int64_t>(actualBytes));
+  total_shrunk_bytes_.fetch_add(static_cast<int64_t>(actualBytes), std::memory_order_relaxed);
+  return actualBytes;
+}
+
+std::shared_ptr<std::mutex> PangrovaArbitrator::reclaimPermit(
+    facebook::velox::memory::MemoryPool* pool) {
+  std::lock_guard lock(pools_mutex_);
+  auto existing = pools_.find(pool);
+  return existing == pools_.end() ? nullptr : existing->second.reclaim_permit;
+}
+
+uint64_t PangrovaArbitrator::reclaimAndShrink(
+    facebook::velox::memory::MemoryPool* pool, uint64_t target,
+    const std::shared_ptr<std::mutex>& permit, bool local) {
+  if (!permit || target == 0) return 0;
+  uint64_t actual = 0;
+  {
+    // A synchronous listener may re-enter global reclaim; do not wait on
+    // another in-flight reclaim on the same root.
+    std::unique_lock owner(*permit, std::try_to_lock);
+    if (!owner.owns_lock() || pool->reclaimableBytes().value_or(0) == 0) return 0;
+    facebook::velox::memory::MemoryReclaimer::Stats stats;
+    if (local) {
+      // Pinned MemoryPoolImpl already entered the requesting leaf's section.
+      facebook::velox::memory::ScopedMemoryArbitrationContext context(pool);
+      pool->reclaim(target, kReclaimMaxWaitMs, stats);
+    } else {
+      facebook::velox::memory::MemoryPoolArbitrationSection section(pool);
+      pool->reclaim(target, kReclaimMaxWaitMs, stats);
+    }
+    // Operator reclaim can release reservations rather than capacity. Mirror
+    // pinned ArbitrationParticipant: only account actual root shrink.
+    actual = shrinkPool(pool, target);
+  }
+  return returnCapacity(actual);
+}
+
+namespace {
+uint64_t localShortfall(facebook::velox::memory::MemoryPool* pool, uint64_t requested) {
+  const uint64_t maximum = pool->maxCapacity();
+  const uint64_t current = pool->capacity();
+  VELOX_CHECK_LE(current, maximum);
+  const uint64_t room = maximum - current;
+  return requested > room ? requested - room : 0;
+}
+}  // namespace
+
+bool PangrovaArbitrator::ensureLocalCapacity(
+    facebook::velox::memory::MemoryPool* pool, uint64_t requested) {
+  auto shortfall = localShortfall(pool, requested);
+  if (shortfall == 0) return true;
+  returnCapacity(shrinkPool(pool, shortfall));
+  shortfall = localShortfall(pool, requested);
+  if (shortfall == 0) return true;
+  reclaimAndShrink(pool, shortfall, reclaimPermit(pool), true);
+  return localShortfall(pool, requested) == 0;
 }
 
 void PangrovaArbitrator::growCapacity(
     facebook::velox::memory::MemoryPool* pool, uint64_t targetBytes) {
   VELOX_CHECK_NOT_NULL(pool, "Capacity growth requires a pool");
+  VELOX_CHECK(pool->isRoot(), "Capacity growth requires the original root");
   grow_requests_.fetch_add(1, std::memory_order_relaxed);
   if (targetBytes == 0) return;
-  if (targetBytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+  if (targetBytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
+      || static_cast<int64_t>(targetBytes) > pool->maxCapacity()) {
     grow_failures_.fetch_add(1, std::memory_order_relaxed);
-    VELOX_MEM_POOL_CAP_EXCEEDED("Capacity request exceeds the accounting domain");
+    VELOX_MEM_POOL_CAP_EXCEEDED("Capacity request exceeds its original task or accounting domain");
   }
-  int64_t granted = listener_->allocationChanged(static_cast<int64_t>(targetBytes));
-  if (granted > 0) {
-    commitCapacity(pool, granted, targetBytes);
-    return;
-  }
-  // Java denied the growth. Free capacity elsewhere before failing the query:
-  // first this pool's own unused capacity, then arbitration-driven reclaim
-  // (spill) across tracked pools, which is what makes used bytes releasable.
-  uint64_t reclaimed = shrinkPool(pool, targetBytes);
-  if (reclaimed > 0) {
-    listener_->allocationChanged(-static_cast<int64_t>(reclaimed));
-    total_shrunk_bytes_.fetch_add(static_cast<int64_t>(reclaimed), std::memory_order_relaxed);
-  }
-  if (reclaimed < targetBytes) {
-    reclaimed += reclaimCapacity(targetBytes - reclaimed, /*allowSpill=*/true);
-  }
-  if (reclaimed > 0) {
-    granted = listener_->allocationChanged(static_cast<int64_t>(targetBytes));
-    if (granted > 0) {
-      commitCapacity(pool, granted, targetBytes);
-      return;
+
+  try {
+    bool triedGlobal = false;
+    // One bounded retry for a concurrent change or an actual external denial.
+    // A task-local shortfall must never enlarge the grant or spill its peers.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      if (reserveFromSelf(pool, targetBytes)) return;
+      if (!ensureLocalCapacity(pool, targetBytes)) {
+        if (reserveFromSelf(pool, targetBytes)) return;
+        continue;
+      }
+      if (reserveFromSelf(pool, targetBytes)) return;
+      const int64_t granted = listener_->allocationChanged(static_cast<int64_t>(targetBytes));
+      if (granted > 0) {
+        if (commitCapacity(pool, granted, targetBytes)) return;
+        continue;
+      }
+      if (!triedGlobal) {
+        triedGlobal = true;
+        const uint64_t returned = returnCapacity(shrinkPool(pool, targetBytes));
+        if (returned < targetBytes) {
+          reclaimCapacity(targetBytes - returned, /*allowSpill=*/true);
+        }
+      }
     }
+  } catch (...) {
+    grow_failures_.fetch_add(1, std::memory_order_relaxed);
+    throw;
   }
   grow_failures_.fetch_add(1, std::memory_order_relaxed);
   VELOX_MEM_POOL_CAP_EXCEEDED(fmt::format(
-      "Capacity growth denied: pool={} requested_bytes={} reclaimed_bytes={}",
-      pool->name(), targetBytes, reclaimed));
+      "Capacity growth denied: pool={} requested_bytes={} capacity_bytes={} max_capacity_bytes={}",
+      pool->name(), targetBytes, pool->capacity(), pool->maxCapacity()));
 }
+
 uint64_t PangrovaArbitrator::shrinkCapacity(
     facebook::velox::memory::MemoryPool* pool,
     uint64_t targetBytes) {
@@ -209,14 +290,7 @@ uint64_t PangrovaArbitrator::shrinkCapacity(
   }
 
   // Actually shrink the pool's capacity first, then notify Java side.
-  uint64_t freed = shrinkPool(pool, targetBytes);
-  if (freed > 0) {
-    listener_->allocationChanged(-static_cast<int64_t>(freed));
-    total_shrunk_bytes_.fetch_add(
-        static_cast<int64_t>(freed), std::memory_order_relaxed);
-  }
-
-  return freed;
+  return returnCapacity(shrinkPool(pool, targetBytes));
 }
 
 uint64_t PangrovaArbitrator::shrinkCapacity(
@@ -248,13 +322,14 @@ uint64_t PangrovaArbitrator::reclaimCapacity(
     std::weak_ptr<facebook::velox::memory::MemoryPool> pool;
     int32_t priority;
     uint64_t capacity;
+    std::shared_ptr<std::mutex> reclaim_permit;
   };
   std::vector<Candidate> candidates;
   {
     std::lock_guard<std::mutex> lock(pools_mutex_);
     candidates.reserve(pools_.size());
     for (const auto& [key, entry] : pools_) {
-      candidates.push_back(Candidate{entry.pool, entry.priority, entry.capacity});
+      candidates.push_back(Candidate{entry.pool, entry.priority, entry.capacity, entry.reclaim_permit});
     }
   }
   if (candidates.empty()) {
@@ -281,11 +356,7 @@ uint64_t PangrovaArbitrator::reclaimCapacity(
     if (pool == nullptr) {
       continue;
     }
-    const uint64_t freed = shrinkPool(pool.get(), targetBytes - totalFreed);
-    if (freed > 0) {
-      listener_->allocationChanged(-static_cast<int64_t>(freed));
-      totalFreed += freed;
-    }
+    totalFreed += returnCapacity(shrinkPool(pool.get(), targetBytes - totalFreed));
   }
 
   // Pass 2: unused capacity is ~0 under real pressure, so drive operator
@@ -300,28 +371,11 @@ uint64_t PangrovaArbitrator::reclaimCapacity(
         continue;
       }
       const uint64_t shortfall = targetBytes - totalFreed;
-      if (pool->reclaimableBytes().value_or(0) == 0) {
-        continue;
-      }
-      // Pairs enter/leave arbitration on this pool's reclaimer so a driver
-      // that must pause for reclaim can do so.
-      facebook::velox::memory::MemoryPoolArbitrationSection section(pool.get());
-      facebook::velox::memory::MemoryReclaimer::Stats stats;
-      // maxWaitMs must be non-zero: zero makes Velox wait unboundedly for the
-      // requesting task to pause, which self-deadlocks when reclaiming it.
-      const uint64_t freed =
-          pool->reclaim(shortfall, kReclaimMaxWaitMs, stats);
-      if (freed > 0) {
-        listener_->allocationChanged(-static_cast<int64_t>(freed));
-        totalFreed += freed;
-      }
+      totalFreed += reclaimAndShrink(pool.get(), shortfall, candidate.reclaim_permit, false);
     }
   }
 
   if (totalFreed > 0) {
-    total_shrunk_bytes_.fetch_add(
-        static_cast<int64_t>(totalFreed), std::memory_order_relaxed);
-
     PANGROVA_LOG(INFO) << "event=pangrova_arbitrator_global_shrink"
                      << " target_bytes=" << targetBytes
                      << " freed_bytes=" << totalFreed

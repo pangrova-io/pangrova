@@ -8,6 +8,7 @@ import org.pangrova.query.api.audit.QueryAuditSink;
 import org.pangrova.query.event.QueryEventDispatcher;
 import org.pangrova.query.lifecycle.QueryAdmissionPort;
 import org.pangrova.query.lifecycle.QueryAuditPort;
+import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
 
 /** Process-side adapters for the query lifecycle ports. */
@@ -21,19 +22,21 @@ public final class QueryManagerCollaborators {
         return new QueryAdmission(resilience, throttle);
     }
 
-    /** Binds audit, event and lineage effects to their coordinator implementations. */
+    /** Binds audit, event and lineage effects with no retained Native telemetry on this process. */
     public static QueryAuditPort audit(
             AuditEventEmitter emitter, QueryAuditSink service, LineageEventEmitter lineage,
             QueryDispatcher dispatcher, QueryEventDispatcher events) {
-        return audit(emitter, service, lineage, dispatcher, events, false);
+        return new QueryAuditDispatcher(QueryAuditDispatcher.createAuditEmitter(emitter, service),
+                lineage, dispatcher, events == null ? QueryEventDispatcher.of() : events, false, null);
     }
 
-    /** Uses the journal transaction as the publisher for lineage attached to an owned query event. */
+    /** Production binding: the retained attempt registry also supplies the terminal ledger's measured totals. */
     public static QueryAuditPort audit(
             AuditEventEmitter emitter, QueryAuditSink service, LineageEventEmitter lineage,
-            QueryDispatcher dispatcher, QueryEventDispatcher events, boolean journalCommitsLineage) {
+            QueryDispatcher dispatcher, QueryEventDispatcher events, boolean journalCommitsLineage,
+            OperatorStatsSource operatorStats) {
         return new QueryAuditDispatcher(QueryAuditDispatcher.createAuditEmitter(emitter, service),
-                lineage, dispatcher, events, journalCommitsLineage);
+                lineage, dispatcher, events, journalCommitsLineage, operatorStats);
     }
 
     /** Wraps the process-selected durable journal for the query lifecycle. */

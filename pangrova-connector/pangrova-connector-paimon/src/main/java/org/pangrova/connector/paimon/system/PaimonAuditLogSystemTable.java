@@ -42,7 +42,11 @@ public final class PaimonAuditLogSystemTable implements ConnectorSystemTable {
             .appendPattern("yyyy-MM-dd HH:mm:ss")
             .appendFraction(ChronoField.NANO_OF_SECOND, 0, 9, true)
             .toFormatter();
-    private static final DateTimeFormatter TIME_FORMAT = DateTimeFormatter.ofPattern("HH:mm:ss");
+    // Paimon TIME is represented as milliseconds since midnight.
+    private static final DateTimeFormatter TIME_FORMAT = new DateTimeFormatterBuilder()
+            .appendPattern("HH:mm:ss")
+            .appendFraction(ChronoField.NANO_OF_SECOND, 0, 3, true)
+            .toFormatter();
     private static final HexFormat HEX = HexFormat.of();
     private static final long NANOS_PER_MILLI = 1_000_000L;
 

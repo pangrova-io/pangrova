@@ -1,7 +1,7 @@
 package org.pangrova.persistence.file.api.importing;
 
-import org.pangrova.persistence.file.api.enums.StoredStageSourcePhase;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.enums.StoredStageSourcePhase;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
 import org.pangrova.common.enums.StageSourceSelectionMode;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;

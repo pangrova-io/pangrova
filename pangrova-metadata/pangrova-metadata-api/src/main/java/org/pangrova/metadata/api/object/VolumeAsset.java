@@ -1,7 +1,7 @@
 package org.pangrova.metadata.api.object;
 
 import org.pangrova.metadata.api.enums.VolumeType;
-import org.pangrova.metadata.api.enums.AssetType;
+import org.pangrova.metadata.api.object.enums.AssetType;
 
 import java.time.Instant;
 import java.util.Map;

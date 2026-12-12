@@ -20,11 +20,6 @@ public record WindowedFunctionCall(
         arguments = List.copyOf(arguments);
     }
 
-    /** Convenience constructor without distinct flag (backward compatible). */
-    public WindowedFunctionCall(Identifier name, List<Expression> arguments, WindowSpec window) {
-        this(name, arguments, false, window);
-    }
-
     @Override
     public ExpressionType type() {
         return ExpressionType.WINDOWED_FUNCTION_CALL;

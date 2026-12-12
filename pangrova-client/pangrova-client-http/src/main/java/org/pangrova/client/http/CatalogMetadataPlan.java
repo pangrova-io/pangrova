@@ -1,7 +1,8 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 
 import java.util.HashSet;
@@ -57,7 +58,7 @@ record CatalogMetadataPlan<T>(String sql, Schema schema, BiFunction<ResultCursor
     }
 
     static PangrovaProtocolException invalid() {
-        return new PangrovaProtocolException("INVALID_CATALOG_METADATA",
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_CATALOG_METADATA_RESPONSE.code(),
                 "Native catalog metadata differs from its expected schema or row contract", -1);
     }
 

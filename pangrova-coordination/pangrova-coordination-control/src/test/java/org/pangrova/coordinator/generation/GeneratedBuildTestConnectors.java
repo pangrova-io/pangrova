@@ -7,8 +7,10 @@ import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.connector.api.enums.FieldIdStability;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.types.enums.PangrovaType;
@@ -65,7 +67,12 @@ public final class GeneratedBuildTestConnectors {
         }
 
         public SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration) {
-            this.metadata = new SnapshotConnectorMetadata(properties, snapshot);
+            this(properties, snapshot, beforeEnumeration, sdkColumns());
+        }
+
+        SnapshotConnector(Map<String, String> properties, String snapshot, Runnable beforeEnumeration,
+                List<ConnectorTableMetadata.Column> columns) {
+            this.metadata = new SnapshotConnectorMetadata(properties, snapshot, columns);
             this.snapshot = snapshot;
             this.beforeEnumeration = beforeEnumeration;
         }
@@ -88,6 +95,10 @@ public final class GeneratedBuildTestConnectors {
             return enumerations.get();
         }
 
+        void evolveCurrentDeclaration(List<ConnectorTableMetadata.Column> fields) {
+            ((SnapshotConnectorMetadata) metadata).currentColumns = List.copyOf(fields);
+        }
+
         @Override
         public ConnectorPageSourceProvider getPageSourceProvider() {
             throw new UnsupportedOperationException();
@@ -95,12 +106,19 @@ public final class GeneratedBuildTestConnectors {
     }
 
     static final class SnapshotConnectorMetadata implements ConnectorMetadata {
+        private static final PhysicalSourceOwner FIXTURE_PHYSICAL_OWNER =
+                new PhysicalSourceOwner("a".repeat(64));
         private final Map<String, String> properties;
         private final String snapshot;
+        private final List<ConnectorTableMetadata.Column> columns;
+        private volatile List<ConnectorTableMetadata.Column> currentColumns;
 
-        private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot) {
+        private SnapshotConnectorMetadata(Map<String, String> properties, String snapshot,
+                List<ConnectorTableMetadata.Column> columns) {
             this.properties = Map.copyOf(properties);
             this.snapshot = snapshot;
+            this.columns = withFieldIds(columns);
+            this.currentColumns = this.columns;
         }
         @Override
         public ConnectorTableHandle getTableHandle(
@@ -111,11 +129,21 @@ public final class GeneratedBuildTestConnectors {
         @Override
         public ConnectorTableMetadata getTableMetadata(
                 ConnectorSession session, ConnectorTableHandle table) {
+            var selected = ((SnapshotTableHandle) table).snapshot().isBlank() ? currentColumns : columns;
             return new ConnectorTableMetadata(
                     new SchemaTableName("sales", "documents"),
-                    List.of("title", "body", "embedding"),
-                    sdkColumns(),
-                    properties);
+                    selected.stream().map(ConnectorTableMetadata.Column::name).toList(),
+                    selected, properties);
+        }
+
+        private static List<ConnectorTableMetadata.Column> withFieldIds(
+                List<ConnectorTableMetadata.Column> original) {
+            return java.util.stream.IntStream.range(0, original.size()).mapToObj(i -> {
+                var field = original.get(i);
+                return new ConnectorTableMetadata.Column(field.name(), field.type(),
+                        field.fieldId().isPresent() ? field.fieldId() : OptionalInt.of(i + 1),
+                        field.parameterizedType(), field.writeDefault());
+            }).toList();
         }
 
         @Override
@@ -134,18 +162,94 @@ public final class GeneratedBuildTestConnectors {
             if (!selected.equals(snapshot)) {
                 throw new IllegalArgumentException("Fixture selected a different snapshot");
             }
-            var fields = exactSnapshotColumns();
+            var fields = columns;
             var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
                     new SchemaTableName("sales", "documents"), fields.stream()
                     .map(ConnectorTableMetadata.Column::name).toList(), fields, properties),
                     TableDeclarationEvidence.EXACT);
+            // An empty selection still proves its physical owner, and its source identity is that owner.
+            String sourceIdentity = empty ? FIXTURE_PHYSICAL_OWNER.identity() : selected;
             return new ConnectorReadSelection(new SnapshotTableHandle(selected), declaration,
                     empty ? new TableStatistics(0, 0) : TableStatistics.UNKNOWN,
-                    empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT, snapshotId, selected,
+                    empty ? ReadSnapshotState.EMPTY : ReadSnapshotState.SNAPSHOT, snapshotId, sourceIdentity,
                     Optional.of(new ConnectorReadSchemaIdentity(
                             new TableIdentity("fixture", "documents-owner", "/fixture/documents", "schema-v1"),
                             "fixture.field-ids", fields, FieldIdStability.NON_REUSABLE_NAMESPACE)),
-                    Optional.empty(), Optional.empty());
+                    Optional.empty(), Optional.of(FIXTURE_PHYSICAL_OWNER));
+        }
+
+        private final java.util.Set<org.pangrova.connector.api.index.SnapshotPinReference> retained =
+                new java.util.HashSet<>();
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
+                ConnectorSession session) {
+            return Optional.of(new RetainedFixturePins());
+        }
+
+        private final class RetainedFixturePins implements org.pangrova.connector.api.index.SnapshotPinProvider {
+            private void require(String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                if (!snapshot.equals(token) || !expected.equals(new TableIdentity("fixture", "documents-owner",
+                        "/fixture/documents", "schema-v1"))
+                        || !owner.indexId().startsWith("generated-value-generation:")) {
+                    throw new IllegalStateException("Fixture retained identity differs");
+                }
+            }
+
+            @Override
+            public void pinRetainedSnapshot(String catalog, String schema, String table, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                require(token, owner, expected);
+                retained.add(new org.pangrova.connector.api.index.SnapshotPinReference(token, owner));
+            }
+
+            @Override
+            public void validateRetainedSnapshot(String catalog, String schema, String table, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                require(token, owner, expected);
+                if (!retained.contains(new org.pangrova.connector.api.index.SnapshotPinReference(token, owner))) {
+                    throw new IllegalStateException("Fixture retained owner missing");
+                }
+            }
+
+            @Override
+            public void unpinRetainedSnapshot(String catalog, String schema, String table, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner, TableIdentity expected) {
+                require(token, owner, expected);
+                retained.remove(new org.pangrova.connector.api.index.SnapshotPinReference(token, owner));
+            }
+
+            @Override public void pinSnapshot(String c, String s, String t, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                throw new UnsupportedOperationException("No fixture index owner");
+            }
+            @Override public void validateSnapshotPin(String c, String s, String t, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                throw new UnsupportedOperationException("No fixture index owner");
+            }
+            @Override public void unpinSnapshot(String c, String s, String t, String token,
+                    org.pangrova.connector.api.index.SnapshotPinOwner owner) {
+                throw new UnsupportedOperationException("No fixture index owner");
+            }
+            @Override public List<String> getPinnedSnapshots(String c, String s, String t) {
+                return retained.stream().map(org.pangrova.connector.api.index.SnapshotPinReference::snapshotToken)
+                        .distinct().toList();
+            }
+            @Override public List<org.pangrova.connector.api.index.SnapshotPinReference> getSnapshotPinsForIndex(
+                    String c, String s, String t, String id) {
+                return retained.stream().filter(pin -> pin.owner().indexId().equals(id)).toList();
+            }
+        }
+
+        @Override
+        public Optional<org.pangrova.connector.api.index.ConnectorIndexCapabilities> getIndexSupport() {
+            return Optional.of(new org.pangrova.connector.api.index.ConnectorIndexCapabilities() {
+                @Override
+                public Optional<PhysicalSourceOwner> validateSelectedSourceOwner(ConnectorReadSelection source) {
+                    return source.physicalOwner();
+                }
+            });
         }
 
         @Override
@@ -176,6 +280,21 @@ public final class GeneratedBuildTestConnectors {
         public List<SchemaTableName> listTables(
                 ConnectorSession session, Optional<String> schemaName) {
             return List.of(new SchemaTableName("sales", "documents"));
+        }
+
+        @Override
+        public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> schemaProperties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
     }
 

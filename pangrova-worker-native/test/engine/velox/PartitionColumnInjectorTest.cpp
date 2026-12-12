@@ -146,6 +146,69 @@ TEST_F(VeloxPartitionColumnInjectorTest, InjectBigintPartitionColumn) {
   EXPECT_EQ(extractValue<int64_t>(year_col, 0), 2024);
 }
 
+TEST_F(VeloxPartitionColumnInjectorTest, SdkTimePartitionsRetainCanonicalMicroseconds) {
+  auto col = makeFlatVector<int32_t>(pool(), {1, 2});
+  auto input = makeRowVector(pool(), {"id"}, {col});
+  auto output = ROW({"id", "capture_time"}, {INTEGER(), TIME_MICRO_UTC()});
+  // Matches the official Paimon TIME(3) split values converted to the
+  // existing canonical planner TIME(6) representation.
+  for (int64_t micros : {0LL, 45'296'789'000LL, 86'399'999'000LL}) {
+    auto result = injectPartitionColumns(input,
+        {{"capture_time", std::to_string(micros)}}, output, pool());
+    EXPECT_EQ(result->childAt(0), col);
+    const auto& time = result->childAt(1);
+    EXPECT_TRUE(time->type()->equivalent(*TIME_MICRO_UTC()));
+    EXPECT_TRUE(time->isConstantEncoding());
+    for (vector_size_t row = 0; row < 2; ++row) {
+      EXPECT_FALSE(time->isNullAt(row));
+      EXPECT_EQ(extractValue<int64_t>(time, row), micros);
+    }
+  }
+}
+
+TEST_F(VeloxPartitionColumnInjectorTest, SdkDecimalPartitionsPreservePrecisionAndScale) {
+  auto id = makeFlatVector<int32_t>(pool(), {1, 2});
+  auto input = makeRowVector(pool(), {"id"}, {id});
+  auto shortType = DECIMAL(12, 3);
+  auto longType = DECIMAL(38, 12);
+  auto output = ROW({"id", "short_decimal", "long_decimal"}, {INTEGER(), shortType, longType});
+  const int128_t tenTo19 = static_cast<int128_t>(10'000'000'000'000'000'000ULL);
+  const int128_t negative = -(static_cast<int128_t>(1'234'567'890'123'456'789LL) * tenTo19
+      + 123'456'123'456'789'012LL);
+  const int128_t maximum = tenTo19 * tenTo19 - 1;
+  struct Partition {
+    std::string shortValue;
+    std::string longValue;
+    int64_t shortUnscaled;
+    int128_t longUnscaled;
+  };
+  // Exact selected partition values from the official Paimon SDK fixture.
+  for (const auto& partition : std::vector<Partition>{
+      {"-123456789.012", "-12345678901234567890123456.123456789012", -123'456'789'012LL, negative},
+      {"999999999.999", "99999999999999999999999999.999999999999", 999'999'999'999LL, maximum},
+      {"0.000", "0.000000000001", 0, 1}}) {
+    auto result = injectPartitionColumns(input, {{"short_decimal", partition.shortValue},
+        {"long_decimal", partition.longValue}}, output, pool());
+    EXPECT_EQ(result->childAt(0), id);
+    const auto& shortColumn = result->childAt(1);
+    const auto& longColumn = result->childAt(2);
+    EXPECT_TRUE(shortColumn->type()->equivalent(*shortType));
+    EXPECT_TRUE(longColumn->type()->equivalent(*longType));
+    EXPECT_TRUE(shortColumn->isConstantEncoding());
+    EXPECT_TRUE(longColumn->isConstantEncoding());
+    for (vector_size_t row = 0; row < 2; ++row) {
+      EXPECT_FALSE(shortColumn->isNullAt(row));
+      EXPECT_FALSE(longColumn->isNullAt(row));
+      EXPECT_EQ(extractValue<int64_t>(shortColumn, row), partition.shortUnscaled);
+      EXPECT_EQ(extractValue<int128_t>(longColumn, row), partition.longUnscaled);
+    }
+  }
+  // The other shared producer uses normal BigDecimal.toString(), which may
+  // represent fractional partition values in scientific notation.
+  auto scientific = partitionColumnConstant("1E-12", longType, 2, pool());
+  EXPECT_EQ(extractValue<int128_t>(scientific, 0), 1);
+}
+
 TEST_F(VeloxPartitionColumnInjectorTest, InjectDoublePartitionColumn) {
   auto col = makeFlatVector<int32_t>(pool(), {1});
   auto input = makeRowVector(pool(), {"id"}, {col});

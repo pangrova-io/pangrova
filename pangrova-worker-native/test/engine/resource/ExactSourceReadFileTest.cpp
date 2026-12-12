@@ -2,6 +2,7 @@
 #include "TestMemoryHelper.h"
 #include "engine/resource/ExactRangePlan.h"
 #include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/TaskReadBuffer.h"
 
 #include <gtest/gtest.h>
 #include <algorithm>
@@ -123,6 +124,38 @@ TEST(ExactSourceReadFileTest, PrivateLeaseExposesExactIdentityAndRejectsInvalidR
   cancelled.requestCancellation();
   EXPECT_THROW(reader->pread(0, 1, bytes.data()), std::runtime_error);
   EXPECT_EQ(budget->snapshot().requested_bytes, 0);
+  budget->stopAndDrain();
+}
+
+TEST(ExactSourceReadFileTest, OfficialPaimonS3GroupOpensEachExactMemberUnderOneTaskOwner) {
+  const auto groups = actualPaimonMorGroups();
+  const auto multiFile = std::find_if(groups.begin(), groups.end(), [](const auto& group) {
+    return group.expected_provider == "s3" && group.expected_members > 1;
+  });
+  ASSERT_NE(multiFile, groups.end());
+  const auto binding = std::make_shared<const ObjectStoreExecutionBinding>(multiFile->binding);
+  const auto group = split::ExactPaimonMorReadContext::fromOriginal(
+      multiFile->source, binding, binding->tenant_id(), epochMillis() + 30000);
+  auto budget = std::make_shared<TaskObjectReadBudget>(8);
+  auto pool = pangrova::test::testLeafPool("paimon-exact-mor-read-file");
+  folly::CancellationSource cancelled;
+  std::vector<std::shared_ptr<ExactSourceReadFile>> readers;
+  // Real S3 provider handles are built without contacting the data endpoint.
+  // Payload transfer/reopening is measured separately by the actual SDK corpus.
+  for (size_t ordinal = 0; ordinal < group->size(); ++ordinal) {
+    auto reader = ExactSourceReadFile::openPaimonMorMember(
+        *group, ordinal, budget, pool, cancelled.getToken());
+    const auto& member = group->member(ordinal);
+    EXPECT_EQ(reader->size(), member.size);
+    EXPECT_EQ(reader->getName(), member.read_name);
+    EXPECT_FALSE(reader->hasPreadvAsync());
+    EXPECT_FALSE(reader->shouldCoalesce());
+    readers.push_back(std::move(reader));
+  }
+  EXPECT_EQ(readers.size(), multiFile->expected_members);
+  EXPECT_EQ(budget->snapshot().payload_calls, 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+  readers.clear();
   budget->stopAndDrain();
 }
 
@@ -249,6 +282,121 @@ TEST(ExactSourceReadFileTest, OssExactReadRequiresItsLocalCapabilityAndOneOrigin
   EXPECT_EQ(budget->snapshot().requested_bytes, 4);
   reader.reset();
   EXPECT_TRUE(probe->destroyed);
+  budget->stopAndDrain();
+}
+
+TEST(ExactSourceReadFileTest, ExactBorrowedAdjacentReadsJoinWithoutFetchingSkippedBytes) {
+  const auto split = qualifiedOss();
+  auto budget = std::make_shared<TaskObjectReadBudget>(8);
+  auto pool = pangrova::test::testLeafPool("exact-borrowed-adjacent");
+  folly::CancellationSource cancelled;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<ProbeReader>(probe);
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  std::array<char, 2> first{}, last{};
+  std::array<char, 3> second{};
+  std::array<char, 1> third{};
+  const std::vector<folly::Range<char*>> ranges{{first.data(), first.size()}, {second.data(), second.size()},
+      {nullptr, 5}, {third.data(), third.size()}, {last.data(), last.size()}};
+  EXPECT_EQ(reader->preadv(0, ranges), 13);
+  EXPECT_EQ(std::string(first.data(), first.size()), "rr");
+  EXPECT_EQ(std::string(second.data(), second.size()), "rrr");
+  EXPECT_EQ(std::string(third.data(), third.size()), "r");
+  EXPECT_EQ(std::string(last.data(), last.size()), "rr");
+  EXPECT_EQ(probe->calls, 2);
+  EXPECT_EQ(probe->bytes, 8);
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, 8);
+  EXPECT_EQ(counts.returned_bytes, 8);
+  EXPECT_EQ(counts.payload_calls, 2);
+  EXPECT_EQ(budget->activeReads(), 0);
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  budget->stopAndDrain();
+}
+
+TEST(ExactSourceReadFileTest, ExactBorrowedDecoderWindowUsesOriginalTaskPoolAndBoundedCalls) {
+  const auto split = qualifiedOss();
+  constexpr uint64_t length = kExactReadRangeBytes + 137;
+  auto budget = std::make_shared<TaskObjectReadBudget>(length);
+  auto root = pangrova::test::testRootPool("exact-decoder-window-root");
+  auto pool = root->addLeafChild("exact-decoder-window");
+  folly::CancellationSource cancelled;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<ProbeReader>(probe);
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  {
+    TaskReadBuffer window(pool, length);
+    const auto bytes = reader->pread(0, length, window.data());
+    ASSERT_EQ(bytes.size(), length);
+    EXPECT_EQ(bytes.data(), window.data());
+    EXPECT_TRUE(std::all_of(bytes.begin(), bytes.end(), [](char byte) { return byte == 'r'; }));
+    EXPECT_GE(pool->usedBytes(), static_cast<int64_t>(length));
+  }
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
+  EXPECT_EQ(probe->calls, 2);
+  EXPECT_EQ(probe->bytes, length);
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, length);
+  EXPECT_EQ(counts.returned_bytes, length);
+  EXPECT_EQ(counts.payload_calls, 2);
+  EXPECT_EQ(budget->activeReads(), 0);
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  budget->stopAndDrain();
+}
+
+TEST(ExactSourceReadFileTest, ExactOwnedRegionsRetainOneContiguousTaskPoolAllocationPerRegion) {
+  const auto split = qualifiedOss();
+  constexpr uint64_t length = kExactReadRangeBytes + 137;
+  auto budget = std::make_shared<TaskObjectReadBudget>(length + 3);
+  auto root = pangrova::test::testRootPool("exact-owned-regions-root");
+  auto pool = root->addLeafChild("exact-owned-regions");
+  folly::CancellationSource cancelled;
+  auto probe = std::make_shared<ReaderProbe>();
+  ScopedSourceReaderFactory provider = [&](const DataSplit&, const ObjectStoreExecutionBinding&,
+      const std::string&) -> std::unique_ptr<ScopedObjectVersionReader> {
+    return std::make_unique<ProbeReader>(probe);
+  };
+  auto reader = ExactSourceReadFile::open(task(split, ossAuthority(split)), 0, budget, pool,
+      cancelled.getToken(), provider);
+  const std::array<facebook::velox::common::Region, 3> regions{{{0, length}, {length, 0}, {length + 100, 3}}};
+  std::array<folly::IOBuf, 3> output;
+  EXPECT_EQ(reader->preadv(folly::Range(regions.data(), regions.size()),
+      folly::Range(output.data(), output.size())), length + 3);
+  EXPECT_FALSE(output[0].isChained());
+  ASSERT_EQ(output[0].length(), length);
+  EXPECT_TRUE(std::all_of(output[0].data(), output[0].data() + length, [](uint8_t byte) { return byte == 'r'; }));
+  EXPECT_EQ(output[1].length(), 0);
+  EXPECT_EQ(std::string(reinterpret_cast<const char*>(output[2].data()), output[2].length()), "rrr");
+  EXPECT_EQ(probe->calls, 3);
+  EXPECT_EQ(probe->bytes, length + 3);
+  const auto counts = budget->snapshot();
+  EXPECT_EQ(counts.requested_bytes, length + 3);
+  EXPECT_EQ(counts.returned_bytes, length + 3);
+  EXPECT_EQ(counts.payload_calls, 3);
+  EXPECT_EQ(counts.failed_calls, 0);
+  EXPECT_EQ(budget->activeReads(), 0);
+  auto retained = output[0].clone();
+  EXPECT_EQ(retained->data(), output[0].data());
+  output[0] = folly::IOBuf();
+  output[2] = folly::IOBuf();
+  reader.reset();
+  EXPECT_TRUE(probe->destroyed);
+  EXPECT_GE(pool->usedBytes(), static_cast<int64_t>(length));
+  EXPECT_EQ(retained->data()[length - 1], 'r');
+  retained.reset();
+  EXPECT_EQ(pool->usedBytes(), 0);
+  EXPECT_EQ(root->usedBytes(), 0);
   budget->stopAndDrain();
 }
 

@@ -83,7 +83,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
                         new HighAvailabilityCoordinationService.CoordinationConfig(60_000, 20_000), processAuthority.backend());
                  var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get, dataSource,
-                         ModelAuthorityFixtures.models())) {
+                         ModelAuthorityFixtures.models(), ignored -> "fixture")) {
                 ownership.bindExecutionAuthority(processAuthority);
                 NativeDatasetControlPlane plane = bootstrap.forCatalog(catalog).orElseThrow();
                 assertThatThrownBy(() -> plane.schemaFingerprint(session, COLUMNS))
@@ -155,7 +155,7 @@ class NativeDatasetControlBootstrapTest extends ContainerTestBase {
                  var ownership = new HighAvailabilityCoordinationService(new JdbcDistributedLease(dataSource),
                         new HighAvailabilityCoordinationService.CoordinationConfig(60_000, 20_000), processAuthority.backend());
                  var bootstrap = new NativeDatasetControlBootstrap("credential", queryRef::get, ownershipRef::get, dataSource,
-                         ModelAuthorityFixtures.models())) {
+                         ModelAuthorityFixtures.models(), ignored -> "fixture")) {
                 ownership.bindExecutionAuthority(processAuthority); queries.start(); queryRef.set(queries);
                 ownership.start(anchor.ownerId()); ownershipRef.set(ownership);
                 assertThat(ownership.acquireQueryOwnership(anchor.executionId(), anchor.ownerId())).isTrue();

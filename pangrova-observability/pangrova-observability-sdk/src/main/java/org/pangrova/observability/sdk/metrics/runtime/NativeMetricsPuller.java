@@ -3,98 +3,119 @@ package org.pangrova.observability.sdk.metrics.runtime;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import java.util.concurrent.atomic.AtomicLong;
+import java.time.Clock;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
- * Pulls native (C++) metrics via a functional interface, avoiding direct NativeRuntime dependency.
- * Implements adaptive exponential backoff on consecutive failures.
+ * Pulls an already decoded, immutable Native observation without depending on the Native bridge or wire protocol.
+ * The last successful sample and its freshness state are published together.
  */
 public final class NativeMetricsPuller {
-
     private static final Logger LOG = LoggerFactory.getLogger(NativeMetricsPuller.class);
-
     private static final long DEFAULT_PULL_INTERVAL_MS = 1000L;
-    private static final long DEFAULT_TIMEOUT_MS = 500L;
     private static final long MAX_BACKOFF_MULTIPLIER = 60L;
 
-    private final NativeStatsSupplier statsSupplier;
+    private final Supplier<NativeMetricsSample> statsSupplier;
     private final long pullIntervalMs;
-    private final long timeoutMs;
-    private final long staleThresholdMs;
+    private final long staleThresholdNanos;
+    private final Clock clock;
+    private final LongSupplier ticker;
 
-    private final AtomicLong lastSuccessTimestamp = new AtomicLong(System.currentTimeMillis());
-    private final AtomicLong consecutiveFailures = new AtomicLong(0);
-    private volatile byte[] lastStats;
+    private volatile Observation observation = new Observation(Optional.empty(), 0, 0, 0);
 
-    public NativeMetricsPuller(NativeStatsSupplier statsSupplier) {
-        this(statsSupplier, DEFAULT_PULL_INTERVAL_MS, DEFAULT_TIMEOUT_MS);
+    public NativeMetricsPuller(Supplier<NativeMetricsSample> statsSupplier) {
+        this(statsSupplier, DEFAULT_PULL_INTERVAL_MS);
     }
 
-    /**
-     * Creates a puller with explicit interval, timeout, and derived staleness threshold.
-     */
-    public NativeMetricsPuller(NativeStatsSupplier statsSupplier,
-                                long pullIntervalMs, long timeoutMs) {
-        this.statsSupplier = statsSupplier;
+    public NativeMetricsPuller(Supplier<NativeMetricsSample> statsSupplier, long pullIntervalMs) {
+        this(statsSupplier, pullIntervalMs, Clock.systemUTC(), System::nanoTime);
+    }
+
+    NativeMetricsPuller(Supplier<NativeMetricsSample> statsSupplier, long pullIntervalMs,
+            Clock clock, LongSupplier ticker) {
+        if (pullIntervalMs <= 0 || pullIntervalMs > Long.MAX_VALUE / MAX_BACKOFF_MULTIPLIER) {
+            throw new IllegalArgumentException("Native metric interval must be positive and allow bounded backoff");
+        }
+        this.statsSupplier = Objects.requireNonNull(statsSupplier);
         this.pullIntervalMs = pullIntervalMs;
-        this.timeoutMs = timeoutMs;
-        this.staleThresholdMs = pullIntervalMs * 3;
+        this.staleThresholdNanos = TimeUnit.MILLISECONDS.toNanos(pullIntervalMs * 3);
+        this.clock = Objects.requireNonNull(clock);
+        this.ticker = Objects.requireNonNull(ticker);
     }
 
-    /**
-     * Attempts to pull native stats. On failure, applies exponential backoff.
-     *
-     * @return raw stats bytes, or null on failure
-     */
-    public byte[] pull() {
+    /** Attempt one actual observation; failures retain the complete previous sample, if any. */
+    public synchronized void pull() {
         try {
-            byte[] stats = statsSupplier.getStats(timeoutMs);
-            byte[] snapshot = stats == null ? null : stats.clone();
-            lastStats = snapshot;
-            lastSuccessTimestamp.set(System.currentTimeMillis());
-            consecutiveFailures.set(0);
-            return snapshot == null ? null : snapshot.clone();
+            var sample = statsSupplier.get();
+            if (sample == null || !sample.hasMeasurements()) {
+                recordFailure("Native returned no measurements");
+                return;
+            }
+            observation = new Observation(Optional.of(sample), clock.millis(), ticker.getAsLong(), 0);
         } catch (Exception e) {
-            long failures = consecutiveFailures.incrementAndGet();
-            LOG.warn("Native stats pull failed (consecutive failures: {}): {}",
-                    failures, e.getMessage());
-            return null;
+            recordFailure(e.getMessage());
         }
     }
 
-    /**
-     * Returns true if elapsed time since last success exceeds the stale threshold.
-     */
+    private void recordFailure(String reason) {
+        var previous = observation;
+        long failures = previous.consecutiveFailures() == Long.MAX_VALUE
+                ? Long.MAX_VALUE : previous.consecutiveFailures() + 1;
+        observation = new Observation(previous.sample(), previous.successEpochMillis(),
+                previous.successTickNanos(), failures);
+        LOG.warn("Native stats pull failed (consecutive failures: {}): {}", failures, reason);
+    }
+
+    /** A sample is current only if the most recent pull succeeded and it has not aged out. */
+    boolean isAvailable() {
+        var current = observation;
+        return current.consecutiveFailures() == 0 && !isStale(current);
+    }
+
     public boolean isStale() {
-        long elapsed = System.currentTimeMillis() - lastSuccessTimestamp.get();
-        return elapsed > staleThresholdMs;
+        return isStale(observation);
     }
 
-    /**
-     * Computes the next pull delay with exponential backoff, capped at 60x the base interval.
-     */
+    private boolean isStale(Observation current) {
+        return current.sample().isEmpty() || elapsedNanos(current) > staleThresholdNanos;
+    }
+
+    private long elapsedNanos(Observation current) {
+        return Math.max(0, ticker.getAsLong() - current.successTickNanos());
+    }
+
+    OptionalDouble sampleAgeSeconds() {
+        var current = observation;
+        return current.sample().isEmpty() ? OptionalDouble.empty()
+                : OptionalDouble.of(elapsedNanos(current) / (double) TimeUnit.SECONDS.toNanos(1));
+    }
+
+    OptionalLong lastSuccessEpochMillis() {
+        var current = observation;
+        return current.sample().isEmpty() ? OptionalLong.empty() : OptionalLong.of(current.successEpochMillis());
+    }
+
+    /** Computes the next pull delay with saturated exponential backoff, capped at 60x the base interval. */
     public long getNextPullDelayMs() {
-        long failures = consecutiveFailures.get();
-        if (failures == 0) {
-            return pullIntervalMs;
-        }
-        long multiplier = Math.min(1L << failures, MAX_BACKOFF_MULTIPLIER);
+        long failures = observation.consecutiveFailures();
+        long multiplier = failures >= 6 ? MAX_BACKOFF_MULTIPLIER : 1L << failures;
         return pullIntervalMs * multiplier;
     }
 
-    public byte[] getLastStats() {
-        byte[] snapshot = lastStats;
-        return snapshot == null ? null : snapshot.clone();
+    public Optional<NativeMetricsSample> lastSample() {
+        return observation.sample();
     }
 
-    public long getConsecutiveFailures() { return consecutiveFailures.get(); }
-
-    /**
-     * Functional interface for native stats retrieval.
-     * Decouples observability from the native bridge module boundary.
-     */
-    @FunctionalInterface
-    public interface NativeStatsSupplier {
-        byte[] getStats(long timeoutMs);
+    public long getConsecutiveFailures() {
+        return observation.consecutiveFailures();
     }
+
+    private record Observation(Optional<NativeMetricsSample> sample, long successEpochMillis,
+            long successTickNanos, long consecutiveFailures) {}
 }

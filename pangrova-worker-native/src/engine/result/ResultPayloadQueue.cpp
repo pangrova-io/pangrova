@@ -116,6 +116,7 @@ arrow::Result<ResultPayloadQueue::Frame> ResultPayloadQueue::next(
     if (!ready_.empty()) {
       auto next = std::move(ready_.front());
       ready_.pop_front();
+      delivered_bytes_ += next.wireBytes();
       return next;
     }
     if (sealed_) return Frame{};
@@ -256,9 +257,19 @@ void ResultPayloadQueue::pump() {
   }
 }
 
+int64_t ResultPayloadQueue::deliveredBytes() const {
+  std::lock_guard<std::mutex> guard(mutex_);
+  return delivered_bytes_;
+}
+
 int64_t ResultPayloadQueue::retainedBytes() const {
   std::lock_guard<std::mutex> guard(mutex_);
   return retained_bytes_;
+}
+
+bool ResultPayloadQueue::sealed() const {
+  std::lock_guard<std::mutex> guard(mutex_);
+  return sealed_ && failure_.ok();
 }
 
 }  // namespace pangrova::result

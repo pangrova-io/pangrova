@@ -267,6 +267,7 @@ class RerankerInjectionRuleTest {
                 List.of(),
                 Optional.empty(),
                 Optional.empty(),
+                List.of(),
                 orderBy,
                 rerankBy,
                 Optional.of(Literal.ofInteger(10)),
@@ -287,6 +288,7 @@ class RerankerInjectionRuleTest {
                 groupBy,
                 Optional.empty(),
                 Optional.empty(),
+                List.of(),
                 orderBy,
                 rerankBy,
                 Optional.of(Literal.ofInteger(10)),
@@ -307,6 +309,7 @@ class RerankerInjectionRuleTest {
                 List.of(),
                 having,
                 Optional.empty(),
+                List.of(),
                 orderBy,
                 rerankBy,
                 Optional.of(Literal.ofInteger(10)),
@@ -316,18 +319,18 @@ class RerankerInjectionRuleTest {
     private static FunctionCall distanceFunction(String funcName, String column, String queryArg) {
         return new FunctionCall(
                 Identifier.of(funcName),
-                List.of(Identifier.of(column), Literal.ofString(queryArg)));
+                List.of(Identifier.of(column), Literal.ofString(queryArg)), false, Optional.empty());
     }
 
     private static FunctionCall matchFunction(String column, String queryText) {
         return new FunctionCall(
                 Identifier.of("MATCH"),
-                List.of(Identifier.of(column), Literal.ofString(queryText)));
+                List.of(Identifier.of(column), Literal.ofString(queryText)), false, Optional.empty());
     }
 
     private static FunctionCall bm25ScoreFunction(String column, String queryText) {
         return new FunctionCall(
                 Identifier.of("BM25_SCORE"),
-                List.of(Identifier.of(column), Literal.ofString(queryText)));
+                List.of(Identifier.of(column), Literal.ofString(queryText)), false, Optional.empty());
     }
 }

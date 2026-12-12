@@ -18,6 +18,10 @@
  */
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.common.text.Utf8Order;
+import java.util.Map;
+
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 import org.pangrova.generation.api.graph.GenerationStageGraph;
@@ -31,6 +35,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
@@ -39,7 +44,6 @@ import org.pangrova.generation.api.job.GenerationDispatchSpec;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.enums.GenerationJobState;
 import org.pangrova.generation.api.page.GenerationPage;
-import org.pangrova.generation.api.page.GenerationSplit;
 import org.pangrova.generation.api.dependency.GenerationDependencySet;
 import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
 import org.pangrova.generation.api.enums.GenerationExecutionKind;
@@ -50,6 +54,7 @@ import org.pangrova.planner.generation.GenerationPlan;
 import org.pangrova.planner.generation.TabularExportPlanBuilder;
 import org.pangrova.protocol.v2.ArtifactWriteBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.file.api.profile.CurrentStorageProfile;
 import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.OperatorResourceRequirement;
 import org.pangrova.generation.codec.format.TabularOutputCohortContract;
@@ -67,11 +72,12 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
-/** Shared single-source, secure relational Native export planner. */
+/** Shared protected relational Native export planner. */
 final class DurableTabularExportPlanner {
 
     private static final int MAX_ATTEMPTS = 5;
@@ -83,10 +89,28 @@ final class DurableTabularExportPlanner {
     private final String baseArtifactUri;
     private final ProtectedSourceSchemaVerifier sourceSchemaVerifier;
     private final CatalogRegistry catalogs;
+    private final CurrentStorageProfile profiles;
+    private final long retainedComputeSourceReadBytesPerTask;
 
     /** Uses actual pinned connector splits and the sole durable artifact store. */
     DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
             String baseArtifactUri, CatalogRegistry catalogRegistry) {
+        this(splitPlanner, baseArtifactUri, catalogRegistry, name -> Optional.empty());
+    }
+
+    /** The new export planner borrows only its existing current profile metadata authority. */
+    DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
+            String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles) {
+        this(splitPlanner, baseArtifactUri, catalogRegistry, profiles, 0);
+    }
+
+    DurableTabularExportPlanner(SnapshotGenerationSplitPlanner splitPlanner,
+            String baseArtifactUri, CatalogRegistry catalogRegistry, CurrentStorageProfile profiles,
+            long retainedComputeSourceReadBytesPerTask) {
+        if (retainedComputeSourceReadBytesPerTask < 0) {
+            throw new IllegalArgumentException("Negative source read budget");
+        }
+        this.retainedComputeSourceReadBytesPerTask = retainedComputeSourceReadBytesPerTask;
         this.splitPlanner = Objects.requireNonNull(splitPlanner, "splitPlanner must not be null");
         if (baseArtifactUri == null || baseArtifactUri.isBlank()) {
             throw new IllegalArgumentException("baseArtifactUri must not be blank");
@@ -94,11 +118,39 @@ final class DurableTabularExportPlanner {
         this.baseArtifactUri = baseArtifactUri.replaceAll("/+$", "");
         this.sourceSchemaVerifier = new ProtectedSourceSchemaVerifier(catalogRegistry);
         this.catalogs = Objects.requireNonNull(catalogRegistry);
+        this.profiles = Objects.requireNonNull(profiles);
     }
 
     /** Validate configured storage scope before creating a durable connector hold. */
     void validateTrainingStorage(QualifiedTableName source, ConnectorSession session) {
         TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
+    }
+
+    void validateMaterializedDestination(String catalog, String tenant) {
+        TrainingDatasetStorageAuthority.bindDeployment(RetainedCatalogDeployment.open(catalogs, catalog, tenant),
+                baseArtifactUri + "/v2", true);
+    }
+
+    void validatePublicMaterializedCompilation(AuthorizedRelation compiled) {
+        if (hasLocalComputeReads(compiled) && retainedComputeSourceReadBytesPerTask == 0) {
+            throw validation("Public materialized compute source read budget must be explicitly configured");
+        }
+    }
+
+    private static boolean hasLocalComputeReads(AuthorizedRelation compiled) {
+        return compiled.stageGraph().stages().stream().anyMatch(stage ->
+                !"OUTPUT".equals(stage.taskType()) && !stage.sources().isEmpty());
+    }
+
+    void validatePublicMaterializedDestination(String catalog, String tenant) {
+        requirePublicMaterializedDestination(TrainingDatasetStorageAuthority.bindDeployment(
+                RetainedCatalogDeployment.open(catalogs, catalog, tenant), baseArtifactUri + "/v2", false));
+    }
+
+    private static void requirePublicMaterializedDestination(ArtifactStorageAuthority storage) {
+        if (!storage.getRequireS3Version() || storage.getExactRevisionScopeSha256().size() != 32) {
+            throw validation("Public materialized Dataset requires an exact S3 output destination");
+        }
     }
 
     /** Creates or reuses one exact immutable export job. */
@@ -108,17 +160,44 @@ final class DurableTabularExportPlanner {
             ConnectorSession connectorSession,
             String requestedBy,
             AuthorizedRelation compiled) {
-        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, null);
+        if (feature.kind() != CatalogExportKind.FEATURE_VIEW) {
+            throw validation("Training export requires exact retained inputs");
+        }
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(), false, false);
     }
 
-    /** Training publication supplies its admitted catalog deployment (null only for legacy definitions). */
-    Prepared prepare(
-            ExportDefinition feature,
-            String sourceSnapshot,
-            ConnectorSession connectorSession,
-            String requestedBy,
-            AuthorizedRelation compiled,
-            String expectedCatalogSha256) {
+    /** Restricted training path: callers must validate every retained owner before and after preparation. */
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members) {
+        return prepareRetained(feature, requestedBy, compiled, members, false);
+    }
+
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean privateMaterialized) {
+        return prepareRetained(feature, requestedBy, compiled, members, privateMaterialized, privateMaterialized);
+    }
+
+    Prepared prepareRetained(ExportDefinition feature, String requestedBy, AuthorizedRelation compiled,
+            List<RetainedTrainingExportSources.Member> members, boolean materializedVector,
+            boolean privateMaterialized) {
+        if (feature.kind() != CatalogExportKind.TRAINING_DATASET || members.isEmpty()
+                || (materializedVector && members.size() < 2) || (privateMaterialized && !materializedVector)
+                || members.size() > DatasetSourceHold.MAX_SOURCES) {
+            throw validation("Training export requires its canonical retained input cohort");
+        }
+        members = members.stream().sorted((a, b) ->
+                Utf8Order.compareUnsigned(a.hold().source().id(), b.hold().source().id())).toList();
+        var primary = members.get(0);
+        if (!feature.sourceTable().equals(primary.hold().source().id())) {
+            throw validation("Training export primary differs from its canonical source vector");
+        }
+        return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
+                materializedVector, privateMaterialized);
+    }
+
+    private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
+            String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
+            boolean materializedVector, boolean privateMaterialized) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
         requireText(sourceSnapshot, "sourceSnapshot");
@@ -126,21 +205,48 @@ final class DurableTabularExportPlanner {
         var source = parseSource(feature.sourceTable());
         if (!feature.tenantId().equals(connectorSession.getProperties().get("tenant_id"))
                 || !requestedBy.equals(connectorSession.getUser())
-                || compiled.sources().size() != 1
-                || !compiled.sources().get(0).qualifiedName().equals(source.toString())) {
+                || (members.isEmpty() && (compiled.sources().size() != 1
+                    || !compiled.sources().get(0).qualifiedName().equals(source.toString())))) {
             throw new org.pangrova.security.api.exception.AccessDeniedException(
                     "Tabular export must bind the current authenticated principal, tenant and exact compiled source");
         }
-        var deployment = feature.kind() == CatalogExportKind.TRAINING_DATASET
-                ? RetainedCatalogDeployment.open(catalogs, source.catalog(), feature.tenantId())
-                        .requireExpected(expectedCatalogSha256)
-                : null;
-        var sourcePlan = planSource(source, sourceSnapshot, connectorSession, compiled, deployment);
-        var storageScope = sourcePlan.storageScope();
+        // Output ownership is independent of source ordering for retained materialized vectors.
+        // The actual target ALTER is part of the immutable deferred authorization scope below.
+        var destination = members.isEmpty() ? null : materializedVector
+                ? RetainedCatalogDeployment.open(catalogs, feature.catalog(), feature.tenantId())
+                : members.get(0).deployment();
+        var storageScope = destination == null ? null : TrainingDatasetStorageAuthority.bindDeployment(
+                destination, baseArtifactUri + "/v2", privateMaterialized);
+        if (materializedVector && !privateMaterialized) requirePublicMaterializedDestination(storageScope);
+        var sourcePlan = members.isEmpty() ? planFeatureSource(source, sourceSnapshot, connectorSession, compiled)
+                : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
+        if (materializedVector && !privateMaterialized) {
+            validatePublicMaterializedCompilation(compiled);
+            RetainedTrainingExportSources.requireExactPublicReaders(feature.tenantId(), members, sourcePlan);
+        }
         var splits = sourcePlan.splits();
         String storageScopeDigest = storageScope == null ? "" : Sha256Digests.sha256Hex(storageScope.toByteArray());
-        var allocation = storageScope == null ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
-                : TrainingExportPartitionPlanner.plan(compiled, splits);
+        var allocation = storageScope == null || splits.size() != 1
+                ? java.util.Optional.<TrainingExportPartitionPlanner.Allocation>empty()
+                : TrainingExportPartitionPlanner.plan(compiled, splits.get(source.toString()));
+        // Non-independent training and feature exports both freeze the compiler's exact
+        // stage-local scan allocation. Only the proven independent scan may resize partitions.
+        var fixedAllocation = allocation.isEmpty()
+                ? java.util.Optional.of(FeatureExportStageGraph.fixedAllocation(compiled.stageGraph(),
+                        splits))
+                : java.util.Optional.<FeatureExportStageGraph.FixedAllocation>empty();
+        String allocationDigest = fixedAllocation.map(FeatureExportStageGraph.FixedAllocation::sha256)
+                .orElseGet(() -> allocation.map(TrainingExportPartitionPlanner.Allocation::sha256)
+                        .orElse("fixed-topology"));
+        long sourceReadBudget = members.size() > 1 && hasLocalComputeReads(compiled)
+                ? retainedComputeSourceReadBytesPerTask : 0;
+        if (sourceReadBudget > 0) {
+            var digest = Sha256Digests.sha256();
+            Sha256Digests.updateUtf8Frame(digest, "retained-source-read-budget-v1");
+            Sha256Digests.updateUtf8Frame(digest, allocationDigest);
+            Sha256Digests.updateUtf8Frame(digest, Long.toString(sourceReadBudget));
+            allocationDigest = HexFormat.of().formatHex(digest.digest());
+        }
         GenerationPlan plan = TabularExportPlanBuilder.build(compiled.planBytes());
         DeferredAuthorizationScope authorizationScope = authorizationScope(feature, compiled);
         var physicalSchema = storageScope == null ? null : trainingOutputSchema(compiled);
@@ -148,18 +254,22 @@ final class DurableTabularExportPlanner {
                 : Sha256Digests.sha256Hex(physicalSchema.toByteArray());
         ExportIdentity identity = exportIdentity(feature, sourceSnapshot, requestedBy, compiled,
                 authorizationScope, storageScopeDigest, physicalSchemaSha256,
-                allocation.map(TrainingExportPartitionPlanner.Allocation::sha256).orElse("fixed-topology"));
+                allocationDigest, sourcePlan.snapshots(), sourcePlan.vectorIdentity());
         ArtifactWriteBinding output = outputBinding(
                 plan, identity.artifactId(), identity.generation(), identity.sourceId(),
                 sourceSnapshot, identity.stagingUri(), identity.dependencies());
         ArtifactStorageAuthority storage = null;
+        Optional<TrainingDatasetStorageAuthority.DeclaredProfile> declaredProfile = Optional.empty();
         if (storageScope != null) {
-            storage = TrainingDatasetStorageAuthority.bind(catalogs, source, connectorSession, identity.stagingUri());
-            requireStorageDeployment(storage, deployment);
+            storage = TrainingDatasetStorageAuthority.bindDeployment(destination, identity.stagingUri(),
+                    privateMaterialized);
             if (!storage.getCatalog().equals(storageScope.getCatalog())
-                    || storage.getRequireS3Version() != storageScope.getRequireS3Version()) {
+                    || storage.getRequireS3Version() != storageScope.getRequireS3Version()
+                    || storage.getExactRevisionProvider() != storageScope.getExactRevisionProvider()) {
                 throw validation("Training Dataset storage deployment changed during export preparation");
             }
+            declaredProfile = TrainingDatasetStorageAuthority.requireDeclaredProfile(
+                    storage, destination.descriptor(), profiles);
             output = output.toBuilder().setStorageAuthority(storage)
                     .setTabularOutputCohort(TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1)
                     .setTabularOutputSchema(physicalSchema)
@@ -177,8 +287,8 @@ final class DurableTabularExportPlanner {
                     .setObjectStoreWriteBytes(TabularOutputCohortContract.MAX_PAGE_WRITE_BYTES));
         }
         OperatorBinding sink = sinkBuilder.build();
-        var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), source.toString(),
-                splits, sink, MAX_ATTEMPTS, allocation);
+        var prepared = FeatureExportStageGraph.prepare(compiled.stageGraph(), identity.jobId(), splits, sink,
+                MAX_ATTEMPTS, allocation, fixedAllocation, sourceReadBudget);
         List<GenerationPage> pages = prepared.pages();
         Instant now = Instant.now();
         GenerationJob job = buildJob(
@@ -186,36 +296,28 @@ final class DurableTabularExportPlanner {
         GenerationDispatchSpec dispatch = dispatchSpec(
                 identity, prepared.graph(), requestedBy, authorizationScope);
         CatalogExportRequest request = exportRequest(feature, identity, requestedBy, now);
-        if (deployment != null) deployment.verifyCurrent();
-        return new Prepared(request, job, dispatch, pages, storage);
+        if (destination != null) destination.verifyCurrent();
+        members.forEach(member -> member.deployment().verifyCurrent());
+        return new Prepared(request, job, dispatch, pages, storage, declaredProfile);
     }
 
-    private SourcePlan planSource(QualifiedTableName source, String sourceSnapshot, ConnectorSession session,
-            AuthorizedRelation compiled, RetainedCatalogDeployment deployment) {
-        if (deployment == null) {
-            sourceSchemaVerifier.verify(source, sourceSnapshot, session, compiled);
-            return new SourcePlan(splitPlanner.enumerate(source, sourceSnapshot, session), null);
+    /** Rechecks the exact declared non-secret profile immediately before the first durable export binding. */
+    void verifyPreparedStorageProfile(Prepared prepared, String tenant) {
+        if (prepared.declaredProfile().isEmpty()) return;
+        var storage = Objects.requireNonNull(prepared.storageAuthority());
+        var deployment = RetainedCatalogDeployment.open(catalogs, storage.getCatalog().getCatalogName(), tenant);
+        var policy = TrainingDatasetStorageAuthority.requireDeclaredProfile(storage, deployment.descriptor(), profiles);
+        if (!policy.equals(prepared.declaredProfile())) {
+            throw validation("Declared artifact storage profile changed during export preparation");
         }
-        var selected = compiled.sources().get(0).readBinding().orElseThrow(
-                () -> validation("Training materialization lacks its exact compiled source selection"));
-        ProtectedSourceSchemaVerifier.verifySelected(source, selected, compiled);
-        var storageScope = TrainingDatasetStorageAuthority.bind(catalogs, source, session, baseArtifactUri + "/v2");
-        requireStorageDeployment(storageScope, deployment);
-        return new SourcePlan(splitPlanner.enumerateSelected(source, sourceSnapshot, session, selected, deployment),
-                storageScope);
+        deployment.verifyCurrent();
     }
 
-    private record SourcePlan(List<GenerationSplit> splits, ArtifactStorageAuthority storageScope) {
-        private SourcePlan {
-            splits = List.copyOf(splits);
-        }
-    }
-
-    private static void requireStorageDeployment(ArtifactStorageAuthority storage,
-            RetainedCatalogDeployment deployment) {
-        if (!deployment.fingerprint().equals(Sha256Digests.sha256Hex(storage.getCatalog().toByteArray()))) {
-            throw validation("Training Dataset storage scope differs from its admitted source deployment");
-        }
+    private RetainedTrainingExportSources.Selection planFeatureSource(QualifiedTableName source, String snapshot,
+            ConnectorSession session, AuthorizedRelation compiled) {
+        sourceSchemaVerifier.verify(source, snapshot, session, compiled);
+        return RetainedTrainingExportSources.Selection.single(source, snapshot,
+                splitPlanner.enumerate(source, snapshot, session));
     }
 
     static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {
@@ -225,7 +327,7 @@ final class DurableTabularExportPlanner {
                 throw validation("Training export requires exactly one canonical relational root");
             }
             var schema = SubstraitRelationLayout.rootSchema(plan.getRelations(0).getRoot());
-            if (!schema.getNamesList().equals(compiled.outputNames())
+            if (!SubstraitRelationLayout.topLevelNames(schema).equals(compiled.outputNames())
                     || schema.getStruct().getNullability() != Type.Nullability.NULLABILITY_REQUIRED) {
                 throw validation("Training physical schema differs from compiled projection");
             }
@@ -238,7 +340,7 @@ final class DurableTabularExportPlanner {
     private ExportIdentity exportIdentity(
             ExportDefinition feature, String sourceSnapshot, String principal, AuthorizedRelation compiled,
             DeferredAuthorizationScope authorizationScope, String storageScopeDigest, String physicalSchemaSha256,
-            String allocationDigest) {
+            String allocationDigest, Map<String, String> snapshots, String vectorIdentity) {
         String tenantId = feature.tenantId();
         String artifactId = feature.artifactId();
         String generation = Sha256Digests.sha256Hex(
@@ -246,10 +348,14 @@ final class DurableTabularExportPlanner {
                         + "\n" + compiled.effectivePlanDigest() + "\n"
                         + Sha256Digests.sha256Hex(compiled.planBytes()) + "\n" + compiled.stageGraph().sha256()
                         + "\n" + DeferredAuthorizationScopeCodec.sha256(authorizationScope)
+                        + (feature.kind() == CatalogExportKind.FEATURE_VIEW
+                                ? "\nfeature-partition-allocation-v1:" + allocationDigest : "")
                         + (storageScopeDigest.isEmpty() ? "" : "\ntraining-storage-v1:" + storageScopeDigest
                                 + "\ntraining-tabular-output-ordered-chunks-v1"
                                 + "\ntraining-output-schema-v1:" + physicalSchemaSha256
-                                + "\ntraining-partition-allocation-v1:" + allocationDigest))
+                                + "\ntraining-partition-allocation-v1:" + allocationDigest
+                                + (vectorIdentity.isEmpty() ? ""
+                                        : "\nretained-export-input-vector-v1:" + vectorIdentity)))
                         .getBytes(StandardCharsets.UTF_8));
         String tenantScope = Sha256Digests.sha256Hex(tenantId).substring(0, 32);
         String artifactDigest = Sha256Digests.sha256Hex(artifactId);
@@ -259,8 +365,7 @@ final class DurableTabularExportPlanner {
                 + "/exports/" + artifactDigest + "/generation-" + generation;
         GenerationDependencySet dependencies = physicalSchemaSha256.isEmpty()
                 ? GenerationDependencySet.sourceSnapshot(feature.sourceTable(), sourceSnapshot)
-                : GenerationDependencySet.sourceSnapshotWithOutputSchema(
-                        feature.sourceTable(), sourceSnapshot, physicalSchemaSha256);
+                : GenerationDependencySet.sourceSnapshotsWithOutputSchema(snapshots, physicalSchemaSha256);
         return new ExportIdentity(
                 tenantId, feature.sourceTable(), artifactId, generation,
                 jobId, stagingUri, dependencies);
@@ -370,7 +475,8 @@ final class DurableTabularExportPlanner {
                             String definitionSha256, String artifactId) {}
 
     record Prepared(CatalogExportRequest request, GenerationJob job, GenerationDispatchSpec dispatch,
-                    List<GenerationPage> pages, ArtifactStorageAuthority storageAuthority) {}
+                    List<GenerationPage> pages, ArtifactStorageAuthority storageAuthority,
+                    Optional<TrainingDatasetStorageAuthority.DeclaredProfile> declaredProfile) {}
 
     private record ExportIdentity(
             String tenantId,

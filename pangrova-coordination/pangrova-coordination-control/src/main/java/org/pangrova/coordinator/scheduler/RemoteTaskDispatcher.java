@@ -1,5 +1,9 @@
 package org.pangrova.coordinator.scheduler;
 
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
+
+import org.pangrova.coordinator.scheduler.contract.ManagedFilePreparationTransport;
+
 import org.pangrova.scheduler.api.exception.CircuitBreakerOpenException;
 import org.pangrova.scheduler.api.exception.TaskDispatchException;
 import org.pangrova.scheduler.api.enums.ErrorCategory;
@@ -64,6 +68,7 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
 
     private static final String INTERNAL_AUTH_HEADER = "X-Internal-Auth";
     private static final int HTTP_OK = 200;
+    private static final int HTTP_NO_CONTENT = 204;
     private static final int HTTP_EPOCH_AHEAD = 425;
     private static final int HTTP_SERVICE_UNAVAILABLE = 503;
     private static final long EPOCH_CATCHUP_TIMEOUT_NANOS = TimeUnit.SECONDS.toNanos(15);
@@ -82,6 +87,8 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
     private volatile java.util.function.UnaryOperator<SubmitTaskRequest> copySourceBinder;
     private volatile LongSupplier controlEpochSupplier;
     private volatile Function<String, ExecutionOwnerIdentity> executionOwnerResolver;
+    private volatile Function<org.pangrova.protocol.v2.TaskRequest,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority> originalInputResolver;
 
     /** Installs explicit mutual-TLS identity and CA for private COPY task submissions. */
     public void configureCopyTaskTls(ShuffleTlsConfig config) {
@@ -156,7 +163,13 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
      */
     @Override
     public SubmitTaskRequest bindControlIdentity(SubmitTaskRequest request) {
-        return TaskDispatchAuthority.bind(request, controlEpochSupplier, executionOwnerResolver);
+        return TaskDispatchAuthority.bind(request, controlEpochSupplier, executionOwnerResolver, originalInputResolver);
+    }
+
+    /** Exact private producer storage authority, resolved only for an unfrozen original allocation. */
+    public void setOriginalInputStorageResolver(Function<org.pangrova.protocol.v2.TaskRequest,
+            org.pangrova.protocol.v2.ArtifactStorageAuthority> resolver) {
+        originalInputResolver = checkNotNull(resolver, "originalInputResolver");
     }
 
     private volatile java.util.function.Supplier<java.util.List<WorkerInfo>> recoveryWorkers;
@@ -180,6 +193,39 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
             throw new IllegalStateException("COPY frozen source admission is not wired");
         }
         return needsInput ? binder.apply(request) : request;
+    }
+
+    @Override
+    public boolean qualifyCompactionStage(SubmitTaskRequest request, WorkerInfo worker) {
+        if (request.taskRequest().getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE
+                || request.copySourceRead() != null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return false;
+        }
+        try {
+            var stamped = bindControlIdentity(bindWorkerIdentity(request, worker));
+            if (!stamped.taskRequest().equals(request.taskRequest())) return false;
+            verifyControlIdentityStillCurrent(stamped, worker);
+            byte[] body = stamped.canonicalBytes();
+            if (body.length > org.pangrova.protocol.maintenance.CompactionStageCodec.MAX_CANONICAL_REQUEST_BYTES) {
+                return false;
+            }
+            long remaining = stamped.taskRequest().getDeadlineEpochMs() - System.currentTimeMillis();
+            if (remaining <= 0) return false;
+            var builder = HttpRequest.newBuilder(URI.create(taskUrl(stamped, worker) + "/compaction-preflight"))
+                    .header("Content-Type", SubmitTaskRequest.MEDIA_TYPE)
+                    .timeout(Duration.ofMillis(Math.min(remaining, 1000)))
+                    .POST(HttpRequest.BodyPublishers.ofByteArray(body));
+            injectTraceContext(builder);
+            injectInternalAuth(builder);
+            var qualified = httpClient.send(builder.build(), HttpResponse.BodyHandlers.discarding());
+            verifyControlIdentityStillCurrent(stamped, worker);
+            return qualified.statusCode() == HTTP_NO_CONTENT;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        }
     }
 
     @Override
@@ -701,6 +747,38 @@ public class RemoteTaskDispatcher implements TaskDispatcher, ManagedFilePreparat
         }
         @Override public void onError(Throwable failure) { delegate.onError(failure); }
         @Override public void onComplete() { delegate.onComplete(); }
+    }
+
+    /** Unlike exit recovery, admission replay must target the very same registered physical incarnation. */
+    @Override
+    public java.util.Optional<WorkerInfo> originalWorker(TaskStateEvent issued) {
+        var inventory = recoveryWorkers;
+        if (inventory == null) return java.util.Optional.empty();
+        try {
+            var fact = java.util.Objects.requireNonNull(issued.issuance());
+            var seal = TaskAdmissionSealRequest.parseFrom(fact.admissionSeal());
+            CanonicalTaskAdmissionSeals.validate(seal, issued.taskId());
+            var attempt = seal.getAttempt();
+            var owner = attempt.getExecutionOwner();
+            if (!attempt.hasWorkerExecutionIdentity() || !issued.queryId().equals(attempt.getQueryOrJobId())
+                    || issued.stageId() != attempt.getStageId()
+                    || !issued.context().coordinatorId().equals(owner.getOwnerId())
+                    || !fact.ownerIncarnation().equals(owner.getOwnerIncarnation())
+                    || fact.fencingToken() != owner.getFencingToken()) {
+                throw new IllegalArgumentException("Stored original task changed its execution authority");
+            }
+            var original = attempt.getWorkerExecutionIdentity();
+            var candidates = inventory.get().stream()
+                    .filter(worker -> worker.workerExecutionIdentity().toProto().equals(original))
+                    .toList();
+            if (candidates.size() != 1) return java.util.Optional.empty();
+            WorkerInfo worker = candidates.get(0);
+            return worker.workerId().equals(issued.workerId()) && worker.host().equals(fact.workerHost())
+                    && worker.httpPort() == fact.workerHttpPort() ? java.util.Optional.of(worker)
+                            : java.util.Optional.empty();
+        } catch (InvalidProtocolBufferException malformed) {
+            throw new IllegalArgumentException("Stored original task seal is malformed", malformed);
+        }
     }
 
     /** Sends the original canonical seal and validates an exit-only response for that exact attempt. */

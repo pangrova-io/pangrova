@@ -10,6 +10,7 @@ import org.apache.iceberg.types.Type.TypeID;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.util.ZOrderByteUtils;
 import org.pangrova.connector.api.enums.ClusteringMode;
+import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -110,18 +111,12 @@ record IcebergClusteringOrder(ClusteringMode mode, List<NestedField> fields, Str
         return fields.stream().map(NestedField::name).toList();
     }
 
-    void linear(List<Record> rows) {
-        Comparator<Record> order = (left, right) -> 0;
-        for (var field : fields) {
-            if (field.type().typeId() == TypeID.FIXED) {
-                order = order.thenComparing(row -> (byte[]) row.getField(field.name()),
-                        Comparator.nullsLast(Arrays::compareUnsigned));
-                continue;
-            }
-            Comparator<Object> values = Comparator.nullsLast(Comparators.forType(field.type().asPrimitiveType()));
-            order = order.thenComparing(row -> row.getField(field.name()), values);
+    void arrange(Table table, List<Record> rows) {
+        if (mode == ClusteringMode.LINEAR) {
+            IcebergCompactionExecutor.sortBySortOrder(rows, table.sortOrder(), table.schema());
+        } else {
+            interleave(rows);
         }
-        rows.sort(order);
     }
 
     void interleave(List<Record> rows) {

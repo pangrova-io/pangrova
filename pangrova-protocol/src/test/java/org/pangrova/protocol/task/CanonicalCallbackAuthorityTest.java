@@ -5,6 +5,7 @@ import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import com.google.protobuf.UnknownFieldSet;
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.ExecutionCallbackContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskKind;
@@ -75,6 +76,10 @@ class CanonicalCallbackAuthorityTest {
     void unknownFieldsAreNotAcceptedAsACompatibleCallbackSchema() {
         var unknown = UnknownFieldSet.newBuilder().addField(999,
                 UnknownFieldSet.Field.newBuilder().addVarint(1).build()).build();
+        var task = CanonicalTaskRequestTestFixture.builder("task", "query", TaskKind.TASK_KIND_READ,
+                new byte[]{1}).setTraceContext(TraceContext.newBuilder().setUnknownFields(unknown)).build();
+        assertThatThrownBy(() -> CanonicalTaskRequests.callbackFor(task))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("trace context");
         var context = context().toBuilder().setUnknownFields(unknown).build();
         assertThatThrownBy(() -> CanonicalTaskRequests.validateCallback(context))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unknown fields");

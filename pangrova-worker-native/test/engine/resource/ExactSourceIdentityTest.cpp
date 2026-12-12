@@ -184,6 +184,112 @@ TEST(ExactSourceIdentityTest, InspectsActualPaimonRetainedSdkDescriptorsWithoutA
   EXPECT_EQ(oss, size_t{6});
 }
 
+TEST(ExactSourceIdentityTest, PreservesOfficialPaimonPrimaryKeyGroupsAndEveryOriginalVersion) {
+  const auto groups = actualPaimonMorGroups();
+  ASSERT_FALSE(groups.empty());
+  size_t s3Groups = 0;
+  size_t ossGroups = 0;
+  size_t multipleMemberGroups = 0;
+  constexpr uint64_t deadline = 4102444800000ULL;
+  for (const auto& original : groups) {
+    SCOPED_TRACE(original.capture);
+    const auto& source = original.source;
+    EXPECT_EQ(source.split_id(), original.expected_id);
+    EXPECT_EQ(source.source_snapshot(), original.expected_snapshot);
+    const auto provider = source.exact_source_revision().provider();
+    if (original.expected_provider == "s3") {
+      EXPECT_EQ(provider, ExactObjectRevisionRef::PROVIDER_S3);
+      ++s3Groups;
+    } else {
+      ASSERT_EQ(original.expected_provider, "oss");
+      EXPECT_EQ(provider, ExactObjectRevisionRef::PROVIDER_OSS);
+      ++ossGroups;
+    }
+    const auto binding = std::make_shared<const ObjectStoreExecutionBinding>(original.binding);
+    const auto group = split::ExactPaimonMorReadContext::fromOriginal(
+        source, binding, binding->tenant_id(), deadline);
+    ASSERT_EQ(group->size(), original.expected_members);
+    EXPECT_EQ(group->deadlineEpochMs(), deadline);
+    EXPECT_EQ(group->storage().SerializeAsString(), binding->SerializeAsString());
+    if (group->size() > 1) ++multipleMemberGroups;
+    size_t ordinal = 0;
+    for (const auto& level : source.file_detail().paimon().lsm_levels()) {
+      for (const auto& file : level.files()) {
+        ASSERT_LT(ordinal, group->size());
+        const auto& identity = group->member(ordinal);
+        const auto& exact = file.exact_revision();
+        EXPECT_EQ(identity.provider, provider);
+        EXPECT_EQ(identity.uri, file.opaque_location());
+        EXPECT_EQ(identity.object_key, exact.object_key());
+        EXPECT_EQ(identity.provider_version, exact.version_id());
+        EXPECT_EQ(identity.size, file.file_size());
+        EXPECT_EQ(identity.scope_sha256, exact.scope_sha256());
+        EXPECT_EQ(identity.read_name, original.expected_id + ":member:" + std::to_string(ordinal));
+        ++ordinal;
+      }
+    }
+    EXPECT_EQ(ordinal, group->size());
+  }
+  EXPECT_EQ(s3Groups, 6U);
+  EXPECT_EQ(ossGroups, 6U);
+  EXPECT_GT(multipleMemberGroups, 0U);
+}
+
+// Canonical positive shape emitted by the actual Java retained MOW contract.
+// This neutral contract fixture is not an official SDK data-format qualification.
+TEST(ExactSourceIdentityTest, RetainedPaimonMowBindsBothOriginalExactFileVersions) {
+  const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "resources" / "paimon" / "exact-mow-contract.tsv";
+  std::ifstream fixture(path);
+  ASSERT_TRUE(fixture.good());
+  size_t s3Count = 0;
+  size_t ossCount = 0;
+  for (std::string line; std::getline(fixture, line);) {
+    std::array<std::string, 7> fields;
+    std::istringstream row(line);
+    for (auto& field : fields) {
+      ASSERT_TRUE(static_cast<bool>(std::getline(row, field, '\t')));
+    }
+    if (fields[0] == "capture") continue;
+    SCOPED_TRACE(fields[0]);
+    DataSplit source;
+    ObjectStoreExecutionBinding binding;
+    ASSERT_TRUE(source.ParseFromString(unhex(fields[5])));
+    ASSERT_TRUE(binding.ParseFromString(unhex(fields[6])));
+    ASSERT_TRUE(fields[1] == "S3" || fields[1] == "OSS");
+    ASSERT_EQ(source.source_snapshot(), fields[2]);
+    auto data = split::requireExactSourceIdentity(source);
+    const bool oss = fields[1] == "OSS";
+    EXPECT_EQ(data.provider, oss ? ExactObjectRevisionRef::PROVIDER_OSS : ExactObjectRevisionRef::PROVIDER_S3);
+    EXPECT_EQ(data.read_name, fields[3]);
+    EXPECT_EQ(data.provider_version, "data-v5");
+    EXPECT_EQ(data.size, 200);
+    EXPECT_EQ(split::requireExactSourceStorageRoute(data, binding, "fixture").bucket, "bucket");
+    const auto& scan = source.file_detail().physical_file_scan();
+    if (fields[0] == "MOW_WITH_DV" || fields[0] == "OSS_MOW_WITH_DV") {
+      ASSERT_EQ(fields[4], "2");
+      ASSERT_TRUE(scan.has_deletion_vector());
+      auto vector = split::requirePaimonExactDeletionVectorIdentity(source);
+      EXPECT_EQ(vector.provider, data.provider);
+      EXPECT_EQ(vector.uri, scan.deletion_vector().opaque_location());
+      EXPECT_EQ(vector.provider_version, "vector-v5");
+      EXPECT_EQ(vector.size, 64);
+      EXPECT_EQ(vector.read_name, data.read_name + ":deletion-vector");
+      EXPECT_EQ(vector.scope_sha256, data.scope_sha256);
+      EXPECT_EQ(vector.table_root, data.table_root);
+      EXPECT_EQ(split::requireExactSourceStorageRoute(vector, binding, "fixture").bucket, "bucket");
+    } else {
+      ASSERT_TRUE(fields[0] == "MOW_WITHOUT_DV" || fields[0] == "OSS_MOW_WITHOUT_DV");
+      EXPECT_EQ(fields[4], "1");
+      EXPECT_FALSE(scan.has_deletion_vector());
+    }
+    if (oss) ++ossCount;
+    else ++s3Count;
+  }
+  EXPECT_EQ(s3Count, 2);
+  EXPECT_EQ(ossCount, 2);
+}
+
 TEST(ExactSourceIdentityTest, RangePlanningBoundsEachBackendCallWithoutOverflow) {
   const uint64_t start = 8ULL * 1024 * 1024 * 1024 + 17;
   std::vector<std::pair<uint64_t, uint64_t>> ranges;

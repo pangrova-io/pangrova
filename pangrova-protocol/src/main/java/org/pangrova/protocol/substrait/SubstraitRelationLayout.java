@@ -17,10 +17,17 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.stream.IntStream;
 
+import static org.pangrova.protocol.constants.BuiltInCapabilityIdentifiers.PHYSICAL_ROW_POSITION_COLUMN;
+
 /** Sole schema and ordinal authority for canonical serialized relational plans. */
 @Internal
 public final class SubstraitRelationLayout {
     private SubstraitRelationLayout() {}
+
+    /** Exact protocol name collision check for a physical locator attached to the given schema. */
+    public static boolean containsPhysicalLocatorName(List<String> names) {
+        return names.contains(PHYSICAL_ROW_POSITION_COLUMN);
+    }
 
     /** Immutable metadata; expression context precedes the relation's own emit. */
     @Internal

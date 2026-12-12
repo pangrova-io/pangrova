@@ -13,8 +13,6 @@ import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskState;
 
-import java.util.List;
-
 /** Binary Worker-to-Coordinator task status delivery. */
 public final class TaskStatusWire {
     public static final String MEDIA_TYPE = "application/x-protobuf";
@@ -153,10 +151,7 @@ public final class TaskStatusWire {
     }
 
     private static TaskWriteEvidence encodeWrite(WriteResultDescriptor write) {
-        if (!write.dataFiles().isEmpty()) {
-            throw new IllegalArgumentException("Distributed write delivery requires connector commit evidence");
-        }
-        var proto = TaskWriteEvidence.newBuilder().setTotalRows(write.totalRows()).setTotalBytes(write.totalBytes())
+        var proto = TaskWriteEvidence.newBuilder()
                 .setCommitMetadata(ByteString.copyFrom(write.commitMetadata()));
         for (byte[] fragment : write.commitFragments()) {
             proto.addCommitFragments(ByteString.copyFrom(fragment));
@@ -168,7 +163,7 @@ public final class TaskStatusWire {
         if (!write.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Unexpected fields in task write evidence");
         }
-        return new WriteResultDescriptor(List.of(), write.getTotalRows(), write.getTotalBytes(),
+        return new WriteResultDescriptor(
                 write.getCommitMetadata().toByteArray(),
                 write.getCommitFragmentsList().stream().map(ByteString::toByteArray).toList());
     }

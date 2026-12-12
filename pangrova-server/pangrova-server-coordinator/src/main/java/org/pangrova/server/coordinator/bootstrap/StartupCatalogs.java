@@ -44,8 +44,9 @@ final class StartupCatalogs {
                 // A replay must not resolve the original credentials after ALTER or DROP.
                 continue;
             }
-            factory.create(seed).shutdown();
-            deployments.seedCatalog(seed);
+            CatalogDescriptor sealed = factory.sealForPublication(seed);
+            factory.create(sealed).shutdown();
+            deployments.seedCatalog(sealed);
         }
     }
 

@@ -153,6 +153,19 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Exact generated-value provenance of an already admitted selection. Existing
+     * format-proven schema/owner evidence is reusable without another source
+     * lookup; a qualified format may observe additional physical metadata
+     * separately from its original declaration.
+     */
+    default Optional<org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence> generatedValueReadEvidence(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return selected.schemaIdentity().flatMap(schema -> selected.physicalOwner().map(owner ->
+                new org.pangrova.connector.api.metadata.table.GeneratedValueReadEvidence(schema, owner)
+                        .requireSelection(selected)));
+    }
+
+    /**
      * Validates the selected source before enumerating splits, including an empty view.
      * The default has no snapshot evidence to validate; native readability remains
      * the connector's split-manager capability, not an inference from statistics.
@@ -430,13 +443,19 @@ public interface ConnectorMetadata
         return getIndexSupport().flatMap(support -> support.getSnapshotPinProvider());
     }
 
+    /** Independent generated-value retention; the existing Dataset/index provider contract is unchanged. */
+    default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
+            getGeneratedValueSnapshotPinProvider(ConnectorSession session) {
+        return getRetainedSnapshotPinProvider(session);
+    }
+
     /**
-     * Trusted metadata-only Dataset qualification may require a different retained owner authority.
-     * This SPI does not admit a public read, publication, dispatch or physical reclamation.
+     * The Dataset lifecycle uses this authority to retain the physical source selected for its enrolled hold.
+     * Dataset publication, source access and read admission are checked independently.
      * Ordinary connectors preserve their existing incarnation-fenced retention behavior.
      */
     default java.util.Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
-            getRetainedSnapshotQualificationPinProvider(ConnectorSession session) {
+            getDatasetSourceHoldPinProvider(ConnectorSession session) {
         return getRetainedSnapshotPinProvider(session);
     }
 
@@ -457,6 +476,44 @@ public interface ConnectorMetadata
             ConnectorSession session, ConnectorTableHandle table) {
         return java.util.Optional.empty();
     }
+
+    /**
+     * True if this table has no connector-local compaction path and must execute through the
+     * qualified independent Worker host. This is a routing requirement, not a claim of deployed
+     * Worker support or permission to admit a maintenance run.
+     */
+    default boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    /** A separate original-SDK INSERT route requires explicit host deployment qualification. */
+    /** The original SDK MERGE consumes the protected planner's distinct ordered-action batch. */
+    default boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) { return false; }
+
+    /** An exact original SDK DELETE keeps the same publication owner as its matched-row plan. */
+    default boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    default boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    /** Only an explicitly qualified original SDK role can allocate a complete replacement. */
+    default boolean supportsOriginalSdkOverwrite(ConnectorSession session, ConnectorTableHandle table) {
+        return false;
+    }
+
+    /**
+     * True if this selected table is a candidate for the independent Worker route.
+     * The exact deployment must still qualify the table, resources and original publication owner.
+     * A candidate that does not require the Worker keeps its existing guarded connector path
+     * when no deployment is qualified.
+     */
+    default boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return requiresQualifiedWorkerCompaction(session, table);
+    }
+
 
     /**
      * Returns snapshot-aware metadata for snapshot-diff based incremental indexing

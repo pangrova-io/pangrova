@@ -7,6 +7,7 @@ import org.pangrova.types.enums.VectorElementType;
 
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.stream.Collectors;
 
 /**
@@ -26,23 +27,64 @@ public sealed interface DataTypeSpec permits
     int DEFAULT_DECIMAL_PRECISION = 38;
 
     /**
+     * Whether this declaration can be written as a {@code CAST} target. MAP, STRUCT, VECTOR and FILE describe
+     * how a column is stored and have no cast lowering, so the parser rejects them at the cast site where the
+     * statement position is known rather than letting planning fail on a type it never receives.
+     */
+    default boolean supportsCast() {
+        return true;
+    }
+
+    /**
      * Returns a canonical string representation suitable for display, debugging,
      * and round-trip parsing (e.g. "MAP(VARCHAR, ARRAY(INT))").
      */
     String toCanonicalString();
 
     /**
-     * A primitive scalar type (e.g. BIGINT, VARCHAR, BOOLEAN).
+     * A primitive scalar type (e.g. BIGINT, VARCHAR, BOOLEAN), optionally with its declared length.
      */
-    record PrimitiveType(BaseType baseType) implements DataTypeSpec {
+    record PrimitiveType(BaseType baseType, OptionalInt declaredLength) implements DataTypeSpec {
+
+        private static final java.util.Set<BaseType> LENGTH_BEARING =
+                java.util.Set.of(BaseType.VARCHAR, BaseType.CHAR, BaseType.STRING, BaseType.VARBINARY);
+
+        /** JSON and spatial values are written by their own functions, and INTERVAL needs a unit. */
+        private static final java.util.Set<BaseType> CAST_INELIGIBLE =
+                java.util.Set.of(BaseType.INTERVAL, BaseType.VARIANT, BaseType.GEOMETRY, BaseType.GEOGRAPHY);
 
         public PrimitiveType {
             Objects.requireNonNull(baseType, "baseType must not be null");
+            Objects.requireNonNull(declaredLength, "declaredLength must not be null");
+            if (declaredLength.isPresent() && !LENGTH_BEARING.contains(baseType)) {
+                throw new IllegalArgumentException(baseType + " cannot declare a length");
+            }
+            if (declaredLength.isPresent() && declaredLength.getAsInt() <= 0) {
+                throw new IllegalArgumentException("declared length must be positive, got "
+                        + declaredLength.getAsInt());
+            }
+        }
+
+        /** A primitive whose length is whatever the type allows. */
+        public static PrimitiveType of(BaseType baseType) {
+            return new PrimitiveType(baseType, OptionalInt.empty());
+        }
+
+        /** A primitive that declares how many characters or bytes it holds. */
+        public static PrimitiveType of(BaseType baseType, int length) {
+            return new PrimitiveType(baseType, OptionalInt.of(length));
+        }
+
+        @Override
+        public boolean supportsCast() {
+            return !CAST_INELIGIBLE.contains(baseType);
         }
 
         @Override
         public String toCanonicalString() {
-            return baseType.name();
+            return declaredLength.isPresent()
+                    ? baseType.name() + "(" + declaredLength.getAsInt() + ")"
+                    : baseType.name();
         }
     }
 
@@ -52,16 +94,9 @@ public sealed interface DataTypeSpec permits
     record DecimalType(int precision, int scale) implements DataTypeSpec {
 
         public DecimalType {
-            if (precision <= 0) {
-                throw new IllegalArgumentException("precision must be positive, got " + precision);
-            }
-            if (scale < 0) {
-                throw new IllegalArgumentException("scale must be non-negative, got " + scale);
-            }
-            if (scale > precision) {
-                throw new IllegalArgumentException(
-                        "scale (" + scale + ") must not exceed precision (" + precision + ")");
-            }
+            // The SPI parameterized type owns the representable precision and scale, so a declaration the
+            // engine cannot store is refused where it is written instead of during planning.
+            new org.pangrova.types.primitive.DecimalType(precision, scale);
         }
 
         @Override
@@ -77,6 +112,11 @@ public sealed interface DataTypeSpec permits
 
         public ArrayType {
             Objects.requireNonNull(elementType, "elementType must not be null");
+        }
+
+        @Override
+        public boolean supportsCast() {
+            return elementType.supportsCast();
         }
 
         @Override
@@ -96,6 +136,11 @@ public sealed interface DataTypeSpec permits
         }
 
         @Override
+        public boolean supportsCast() {
+            return false;
+        }
+
+        @Override
         public String toCanonicalString() {
             return "MAP(" + keyType.toCanonicalString() + ", " + valueType.toCanonicalString() + ")";
         }
@@ -112,6 +157,11 @@ public sealed interface DataTypeSpec permits
                 throw new IllegalArgumentException("struct must have at least one field");
             }
             fields = List.copyOf(fields);
+        }
+
+        @Override
+        public boolean supportsCast() {
+            return false;
         }
 
         @Override
@@ -142,6 +192,11 @@ public sealed interface DataTypeSpec permits
         }
 
         @Override
+        public boolean supportsCast() {
+            return false;
+        }
+
+        @Override
         public String toCanonicalString() {
             if (metric == DistanceMetric.COSINE) {
                 return "VECTOR(" + dimension + (elementType == VectorElementType.DOUBLE ? ",DOUBLE" : "") + ")";
@@ -166,6 +221,11 @@ public sealed interface DataTypeSpec permits
 
         public FileType {
             Objects.requireNonNull(storage, "storage must not be null");
+        }
+
+        @Override
+        public boolean supportsCast() {
+            return false;
         }
 
         /** Plain {@code FILE}: a reference to an existing object. */

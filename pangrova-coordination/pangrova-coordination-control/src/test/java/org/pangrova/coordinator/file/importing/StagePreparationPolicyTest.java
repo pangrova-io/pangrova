@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.file.importing;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;
@@ -12,6 +13,7 @@ import org.pangrova.scheduler.api.enums.HealthState;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -42,6 +44,23 @@ class StagePreparationPolicyTest {
         assertThatThrownBy(() -> StageImportPreparationDispatcher.selectWorker(List.of(wrongScope), BACKEND,
                 MODE, HEAP, source, true)).isInstanceOf(IllegalStateException.class);
         assertThat(StageImportManifest.mimeType(source.relativePath())).isEqualTo("image/png");
+    }
+
+    @Test
+    void signedExactDestinationUsesItsOriginalRegisteredInventoryAndPreparationPolicy() {
+        var mode = StagePublicationMode.EXACT_VERSIONED;
+        var source = new StageImportManifest.Source("file.PNG", "original", "", 3);
+        var worker = worker("file", new StagePreparationCapability(mode, BACKEND, 3, Set.of("image/png")));
+        var role = new ExactStagePreparationQualification(BACKEND, Sha256Digests.sha256Hex("fixture"),
+                Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+        assertThat(StageImportPreparationDispatcher.selectWorker(List.of(worker), BACKEND, mode, HEAP,
+                source, false, Optional.of(role))).isSameAs(worker);
+        var otherRole = new ExactStagePreparationQualification(Sha256Digests.sha256Hex("different-root"),
+                role.acceptanceEvidenceSha256(), role.nativeInventorySha256());
+        assertThatThrownBy(() -> StageImportPreparationDispatcher.selectWorker(List.of(worker), BACKEND, mode, HEAP,
+                source, false, Optional.of(otherRole)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Stage manifest differs from the accepted exact FILE destination");
     }
 
     private static WorkerInfo worker(String name, StagePreparationCapability capability) {

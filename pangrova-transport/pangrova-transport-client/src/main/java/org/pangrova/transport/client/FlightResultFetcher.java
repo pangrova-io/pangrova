@@ -13,6 +13,7 @@
  */
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.exception.TransportConnectionException;
 import org.pangrova.transport.client.exception.TransportException;
 import org.pangrova.transport.client.exception.TransportServerException;
@@ -27,10 +28,14 @@ import org.apache.arrow.flight.Ticket;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.dictionary.DictionaryProvider;
 import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.transport.client.security.ResultTransportSecurity;
+import org.pangrova.transport.client.ipc.ArrowIpcOutput;
+import org.pangrova.transport.client.ipc.ArrowIpcSequenceWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -40,11 +45,11 @@ import java.net.ConnectException;
 import java.net.NoRouteToHostException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
-import java.nio.ByteBuffer;
 import java.nio.channels.WritableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -160,9 +165,18 @@ public final class FlightResultFetcher implements AutoCloseable {
         return allocator.getPeakMemoryAllocation();
     }
 
-    /** Opens the stream and reads through the first data batch or EOF under the caller's deadline. */
-    public ResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs) {
-        return openCursor(endpoint, deadlineEpochMs, true);
+    /**
+     * Opens the stream and reads through the first data batch or EOF under the caller's deadline.
+     * The cursor can either be closed destructively or detached for a later {@link #reopen}.
+     */
+    public DetachableResultCursor open(ResultEndpoint endpoint, long deadlineEpochMs) {
+        return openCursor(endpoint, deadlineEpochMs, true, null);
+    }
+
+    /** Resumes a detached attempt from its retained registration. */
+    public DetachableResultCursor reopen(DetachedResult detached) {
+        Objects.requireNonNull(detached, "detached");
+        return openCursor(detached.endpoint(), detached.deadlineEpochMs(), true, detached.token());
     }
 
     /**
@@ -171,14 +185,128 @@ public final class FlightResultFetcher implements AutoCloseable {
      */
     public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output)
             throws IOException {
+        return exportArrowIpc(endpoint, deadlineEpochMs, output, null);
+    }
+
+    /**
+     * Streams the exact declared projection without Java row decoding. The expected row count,
+     * if supplied, is exact; otherwise the return value is only the observed count.
+     * The caller owns the draft output; only a successful return confirms complete transport.
+     */
+    public long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+            List<String> expectedColumns, OptionalLong expectedRows) throws IOException {
+        return exportArrowIpc(endpoint, deadlineEpochMs, output, new IpcExpectation(expectedColumns, expectedRows));
+    }
+
+    /** One caller-owned draft across independently opened, sequential exact result pages. */
+    public interface IpcSequence extends AutoCloseable {
+        long append(ResultEndpoint endpoint, long deadlineEpochMs, long exactRows) throws IOException;
+        void finish() throws IOException;
+        @Override void close();
+    }
+
+    /**
+     * Retains one Arrow writer and schema, but never retains a completed Flight stream.
+     * The destination remains caller-owned and is publishable only after the complete result succeeds.
+     */
+    public IpcSequence openArrowIpcSequence(WritableByteChannel output, List<String> expectedColumns)
+            throws IOException {
         Objects.requireNonNull(output, "Arrow IPC output");
         if (!output.isOpen()) throw new IOException("Arrow IPC output is closed");
-        try (var cursor = openCursor(endpoint, deadlineEpochMs, false)) {
-            return cursor.exportArrowIpc(output);
+        var expectation = new IpcExpectation(expectedColumns, OptionalLong.empty());
+        var operation = lifecycle.enter();
+        ArrowIpcSequenceWriter writer = null;
+        try {
+            writer = new ArrowIpcSequenceWriter(allocator, output);
+            return new OwnedIpcSequence(operation, writer, expectation.columns());
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, ResourceCloser.present(writer, ArrowIpcSequenceWriter::close),
+                    operation::close);
+            throw failure;
         }
     }
 
-    private FlightCursor openCursor(ResultEndpoint endpoint, long deadlineEpochMs, boolean readColumnDescriptors) {
+    private final class OwnedIpcSequence implements IpcSequence {
+        private final ResultTransportLifecycle.Operation operation;
+        private final ArrowIpcSequenceWriter writer;
+        private final List<String> columns;
+        private boolean failed;
+        private boolean finished;
+        private boolean closed;
+
+        private OwnedIpcSequence(ResultTransportLifecycle.Operation operation,
+                ArrowIpcSequenceWriter writer, List<String> columns) {
+            this.operation = operation;
+            this.writer = writer;
+            this.columns = columns;
+        }
+
+        @Override
+        public long append(ResultEndpoint endpoint, long deadlineEpochMs, long exactRows) throws IOException {
+            requireWritable();
+            if (exactRows <= 0) {
+                throw new IllegalArgumentException("Arrow IPC sequence page must be nonempty");
+            }
+            try (var cursor = openCursor(endpoint, deadlineEpochMs, false, null)) {
+                return cursor.writeArrowBatches(new IpcExpectation(columns, OptionalLong.of(exactRows)), writer::write);
+            } catch (IOException | RuntimeException | Error failure) {
+                failed = true;
+                throw failure;
+            }
+        }
+
+        @Override
+        public void finish() throws IOException {
+            requireWritable();
+            try {
+                writer.finish();
+                finished = true;
+            } catch (IOException | RuntimeException | Error failure) {
+                failed = true;
+                throw failure;
+            }
+        }
+
+        private void requireWritable() {
+            if (closed || finished || failed) {
+                throw new IllegalStateException("Arrow IPC sequence is no longer writable");
+            }
+        }
+
+        @Override
+        public void close() {
+            if (closed) return;
+            closed = true;
+            ResourceCloser.closeAll(null, writer::close, operation::close);
+        }
+    }
+
+    @FunctionalInterface
+    private interface IpcBatchWriter {
+        void write(VectorSchemaRoot root, DictionaryProvider dictionaries) throws IOException;
+    }
+
+    private record IpcExpectation(List<String> columns, OptionalLong rows) {
+        private IpcExpectation {
+            columns = List.copyOf(columns);
+            Objects.requireNonNull(rows, "Arrow IPC expected row count");
+            if (columns.isEmpty() || (rows.isPresent() && rows.getAsLong() < 0)) {
+                throw new IllegalArgumentException("Arrow IPC expected projection or row count is invalid");
+            }
+        }
+    }
+
+    private long exportArrowIpc(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+            IpcExpectation expectation) throws IOException {
+        Objects.requireNonNull(output, "Arrow IPC output");
+        if (!output.isOpen()) throw new IOException("Arrow IPC output is closed");
+        try (var cursor = openCursor(endpoint, deadlineEpochMs, false, null)) {
+            return cursor.exportArrowIpc(output, expectation);
+        }
+    }
+
+    private FlightCursor openCursor(ResultEndpoint endpoint, long deadlineEpochMs,
+            boolean readColumnDescriptors, String resumeToken) {
         Objects.requireNonNull(endpoint, "endpoint");
         var operation = lifecycle.enter();
         ResultTransportLifecycle.ClientLease lease = null;
@@ -186,7 +314,8 @@ public final class FlightResultFetcher implements AutoCloseable {
         try {
             Location location = resolveLocation(endpoint);
             lease = lifecycle.client(poolKey(endpoint), () -> buildClient(location));
-            stream = lifecycle.stream(lease, openStream(lease.client(), endpoint, deadlineEpochMs), batchReadExecutor);
+            stream = lifecycle.stream(lease, openStream(lease.client(), endpoint, deadlineEpochMs, resumeToken),
+                    batchReadExecutor);
             var cursor = new FlightCursor(endpoint, deadlineEpochMs, operation, lease, stream);
             cursor.prime(readColumnDescriptors);
             return cursor;
@@ -232,19 +361,20 @@ public final class FlightResultFetcher implements AutoCloseable {
     }
 
     private static FlightStream openStream(
-            FlightClient client, ResultEndpoint endpoint, long deadlineEpochMs) {
+            FlightClient client, ResultEndpoint endpoint, long deadlineEpochMs, String resumeToken) {
+        var requested = resumeToken == null ? ticket(endpoint)
+                : new Ticket(resumeToken.getBytes(StandardCharsets.UTF_8));
         if (deadlineEpochMs == Long.MAX_VALUE) {
-            return client.getStream(ticket(endpoint));
+            return client.getStream(requested);
         }
         long remainingMs = deadlineEpochMs - System.currentTimeMillis();
         if (remainingMs <= 0) {
             throw queryDeadlineExceeded(endpoint, null);
         }
-        return client.getStream(ticket(endpoint),
-                CallOptions.timeout(remainingMs, TimeUnit.MILLISECONDS));
+        return client.getStream(requested, CallOptions.timeout(remainingMs, TimeUnit.MILLISECONDS));
     }
 
-    private final class FlightCursor implements ResultCursor {
+    private final class FlightCursor implements DetachableResultCursor {
         private final ResultEndpoint endpoint;
         private final long deadlineEpochMs;
         private final ResultTransportLifecycle.Operation operation;
@@ -253,10 +383,17 @@ public final class FlightResultFetcher implements AutoCloseable {
         private final FlightStream stream;
         private VectorSchemaRoot root;
         private List<ColumnDescriptor> columns;
+        private ResultSchemaIdentity schemaIdentity;
         private TransportException readFailure;
         private int row = -1;
         private boolean exhausted;
         private boolean closed;
+        private boolean detached;
+        private long batchesLoaded;
+        private long rowsSurfaced;
+
+        private static final org.slf4j.Logger RESULT_LOG =
+                org.slf4j.LoggerFactory.getLogger(FlightResultFetcher.class);
 
         FlightCursor(ResultEndpoint endpoint, long deadlineEpochMs,
                 ResultTransportLifecycle.Operation operation, ResultTransportLifecycle.ClientLease lease,
@@ -276,33 +413,61 @@ public final class FlightResultFetcher implements AutoCloseable {
                         + detail(endpoint), -1, null);
             }
             if (readColumnDescriptors) {
-                columns = List.copyOf(ArrowBatchDecoder.buildColumns(root.getSchema()));
+                schemaIdentity = ResultSchemaIdentity.capture(root.getSchema(), stream.getDictionaryProvider());
+                columns = ArrowBatchDecoder.buildColumns(schemaIdentity.logical());
             }
         }
 
         /** The Flight root and dictionaries remain owned by this live stream. */
-        long exportArrowIpc(WritableByteChannel output) throws IOException {
-            requireDeadline();
-            long rows = 0;
+        long exportArrowIpc(WritableByteChannel output, IpcExpectation expected) throws IOException {
+            requireIpcProjection(expected);
+            long rows;
             try (var writer = new ArrowStreamWriter(root, stream.getDictionaryProvider(),
-                    new BorrowedChannel(output))) {
+                    ArrowIpcOutput.borrow(output))) {
                 writer.start();
-                while (!exhausted) {
-                    requireDeadline();
-                    writer.writeBatch();
-                    rows = Math.addExact(rows, root.getRowCount());
-                    try {
-                        loadBatch();
-                    } catch (RuntimeException failure) {
-                        readFailure = readError(endpoint, deadlineEpochMs, failure, lease);
-                        throw readFailure;
-                    }
-                }
-                requireDeadline();
+                rows = writeArrowBatches(expected, (batch, dictionaries) -> writer.writeBatch());
                 writer.end();
             }
             requireDeadline();
             return rows;
+        }
+
+        private void requireIpcProjection(IpcExpectation expected) {
+            requireDeadline();
+            if (expected != null && !root.getSchema().getFields().stream()
+                    .map(org.apache.arrow.vector.types.pojo.Field::getName).toList().equals(expected.columns())) {
+                throw serverError("TRANSPORT_RESULT_SCHEMA_MISMATCH",
+                        "Arrow IPC result differs from the declared projection", -1, null);
+            }
+        }
+
+        long writeArrowBatches(IpcExpectation expected, IpcBatchWriter writer) throws IOException {
+            requireIpcProjection(expected);
+            long rows = 0;
+            while (!exhausted) {
+                requireDeadline();
+                rows = Math.addExact(rows, root.getRowCount());
+                if (expected != null && expected.rows().isPresent() && rows > expected.rows().getAsLong()) {
+                    throw cardinality();
+                }
+                writer.write(root, stream.getDictionaryProvider());
+                try {
+                    loadBatch();
+                } catch (RuntimeException failure) {
+                    readFailure = readError(endpoint, deadlineEpochMs, failure, lease);
+                    throw readFailure;
+                }
+            }
+            requireDeadline();
+            if (expected != null && expected.rows().isPresent() && rows != expected.rows().getAsLong()) {
+                throw cardinality();
+            }
+            return rows;
+        }
+
+        private static TransportServerException cardinality() {
+            return serverError("TRANSPORT_RESULT_CARDINALITY_MISMATCH",
+                    "Arrow IPC result differs from the declared row count", -1, null);
         }
 
         private void requireDeadline() {
@@ -317,6 +482,11 @@ public final class FlightResultFetcher implements AutoCloseable {
         }
 
         @Override
+        public ResultSchemaIdentity schemaIdentity() {
+            return schemaIdentity;
+        }
+
+        @Override
         public boolean next() {
             if (closed) throw new IllegalStateException("Result cursor is closed");
             if (readFailure != null) throw readFailure;
@@ -326,6 +496,9 @@ public final class FlightResultFetcher implements AutoCloseable {
                 if (++row >= root.getRowCount()) {
                     loadBatch();
                     row = 0;
+                }
+                if (!exhausted) {
+                    rowsSurfaced++;
                 }
                 return !exhausted;
             } catch (RuntimeException failure) {
@@ -337,9 +510,15 @@ public final class FlightResultFetcher implements AutoCloseable {
         private void loadBatch() {
             while (awaitNextBatch(stream, endpoint, deadlineEpochMs)) {
                 if (root == null && stream.hasRoot()) root = stream.getRoot();
-                if (root != null && root.getRowCount() > 0) return;
+                if (root != null && root.getRowCount() > 0) {
+                    batchesLoaded++;
+                    return;
+                }
             }
-            if (root == null && stream.hasRoot()) root = stream.getRoot();
+            if (root == null && stream.hasRoot()) {
+                root = stream.getRoot();
+                batchesLoaded++;
+            }
             exhausted = true;
         }
 
@@ -348,7 +527,8 @@ public final class FlightResultFetcher implements AutoCloseable {
             if (closed || exhausted || row < 0) throw new IllegalStateException("Result cursor has no current row");
             if (readFailure != null) throw readFailure;
             try {
-                return ArrowBatchDecoder.extractValue(root.getVector(column), row, columns.get(column));
+                return ArrowBatchDecoder.extractValue(root.getVector(column), row, columns.get(column),
+                        stream.getDictionaryProvider());
             } catch (TransportException failure) {
                 readFailure = failure;
                 throw failure;
@@ -356,30 +536,44 @@ public final class FlightResultFetcher implements AutoCloseable {
         }
 
         @Override
+        public DetachedResult detach() {
+            if (closed) throw new IllegalStateException("Result cursor is closed");
+            var token = requestDetachToken();
+            var handle = new DetachedResult(endpoint, token, deadlineEpochMs);
+            detached = true;
+            close();
+            return handle;
+        }
+
+        private String requestDetachToken() {
+            try {
+                var action = new org.apache.arrow.flight.Action("pangrova.result.detach",
+                        endpoint.ticket().getBytes(StandardCharsets.UTF_8));
+                var results = lease.client().doAction(action);
+                if (!results.hasNext()) {
+                    throw serverError("TRANSPORT_RESULT_DETACH_MISSING",
+                            "Result detach returned no resume authority at " + detail(endpoint), -1, null);
+                }
+                return new String(results.next().getBody(), StandardCharsets.UTF_8);
+            } catch (RuntimeException failure) {
+                throw readError(endpoint, deadlineEpochMs, failure, lease);
+            }
+        }
+
+        @Override
         public void close() {
             if (closed) return;
             closed = true;
+            if (detached) {
+                RESULT_LOG.info("event=result_cursor_detached endpoint={} batchesLoaded={} rowsSurfaced={}",
+                        detail(endpoint), batchesLoaded, rowsSurfaced);
+            } else if (!exhausted && RESULT_LOG.isDebugEnabled()) {
+                RESULT_LOG.debug("event=result_cursor_closed_early endpoint={} batchesLoaded={} rowsSurfaced={}",
+                        detail(endpoint), batchesLoaded, rowsSurfaced);
+            }
             try (operation; lease; owner) {
                 root = null;
             }
-        }
-    }
-
-    /** Arrow's writer closes its channel, but the local output owner must still be able to force it. */
-    private record BorrowedChannel(WritableByteChannel delegate) implements WritableByteChannel {
-        @Override
-        public int write(ByteBuffer source) throws IOException {
-            return delegate.write(source);
-        }
-
-        @Override
-        public boolean isOpen() {
-            return delegate.isOpen();
-        }
-
-        @Override
-        public void close() {
-            // The caller owns the destination.
         }
     }
 

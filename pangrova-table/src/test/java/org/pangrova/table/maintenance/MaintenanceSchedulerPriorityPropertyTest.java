@@ -16,7 +16,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -99,14 +98,14 @@ class MaintenanceSchedulerPriorityPropertyTest {
     }
 
     static class NoOpSpi implements TableMaintenance {
-        @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.completedFuture(CompactionResult.completed(t, 0, 0, 0));
+        @Override public CompactionResult compact(String t, Runnable requireActive) {
+            return CompactionResult.completed(t, 0, 0, 0);
         }
-        @Override public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(OrphanCleanupResult.completed(t, 0, 0));
+        @Override public OrphanCleanupResult cleanOrphans(String t, Duration d, Runnable requireActive) {
+            return OrphanCleanupResult.completed(t, 0, 0);
         }
-        @Override public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String t, Duration d) {
-            return CompletableFuture.completedFuture(SnapshotExpirationResult.completed(t, 0));
+        @Override public SnapshotExpirationResult expireSnapshots(String t, Duration d, Runnable requireActive) {
+            return SnapshotExpirationResult.completed(t, 0);
         }
         @Override public MaintenanceStatus getMaintenanceStatus(String t) {
             return MaintenanceStatus.unavailable(t);
@@ -115,11 +114,15 @@ class MaintenanceSchedulerPriorityPropertyTest {
 
     static class BlockingSpi extends NoOpSpi {
         private final java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
-        @Override public CompletableFuture<CompactionResult> compactAsync(String t) {
-            return CompletableFuture.supplyAsync(() -> {
-                try { gate.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
-                return CompactionResult.completed(t, 0, 0, 0);
-            });
+        @Override public CompactionResult compact(String t, Runnable requireActive) {
+            try {
+                gate.await();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(interrupted);
+            }
+            requireActive.run();
+            return CompactionResult.completed(t, 0, 0, 0);
         }
         void unblock() { gate.countDown(); }
     }

@@ -314,7 +314,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
         });
     }
 
-    private static void requireIssuedLease(PostgresGenerationJobStoreMappings.PageRow page,
+    static void requireIssuedLease(PostgresGenerationJobStoreMappings.PageRow page,
             GenerationLease lease, Instant now) {
         boolean coordinates = page.stageId() == lease.stageId() && page.partitionId() == lease.partitionId()
                 && page.pageOrdinal() == lease.pageOrdinal() && page.kind() == lease.kind();

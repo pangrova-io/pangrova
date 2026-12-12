@@ -17,12 +17,15 @@ import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.enums.GenerationState;
+import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.materialization.api.enums.MaterializationEventType;
 import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.enums.ReaderKind;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.usecase.SourcePinSweeper;
-import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRetainedReadHoldStore;
+import org.pangrova.materialization.usecase.GenerationGarbageCollector;
+import org.pangrova.materialization.usecase.GcPolicy;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRetainedReadHolds;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
@@ -170,7 +173,7 @@ final class MaterializationRetainedReadHoldFixture {
         var unrelated = new ReaderId(ReaderKind.QUERY, "ordinary-reader");
         repository.pinReader(new ReaderPin(published.id(), unrelated, "ordinary-test", now.minusSeconds(60),
                 now.minusSeconds(120)));
-        repository.purgeExpiredReaderPins(now);
+        repository.purgeExpiredReaderPins(now, 1024);
         assertThat(repository.findReaderPins(published.id())).singleElement().satisfies(pin -> {
             assertThat(pin.reader()).isEqualTo(reader);
             assertThat(pin.expiresAt()).isAfter(now);
@@ -179,12 +182,24 @@ final class MaterializationRetainedReadHoldFixture {
         // Actually collect the abandoned candidate so it no longer has a generation
         // dependency on the retired base. The old reader fence must stand on its own.
         var candidate = repository.findGeneration(next.generation().id()).orElseThrow();
-        var collected = GcLedgerEntry.pending(candidate.id(), "ordinary abandoned candidate", now);
-        repository.recordGcDecision(collected);
-        assertThat(repository.collectGeneration(candidate, collected,
-                event(candidate, MaterializationEventType.GC_COLLECTED, now),
-                () -> assertThat(fixture.sdk().dropTable(TableIdentifier.of(candidate.physicalTable().schema(),
-                        candidate.physicalTable().table()), true)).isTrue())).isTrue();
+        String evidence = "state=" + candidate.state().name() + " attempt=" + candidate.producingAttempt().value()
+                + " table=" + candidate.physicalTable().qualifiedName();
+        var original = GcLedgerEntry.pending(candidate.id(), evidence, now.minusSeconds(1));
+        repository.recordGcDecision(original);
+        var recovered = new JdbcMaterializationRepository(fixture.db());
+        var physical = new CoordinatorPhysicalGenerationStore(fixture.registry(), new OtelExecutionTraceContextFactory());
+        assertThat(physical.exists(candidate.object(), candidate.physicalTable())).isTrue();
+        var report = new GenerationGarbageCollector(recovered, physical, () -> now)
+                .runOnce(new GcPolicy(Duration.ZERO, 64));
+        assertThat(report.collected()).isOne();
+        assertThat(fixture.sdk().tableExists(TableIdentifier.of(candidate.physicalTable().schema(),
+                candidate.physicalTable().table()))).isFalse();
+        assertThat(recovered.findGcHistory(candidate.object().tenant(), Optional.of(candidate.object()), 64))
+                .filteredOn(entry -> entry.generation().equals(candidate.id())).singleElement().satisfies(entry -> {
+                    assertThat(entry.entryId()).isEqualTo(original.entryId());
+                    assertThat(entry.evidence()).isEqualTo(evidence);
+                    assertThat(entry.state()).isEqualTo(GcState.APPLIED);
+                });
         assertThat(repository.findCollectableGenerations(now, now, 64)).extracting(Generation::id)
                 .doesNotContain(published.id());
         var retired = repository.findGeneration(published.id()).orElseThrow();

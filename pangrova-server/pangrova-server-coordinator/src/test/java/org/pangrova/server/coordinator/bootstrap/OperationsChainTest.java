@@ -146,7 +146,7 @@ class OperationsChainTest extends org.pangrova.server.coordinator.testinfra.Sign
     void rollingUpgradeControllerUpgradesNodes() {
         VersionCompatibilityChecker checker = new VersionCompatibilityChecker(
                 Map.of("1.0", 1, "1.1", 1));
-        NoOpNodeOperations nodeOps = new NoOpNodeOperations();
+        VersionedNodeOperations nodeOps = new VersionedNodeOperations();
         RollingUpgradeController controller = new RollingUpgradeController(
                 checker, nodeOps, true, Duration.ofSeconds(5));
 
@@ -240,9 +240,10 @@ class OperationsChainTest extends org.pangrova.server.coordinator.testinfra.Sign
     }
 
     /**
-     * No-op NodeOperations where all lifecycle methods are empty — for upgrade controller testing.
+     * Records the deployed version independently for each test node.
      */
-    private static final class NoOpNodeOperations implements NodeOperations {
+    private static final class VersionedNodeOperations implements NodeOperations {
+        private final Map<String, String> versions = new java.util.HashMap<>();
 
         @Override
         public void drain(NodeInfo node, Duration timeout) {}
@@ -254,18 +255,18 @@ class OperationsChainTest extends org.pangrova.server.coordinator.testinfra.Sign
         public void stop(NodeInfo node) {}
 
         @Override
-        public void deploy(NodeInfo node, String targetVersion) {}
+        public void deploy(NodeInfo node, String targetVersion) { versions.put(node.nodeId(), targetVersion); }
 
         @Override
         public void start(NodeInfo node) {}
 
         @Override
-        public void verify(NodeInfo node) {}
+        public String verify(NodeInfo node) { return versions.getOrDefault(node.nodeId(), node.currentVersion()); }
 
         @Override
         public void undrain(NodeInfo node) {}
 
         @Override
-        public void rollback(NodeInfo node) {}
+        public void rollback(NodeInfo node) { versions.put(node.nodeId(), node.currentVersion()); }
     }
 }

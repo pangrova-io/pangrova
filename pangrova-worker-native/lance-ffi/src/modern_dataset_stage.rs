@@ -8,10 +8,9 @@ use arrow_schema::SchemaRef;
 use lance_core::{datatypes::Schema, Error, Result};
 use lance_file::{version::ConcreteFileVersion, writer::FileWriteSummary};
 use lance_table::{
-    format::{pb, DataStorageFormat, Fragment, Manifest, ManifestBuildConfig},
+    format::{pb, Fragment, Manifest},
     transaction::{
-        canonicalize_non_reusable_field_ids, validate_operation, Operation, Transaction,
-        TransactionBuilder,
+        canonicalize_non_reusable_field_ids, Operation, Transaction,
     },
 };
 use object_store::path::Path;
@@ -63,11 +62,8 @@ impl DatasetOverwriteStage {
         writer_cache_bytes: u64,
         arrow_schema: SchemaRef,
     ) -> Result<Self> {
-        crate::blob_contract::require_managed_dataset_schema(arrow_schema.as_ref())
-            .map_err(Error::invalid_input)?;
-        let mut schema = Schema::try_from(arrow_schema.as_ref())?;
-        // New datasets use the SDK's own non-reusable field-ID allocation.
-        schema.try_assign_new_table_field_ids()?;
+        // Share the official non-reusable initial field-ID allocation.
+        let schema = ModernStagedWriter::initial_dataset_schema(arrow_schema.as_ref())?;
         Self::open_with_schema(
             DatasetOrigin::Initial, root, parent, spill_bytes, writer_cache_bytes, schema,
         )
@@ -177,56 +173,11 @@ impl DatasetOverwriteStage {
             return Err(Error::invalid_input("Initial Dataset requires its durable intent"));
         }
         let verified = collect_completed(stages, DatasetOrigin::Initial, None)?;
-        let format = ConcreteFileVersion::V2_2;
-        let fragments = verified.fragments;
         let files = verified.files;
-        let rows = verified.rows;
-        let schema = verified.schema;
-        let operation = Operation::Overwrite {
-            fragments: fragments.clone(),
-            schema: schema.clone(),
-            config_upsert_values: None,
-            initial_bases: None,
-        };
-        validate_operation(None, &operation)?;
-        let uuid = transaction_id.hyphenated().to_string();
-        let transaction = TransactionBuilder::new(0, operation)
-            .uuid(uuid.clone()).tag(Some(intent_id.to_owned())).build();
-        let transaction_file = format!("0-{uuid}.txn");
-        let config = ManifestBuildConfig::new()
-            .with_timestamp_nanos(timestamp_nanos)
-            .with_use_stable_row_ids(true)
-            .with_activate_non_reusable_field_ids(true)
-            .with_storage_format(DataStorageFormat::new(format))
-            .with_disable_transaction_file(false);
-        let (manifest, indices) = transaction.build_manifest(None, vec![], &transaction_file, &config)?;
-        if !indices.is_empty()
-            || manifest.version != 1
-            || !manifest.uses_stable_row_ids()
-            || !manifest.uses_non_reusable_field_ids()
-            || manifest.next_row_id != rows
-            || manifest.schema.fields != schema.fields
-            || manifest.schema.metadata != schema.metadata
-            || manifest.data_storage_format.lance_file_format() != format
-            || manifest.timestamp_nanos != timestamp_nanos
-            || manifest.tag.as_deref() != Some(intent_id)
-            || manifest.transaction_file.as_deref() != Some(transaction_file.as_str())
-            || manifest.fragments.len() != fragments.len()
-            || !manifest.fragments.iter().zip(&fragments).enumerate().all(|(index, (actual, staged))| {
-                actual.id == index as u64 && actual.files == staged.files
-                    && actual.physical_rows == staged.physical_rows
-                    && actual.row_id_meta.is_some()
-                    && actual.created_at_version_meta.is_some()
-                    && actual.last_updated_at_version_meta.is_some()
-                    && actual.deletion_file.is_none()
-            })
-        {
-            return Err(Error::invalid_input("SDK initial candidate differs from the completed stage"));
-        }
-        let transaction_bytes = pb::Transaction::try_from(&transaction)?.encode_to_vec();
-        if transaction_bytes.is_empty() || transaction_bytes.len() as u64 > metadata_budget {
-            return Err(Error::invalid_input("Initial transaction exceeds its metadata budget"));
-        }
+        let (transaction, transaction_bytes, manifest) = crate::modern_snapshot_change::build_initial_snapshot(
+            verified.schema, verified.fragments, verified.rows, ConcreteFileVersion::V2_2,
+            intent_id, transaction_id, timestamp_nanos, metadata_budget,
+        )?;
         Ok(PreparedInitialSnapshot { transaction, transaction_bytes, manifest, files })
     }
     /// Prepare the private ordinary whole-Dataset replacement candidate from
@@ -403,7 +354,7 @@ mod tests {
     use crate::{control_metadata::observe, physical_file::{self, METADATA_BUDGET}};
 
     #[test]
-    fn creates_real_v22_candidate_with_stable_ids_and_empty_schema() {
+    fn creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution() {
         tokio::runtime::Builder::new_multi_thread().worker_threads(2)
             .enable_all().build().unwrap().block_on(async {
             let schema = Arc::new(ArrowSchema::new(vec![
@@ -460,6 +411,7 @@ mod tests {
                 assert_eq!(reopened.next_row_id, prepared.manifest.next_row_id);
                 assert_eq!(ArrowSchema::from(&reopened.schema), *schema);
                 if let Some(output) = output {
+                    qualify_nullable_field_add(&sdk, &location, &reopened, &root, &output).await;
                     let reader = physical_file::open_exact_file(output,
                         ConcreteFileVersion::V2_2, 3, None, METADATA_BUDGET).await.unwrap();
                     let mut rows = physical_file::read_projected(&reader, &["id", "label"], 0..3, 2).await.unwrap();
@@ -474,6 +426,184 @@ mod tests {
             }
         });
     }
+    #[test]
+    fn ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values() {
+        use arrow_array::{
+            builder::{LargeListBuilder, StringBuilder},
+            types::Int8Type, Array, DictionaryArray, Int8Array, Int64Array, LargeListArray,
+        };
+        use std::collections::HashMap;
+
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .enable_all().build().unwrap().block_on(async {
+            let element = Arc::new(Field::new("token", DataType::Utf8, true)
+                .with_metadata(HashMap::from([("logical".into(), "token-sequence".into())])));
+            let mut lists = LargeListBuilder::new(StringBuilder::new()).with_field(element.clone());
+            lists.values().append_value("lake");
+            lists.values().append_null();
+            lists.values().append_value("river");
+            lists.append(true);
+            lists.append(false);
+            lists.append(true);
+            lists.values().append_value("harbor");
+            lists.append(true);
+            let dictionary = DictionaryArray::<Int8Type>::try_new(
+                Int8Array::from(vec![Some(1), None, Some(0), Some(2)]),
+                Arc::new(StringArray::from(vec!["lake", "warehouse", "river"])),
+            ).unwrap();
+            let schema = Arc::new(ArrowSchema::new_with_metadata(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("sequence", DataType::LargeList(element), true),
+                Field::new("label", dictionary.data_type().clone(), true)
+                    .with_metadata(HashMap::from([("logical".into(), "label".into())])),
+            ], HashMap::from([("dataset".into(), "ordinary-sequence".into())])));
+            let batch = RecordBatch::try_new(schema.clone(), vec![
+                Arc::new(Int64Array::from(vec![11, 12, 13, 14])),
+                Arc::new(lists.finish()),
+                Arc::new(dictionary),
+            ]).unwrap();
+
+            // The actual ordinary stage uses the pinned SDK file writer, not
+            // an Arrow-only substitute or an externally constructed receipt.
+            let root = Path::from("ordinary-sequence");
+            let mut stage = DatasetOverwriteStage::open_initial(root.clone(), &std::env::temp_dir(),
+                1_048_576, 65_536, schema.clone()).unwrap();
+            stage.write(&batch).await.unwrap();
+            let summary = stage.finish().await.unwrap().unwrap();
+            let mut bytes = Vec::new(); // This fixture contains only four rows.
+            stage.transfer_into(&mut bytes, &mut [0; 257]).unwrap();
+            assert_eq!(bytes.len() as u64, summary.size_bytes);
+
+            let allocated_name = "ordinary-sequence.lance";
+            let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+            let path = root.join("data").join(allocated_name);
+            store.put(&path, bytes.into()).await.unwrap();
+            let receipt = observe(store.as_ref(), &path, None).await.unwrap();
+            let output = ExactObject::new(store, receipt, 1_048_576).unwrap();
+            let prepared = stage.prepare_initial(Some((allocated_name, &output)), &"c".repeat(64),
+                Uuid::new_v4(), 1_765_000_000_000_000_000, METADATA_BUDGET).await.unwrap();
+            assert_eq!(prepared.manifest.version, 1);
+            assert_eq!(prepared.manifest.next_row_id, 4);
+            assert!(prepared.manifest.uses_stable_row_ids());
+            assert_eq!(prepared.files[0].receipt(), output.original_metadata());
+            assert_eq!(ArrowSchema::from(&prepared.manifest.schema), *schema);
+
+            // An independent official SDK reader reopens the original staged
+            // bytes and returns the real selected user values in bounded batches.
+            let reader = physical_file::open_exact_file(output,
+                ConcreteFileVersion::V2_2, 4, None, METADATA_BUDGET).await.unwrap();
+            let batches = physical_file::read_projected(&reader, &["id", "sequence", "label"], 0..4, 2)
+                .await.unwrap().try_collect::<Vec<_>>().await.unwrap();
+            let mut actual = Vec::new();
+            for decoded in batches {
+                assert!(decoded.num_rows() <= 2);
+                assert_eq!(decoded.schema().field(1).data_type(), schema.field(1).data_type());
+                assert_eq!(decoded.schema().field(2).data_type(), schema.field(2).data_type());
+                let ids = decoded.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let lists = decoded.column(1).as_any().downcast_ref::<LargeListArray>().unwrap();
+                let labels = decoded.column(2).as_any().downcast_ref::<DictionaryArray<Int8Type>>().unwrap();
+                let dictionary = labels.values().as_any().downcast_ref::<StringArray>().unwrap();
+                for row in 0..decoded.num_rows() {
+                    let sequence = if lists.is_null(row) {
+                        None
+                    } else {
+                        let values = lists.value(row);
+                        Some(values.as_any().downcast_ref::<StringArray>().unwrap().iter()
+                            .map(|value| value.map(str::to_owned)).collect::<Vec<_>>())
+                    };
+                    let label = if labels.is_null(row) { None } else {
+                        Some(dictionary.value(labels.keys().value(row) as usize).to_owned())
+                    };
+                    actual.push((ids.value(row), sequence, label));
+                }
+            }
+            assert_eq!(actual, vec![
+                (11, Some(vec![Some("lake".into()), None, Some("river".into())]), Some("warehouse".into())),
+                (12, None, None),
+                (13, Some(vec![]), Some("lake".into())),
+                (14, Some(vec![Some("harbor".into())]), Some("river".into())),
+            ]);
+        });
+    }
+
+    async fn qualify_nullable_field_add(
+        sdk: &LanceStore, initial_path: &Path, initial: &Manifest, root: &Path, data: &ExactObject,
+    ) {
+        use crate::{
+            accepted_objects::{AcceptedObjects, SnapshotAuthority},
+            modern_snapshot_change::{build_ordinary_change, prepare_nullable_field, PreparedSnapshotChange},
+            row_lineage::StableRowScope,
+            schema_projection::read_visible_projection,
+        };
+        use arrow_array::Array;
+
+        async fn persist_candidate(
+            sdk: &LanceStore, path: &Path, prepared: PreparedSnapshotChange,
+        ) -> (Manifest, [u8; 32]) {
+            let frozen = prepared.freeze_candidate(&std::env::temp_dir(), METADATA_BUDGET).await.unwrap();
+            let txn_path = Path::from(format!("_transactions/{}", frozen.transaction_file));
+            sdk.inner.put(&txn_path, frozen.transaction_bytes.clone().into()).await.unwrap();
+            assert_eq!(<[u8; 32]>::from(sha2::Sha256::digest(
+                sdk.inner.get(&txn_path).await.unwrap().bytes().await.unwrap())),
+                frozen.transaction_sha256);
+            sdk.inner.put(path, frozen.manifest_bytes.into()).await.unwrap();
+            let receipt = observe(sdk.inner.as_ref(), path, None).await.unwrap();
+            let size = receipt.size;
+            let actual = sdk.inner.get(path).await.unwrap().bytes().await.unwrap();
+            let digest = <[u8; 32]>::from(sha2::Sha256::digest(&actual));
+            assert_eq!(digest, frozen.candidate_manifest_sha256);
+            let reopened = lance_table::io::manifest::read_manifest(sdk, path, Some(size)).await.unwrap();
+            assert_eq!(reopened.version, frozen.version);
+            (reopened, digest)
+        }
+
+        // Actual initial SDK creation allocated non-reusable persistent IDs.
+        // Remove one column and then add the same name with a different type;
+        // the old carrier must never supply the new logical field.
+        let original_bytes = sdk.inner.get(initial_path).await.unwrap().bytes().await.unwrap();
+        let original_sha = <[u8; 32]>::from(sha2::Sha256::digest(&original_bytes));
+        let old_label = initial.schema.fields.iter().find(|field| field.name == "label").unwrap().id;
+        let mut dropped_schema = initial.schema.clone();
+        dropped_schema.fields.retain(|field| field.name != "label");
+        let drop = build_ordinary_change(initial, original_sha,
+            Operation::Project { schema: dropped_schema, preserves_nullability: true },
+            &"f".repeat(64), Uuid::new_v4(), initial.timestamp_nanos + 1, METADATA_BUDGET).unwrap();
+        let drop_path = root.clone().join("dropped-candidate.manifest");
+        let (dropped, drop_sha) = persist_candidate(sdk, &drop_path, drop).await;
+        assert_eq!(dropped.max_allocated_field_id, initial.max_allocated_field_id);
+        assert_eq!(dropped.fragments, initial.fragments);
+        let allocated = dropped.max_field_id() + 1;
+        assert!(allocated > old_label);
+        let addition = prepare_nullable_field(&dropped, drop_sha,
+            &Field::new("label", DataType::Int64, true), allocated, &"e".repeat(64),
+            Uuid::new_v4(), dropped.timestamp_nanos + 1, METADATA_BUDGET).unwrap();
+        assert!(matches!(&addition.transaction.operation, Operation::Merge { .. }));
+        let added_path = root.clone().join("nullable-field-candidate.manifest");
+        let (added, added_sha) = persist_candidate(sdk, &added_path, addition).await;
+        assert_eq!(added.max_allocated_field_id, Some(allocated));
+        assert_eq!(added.fragments, initial.fragments);
+        assert_eq!(added.next_row_id, initial.next_row_id);
+        assert_eq!(added.schema.fields.last().unwrap().id, allocated);
+
+        // Read the real unchanged carrier through the same exact retained
+        // projection path (new typed nulls, old physical IDs and row lineage).
+        let objects = AcceptedObjects {
+            authority: SnapshotAuthority::verified(added_path, added.version,
+                added_sha.iter().map(|byte| format!("{byte:02x}")).collect::<String>()),
+            base_roots: [(None, root.clone())].into_iter().collect(),
+            receipts: [((None, data.location().clone()), data.clone())].into_iter().collect(),
+        };
+        let scope = StableRowScope::from_manifest("nullable-field-add".to_owned(), &added,
+            &objects, 3, METADATA_BUDGET).await.unwrap();
+        let selected = [2, 0, 1].into_iter().map(|id| scope.resolve(id).unwrap()).collect::<Vec<_>>();
+        let decoded = read_visible_projection(&added, &objects, &selected, &["label", "id"],
+            METADATA_BUDGET, METADATA_BUDGET as usize).await.unwrap();
+        assert_eq!(decoded.column(0).data_type(), &DataType::Int64);
+        assert_eq!(decoded.column(0).null_count(), 3);
+        let ids = decoded.column(1).as_any().downcast_ref::<Int32Array>().unwrap();
+        assert_eq!(ids.iter().collect::<Vec<_>>(), vec![Some(30), Some(10), Some(20)]);
+    }
+
     #[test]
     fn assembles_multiple_closed_files_in_attempt_order_without_row_materialization() {
         tokio::runtime::Builder::new_multi_thread()

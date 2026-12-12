@@ -44,6 +44,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -69,7 +70,8 @@ class PlanExecutionFactoryInsertTest {
                         new ArrayConstructor(List.of(Literal.ofDecimal(new BigDecimal("0.5")),
                                 Literal.ofDecimal(new BigDecimal("1.5")))),
                         new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                                List.of(Literal.ofString("https://example.invalid/a.pdf")))),
+                                List.of(Literal.ofString("https://example.invalid/a.pdf")),
+                                false, Optional.empty())),
                 List.of(Literal.ofInteger(2), Literal.ofNull(), Literal.ofNull(),
                         new ArrayConstructor(List.of(Literal.ofDecimal(new BigDecimal("2.5")),
                                 Literal.ofDecimal(new BigDecimal("3.5")))), Literal.ofNull()));
@@ -263,6 +265,17 @@ class PlanExecutionFactoryInsertTest {
         @Override public List<String> listSchemaNames(ConnectorSession session) { return List.of("analytics"); }
         @Override public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
             return List.of(SCHEMA_TABLE);
+        }
+        @Override public void createSchema(
+                ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
             tableHandleReads++;

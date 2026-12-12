@@ -9,7 +9,6 @@ import org.pangrova.query.api.enums.StageState;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.generation.submission.GenerationDispatchSpecFactory;
 
-
 import com.google.protobuf.CodedOutputStream;
 import io.substrait.proto.ExchangeRel;
 import io.substrait.proto.NamedStruct;
@@ -347,9 +346,9 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         var leased = stages.preparePartitions(claims, prepared -> prepared.lease());
         assertThat(leased).extracting(GenerationLease::partitionId)
                 .containsExactlyElementsOf(claims.stream().map(GenerationStageExecutionStore.PartitionClaim::partitionId).toList());
-        assertThat(leased).allSatisfy(lease -> {
-            assertThat(lease.attemptId()).isZero();
-            assertThat(lease.executionAnchor()).isEqualTo(owner);
+        assertThat(leased).allSatisfy(claimedLease -> {
+            assertThat(claimedLease.attemptId()).isZero();
+            assertThat(claimedLease.executionAnchor()).isEqualTo(owner);
         });
         assertThat(exchangeReads().combined() - exchangeBefore).as("locked exchange evidence reads").isOne();
         assertThat(executionRouteReads() - authorityBefore).as("execution authority reads").isOne();
@@ -537,7 +536,7 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         })).isSameAs(failure);
 
         assertThat(stages.preparePartitions(claims.subList(0, 3), prepared -> prepared.lease()))
-                .hasSize(3).allSatisfy(lease -> assertThat(lease.attemptId()).isZero());
+                .hasSize(3).allSatisfy(claimedLease -> assertThat(claimedLease.attemptId()).isZero());
     }
 
     @Test
@@ -775,9 +774,14 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         return new DurableStageRuntime(stages.prepareExecution(key, current), new DurableStageRuntime.Dependencies(
                 stages, workers,
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty()), () -> 9, Duration.ofMinutes(2),
+                (task, issued) -> { throw new AssertionError("Winner replay must not issue a Worker"); },
                 (task, acknowledgement) -> { throw new AssertionError("Winner replay must not dispatch a Worker"); },
                 ModelAuthorityFixtures.artifacts().exchanges(dataSource),
-                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(), tracker::placementLoad));
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(), tracker::placementLoad,
+                new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
+                        ignored -> {}, java.time.Clock.systemUTC(), (job, candidates) -> {
+                            throw new AssertionError("This fixture has no retained receipt candidates");
+                        })));
     }
 
     private void registerTask(SubmitTaskRequest submitted) {

@@ -1,6 +1,6 @@
 package org.pangrova.parser.syntax;
 
-import org.pangrova.parser.api.enums.LiteralType;
+import org.pangrova.parser.api.ast.expression.enums.LiteralType;
 import org.pangrova.parser.api.enums.QueryHintType;
 import org.pangrova.parser.api.enums.TableRefKind;
 import org.pangrova.parser.format.AstPrinter;

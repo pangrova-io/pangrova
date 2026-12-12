@@ -6,6 +6,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.YamlConfigLoader;
+import org.pangrova.config.constants.ConnectorOptions;
 
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -16,6 +19,7 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
@@ -28,11 +32,13 @@ class LocalRuntimeArtifactsTest {
     private static final String LIB_DIR = "pangrova.e2e.local.lib-dir";
     private static final String NATIVE_LIB = "pangrova.e2e.local.native-lib";
     private static final String JAR_MANIFEST = "pangrova.e2e.local.jar-manifest";
+    private static final String ISOLATED = "pangrova.e2e.local.isolated-connector-candidate";
+    private static final List<String> CONNECTORS = List.of("iceberg", "lance", "paimon");
     private static final String IMAGE_ID = "pangrova.e2e.image-id";
     private static final String IMAGE_PROVENANCE = "pangrova.e2e.local.image-provenance";
     private static final String SOURCE_COMMIT = "pangrova.e2e.local.source-commit";
     private static final List<String> PROPERTY_NAMES = List.of(LIB_DIR, NATIVE_LIB, JAR_MANIFEST,
-            IMAGE_ID, IMAGE_PROVENANCE, SOURCE_COMMIT);
+            IMAGE_ID, IMAGE_PROVENANCE, SOURCE_COMMIT, ISOLATED);
     private static final byte[] NATIVE_BYTES = "release-native-bytes".getBytes(java.nio.charset.StandardCharsets.UTF_8);
 
     @TempDir
@@ -108,6 +114,40 @@ class LocalRuntimeArtifactsTest {
         assertThat(artifacts.workerClasspath().split(java.io.File.pathSeparator)).containsExactly(
                 libDirectory.resolve("worker").resolve(worker.getFileName()).toString(),
                 libDirectory.resolve("worker").resolve(bundle.getFileName()).toString());
+    }
+
+    @Test
+    void explicitIsolatedCandidateFreezesAllRolePluginJarsAndConfiguresIndependentProcesses() throws Exception {
+        var defaultArtifacts = LocalRuntimeArtifacts.fromRequiredProperties();
+        assertThat(defaultArtifacts.coordinatorPlugins()).isEmpty();
+        assertThat(defaultArtifacts.workerPlugins()).isEmpty();
+        String originalYaml = "worker.id: fixture\n";
+        assertThat(IndependentLocalProcesses.roleConfiguration(originalYaml, Optional.empty())).isEqualTo(originalYaml);
+
+        stageRole("standalone", List.of(worker, bundle));
+        System.setProperty(ISOLATED, "true");
+        for (String role : List.of("coordinator", "worker", "standalone")) {
+            for (String connector : CONNECTORS) {
+                Path plugin = Files.createDirectories(libDirectory.resolve(role).resolve("plugins").resolve(connector));
+                writeJar(plugin.resolve("pangrova-connector-" + connector + "-0.1.0-SNAPSHOT.jar"),
+                        Map.of("fixture.txt", new byte[] {1}));
+                writeJar(plugin.resolve("ordinary-dependency.jar"), Map.of("fixture.txt", new byte[] {2}));
+            }
+        }
+        refreshManifest();
+        var candidate = LocalRuntimeArtifacts.fromRequiredProperties();
+        for (var plugins : List.of(candidate.coordinatorPlugins(), candidate.workerPlugins())) {
+            assertThat(plugins).isPresent();
+            Path config = Files.createTempFile(directory, "role configuration ", ".yml");
+            Files.writeString(config, IndependentLocalProcesses.roleConfiguration(originalYaml, plugins));
+            var resolved = PangrovaConfiguration.fromYamlWithEnvOverride(YamlConfigLoader.load(config));
+            assertThat(ConnectorOptions.pluginDirectory(resolved)).isEqualTo(plugins);
+            assertThat(Files.readString(config)).startsWith(originalYaml);
+        }
+        assertThat(candidate.coordinatorClasspath()).isEqualTo(defaultArtifacts.coordinatorClasspath());
+        assertThat(candidate.workerClasspath()).isEqualTo(defaultArtifacts.workerClasspath());
+        assertThat(candidate.manifestSha256()).isEqualTo(hash(manifest));
+        assertThat(candidate.nativeSha256()).isEqualTo(hash(nativeLibrary));
     }
 
     @Test
@@ -247,13 +287,23 @@ class LocalRuntimeArtifactsTest {
                 lines.add(hash(jar) + "  " + directory.relativize(jar));
             }
         }
-        for (String role : List.of("coordinator", "worker")) {
+        boolean isolated = "true".equals(System.getProperty(ISOLATED));
+        for (String role : isolated ? List.of("coordinator", "worker", "standalone") : List.of("coordinator", "worker")) {
             Path roleDir = libDirectory.resolve(role);
             Path classpath = roleDir.resolve("classpath.list");
             lines.add(hash(classpath) + "  " + directory.relativize(classpath));
             try (var paths = Files.list(roleDir)) {
                 for (Path jar : paths.filter(path -> path.getFileName().toString().endsWith(".jar")).sorted().toList()) {
                     lines.add(hash(jar) + "  " + directory.relativize(jar));
+                }
+            }
+            if (isolated) {
+                for (String connector : CONNECTORS) {
+                    try (var paths = Files.list(roleDir.resolve("plugins").resolve(connector))) {
+                        for (Path jar : paths.sorted().toList()) {
+                            lines.add(hash(jar) + "  " + directory.relativize(jar));
+                        }
+                    }
                 }
             }
         }

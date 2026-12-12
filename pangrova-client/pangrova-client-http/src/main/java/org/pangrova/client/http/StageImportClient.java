@@ -1,5 +1,6 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.stage.StageImportRequest;
@@ -146,7 +147,7 @@ public final class StageImportClient {
     }
 
     static PangrovaProtocolException invalidReceipt() {
-        return new PangrovaProtocolException("INVALID_STAGE_IMPORT_RESPONSE",
+        return new PangrovaProtocolException(ClientFailureCode.INVALID_STAGE_IMPORT_RESPONSE.code(),
                 "Stage import response differs from the requested intent", -1);
     }
 

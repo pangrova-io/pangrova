@@ -33,7 +33,9 @@ public final class DurableDAGControl {
         if (executions.putIfAbsent(state.queryId(), state) != null) {
             throw new IllegalStateException("Exact durable execution is already active in the shared DAG engine");
         }
-        state.completion().whenComplete((result, failure) -> settle(state, runtime, failure));
+        // Expose completion only after this exact control pass has detached.
+        // The durable dispatcher may settle the job and its anchor afterwards.
+        var settled = state.completion().whenComplete((result, failure) -> settle(state, runtime, failure));
         try {
             shuffle.bindDurableEvidence(state.queryId(), runtime.shuffleEvidence());
             lifecycle.registerQuery(state.queryId(), state.dag(), runtime.queryContext());
@@ -42,7 +44,7 @@ public final class DurableDAGControl {
             lifecycle.failDispatch(state.queryId(), state.dag(), state.cancelled(), state.dispatched());
             state.completion().completeExceptionally(failure);
         }
-        return state.completion();
+        return settled;
     }
 
     private void settle(DAGExecutionState state, DurableStageRuntime runtime, Throwable failure) {

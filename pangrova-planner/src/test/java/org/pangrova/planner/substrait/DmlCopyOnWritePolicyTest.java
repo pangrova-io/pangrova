@@ -1,5 +1,8 @@
 package org.pangrova.planner.substrait;
 
+import org.pangrova.planner.substrait.enums.OriginalMergeAction;
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.TableScan;
@@ -46,6 +49,108 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests actual policy application and the relation consumed by the Native COW writer. */
 class DmlCopyOnWritePolicyTest {
     private static final UserIdentity WRITER = new UserIdentity("writer", Set.of(), Map.of(), Instant.EPOCH);
+
+    @Test
+    void originalMergeRejectsVolatileActionExpressionsBeforeWorkerIssuance() {
+        var schema = CalciteSchema.createRootSchema(false);
+        schema.add("target_rows", matchedTable());
+        schema.add("source_rows", table());
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(new PangrovaPlanner(schema),
+                new SubstraitConverter(), new SubstraitPlanSerializer());
+        var sql = "MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                + "WHEN MATCHED THEN UPDATE SET id = CAST(RAND() * 100 AS BIGINT) "
+                + "WHEN NOT MATCHED THEN INSERT (id, tenant, score) VALUES (s.id, s.tenant, s.score)";
+        var statement = (org.pangrova.parser.api.ast.statement.dml.MergeStatement) compiler.parseToAst(sql);
+        var authority = authority(true, false);
+        var protectedQuery = compiler.compileStatementToPlannedQuery(statement)
+                .applyColumnMasks(new ColumnMaskApplier(authority), WRITER)
+                .applyRowFilters(new RowFilterApplier(authority), WRITER);
+        assertThatThrownBy(() -> protectedQuery.withOriginalMergeActions(statement))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("stable protected source");
+    }
+
+    @Test
+    void originalMergeProtectedCompilationAndDistributedWriteRootRemainExact() {
+        var schema = CalciteSchema.createRootSchema(false);
+        schema.add("target_rows", matchedTable());
+        schema.add("source_rows", table());
+        var compiler = new org.pangrova.planner.analysis.SqlCompiler(new PangrovaPlanner(schema),
+                new SubstraitConverter(), new SubstraitPlanSerializer());
+        var sql = "MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                + "WHEN MATCHED THEN UPDATE SET id = s.tenant, score = s.score "
+                + "WHEN NOT MATCHED THEN INSERT (id, tenant, score) VALUES (s.id, s.tenant, s.score)";
+        var authority = authority(true, true);
+        var statement = (org.pangrova.parser.api.ast.statement.dml.MergeStatement) compiler.parseToAst(sql);
+        var protectedQuery = compiler.compileStatementToPlannedQuery(statement)
+                .applyColumnMasks(new ColumnMaskApplier(authority), WRITER)
+                .applyRowFilters(new RowFilterApplier(authority), WRITER)
+                .withOriginalMergeActions(statement);
+        assertThat(protectedQuery.observeWriteInput(compiler).serialized().planBytes()).isNotEmpty();
+        var graph = protectedQuery.fragmentForCluster(12);
+        var terminal = graph.stages().stream().filter(stage -> stage.taskType().equals("OUTPUT")).toList();
+        assertThat(terminal).singleElement().satisfies(stage -> {
+            assertThat(stage.parallelism()).isEqualTo(1);
+            var root = (LogicalTableModify) stage.fragment().relNode();
+            assertThat(OriginalMergeAction.selected(root)).isEqualTo(OriginalMergeAction.UPDATE_INSERT);
+            assertThat(stage.fragment().toSubstraitBytes(compiler)).isNotEmpty();
+        });
+    }
+
+    @Test
+    void originalMergeDeleteAndInsertHaveDistinctTypedActions() {
+        var proof = orderedMerge("MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                + "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (id, tenant, score) "
+                + "VALUES(s.id, s.tenant, s.score)", true, false);
+        assertThat(proof.explain()).contains("LogicalSort", "LogicalUnion", "LogicalFilter");
+    }
+
+    @Test
+    void originalMergeUpdatesSupportKeyRelocationAndProtectedValues() {
+        var proof = orderedMerge("MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                + "WHEN MATCHED THEN UPDATE SET id = s.score, score = s.score", true, true);
+        assertThat(proof.explain()).contains("LogicalSort", "LogicalUnion", "CASE");
+    }
+
+    @Test
+    void originalMergeSameKeyUpdateAndInsertRemainOneTypedCohort() {
+        var proof = orderedMerge("MERGE INTO target_rows t USING source_rows s ON t.id = s.id "
+                + "WHEN MATCHED THEN UPDATE SET score = s.score WHEN NOT MATCHED THEN INSERT (id, tenant, score) "
+                + "VALUES(s.id, s.tenant, s.score)", false, false);
+        assertThat(proof.explain()).contains("LogicalSort", "LogicalUnion");
+    }
+
+    private static RelNode orderedMerge(String sql, boolean rowPolicy, boolean mask) {
+        var protectedPlan = protectedPlan(sql, rowPolicy, mask, true);
+        var parser = new PangrovaPlanner(CalciteSchema.createRootSchema(false));
+        var ast = (org.pangrova.parser.api.ast.statement.dml.MergeStatement) parser.parseToAst(sql);
+        var selected = OriginalMergeAction.attach(protectedPlan, ast);
+        assertThat(OriginalMergeAction.selected(selected)).isNotEqualTo(OriginalMergeAction.NONE);
+        var copied = selected.copy(selected.getTraitSet(), selected.getInputs());
+        assertThat(OriginalMergeAction.selected(copied)).isEqualTo(OriginalMergeAction.selected(selected));
+        var multiMatch = new java.util.concurrent.atomic.AtomicInteger();
+        var proof = MergeMutationLowering.lower(copied, OriginalMergeAction.selected(copied),
+                ignored -> multiMatch.incrementAndGet());
+        assertThat(multiMatch.get()).isEqualTo(1);
+        assertThat(proof.getRowType().getFieldNames()).containsExactly("id", "tenant", "score",
+                "__pangrova_mutation_action");
+        assertThat(proof.getRowType().getFieldList().get(3).getType().getSqlTypeName()).isEqualTo(SqlTypeName.INTEGER);
+        assertThat(new SubstraitPlanSerializer().serialize(new SubstraitConverter().convert(copied))).isNotEmpty();
+        return proof;
+    }
+
+    @Test
+    void qualifiedMatchedDeleteUsesOnlyOriginalVisibleRowsWithoutInversion() {
+        var sql = "DELETE FROM target_rows WHERE id > 1";
+        var matched = (LogicalFilter) lowered(sql, true, false, true);
+        assertThat(matched.getInput()).isInstanceOf(TableScan.class);
+        assertThat(matched.getRowType().getFieldNames()).containsExactly("id", "tenant", "score");
+        assertThat(value(matched.getCondition(), matched.getInput(), 1L, 1L, 10L)).isEqualTo(false);
+        assertThat(value(matched.getCondition(), matched.getInput(), 2L, 2L, 20L)).isEqualTo(false);
+        assertThat(value(matched.getCondition(), matched.getInput(), 3L, 1L, 30L)).isEqualTo(true);
+        var masked = (LogicalFilter) lowered("DELETE FROM target_rows WHERE score > 0", false, true, true);
+        assertThat(value(masked.getCondition(), masked.getInput(), 3L, 1L, 30L)).isEqualTo(false);
+        assertThat(lowered("DELETE FROM target_rows", false, false, true)).isInstanceOf(TableScan.class);
+    }
 
     @Test
     void deletePredicatePreservesRowsOutsidePolicy() {
@@ -184,17 +289,25 @@ class DmlCopyOnWritePolicyTest {
     }
 
     private static RelNode lowered(String sql, boolean rowPolicy, boolean mask) {
+        return lowered(sql, rowPolicy, mask, false);
+    }
+
+    private static RelNode lowered(String sql, boolean rowPolicy, boolean mask, boolean matched) {
         AtomicReference<RelNode> result = new AtomicReference<>();
         new DmlOperationConverter(node -> {
             result.set(node);
             return new SubstraitConverter().convert(node).getRoots().get(0).getInput();
-        }, join -> { }).convert(protectedPlan(sql, rowPolicy, mask));
+        }, join -> { }).convert(protectedPlan(sql, rowPolicy, mask, matched));
         return result.get();
     }
 
     private static LogicalTableModify protectedPlan(String sql, boolean rowPolicy, boolean mask) {
+        return protectedPlan(sql, rowPolicy, mask, false);
+    }
+
+    private static LogicalTableModify protectedPlan(String sql, boolean rowPolicy, boolean mask, boolean matched) {
         CalciteSchema schema = CalciteSchema.createRootSchema(false);
-        schema.add("target_rows", table());
+        schema.add("target_rows", matched ? matchedTable() : table());
         schema.add("source_rows", table());
         RelNode plan = new PangrovaPlanner(schema).plan(sql).plan();
         DynamicRbacAccessControl authority = authority(rowPolicy, mask);
@@ -217,6 +330,26 @@ class DmlCopyOnWritePolicyTest {
                 "target_rows", "tenant = 1", List.of("writers"), true, 1, null)) : List.of();
         return new DynamicRbacAccessControl(new StaticGrantStore(List.of()), roles,
                 new RowLevelSecurityFilter(new ImmutablePolicies(policies)), new ColumnMaskingProcessor(masks));
+    }
+
+    private static AbstractTable matchedTable() {
+        var handle = new org.pangrova.connector.api.metadata.table.ConnectorTableHandle() {
+            @Override public DeleteMutationMode plannedDeleteMode() { return DeleteMutationMode.MATCHED_ROWS; }
+            @Override public MergeMutationMode mergeMutationMode() { return MergeMutationMode.ORDERED_ACTIONS; }
+            @Override public List<String> mutationKeyColumns() { return List.of("id"); }
+        };
+        var columns = List.of("id", "tenant", "score");
+        var metadata = new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata(
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("default", "target_rows"), columns,
+                columns.stream().map(name -> new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata
+                        .Column(name, org.pangrova.types.enums.PangrovaType.BIGINT)).toList(), Map.of());
+        var read = new org.pangrova.connector.api.metadata.table.ConnectorReadSelection(handle,
+                new org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata(metadata,
+                        org.pangrova.connector.api.enums.TableDeclarationEvidence.EXACT),
+                org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN,
+                org.pangrova.connector.api.enums.ReadSnapshotState.UNVERSIONED, java.util.OptionalLong.empty(), "",
+                java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty());
+        return org.pangrova.planner.metadata.catalog.MetadataResolvedTable.fromReadBinding(() -> read);
     }
 
     private static AbstractTable table() {

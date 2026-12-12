@@ -54,8 +54,7 @@ class QueryAuditDurabilityE2ETest extends PangrovaE2ETestBase {
     }
 
     @Test
-    void everyExecutedQueryWithTheMarkerGetsItsOwnRecord() throws Exception {
-        executeQuery("SELECT 2 AS audit_marker_multi");
+    void everyExecutedQueryWithTheMarkerGetsItsOwnRecord() throws Exception {        executeQuery("SELECT 2 AS audit_marker_multi");
         executeQuery("SELECT 3 AS audit_marker_multi");
 
         try (Connection connection = metadataDataSource().getConnection();
@@ -67,6 +66,31 @@ class QueryAuditDurabilityE2ETest extends PangrovaE2ETestBase {
             // The in-memory store's size cap could drop entries; a durable store
             // must keep one row per execution.
             assertThat(result.getLong(1)).isGreaterThanOrEqualTo(2L);
+        }
+    }
+
+    /**
+     * The durable query-history sink is registered by the Coordinator assembly, so a query the
+     * client actually ran must also be readable from {@code query_events} with its SQL text and
+     * only the counters the Coordinator can prove.
+     */
+    @Test
+    void completedQueryIsPublishedToTheDurableQueryHistorySink() throws Exception {
+        executeQuery("SELECT 4 AS event_marker");
+
+        try (Connection connection = metadataDataSource().getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT final_state, wall_time_ms, cpu_time_ms, total_rows, total_bytes "
+                             + "FROM query_events WHERE sql_text LIKE '%event_marker%' LIMIT 1");
+             ResultSet result = statement.executeQuery()) {
+            assertThat(result.next())
+                    .as("terminal query event must reach the registered history listener")
+                    .isTrue();
+            assertThat(result.getString("final_state")).isEqualTo("FINISHED");
+            assertThat(result.getLong("wall_time_ms")).isNotNegative();
+            assertThat(result.getObject("cpu_time_ms")).isNull();
+            assertThat(result.getObject("total_rows")).isNull();
+            assertThat(result.getObject("total_bytes")).isNull();
         }
     }
 }

@@ -856,46 +856,6 @@
 
     <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
     <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesSubmitted"/>
-        <Field name="queriesSubmitted"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesCompleted"/>
-        <Field name="queriesCompleted"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesFailed"/>
-        <Field name="queriesFailed"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getQueriesRunning"/>
-        <Field name="queriesRunning"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
-        <Class name="org.pangrova.observability.sdk.metrics.CoordinatorMetrics"/>
-        <Method name="getTasksScheduled"/>
-        <Field name="tasksScheduled"/>
-        <Bug pattern="EI_EXPOSE_REP"/>
-    </Match>
-
-    <!-- Registered live metric handle, not owned data; MetricAttributesOverloadTest verifies identity and real OTel exports. -->
-    <Match>
         <Class name="org.pangrova.observability.sdk.metrics.WorkerMetrics"/>
         <Method name="getTasksReceived"/>
         <Field name="tasksReceived"/>
@@ -1274,7 +1234,7 @@
     </Match>
     <Match>
         <Class name="org.pangrova.connector.paimon.PaimonSplitManager"/>
-        <Method name="&lt;init&gt;" params="org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
+        <Method name="&lt;init&gt;" params="java.lang.String,org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
         <Field name="catalog" type="org.apache.paimon.catalog.Catalog"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
@@ -1296,7 +1256,7 @@
     </Match>
     <Match>
         <Class name="org.pangrova.connector.paimon.PaimonSplitManager"/>
-        <Method name="&lt;init&gt;" params="org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
+        <Method name="&lt;init&gt;" params="java.lang.String,org.apache.paimon.catalog.Catalog,org.pangrova.connector.paimon.PaimonSplitRegistry" returns="void"/>
         <Field name="splitRegistry" type="org.pangrova.connector.paimon.PaimonSplitRegistry"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
     </Match>
@@ -1742,7 +1702,7 @@
     <Match>
         <Class name="org.pangrova.persistence.catalog.postgresql.source.JdbcManagedSourceCatalog"/>
         <Method name="&lt;init&gt;"
-                params="javax.sql.DataSource,org.pangrova.connector.api.metadata.SourceCatalogDeployment,java.util.function.Function,org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence,org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority,org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority"
+                params="javax.sql.DataSource,org.pangrova.connector.api.metadata.SourceCatalogDeployment,java.util.function.Function,org.pangrova.persistence.jdbc.api.query.ExecutionTransactionFence,org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority,org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority,org.pangrova.protocol.catalog.IcebergCompactionAdmission$FinalPublicationVerifier"
                 returns="void"/>
         <Field name="dataSource" type="javax.sql.DataSource"/>
         <Bug pattern="EI_EXPOSE_REP2"/>
@@ -2203,34 +2163,11 @@
         <Field name="nodeMemoryPool" type="org.pangrova.worker.resource.memory.NodeMemoryPool" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
+    <!-- Admission and JNI intentionally charge the same mutable node pool. -->
     <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryAllocator" />
-        <Method name="getArbitrator" params="" returns="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Field name="arbitrator" type="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Bug pattern="EI_EXPOSE_REP" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryAllocator" />
-        <Method name="&lt;init&gt;" params="org.pangrova.worker.resource.memory.MemoryArbitrator,org.pangrova.worker.resource.memory.NodeMemoryPool" returns="void" />
-        <Field name="arbitrator" type="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryAllocator" />
+        <Class name="org.pangrova.worker.task.memory.TaskMemoryRequestor" />
         <Method name="&lt;init&gt;" params="org.pangrova.worker.resource.memory.MemoryArbitrator,org.pangrova.worker.resource.memory.NodeMemoryPool" returns="void" />
         <Field name="nodePool" type="org.pangrova.worker.resource.memory.NodeMemoryPool" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryRequestor" />
-        <Method name="&lt;init&gt;" params="org.pangrova.worker.resource.memory.MemoryArbitrator,double" returns="void" />
-        <Field name="arbitrator" type="org.pangrova.worker.resource.memory.MemoryArbitrator" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.worker.task.memory.TaskMemoryRequestor" />
-        <Method name="setNodeMemoryPool" params="org.pangrova.worker.resource.memory.NodeMemoryPool" returns="void" />
-        <Field name="nodeMemoryPool" type="org.pangrova.worker.resource.memory.NodeMemoryPool" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
     <Match>
@@ -2401,20 +2338,6 @@
         <Class name="org.pangrova.indexing.build.IndexBuildContext" />
         <Method name="&lt;init&gt;" params="org.pangrova.indexing.config.IndexingConfig,org.pangrova.indexing.strategy.IndexEngineRegistry,org.pangrova.indexing.storage.IndexStorageManager,org.pangrova.indexing.codec.data.IndexSerializer,org.pangrova.persistence.indexing.api.build.IndexBuildClaimRepository,org.pangrova.indexing.build.GenerationChecker,org.pangrova.connector.api.index.SnapshotPinProvider,java.util.concurrent.ExecutorService" returns="void" />
         <Field name="storageManager" type="org.pangrova.indexing.storage.IndexStorageManager" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <Match>
-        <Class name="org.pangrova.indexing.evaluation.IndexEvaluationService" />
-        <Method name="&lt;init&gt;" params="org.pangrova.indexing.strategy.IndexEngineRegistry,org.pangrova.indexing.storage.IndexCache,org.pangrova.indexing.storage.IndexStorageManager,org.pangrova.indexing.codec.data.IndexSerializer,org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker" returns="void" />
-        <Field name="storageManager" type="org.pangrova.indexing.storage.IndexStorageManager" />
-        <Bug pattern="EI_EXPOSE_REP2" />
-    </Match>
-    <!-- The evaluator is deliberately bound to its owner-managed live cache, so
-         invalidation and admission are shared with the coordinator's write path. -->
-    <Match>
-        <Class name="org.pangrova.indexing.evaluation.IndexEvaluationService" />
-        <Method name="&lt;init&gt;" params="org.pangrova.indexing.strategy.IndexEngineRegistry,org.pangrova.indexing.storage.IndexCache,org.pangrova.indexing.storage.IndexStorageManager,org.pangrova.indexing.codec.data.IndexSerializer,org.pangrova.indexing.evaluation.IndexEvalCircuitBreaker" returns="void" />
-        <Field name="cache" type="org.pangrova.indexing.storage.IndexCache" />
         <Bug pattern="EI_EXPOSE_REP2" />
     </Match>
     <!-- SplitBlockBloomFilter is final, has a private constructor, and exposes only
@@ -2617,7 +2540,7 @@
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2" />
     </Match>
     <Match>
-        <Class name="org.pangrova.coordinator.scheduler.SchedulerCancelResult" />
+        <Class name="org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult" />
         <Field name="executionDrainReceipt" type="org.pangrova.protocol.v2.TaskReport" />
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2" />
     </Match>
@@ -2639,7 +2562,7 @@
     </Match>
     <!-- The namespace response deep-copies each inner list; Java Stream.toList returns an unmodifiable outer list. -->
     <Match>
-        <Class name="org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse$ListNamespacesResponse" />
+        <Class name="org.pangrova.server.coordinator.http.endpoint.CatalogRestResponse$ListNamespacesResponse" />
         <Field name="namespaces" type="java.util.List" />
         <Bug pattern="EI_EXPOSE_REP" />
     </Match>

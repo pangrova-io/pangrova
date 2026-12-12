@@ -16,7 +16,7 @@
 #include <unordered_map>
 
 #include "TestMemoryHelper.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
 #include "jni/RuntimeInitializer.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -59,18 +59,18 @@ class FilteredArtifactRetrievalExecutionTest : public ::testing::Test {
                       "pangrova-filtered-task-XXXXXX").string();
     ASSERT_NE(::mkdtemp(directory.data()), nullptr);
     directory_ = directory;
-    artifact::ImmutableArtifactCache::instance().shutdown();
-    artifact::ImmutableArtifactCache::instance().configure((directory_ / "cache").string(), 4 * 1024 * 1024);
-    if (pangrova::artifact::ParsedArtifactCache::instance().enabled()) {
-      pangrova::artifact::ParsedArtifactCache::instance().shutdown();
+    resource::ImmutableArtifactCache::instance().shutdown();
+    resource::ImmutableArtifactCache::instance().configure((directory_ / "cache").string(), 4 * 1024 * 1024);
+    if (pangrova::resource::ParsedArtifactCache::instance().enabled()) {
+      pangrova::resource::ParsedArtifactCache::instance().shutdown();
     }
-    pangrova::artifact::ParsedArtifactCache::instance().configure(4 * 1024 * 1024);
+    pangrova::resource::ParsedArtifactCache::instance().configure(4 * 1024 * 1024);
     writeSource();
     buildGraph();
   }
   void TearDown() override {
-    pangrova::artifact::ParsedArtifactCache::instance().shutdown();
-    artifact::ImmutableArtifactCache::instance().shutdown();
+    pangrova::resource::ParsedArtifactCache::instance().shutdown();
+    resource::ImmutableArtifactCache::instance().shutdown();
     if (!directory_.empty()) {
       std::filesystem::remove_all(directory_);
     }

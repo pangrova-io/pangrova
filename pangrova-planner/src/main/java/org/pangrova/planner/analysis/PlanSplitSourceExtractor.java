@@ -4,6 +4,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import java.util.Optional;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.planner.metadata.PlanTable;
+import org.pangrova.planner.type.CalciteTimeValues;
 import org.pangrova.planner.metadata.catalog.MetadataResolvedTable;
 import org.pangrova.planner.metadata.catalog.PlanningRelationAuthority;
 import org.apache.calcite.prepare.RelOptTableImpl;
@@ -21,9 +22,15 @@ import org.apache.calcite.rex.RexLiteral;
 import org.apache.calcite.rex.RexNode;
 import org.apache.calcite.sql.SqlKind;
 import org.apache.calcite.sql.type.SqlTypeName;
+import org.apache.calcite.util.DateString;
+import org.apache.calcite.util.TimeString;
+import org.apache.calcite.util.TimestampString;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.IdentityHashMap;
@@ -233,7 +240,23 @@ public final class PlanSplitSourceExtractor {
             tryExtractOrAsInList(call, scan, domains);
             return;
         }
+        if (call.getKind() == SqlKind.SEARCH) {
+            extractSearchDomain(call, scan, domains);
+            return;
+        }
         extractComparisonDomain(call, scan, domains);
+    }
+
+    private static void extractSearchDomain(RexCall call, TableScan scan, Map<ColumnHandle, Domain> domains) {
+        if (call.getOperands().size() != 2 || !(call.getOperands().get(0) instanceof RexInputRef ref)
+                || !(call.getOperands().get(1) instanceof RexLiteral literal)) {
+            return;
+        }
+        Domain domain = CalciteSearchDomains.from(ref, literal);
+        if (domain != null) {
+            String columnName = scan.getRowType().getFieldList().get(ref.getIndex()).getName();
+            domains.merge(new NamedColumnHandle(columnName), domain, PlanSplitSourceExtractor::intersectDomains);
+        }
     }
 
     private static void tryExtractOrAsInList(
@@ -249,7 +272,7 @@ public final class PlanSplitSourceExtractor {
             }
             ComparisonOperands ops = resolveComparisonOperands(
                     child.getOperands().get(0), child.getOperands().get(1));
-            if (ops == null || ops.literal().getValue() == null) {
+            if (ops == null || ops.literal().isNull()) {
                 return;
             }
             String col = scan.getRowType().getFieldList()
@@ -274,15 +297,28 @@ public final class PlanSplitSourceExtractor {
 
     private static void extractComparisonDomain(
             RexCall call, TableScan scan, Map<ColumnHandle, Domain> domains) {
+        if (call.getKind() == SqlKind.IS_NULL || call.getKind() == SqlKind.IS_NOT_NULL) {
+            extractNullDomain(call, scan, domains);
+            return;
+        }
         if (call.getOperands().size() != 2) {
             return;
         }
         ComparisonOperands operands = resolveComparisonOperands(
                 call.getOperands().get(0), call.getOperands().get(1));
-        if (operands == null || operands.literal().getValue() == null) {
+        if (operands == null || operands.literal().isNull()) {
             return;
         }
         applyComparisonDomain(call, scan, domains, operands);
+    }
+
+    private static void extractNullDomain(RexCall call, TableScan scan, Map<ColumnHandle, Domain> domains) {
+        if (call.getOperands().size() != 1 || !(call.getOperands().get(0) instanceof RexInputRef ref)) {
+            return;
+        }
+        String columnName = scan.getRowType().getFieldList().get(ref.getIndex()).getName();
+        Domain domain = call.getKind() == SqlKind.IS_NULL ? new Domain.IsNull() : new Domain.IsNotNull();
+        domains.merge(new NamedColumnHandle(columnName), domain, PlanSplitSourceExtractor::intersectDomains);
     }
 
     private static void applyComparisonDomain(
@@ -302,11 +338,31 @@ public final class PlanSplitSourceExtractor {
     }
 
     private static Comparable<?> coerceLiteralValue(ComparisonOperands operands) {
-        Object raw = operands.literal().getValue();
+        Object raw = operands.literal().getValueAs(Comparable.class);
         if (raw == null) {
             return null;
         }
         SqlTypeName columnType = operands.ref().getType().getSqlTypeName();
+        // RexLiteral.getValue() exposes DATE/TIME/TIMESTAMP as Calendar and
+        // loses sub-millisecond precision. Carry their exact neutral values instead.
+        if (raw instanceof DateString date) {
+            return columnType == SqlTypeName.DATE ? LocalDate.parse(date.toString()) : null;
+        }
+        if (raw instanceof TimeString time) {
+            return columnType == SqlTypeName.TIME && operands.literal().getTypeName() == columnType
+                    ? CalciteTimeValues.decode(time) : null;
+        }
+        if (raw instanceof TimestampString timestamp) {
+            if (columnType == SqlTypeName.TIMESTAMP && operands.literal().getTypeName() == columnType) {
+                return LocalDateTime.parse(timestamp.toString().replace(' ', 'T'));
+            }
+            if (columnType == SqlTypeName.TIMESTAMP_WITH_LOCAL_TIME_ZONE
+                    && operands.literal().getTypeName() == columnType) {
+                // Calcite's RexLiteral stores the local-time-zone timestamp on the UTC timeline.
+                return LocalDateTime.parse(timestamp.toString().replace(' ', 'T')).toInstant(ZoneOffset.UTC);
+            }
+            return null;
+        }
         if (raw instanceof java.math.BigDecimal bd) {
             return switch (columnType) {
                 case DOUBLE, FLOAT, REAL -> bd.doubleValue();
@@ -348,8 +404,6 @@ public final class PlanSplitSourceExtractor {
             case GREATER_THAN_OR_EQUAL -> swapped
                     ? new Domain.Range(null, value, false, true)
                     : new Domain.Range(value, null, true, false);
-            case IS_NULL -> new Domain.IsNull();
-            case IS_NOT_NULL -> new Domain.IsNotNull();
             default -> null;
         };
     }
@@ -369,6 +423,12 @@ public final class PlanSplitSourceExtractor {
             return new Domain.Range(low, high, lowInc, highInc);
         }
         if (existing instanceof Domain.IsNull) {
+            return existing;
+        }
+        // A necessary value comparison already excludes NULL. Keep its more precise
+        // bound when the conjunction also supplies a direct IS NOT NULL condition.
+        if (incoming instanceof Domain.IsNotNull && (existing instanceof Domain.Range
+                || existing instanceof Domain.RangeUnion || existing instanceof Domain.InList)) {
             return existing;
         }
         return incoming;

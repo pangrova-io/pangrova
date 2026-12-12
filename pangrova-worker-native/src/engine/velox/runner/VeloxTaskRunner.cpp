@@ -1,6 +1,7 @@
 // VeloxTaskRunner: Drives Velox exec::Task and feeds output to OutputQueue.
 #include "engine/velox/runner/VeloxTaskRunner.h"
 #include "engine/executor/driver/TaskExecutor.h"
+#include "lance/SelectedLanceTaskFactory.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include "engine/shuffle/SerializedShuffleQueue.h"
 #include "engine/shuffle/ShuffleBatchSerializer.h"
 
+#include "engine/velox/runner/QualifiedScanRoutes.h"
 #include "engine/velox/runner/TaskStatsEncoding.h"
 #include "engine/result/FlightResultServer.h"
 #include "engine/result/ResultPayloadProducer.h"
@@ -402,6 +404,7 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
   int64_t taskMaxBytes = (config_.max_memory_bytes > 0)
       ? config_.max_memory_bytes
       : memGovernor->totalMemory();
+  if (config_.selected_lance_task) taskMaxBytes = config_.selected_lance_task->veloxMemoryBytes();
   auto taskPool = memGovernor->createTaskPool(
       config_.query_id, config_.task_id, taskMaxBytes);
   // Build connector configs from session properties for Velox connector.
@@ -821,6 +824,30 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
   std::vector<SplitLeafNode> splitLeafNodes;
   collectSplitLeafNodes(plan_, splitLeafNodes);
 
+  // Validate the complete selected cohort before routing any split. Every
+  // process-local selected read must be assigned to exactly one original
+  // ReadRel occurrence by the converter; never apply suffix/broadcast fallback.
+  std::unordered_set<std::string> originals;
+  for (const auto& split : splits) {
+    if (split.selected_lance && (split.split_id.empty() || split.index_hints ||
+        !originals.emplace(split.split_id).second)) {
+      throw std::invalid_argument("Selected Lance cohort repeats its original split");
+    }
+  }
+  std::unordered_set<std::string> assigned;
+  for (const auto& [node, overrides] : scan_split_overrides_) {
+    (void)node;
+    for (const auto& split : overrides) {
+      if (!split.selected_lance) continue;
+      if (!originals.contains(split.split_id) || !assigned.emplace(split.split_id).second) {
+        throw std::invalid_argument("Selected Lance cohort has ambiguous original occurrence");
+      }
+    }
+  }
+  if (assigned != originals || static_cast<bool>(config_.selected_lance_task) != !originals.empty()) {
+    throw std::invalid_argument("Selected Lance task lacks its original bound scan cohort");
+  }
+
   std::unordered_set<std::string> overridden_nodes;
   size_t index_split_total = 0;
   size_t index_split_skipped = 0;
@@ -842,7 +869,8 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
         ++index_split_total;
       }
       auto connector_split = std::make_shared<PangrovaConnectorSplit>(
-          PangrovaVeloxConnector::kConnectorId, split_config);
+          PangrovaVeloxConnector::kConnectorId, split_config,
+          split_config.selected_lance ? config_.selected_lance_task : nullptr);
       velox_task_->addSplit(
           leaf.nodeId, facebook::velox::exec::Split(connector_split));
     }
@@ -852,11 +880,12 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
         "Retrieval split override references an unknown scan node");
   }
 
-  // Route splits to scan nodes by matching split table name to scan node
-  // table name.  Supports both exact match and suffix match (the split may
-  // carry "schema.table" while the scan node only has "table").
-  // If no match is found, broadcast to all leaf nodes as fallback.
+  QualifiedScanRoutes routes;
+  for (const auto& leaf : splitLeafNodes) {
+    routes.add(leaf.tableName, leaf.nodeId, overridden_nodes.contains(leaf.nodeId));
+  }
   for (const auto& splitConfig : splits) {
+    if (splitConfig.selected_lance) continue;  // Exact original occurrence above.
     bool index_evaluated = false;
     if (!index::IndexHintFilter::shouldKeepTypedSplit(
             splitConfig.index_hints.get(), splitConfig.file_path, &index_evaluated)) {
@@ -870,6 +899,14 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
     auto connectorSplit = std::make_shared<PangrovaConnectorSplit>(
         PangrovaVeloxConnector::kConnectorId, splitConfig);
 
+    if (routes.qualified()) {
+      for (const auto& node : routes.occurrences(splitConfig.table_name)) {
+        velox_task_->addSplit(node, facebook::velox::exec::Split(connectorSplit));
+      }
+      continue;
+    }
+
+    // This path is only for plans containing no qualified scan identifiers.
     bool routed = false;
     if (!splitConfig.table_name.empty()) {
       for (const auto& leaf : splitLeafNodes) {
@@ -926,6 +963,7 @@ void VeloxTaskRunner::cancel() {
 
 void VeloxTaskRunner::releaseTaskAndWaitForDeletion() {
   if (!velox_task_) {
+    if (config_.selected_lance_task) config_.selected_lance_task->retire();
     return;
   }
 
@@ -944,6 +982,7 @@ void VeloxTaskRunner::releaseTaskAndWaitForDeletion() {
   auto deletion_future = velox_task_->taskDeletionFuture();
   velox_task_.reset();
   deletion_future.wait();
+  if (config_.selected_lance_task) config_.selected_lance_task->retire();
 }
 
 bool VeloxTaskRunner::startInitializedTask() {
@@ -1241,16 +1280,27 @@ bool VeloxTaskRunner::commitResultOutput() {
 }
 
 void VeloxTaskRunner::failResultOutput(const std::string& failure) {
+  abortResultOutput(arrow::Status::ExecutionError(failure));
+}
+
+void VeloxTaskRunner::abortResultOutput(const arrow::Status& failure) {
   if (!result_queue_) return;
   result_ownership_->revokeAuthority();
-  result_queue_->abort(arrow::Status::ExecutionError(failure));
+  result_queue_->abort(failure);
+  // Explicit cancellation also revokes a sealed result already held for a reader.
+  // Outstanding RPC and batch owners release their individual leases independently.
+  result_ownership_->revokeAndClearQueue();
   revokeResultOutput();
 }
 
 void VeloxTaskRunner::revokeResultOutput() {
   if (!result_queue_) return;
+  // The Flight server owns the release of a registered result: a detached or reader-retained
+  // result survives until it drains, resumes, or expires, and a discarded one is revoked there.
+  if (result::FlightResultServer::retainsDetachedResult(config_.task_id, result_ownership_)) return;
+  if (result::FlightResultServer::unregisterTaskOutputType(config_.task_id, result_ownership_) !=
+      result::ResultRelease::kNotRegistered) return;
   result_ownership_->revokeAuthority();
-  result::FlightResultServer::unregisterTaskOutputType(config_.task_id, result_ownership_);
   result_queue_->abort(arrow::Status::Cancelled("Result task was cancelled or released"));
   result_ownership_->revokeAndClearQueue();
 }

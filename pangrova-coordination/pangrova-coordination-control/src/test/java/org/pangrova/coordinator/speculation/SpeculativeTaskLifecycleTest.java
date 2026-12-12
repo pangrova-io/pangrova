@@ -20,7 +20,7 @@ import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.query.task.TaskStatusReceiverContext;
 import org.pangrova.coordinator.query.task.write.NativeWriteCommitTracker;
-import org.pangrova.coordinator.scheduler.SchedulerCancelResult;
+import org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult;
 import org.pangrova.coordinator.scheduler.RemoteTaskDispatcher;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.scheduler.placement.TaskScheduler;
@@ -702,7 +702,7 @@ class SpeculativeTaskLifecycleTest {
         return new TaskStatusReport(
                 status.taskId(), status.queryId(), status.stageId(), status.partitionId(),
                 status.taskType(), status.workerId(), status.state(), status.supplementalStats(),
-                status.error(), new WriteResultDescriptor(List.of(), 1, 1,
+                status.error(), new WriteResultDescriptor(
                         new byte[]{fragment}, java.util.List.of()), status.reportSequence(), status.timestampMs(),
                 status.errorCode(), status.errorMetadata(), status.attempt(),
                 status.canonicalTaskReport());

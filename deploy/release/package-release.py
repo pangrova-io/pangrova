@@ -28,6 +28,7 @@ ROLE_MAINS = {
     "worker": "org.pangrova.server.worker.bootstrap.PangrovaWorkerMain",
     "standalone": "org.pangrova.standalone.PangrovaStandaloneMain",
 }
+ISOLATABLE_CONNECTORS = ("iceberg", "lance", "paimon")
 CLI_MAIN = "org.pangrova.client.cli.PangrovaCli"
 SHUFFLE_MAIN = "org.pangrova.shuffle.deployment.PangrovaShuffleServer"
 NATIVE_LOADER = "org.pangrova.worker.jni.NativeLibraryLoader"
@@ -43,6 +44,52 @@ public class ReleaseProbe {
             nativeLoader.getMethod("load").invoke(null);
         }
         System.out.println("Packaged entry point verified: " + args[0]);
+    }
+}
+'''
+
+
+ROLE_CONFIGURATION_PROBE = '''import java.nio.file.Path;
+import java.util.List;
+import java.util.Locale;
+import java.util.Optional;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.config.YamlConfigLoader;
+import org.pangrova.config.constants.ConnectorOptions;
+import org.pangrova.connector.api.enums.ConnectorRole;
+import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
+public class ReleaseRoleConfigurationProbe {
+    public static void main(String[] args) throws Exception {
+        String role = args[0];
+        Path home = Path.of(System.getenv("PANGROVA_HOME")).toRealPath();
+        Path expected = home.resolve("lib").resolve(role).resolve("plugins");
+        var config = PangrovaConfiguration.fromYamlWithEnvOverride(
+                YamlConfigLoader.load(Path.of(args[1])));
+        var selected = ConnectorOptions.pluginDirectory(config);
+        if (!selected.equals(Optional.of(expected))) {
+            throw new IllegalStateException("Packaged role configuration did not select " + expected);
+        }
+        var loader = Thread.currentThread().getContextClassLoader();
+        var processRoles = role.equals("standalone") ? List.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER)
+                : List.of(ConnectorRole.valueOf(role.toUpperCase(Locale.ROOT)));
+        for (var processRole : processRoles) {
+            try (var inventory = ConnectorPluginInventory.open(loader, processRole, selected)) {
+                for (int index = 2; index < args.length; index++) {
+                    String connector = args[index];
+                    var factory = inventory.registry().require(connector);
+                    if (!factory.getName().equals(connector)
+                            || !factory.storageContract().provider().equals(connector)) {
+                        throw new IllegalStateException("Role configuration selected the wrong connector: " + connector);
+                    }
+                    System.out.println("Packaged private role configuration verified: "
+                            + role + " " + processRole + " " + connector);
+                }
+            }
+            if (Thread.currentThread().getContextClassLoader() != loader) {
+                throw new IllegalStateException("Connector inventory did not restore the caller context");
+            }
+            System.out.println("Packaged private role configuration closed: " + role + " " + processRole);
+        }
     }
 }
 '''
@@ -188,7 +235,7 @@ def validate_distribution(distribution, bundle_name, bundle_sha):
         fail("Flat role closure contains a different Native classifier")
     for name in ("bin/pangrova.sh", "bin/pangrova-coordinator.sh", "bin/pangrova-worker.sh",
                  "bin/pangrova-standalone.sh", "bin/pangrova-shuffle.sh", "bin/pangrova-cli.sh",
-                 "bin/pangrova-classpath.sh", "etc/coordinator.yml", "etc/worker.yml",
+                 "bin/pangrova-classpath.sh", "bin/pangrova-java-options.sh", "etc/coordinator.yml", "etc/worker.yml",
                  "etc/standalone.yml", "etc/shuffle.yml.example", "LICENSE", "NOTICE"):
         check_file(distribution / name)
 
@@ -207,7 +254,33 @@ def files_manifest(distribution):
     return "".join(lines)
 
 
-def verify_runtime(distribution):
+def verify_isolated_role_configuration(distribution, connectors, java, work, env):
+    # Resolve the actual packaged YAML and ordered launcher classpath together
+    # before reopening the original SDK probes. These fixture-only settings
+    # satisfy the trusted default templates; no server or external connection starts.
+    distribution = distribution.resolve()
+    role_env = {**env, "PANGROVA_HOME": str(distribution),
+                "PANGROVA_CONF_DIR": str(distribution / "etc"),
+                "PANGROVA_INTERNAL_AUTH_SECRET": "release-role-config-fixture-only",
+                "PANGROVA_DB_HOST": "localhost", "PANGROVA_DB_USERNAME": "release_fixture",
+                "PANGROVA_DB_PASSWORD": "release_fixture",
+                "PANGROVA_ADVERTISED_HOST": "localhost", "PANGROVA_COORDINATOR_URL": "http://localhost:8080"}
+    probe = Path(work) / "ReleaseRoleConfigurationProbe.java"
+    probe.write_text(ROLE_CONFIGURATION_PROBE)
+    helper = check_file(distribution / "bin/pangrova-classpath.sh")
+    for role in ROLE_MAINS:
+        classpath = subprocess.check_output(
+            ["bash", "-c", 'source "$1"; pangrova_runtime_classpath "$2"', "release-role-config", str(helper), role],
+            cwd=work, env=role_env, text=True, timeout=120).rstrip("\n")
+        expected = os.pathsep.join(map(str, read_role_classpath(distribution, role)))
+        if classpath != expected:
+            fail(f"Packaged launcher classpath differs from the verified {role} inventory")
+        config = check_file(distribution / "etc" / f"{role}.yml")
+        subprocess.run([java, "-cp", classpath, str(probe), role, str(config), *connectors],
+                       check=True, cwd=work, env=role_env, timeout=120)
+
+
+def verify_runtime(distribution, isolated_connectors=()):
     """Verify actual packaged classes and Native loading, not a database startup."""
     env = dict(os.environ)
     for key in ("CLASSPATH", "PANGROVA_HOME", "PANGROVA_CONF_DIR", "PANGROVA_LOG_DIR",
@@ -221,7 +294,7 @@ def verify_runtime(distribution):
         for role, main in ROLE_MAINS.items():
             classpath = os.pathsep.join(map(str, read_role_classpath(distribution, role)))
             arguments = [java, "-cp", classpath, str(probe), main]
-            if role == "worker":
+            if role in ("worker", "standalone"):
                 arguments.append(NATIVE_LOADER)
             subprocess.run(arguments, check=True, cwd=work, env=env, timeout=120)
         for directory, pattern, main in (
@@ -236,6 +309,8 @@ def verify_runtime(distribution):
             subprocess.run(["bash", str(distribution / "bin" / f"pangrova-{role}.sh"), "--help"],
                            check=True, cwd=work, env=env, timeout=120,
                            stdout=subprocess.DEVNULL)
+        if isolated_connectors:
+            verify_isolated_role_configuration(distribution, isolated_connectors, java, work, env)
 
 
 def create_archive(distribution, archive, epoch):
@@ -251,7 +326,7 @@ def create_archive(distribution, archive, epoch):
             tar.add(distribution, arcname=distribution.name, filter=normalize)
 
 
-def verify_archive(archive, root_name, metadata, run_probes=True):
+def verify_archive(archive, root_name, metadata, run_probes=True, project=None):
     with tempfile.TemporaryDirectory(prefix="pangrova-release-extract-") as work:
         directory = Path(work)
         with tarfile.open(archive, mode="r:gz") as tar:
@@ -271,7 +346,14 @@ def verify_archive(archive, root_name, metadata, run_probes=True):
             fail("Release archive content differs from the staged digest manifest")
         validate_distribution(distribution, metadata["bundle"]["name"], metadata["bundle"]["sha256"])
         if run_probes:
-            verify_runtime(distribution)
+            selected = metadata.get("isolatedConnectors", [])
+            if selected:
+                require_isolated_connector_roles(distribution)
+                if project is None:
+                    fail("Isolated connector candidate replay requires its same-source project")
+            verify_runtime(distribution, selected)
+            if selected:
+                subprocess.run(role_replay_command(project, distribution / "lib", selected), check=True)
 
 
 def empty_output(directory):
@@ -280,7 +362,105 @@ def empty_output(directory):
         fail(f"Release output directory must be empty: {directory}")
 
 
-def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt, candidate=False):
+def isolated_connector_selection(candidate, connectors):
+    selected = tuple(sorted(connectors))
+    if len(set(selected)) != len(selected) or any(name not in ISOLATABLE_CONNECTORS for name in selected):
+        fail("Choose each supported isolated connector once")
+    if selected and not candidate:
+        fail("Explicit isolated connector layout requires candidate packaging")
+    return selected
+
+
+def role_stage_command(project, library, isolated_connectors):
+    return [sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
+            str(project), str(library),
+            *(f"--install-isolated-{name}" for name in isolated_connectors)]
+
+
+def role_replay_command(project, library, isolated_connectors):
+    command = [sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"), str(project), str(library)]
+    for name in isolated_connectors:
+        command.extend(["--verify-installed-isolated-connector", name])
+    return command
+
+
+def runtime_verification(isolated_connectors):
+    proof = {"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}
+    if isolated_connectors:
+        proof["isolatedConnectorRolesVerified"] = list(isolated_connectors)
+    return proof
+
+
+def isolated_connector_template(role):
+    # The role launcher exports its existing PANGROVA_HOME. The existing YAML
+    # resolver then finds this role's own installed private plugin directory
+    # at its extracted location, not a path on the packaging runner.
+    return (f'\n# Explicit isolated connector candidate\nconnector:\n'
+            f'  plugin-directory: "${{PANGROVA_HOME}}/lib/{role}/plugins"\n').encode("utf-8")
+
+
+def configure_isolated_connector_roles(distribution, connectors, configuration="etc"):
+    if not connectors:
+        return
+    for role in ROLE_MAINS:
+        path = check_file(distribution / configuration / f"{role}.yml")
+        data = path.read_bytes()
+        # These are trusted, copied release templates. Refuse a second root
+        # connector configuration rather than overriding a future source setting.
+        if re.search(rb'(?m)^["\']?connector(?:\.plugin-directory)?["\']?[ \t]*:', data):
+            fail(f"Isolated candidate already configures connector in {path.name}")
+        path.write_bytes(data + (b"" if data.endswith(b"\n") else b"\n") + isolated_connector_template(role))
+    require_isolated_connector_roles(distribution, configuration)
+
+
+def require_isolated_connector_roles(distribution, configuration="etc"):
+    for role in ROLE_MAINS:
+        path = check_file(distribution / configuration / f"{role}.yml")
+        block = isolated_connector_template(role)
+        data = path.read_bytes()
+        if not data.endswith(block) or data.count(block) != 1:
+            fail(f"Missing exact isolated connector configuration in {path.name}")
+        if not (distribution / "lib" / role / "plugins").is_dir():
+            fail(f"Missing installed isolated connector directory for {role}")
+
+
+def write_isolated_connector_instructions(distribution, connectors):
+    if not connectors:
+        return
+    lines = [
+        "# Isolated connector qualification candidate",
+        "",
+        "Selected private connectors: " + ", ".join(connectors) + ".",
+        "",
+        "This candidate retains the flat regression inventory, but each role uses its own",
+        "private provider installation. The copied role YAML templates already select",
+        "their installed directories relative to PANGROVA_HOME exported by the launcher.",
+        "If you supply your own --config, set connector.plugin-directory to the",
+        "absolute extracted path for that role instead:",
+        "",
+    ]
+    for role in ROLE_MAINS:
+        lines.append(f"- {role}: <distribution>/lib/{role}/plugins")
+    lines.extend([
+        "",
+        "Do not put the selected provider JARs back on the role classpath. Other bundled",
+        "connectors are unchanged. The candidate does not switch the default release layout.",
+    ])
+    (distribution / "ISOLATED-CONNECTORS.md").write_text("\n".join(lines) + "\n")
+
+
+def stage_docker_candidate(project, distribution):
+    # The explicit container candidate uses the same strict role stager and
+    # copied YAML templates as the extracted archive, with Docker's config path.
+    selected = isolated_connector_selection(True, ISOLATABLE_CONNECTORS)
+    subprocess.run(role_stage_command(project, distribution / "lib", selected), check=True)
+    configure_isolated_connector_roles(distribution, selected, configuration="config")
+    write_isolated_connector_instructions(distribution, selected)
+
+
+def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt,
+             candidate=False, isolated_connectors=()):
+    isolated_connectors = isolated_connector_selection(candidate, isolated_connectors)
     epoch = source_identity(project, source)
     maven_version = version(project)
     release_version = validate_release_version(tag, maven_version, candidate)
@@ -298,15 +478,18 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
         "native": {"name": native_name(classifier, qualified=True), "sha256": raw_sha},
         "bundle": {"name": bundle.name, "sha256": bundle_sha},
     }
+    if isolated_connectors:
+        metadata["isolatedConnectors"] = list(isolated_connectors)
     with tempfile.TemporaryDirectory(prefix="pangrova-release-stage-") as work:
         distribution = Path(work) / root_name
         distribution.mkdir()
-        subprocess.run([sys.executable, str(project / "deploy/docker/stage-role-classpaths.py"),
-                        str(project), str(distribution / "lib")], check=True)
+        subprocess.run(role_stage_command(project, distribution / "lib", isolated_connectors), check=True)
         for name in ("bin", "etc"):
             copy_source_tree(project, name, distribution)
         for name in ("LICENSE", "NOTICE"):
             shutil.copyfile(check_file(project / name), distribution / name)
+        configure_isolated_connector_roles(distribution, isolated_connectors)
+        write_isolated_connector_instructions(distribution, isolated_connectors)
         (distribution / "cli").mkdir()
         (distribution / "lib/shuffle").mkdir()
         for module, artifact, location in (
@@ -319,15 +502,17 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
         (distribution / "SHA256SUMS").write_text(files_manifest(distribution))
         archive = output / (root_name + ".tar.gz")
         create_archive(distribution, archive, epoch)
-        verify_archive(archive, root_name, metadata)
+        verify_archive(archive, root_name, metadata, project=project)
     shutil.copyfile(raw, output / metadata["native"]["name"])
     shutil.copyfile(bundle, output / bundle.name)
     metadata["archive"] = {"name": archive.name, "sha256": sha256(archive)}
-    metadata["verification"] = {"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}
+    metadata["verification"] = runtime_verification(isolated_connectors)
     (output / (root_name + ".json")).write_text(json.dumps(metadata, sort_keys=True, indent=2) + "\n")
 
 
-def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version, candidate=False):
+def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version,
+            candidate=False, isolated_connectors=()):
+    isolated_connectors = isolated_connector_selection(candidate, isolated_connectors)
     release_version = validate_release_version(tag, maven_version, candidate)
     empty_output(output)
     expected_dirs = {f"release-dist-{platform}" for platform in PLATFORMS}
@@ -348,8 +533,9 @@ def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_versi
         }
         if any(metadata.get(key) != value for key, value in expected.items()):
             fail(f"Release artifact identity mismatch: {classifier}")
-        if metadata.get("verification") != {
-                "archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True}:
+        if metadata.get("isolatedConnectors", []) != list(isolated_connectors):
+            fail(f"Release artifact isolated connector selection differs: {classifier}")
+        if metadata.get("verification") != runtime_verification(isolated_connectors):
             fail(f"Release archive missing packaging verification: {classifier}")
         filenames = {
             "native": native_name(classifier, qualified=True),
@@ -391,6 +577,9 @@ def main():
     preflight.add_argument("--project", type=Path, required=True)
     preflight.add_argument("--tag", required=True)
     preflight.add_argument("--candidate", action="store_true")
+    docker = commands.add_parser("stage-docker-candidate")
+    docker.add_argument("--project", type=Path, required=True)
+    docker.add_argument("--distribution", type=Path, required=True)
     assembly = commands.add_parser("assemble")
     assembly.add_argument("--project", type=Path, required=True)
     assembly.add_argument("--classifier", choices=PLATFORMS, required=True)
@@ -402,6 +591,13 @@ def main():
     for subparser in (assembly, aggregate):
         subparser.add_argument("--tag", required=True)
         subparser.add_argument("--candidate", action="store_true")
+        layout = subparser.add_mutually_exclusive_group()
+        layout.add_argument("--isolated-connector", action="append", default=[], choices=ISOLATABLE_CONNECTORS,
+                            help="Install a private connector in the explicit qualification candidate; "
+                                 "repeat for co-resident connectors, use the same selection on collect")
+        layout.add_argument("--all-isolated-connectors", action="store_const", dest="isolated_connector",
+                            const=ISOLATABLE_CONNECTORS,
+                            help="Qualify all supported connectors together in their private role directories")
         subparser.add_argument("--source", required=True)
         subparser.add_argument("--run-id", type=int, required=True)
         subparser.add_argument("--run-attempt", type=int, required=True)
@@ -411,15 +607,19 @@ def main():
     if args.command == "version-check":
         validate_release_version(args.tag, version(project), args.candidate)
         return
+    if args.command == "stage-docker-candidate":
+        stage_docker_candidate(project, args.distribution.resolve())
+        return
     if args.run_id <= 0 or args.run_attempt <= 0:
         parser.error("Run ID and attempt must be positive")
     if args.command == "assemble":
         assemble(project, args.tag, args.source, args.classifier, args.native_dir,
-                 args.bundle_dir, args.output, args.run_id, args.run_attempt, args.candidate)
+                 args.bundle_dir, args.output, args.run_id, args.run_attempt, args.candidate,
+                 args.isolated_connector)
     else:
         source_identity(project, args.source)
         collect(args.artifact_root, args.output, args.tag, args.source,
-                args.run_id, args.run_attempt, version(project), args.candidate)
+                args.run_id, args.run_attempt, version(project), args.candidate, args.isolated_connector)
 
 
 if __name__ == "__main__":

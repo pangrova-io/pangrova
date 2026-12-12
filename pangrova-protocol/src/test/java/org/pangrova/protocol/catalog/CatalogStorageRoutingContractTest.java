@@ -1,6 +1,9 @@
 package org.pangrova.protocol.catalog;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -18,6 +21,46 @@ class CatalogStorageRoutingContractTest {
             "native.storage.s3.access-key", "${ENV:KEY}");
 
     @Test
+    void requiresNativeBindingForTheCurrentExecutionMatrix() {
+        for (String provider : new String[]{"lance", "paimon"}) {
+            assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(provider, S3)).isTrue();
+            assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(provider,
+                    Map.of("warehouse", "/tmp/fixture"))).isTrue();
+            // A required binding does not imply that the requested backend is qualified.
+            assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(provider,
+                    Map.of("warehouse", "oss://bucket/warehouse"))).isTrue();
+        }
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg", S3)).isTrue();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg",
+                Map.of("warehouse", "/tmp/fixture"))).isFalse();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg",
+                Map.of("warehouse", "oss://bucket/warehouse"))).isFalse();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("memory", S3)).isFalse();
+    }
+
+    @Test
+    void installedPolicySelectsExistingImmutableRoutesAndPreservesUnscopedCatalogs() {
+        var iceberg = new ConnectorStorageContract("iceberg", 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+        var resolved = new HashMap<>(S3);
+        resolved.put("native.storage.s3.access-key", "local-test-value");
+        CatalogStorageRoutingContract.validateResolved(iceberg, S3, resolved);
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(iceberg, S3)).isTrue();
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                iceberg, Map.of("warehouse", "/tmp/fixture"))).isFalse();
+        var unrelated = ConnectorStorageContract.unscoped("external-test");
+        assertThat(CatalogStorageRoutingContract.requireV1Compatible(unrelated)).isSameAs(unrelated);
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(unrelated, S3)).isFalse();
+
+        // A new declaration revision is not yet identified by the existing wire format.
+        var next = new ConnectorStorageContract("iceberg", 2, iceberg.routes());
+        assertThatThrownBy(() -> CatalogStorageRoutingContract.requireV1Compatible(next))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("identity v1");
+    }
+
+    @Test
     void ossCnameIsLiteralTlsOnlyAndCannotBeChangedBySecretResolution() {
         var config = new java.util.HashMap<>(Map.of(
                 "warehouse", "oss://bucket/root",
@@ -27,6 +70,7 @@ class CatalogStorageRoutingContractTest {
                 "native.storage.oss.tls-enabled", "true",
                 "native.storage.oss.addressing-mode", "cname"));
         CatalogStorageRoutingContract.validateRaw("iceberg", config);
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding("iceberg", config)).isFalse();
         assertThat(CatalogStorageRoutingContract.ossAddressing(config).literal()).isEqualTo("cname");
         var resolved = new java.util.HashMap<>(config);
         resolved.remove("native.storage.oss.addressing-mode");

@@ -6,11 +6,11 @@ import com.sun.net.httpserver.HttpsConfigurator;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.pangrova.common.client.metadata.DatasetVersionId;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.enums.DatasetReadCapability;
 import org.pangrova.common.enums.DatasetReadStrategy;
-import org.pangrova.common.client.metadata.DatasetVersionStatus.SourceVersion;
+import org.pangrova.common.client.dataset.DatasetVersionStatus.SourceVersion;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -103,7 +103,7 @@ class CliDatasetMetadataTest {
     @Test
     void failedOrInvalidObservationHasNoReceiptAndIsNotRepeated() throws Exception {
         try (var fixture = new Fixture(plainServer(), snapshot("PUBLISHED"))) {
-            fixture.reply.set(new Reply(404, Map.of("error_code", "NOT_FOUND", "message", "Dataset version not found")));
+            fixture.reply.set(new Reply(404, Map.of("error_code", "REST_NOT_FOUND", "message", "Dataset version not found")));
             var missing = process(arguments(fixture, "127.0.0.1"));
             assertThat(missing.exit()).isNotZero();
             assertThat(missing.stdout()).isEmpty();

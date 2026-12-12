@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -12,7 +13,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
+#include "engine/resource/SelectedVectorBatchRead.h"
+#include "engine/resource/TaskObjectReadBudget.h"
 #include "velox/core/PlanNode.h"
 #include "velox/exec/Operator.h"
 
@@ -20,18 +23,25 @@ namespace pangrova::velox {
 
 struct GeneratedValuesForSource final {
   uint32_t dimension{0};
-  std::vector<float> values;
-  std::vector<uint8_t> validity;
+  uint64_t row_count{0};
   std::unordered_map<uint64_t, uint64_t> row_ordinals;
   // Cache leases keep both checksum-verified objects pinned for the task.
-  std::vector<artifact::MaterializedArtifact> leases;
+  // Drivers reopen only the selected local segment, not the provider object.
+  resource::MaterializedArtifact values;
+  resource::MaterializedArtifact locators;
 };
 
 struct GeneratedValuesOverlayConfig final {
   size_t source_object_channel{0};
   size_t row_position_channel{0};
   uint64_t max_fill_keys{0};
+  int64_t deadline_epoch_ms{0};
+  std::shared_ptr<resource::TaskObjectReadBudget> read_budget;
   std::unordered_map<std::string, GeneratedValuesForSource> sources;
+  // The format-aware converter selects the exact local reader factory. The
+  // execution core never opens or interprets a capability-specific payload.
+  std::function<std::unique_ptr<resource::SelectedFloatVectorReader>(
+      const resource::MaterializedArtifact&, uint64_t, uint32_t)> open_values;
 };
 
 struct GeneratedValueClaim final {
@@ -99,9 +109,9 @@ class GeneratedValuesOverlayNode final
  private:
   static std::shared_ptr<const GeneratedValuesOverlayConfig> requireConfig(
       std::shared_ptr<const GeneratedValuesOverlayConfig> config) {
-    if (!config) {
+    if (!config || !config->open_values) {
       throw std::invalid_argument(
-          "GeneratedValuesOverlayNode requires an immutable config");
+          "GeneratedValuesOverlayNode requires an immutable config and selected reader");
     }
     return config;
   }
@@ -111,9 +121,9 @@ class GeneratedValuesOverlayNode final
            << ", max_fill_keys=" << config_->max_fill_keys;
   }
 
-  // All drivers share immutable materialized artifacts and locator maps. Each
-  // driver only owns its current output batch, so memory remains O(artifact)
-  // rather than O(artifact * drivers).
+  // All drivers share immutable cache leases and locator maps. The vector
+  // payload remains on disk; each driver owns one selected local reader
+  // and its current output batch rather than a resident artifact matrix.
   const std::shared_ptr<const GeneratedValuesOverlayConfig> config_;
   const std::shared_ptr<GeneratedValuesOverlayRuntimeState> runtime_;
   const facebook::velox::RowTypePtr output_type_;
@@ -137,8 +147,12 @@ class GeneratedValuesOverlayOperator final
       facebook::velox::ContinueFuture* future) override;
 
  private:
+  void checkpoint() const;
+
   const std::shared_ptr<const GeneratedValuesOverlayConfig> config_;
   const std::shared_ptr<GeneratedValuesOverlayRuntimeState> runtime_;
+  const GeneratedValuesForSource* opened_source_{nullptr};
+  std::unique_ptr<resource::SelectedFloatVectorReader> reader_;
   facebook::velox::RowVectorPtr output_;
 };
 

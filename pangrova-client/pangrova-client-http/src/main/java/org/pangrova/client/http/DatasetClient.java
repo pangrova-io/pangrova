@@ -1,23 +1,37 @@
 package org.pangrova.client.http;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import org.pangrova.common.client.metadata.DatasetPage;
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
-import org.pangrova.common.client.metadata.DatasetVersionId;
-import org.pangrova.common.client.metadata.DatasetVersionStatus;
+import org.pangrova.common.client.enums.QueryLifecycleState;
+import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.dataset.DatasetPage;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetPhysicalMemberPage;
+import org.pangrova.transport.client.ResultSchemaIdentity;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.enums.DatasetReadCapability;
 import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.enums.DatasetVersionState;
+import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.net.UriComponents;
-import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.FlightResultFetcher;
+import org.pangrova.transport.client.DetachableResultCursor;
 
+import java.io.IOException;
+import java.nio.channels.WritableByteChannel;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.OptionalLong;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 
@@ -26,9 +40,45 @@ public final class DatasetClient {
     private final DatasetTransport transport;
     private final ReadAccess reads;
 
+    @FunctionalInterface
+    interface IpcExporter {
+        long export(ResultEndpoint endpoint, long deadlineEpochMs, WritableByteChannel output,
+                List<String> columns, OptionalLong exactRows) throws IOException;
+    }
+
+    @FunctionalInterface
+    interface IpcSequenceFactory {
+        FlightResultFetcher.IpcSequence open(WritableByteChannel output, List<String> columns) throws IOException;
+    }
+
+    @FunctionalInterface
+    private interface AdmittedIpc {
+        long export() throws IOException;
+    }
+
+    @FunctionalInterface
+    interface DatasetStatusAccess {
+        QueryObservation.StatusReader open(String readId, EndpointSelector.Selection origin, ResultEndpoint endpoint);
+    }
+
     /** The REST owner owns result transport and exact admitting-origin query observation. */
-    record ReadAccess(BiFunction<ResultEndpoint, Long, ResultCursor> open,
-            BiFunction<String, EndpointSelector.Selection, QueryObservation.StatusReader> status) {}
+    record ReadAccess(BiFunction<ResultEndpoint, Long, DetachableResultCursor> open,
+            DatasetStatusAccess status,
+            IpcExporter ipc, IpcSequenceFactory sequences) {}
+
+    private record Admission(String readId, ResultEndpoint endpoint, Instant expires, QueryObservation observation,
+            QueryObservation.StatusReader status, Runnable release) {
+        long deadlineEpochMillis() {
+            return Math.min(expires.toEpochMilli(), observation.deadlineEpochMillis());
+        }
+
+        void checkActive() {
+            if (!Instant.now().isBefore(expires)) {
+                throw DatasetReadWire.expired();
+            }
+            observation.checkActive();
+        }
+    }
 
     DatasetClient(DatasetTransport transport, ReadAccess reads) {
         this.transport = Objects.requireNonNull(transport);
@@ -40,44 +90,366 @@ public final class DatasetClient {
         return DatasetMetadataWire.version(transport.version(versionPath(id)), id);
     }
 
+    /**
+     * Returns the exact, independently reopenable Arrow schema stream of a retained, published zero-row
+     * materialization. This is version metadata: it acquires no read lease and cannot read any row.
+     * Nonempty results still require an explicit range.
+     */
+    public byte[] emptyArrowSchemaStream(DatasetVersionStatus status) {
+        Objects.requireNonNull(status, "Dataset version status");
+        if (status.state() != DatasetVersionState.PUBLISHED || status.readStrategy() != DatasetReadStrategy.MATERIALIZED
+                || status.readCapability() != DatasetReadCapability.MATERIALIZED_RANGE
+                || !Long.valueOf(0).equals(status.rowCount())) {
+            throw new IllegalArgumentException("Only a published empty materialized Dataset has empty-result metadata");
+        }
+        requireRetained(status);
+        byte[] stream = DatasetMetadataWire.emptySchema(transport.version(
+                versionPath(status.id()) + "?includeArrowSchema=true"), status);
+        requireRetained(status);
+        return stream;
+    }
+
     /** Discovers one contiguous immutable prefix without acquiring a read lease or object location. */
     public DatasetPage nextPage(DatasetRangeRequest request) {
+        return nextPage(request, transport::page);
+    }
+
+    /**
+     * Lazily plans contiguous immutable metadata pages under one overall deadline.
+     * The single-consumer iterator retains only the next ordinal, opens no read
+     * lease or result stream, and never plans a later page until requested.
+     */
+    public Iterator<DatasetPage> iteratePages(DatasetRangeRequest request, Duration timeout) {
+        return iteratePages(request, new QueryObservation(timeout));
+    }
+
+    Iterator<DatasetPage> iteratePages(DatasetRangeRequest request, QueryObservation observation) {
+        Objects.requireNonNull(request, "Dataset range request");
+        Objects.requireNonNull(observation, "Query observation");
+        return new Iterator<>() {
+            private long position = request.start();
+
+            @Override
+            public boolean hasNext() {
+                return position < request.stop();
+            }
+
+            @Override
+            public DatasetPage next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException("Dataset range metadata pages exhausted");
+                }
+                observation.checkActive();
+                var remaining = new DatasetRangeRequest(request.versionStatus(), position,
+                        request.stop(), request.columns());
+                var page = nextPage(remaining, observation);
+                position = page.request().stop();
+                return page;
+            }
+        };
+    }
+
+    DatasetPage nextPage(DatasetRangeRequest request, QueryObservation observation) {
+        var page = nextPage(request, body -> transport.page(body, observation));
+        // A completed HTTP segment does not include validation of the immutable page receipt.
+        observation.checkActive();
+        return page;
+    }
+
+    private DatasetPage nextPage(DatasetRangeRequest request, Function<Object, byte[]> plan) {
         Objects.requireNonNull(request, "Dataset range request");
         requireRetained(request.versionStatus());
-        var page = DatasetMetadataWire.page(transport.page(DatasetMetadataWire.payload(request)), request);
+        var page = DatasetMetadataWire.page(plan.apply(DatasetMetadataWire.payload(request)), request);
         requireRetained(request.versionStatus());
         return page;
     }
 
+    /** Discovers bounded physical member starts without acquiring a data lease or advancing application state. */
+    public DatasetPhysicalMemberPage physicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit, Duration timeout) {
+        requirePhysicalMembers(status, after, limit);
+        return physicalMembers(status, after, limit, new QueryObservation(timeout));
+    }
+
+    /**
+     * Lazily discovers physical members of one immutable plan under one overall deadline.
+     * A null start begins discovery; a returned metadata continuation can resume it.
+     * No call to hasNext admits a read or fetches a page; stopping the iterator needs no cleanup.
+     */
+    public Iterator<DatasetPhysicalMemberPage> iteratePhysicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit, Duration timeout) {
+        requirePhysicalMembers(status, after, limit);
+        var observation = new QueryObservation(timeout);
+        return new Iterator<>() {
+            private DatasetPhysicalMemberPage.Cursor cursor = after;
+            private boolean remaining = true;
+
+            @Override
+            public boolean hasNext() {
+                return remaining;
+            }
+
+            @Override
+            public DatasetPhysicalMemberPage next() {
+                if (!remaining) {
+                    throw new NoSuchElementException("Physical Dataset metadata pages exhausted");
+                }
+                requirePhysicalMembers(status, cursor, limit);
+                var page = physicalMembers(status, cursor, limit, observation);
+                cursor = page.next().orElse(null);
+                remaining = cursor != null;
+                return page;
+            }
+        };
+    }
+
+    private DatasetPhysicalMemberPage physicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit, QueryObservation observation) {
+        observation.checkActive();
+        var body = new java.util.HashMap<String, Object>();
+        body.put("manifestSha256", status.manifestSha256());
+        body.put("after", after);
+        body.put("limit", limit);
+        var page = DatasetPhysicalWire.members(transport.physicalMembers(versionPath(status.id())
+                + "/physical-members", body, observation), status, after, limit);
+        observation.checkActive();
+        requireRetained(status);
+        return page;
+    }
+
+    private static void requirePhysicalMembers(DatasetVersionStatus status,
+            DatasetPhysicalMemberPage.Cursor after, int limit) {
+        requirePhysical(status, after == null ? null : after.planSha256());
+        if (limit <= 0 || limit > DatasetPhysicalMemberPage.MAX_MEMBERS) {
+            throw new IllegalArgumentException("Invalid physical member page limit");
+        }
+    }
+
+    /** The application owns an uncommitted draft; never publish rows before a successful candidate return. */
+    public interface PhysicalPageDraft {
+        void schema(List<ColumnDescriptor> projection, ResultSchemaIdentity identity);
+        void append(Object[] projectedRow);
+    }
+
+    public record PhysicalPageCandidate(DatasetPhysicalCheckpoint checkpoint, long rowCount) {}
+
+    /** Streams a bounded Native Flight page into a caller-owned draft. On any failure discard the draft.
+     * The caller must commit the returned candidate checkpoint and the draft together; this never commits either. */
+    public PhysicalPageCandidate readPhysicalPage(DatasetVersionStatus status, DatasetPhysicalCheckpoint checkpoint,
+            List<String> columns, int maxRows, PhysicalPageDraft draft, Duration timeout) {
+        Objects.requireNonNull(checkpoint);
+        Objects.requireNonNull(draft);
+        requirePhysical(status, checkpoint.planSha256());
+        columns = List.copyOf(columns);
+        if (checkpoint.exhausted() || maxRows <= 0 || maxRows > status.physicalRead().maxPageRows()
+                || columns.isEmpty() || new java.util.HashSet<>(columns).size() != columns.size()
+                || !status.columns().containsAll(columns) || columns.contains(DatasetPhysicalWire.POSITION)) {
+            throw new IllegalArgumentException("Invalid physical Dataset page projection or bound");
+        }
+        var body = Map.of("manifestSha256", status.manifestSha256(), "checkpointToken", checkpoint.token(),
+                "maxRows", maxRows, "columns", columns);
+        var projection = columns;
+        var wireColumns = new java.util.ArrayList<String>();
+        wireColumns.add(DatasetPhysicalWire.POSITION);
+        wireColumns.addAll(columns);
+        var admission = admit(status, versionPath(status.id()) + "/physical-page", body,
+                node -> DatasetPhysicalWire.page(node, status, checkpoint, projection, maxRows),
+                node -> node.path("read"), new QueryObservation(timeout), this::closePhysicalRead);
+        long position = checkpoint.confirmedPosition();
+        int count = 0;
+        try (var cursor = openCursor(status, null, wireColumns, admission)) {
+            var leading = cursor.columns().get(0);
+            if (leading.sqlType() != java.sql.Types.BIGINT || leading.allowsNull()) {
+                throw DatasetReadWire.invalid("Physical Dataset locator must be its original required BIGINT");
+            }
+            draft.schema(cursor.columns().subList(1, cursor.columns().size()),
+                    cursor.schemaIdentity().withoutLeadingField(DatasetPhysicalWire.POSITION));
+            while (cursor.next()) {
+                var locator = cursor.value(0);
+                if (!(locator instanceof Long row) || row < 0 || row <= position || ++count > maxRows) {
+                    throw DatasetReadWire.invalid("Physical Dataset positions must strictly advance within the page");
+                }
+                position = row;
+                Object[] values = new Object[projection.size()];
+                for (int i = 0; i < values.length; i++) values[i] = cursor.value(i + 1);
+                draft.append(values);
+            }
+            if (cursor.completion().isEmpty()) {
+                throw DatasetReadWire.invalid("Physical Dataset read lacks confirmed terminal close intent");
+            }
+        }
+        return new PhysicalPageCandidate(new DatasetPhysicalCheckpoint(checkpoint.planSha256(),
+                checkpoint.memberId(), position, count < maxRows), count);
+    }
+
+    private static void requirePhysical(DatasetVersionStatus status, String plan) {
+        requireSnapshot(status);
+        requireRetained(status);
+        if (status.physicalRead() == null || (status.physicalRead().planSha256() != null && plan != null
+                && !status.physicalRead().planSha256().equals(plan))) {
+            throw new IllegalArgumentException("Dataset version has no matching qualified physical read contract");
+        }
+    }
+
     /** Opens exactly one already planned nonempty materialized page; close this cursor before its REST owner. */
     public DatasetReadCursor openRange(DatasetRangeRequest request, Duration timeout) {
+        return openRange(request, new QueryObservation(timeout));
+    }
+
+    DatasetReadCursor openRange(DatasetRangeRequest request, QueryObservation observation) {
         Objects.requireNonNull(request, "Dataset range request");
         return open(request.versionStatus(), request, request.columns(), "/v1/training-datasets/open-range",
-                DatasetMetadataWire.payload(request), node -> DatasetReadWire.range(node, request), timeout);
+                DatasetMetadataWire.payload(request), node -> DatasetReadWire.range(node, request), observation);
+    }
+
+    /**
+     * Streams a complete logical range through sequential immutable pages under one deadline.
+     * The caller owns its consumed ordinal/checkpoint and must close before closing this REST owner.
+     */
+    public DatasetLogicalRangeCursor openLogicalRange(DatasetRangeRequest request, Duration timeout) {
+        return new DatasetLogicalRangeCursor(this, request, new QueryObservation(timeout));
+    }
+
+    /**
+     * Streams one already planned materialized page as native Arrow IPC to a caller-owned draft.
+     * Only a successful return confirms exact projection/cardinality, terminal FINISHED and accepted close intent.
+     * The caller publishes or discards the draft; this method never closes its output channel.
+     */
+    public long exportRangeArrowIpc(DatasetRangeRequest request, WritableByteChannel output, Duration timeout)
+            throws IOException {
+        Objects.requireNonNull(request, "Dataset range request");
+        requireOutput(output);
+        var admission = admitRange(request, new QueryObservation(timeout));
+        return exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
+                output, request.columns(), OptionalLong.of(request.stop() - request.start())));
+    }
+
+    /**
+     * Streams one complete logical ordered range into a single native Arrow IPC draft.
+     * Each exact page reaches FINISHED and accepted close before the next plan. The caller owns publication
+     * and any application checkpoint, and the output remains open.
+     */
+    public long exportLogicalRangeArrowIpc(DatasetRangeRequest request, WritableByteChannel output, Duration timeout)
+            throws IOException {
+        Objects.requireNonNull(request, "Dataset range request");
+        requireOutput(output);
+        var observation = new QueryObservation(timeout);
+        var pages = iteratePages(request, observation);
+        long position = request.start();
+        try (var sequence = reads.sequences().open(output, request.columns())) {
+            while (pages.hasNext()) {
+                var page = pages.next().request();
+                if (page.start() != position) {
+                    throw DatasetReadWire.invalid("Dataset export page differs from its completed ordinal");
+                }
+                var admission = admitRange(page, observation);
+                exportIpc(admission, () -> sequence.append(admission.endpoint(), admission.deadlineEpochMillis(),
+                        page.stop() - page.start()));
+                position = page.stop();
+            }
+            sequence.finish();
+        }
+        observation.checkActive();
+        return position - request.start();
+    }
+
+    private Admission admitRange(DatasetRangeRequest request, QueryObservation observation) {
+        return admit(request.versionStatus(), "/v1/training-datasets/open-range",
+                DatasetMetadataWire.payload(request), node -> DatasetReadWire.range(node, request), observation);
+    }
+
+    /**
+     * Streams the complete published snapshot projection as native Arrow IPC to a caller-owned draft.
+     * The return value is only observed rows after FINISHED and accepted close, not a stable cardinality or ordinal.
+     */
+    public long exportSnapshotArrowIpc(DatasetVersionStatus status, WritableByteChannel output, Duration timeout)
+            throws IOException {
+        requireSnapshot(status);
+        requireOutput(output);
+        var admission = admit(status, versionPath(status.id()) + "/open-snapshot",
+                Map.of("manifestSha256", status.manifestSha256()), node -> DatasetReadWire.snapshot(node, status),
+                new QueryObservation(timeout));
+        return exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
+                output, status.columns(), OptionalLong.empty()));
+    }
+
+    private static void requireOutput(WritableByteChannel output) throws IOException {
+        Objects.requireNonNull(output, "Arrow IPC output");
+        if (!output.isOpen()) {
+            throw new IOException("Arrow IPC output is closed");
+        }
+    }
+
+    private long exportIpc(Admission admission, AdmittedIpc read) throws IOException {
+        long rows;
+        try {
+            rows = read.export();
+            admission.checkActive();
+            var status = admission.observation().awaitStatus(admission.status(), QueryWaitTarget.TERMINAL);
+            if (status.lifecycleState() != QueryLifecycleState.FINISHED) {
+                throw new PangrovaClientException("DATASET_READ_FAILED", "Dataset read did not finish successfully");
+            }
+            admission.checkActive();
+        } catch (IOException | RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, admission.release());
+            throw failure;
+        }
+        admission.release().run();
+        admission.checkActive();
+        return rows;
     }
 
     /** Opens the full published logical projection without any ordinal, count or resume guarantee. */
     public DatasetReadCursor openSnapshot(DatasetVersionStatus status, Duration timeout) {
+        requireSnapshot(status);
+        return open(status, null, status.columns(), versionPath(status.id()) + "/open-snapshot",
+                Map.of("manifestSha256", status.manifestSha256()),
+                node -> DatasetReadWire.snapshot(node, status), new QueryObservation(timeout));
+    }
+
+    private static void requireSnapshot(DatasetVersionStatus status) {
         Objects.requireNonNull(status, "Dataset version status");
         if (status.state() != DatasetVersionState.PUBLISHED || status.readStrategy() != DatasetReadStrategy.SNAPSHOT
                 || status.readCapability() != DatasetReadCapability.SNAPSHOT_SQL) {
             throw new IllegalArgumentException("Published logical snapshot Dataset metadata is required");
         }
-        return open(status, null, status.columns(), versionPath(status.id()) + "/open-snapshot",
-                Map.of("manifestSha256", status.manifestSha256()),
-                node -> DatasetReadWire.snapshot(node, status), timeout);
     }
 
     private DatasetReadCursor open(DatasetVersionStatus status, DatasetRangeRequest range, List<String> columns,
-            String path, Object payload, Function<JsonNode, DatasetReadWire.Opened> decoder, Duration timeout) {
+            String path, Object payload, Function<JsonNode, DatasetReadWire.Opened> decoder,
+            QueryObservation observation) {
+        var admission = admit(status, path, payload, decoder, observation);
+        return openCursor(status, range, columns, admission);
+    }
+
+    private DatasetReadCursor openCursor(DatasetVersionStatus status, DatasetRangeRequest range,
+            List<String> columns, Admission admission) {
+        DetachableResultCursor source = null;
+        try {
+            source = reads.open().apply(admission.endpoint(), admission.deadlineEpochMillis());
+            return new DatasetReadCursor(status, range, admission.readId(), admission.expires(), columns, source,
+                    admission.observation(), admission.status(), admission.release());
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, ResourceCloser.present(source, DetachableResultCursor::close),
+                    admission.release());
+            throw failure;
+        }
+    }
+
+    private Admission admit(DatasetVersionStatus status, String path, Object payload,
+            Function<JsonNode, DatasetReadWire.Opened> decoder, QueryObservation observation) {
+        return admit(status, path, payload, decoder, Function.identity(), observation, transport::close);
+    }
+
+    private Admission admit(DatasetVersionStatus status, String path, Object payload,
+            Function<JsonNode, DatasetReadWire.Opened> decoder, Function<JsonNode, JsonNode> identity,
+            QueryObservation observation, BiConsumer<EndpointSelector.Selection, String> closeRead) {
         requireRetained(status);
-        var observation = new QueryObservation(timeout);
         var origin = transport.current();
         // A single POST owns admission. An unknown or lost receipt must never be replayed.
         var node = DatasetReadWire.receipt(transport.open(origin, path, payload, observation));
-        String readId = DatasetReadWire.readId(node);
-        Runnable release = () -> transport.close(origin, readId);
-        ResultCursor source = null;
+        String readId = DatasetReadWire.readId(identity.apply(node));
+        Runnable release = () -> closeRead.accept(origin, readId);
         try {
             var opened = decoder.apply(node);
             Instant expires = Instant.ofEpochMilli(opened.expiresAtEpochMs());
@@ -87,14 +459,23 @@ public final class DatasetClient {
                 throw DatasetReadWire.expired();
             }
             var admitted = observation.capped(Duration.ofMillis(remaining));
-            source = reads.open().apply(opened.endpoint(), Math.min(opened.expiresAtEpochMs(),
-                    admitted.deadlineEpochMillis()));
-            return new DatasetReadCursor(status, range, readId, expires, columns, source, admitted,
-                    reads.status().apply(readId, origin), release);
+            return new Admission(readId, opened.endpoint(), expires, admitted,
+                    reads.status().open(readId, origin, opened.endpoint()), release);
         } catch (RuntimeException | Error failure) {
             // A known canonical read ID is enough for exact close intent even if its other receipt fields fail.
-            ResourceCloser.closeAll(failure, ResourceCloser.present(source, ResultCursor::close), release);
+            ResourceCloser.closeAll(failure, release);
             throw failure;
+        }
+    }
+
+    private void closePhysicalRead(EndpointSelector.Selection origin, String readId) {
+        // An interrupted draft still owns the exact read. Do not let the existing
+        // interrupt cancel its one bounded cleanup exchange before it reaches the owner.
+        boolean interrupted = Thread.interrupted();
+        try {
+            transport.close(origin, readId);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 

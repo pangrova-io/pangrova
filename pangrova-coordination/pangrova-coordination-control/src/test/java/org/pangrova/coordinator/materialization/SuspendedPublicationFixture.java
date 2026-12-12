@@ -7,7 +7,6 @@ import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.task.TestConnectorQuery;
 import org.pangrova.execution.api.identity.QueryId;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.materialization.api.port.SchedulingPauseCommand;
 import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.domain.QualifiedName;
 import org.pangrova.materialization.api.domain.ReaderId;
@@ -52,7 +51,9 @@ final class SuspendedPublicationFixture {
 
     static QualifiedName objectName(MaterializationRuntimeQualification mode) {
         String prefix = mode.suspendedRead() || mode.pausedReplacement()
-                || mode == MaterializationRuntimeQualification.SOURCE_FRESHNESS ? "lake.raw." : "raw.";
+                || mode.appendRetained() || mode.partitionRetained()
+                || mode == MaterializationRuntimeQualification.SOURCE_FRESHNESS
+                || mode == MaterializationRuntimeQualification.ORIGINAL_BASE_REOPEN ? "lake.raw." : "raw.";
         return QualifiedName.parse(prefix + "admission_" + UUID.randomUUID().toString().replace("-", ""));
     }
 

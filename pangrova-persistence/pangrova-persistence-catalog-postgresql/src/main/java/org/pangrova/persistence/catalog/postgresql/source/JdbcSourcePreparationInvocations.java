@@ -9,6 +9,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.security.MessageDigest;
 import java.util.UUID;
+import java.util.Optional;
 
 /** Durable SDK-call issuance and exact join receipts, on the already fenced catalog transaction. */
 final class JdbcSourcePreparationInvocations {
@@ -48,6 +49,77 @@ final class JdbcSourcePreparationInvocations {
             statement.executeUpdate();
         }
         return invocation;
+    }
+
+    /** The callback can reopen only its original current owner's issued immutable request. */
+    static SourcePrepareInvocation requireIssuedOrdinary(Connection connection,
+            SourcePublicationReservation reservation, ExecutionAnchor owner, String invocationId,
+            String endpoint, byte[] requestSha256)
+            throws SQLException {
+        return requireOrdinaryCandidate(connection, reservation, owner, invocationId, endpoint, requestSha256, null);
+    }
+
+    /** A repeated actual joined response must retain the very same original digest. */
+    static SourcePrepareInvocation requireOrdinaryCandidate(Connection connection,
+            SourcePublicationReservation reservation, ExecutionAnchor owner, String invocationId,
+            String endpoint, byte[] requestSha256, byte[] joinedCandidateSha256)
+            throws SQLException {
+        var invocation = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                invocationId, 0, "", endpoint, requestSha256);
+        try (var read = connection.prepareStatement("""
+                SELECT * FROM managed_source_prepare_invocations WHERE invocation_id=? FOR SHARE
+                """)) {
+            read.setString(1, invocationId);
+            try (var row = read.executeQuery()) {
+                if (!row.next() || !ordinaryCandidateState(row, joinedCandidateSha256) || !sameIssuance(invocation, row)
+                        || !owner.ownerId().equals(row.getString("issued_owner_id"))
+                        || !owner.ownerIncarnation().equals(row.getString("issued_owner_incarnation"))
+                        || owner.fencingToken() != row.getLong("issued_owner_token")) {
+                    throw new IllegalStateException("Ordinary preparation has no exact current original issuance");
+                }
+                return invocation;
+            }
+        }
+    }
+
+    record OriginalOrdinary(SourcePrepareInvocation issuance, Optional<byte[]> joined) {
+        OriginalOrdinary {
+            joined = joined.map(byte[]::clone);
+        }
+        @Override public Optional<byte[]> joined() { return joined.map(byte[]::clone); }
+    }
+
+    /** The original invocation is immutable; a current owner can reopen its already joined facts. */
+    static Optional<OriginalOrdinary> originalOrdinary(Connection c, SourcePublicationReservation reservation)
+            throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT * FROM managed_source_prepare_invocations WHERE fingerprint=? FOR SHARE
+                """)) {
+            query.setString(1, reservation.fingerprint());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                if (!reservation.executionId().equals(row.getString("execution_id"))
+                        || row.getInt("page_index") != 0 || !row.getString("after_path").isEmpty()) {
+                    throw new IllegalStateException("Original ordinary invocation differs from its reserved source");
+                }
+                var issuance = new SourcePrepareInvocation(reservation.executionId(), reservation.fingerprint(),
+                        row.getString("invocation_id"), 0, "", row.getString("worker_endpoint"),
+                        row.getBytes("request_sha256"));
+                String state = row.getString("state");
+                byte[] joined = row.getBytes("response_sha256");
+                if (!("ISSUED".equals(state) && joined == null
+                        || "DRAINED".equals(state) && joined != null && joined.length == 32) || row.next()) {
+                    throw new IllegalStateException("Original ordinary invocation has ambiguous retained facts");
+                }
+                return Optional.of(new OriginalOrdinary(issuance, Optional.ofNullable(joined)));
+            }
+        }
+    }
+
+    private static boolean ordinaryCandidateState(ResultSet row, byte[] candidate) throws SQLException {
+        return "ISSUED".equals(row.getString("state"))
+                || (candidate != null && "DRAINED".equals(row.getString("state"))
+                    && MessageDigest.isEqual(candidate, row.getBytes("response_sha256")));
     }
 
     static void acknowledge(Connection connection, SourcePublicationReservation reservation,
@@ -107,6 +179,25 @@ final class JdbcSourcePreparationInvocations {
                 if (!row.next() || !"DRAINED".equals(row.getString("state")) || !sameIssuance(invocation, row)
                         || !MessageDigest.isEqual(responseSha256, row.getBytes("response_sha256"))) {
                     throw new IllegalStateException("Source has no original joined producer acknowledgment");
+                }
+            }
+        }
+    }
+
+    /** Only the retained original unjoined invocation may receive the authenticated command proof. */
+    static void requirePendingIndex(Connection connection, SourcePrepareInvocation invocation, ExecutionAnchor owner)
+            throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT * FROM managed_source_prepare_invocations WHERE invocation_id=? FOR SHARE
+                """)) {
+            query.setString(1, invocation.invocationId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !"ISSUED".equals(row.getString("state")) || !sameIssuance(invocation, row)
+                        || row.getBytes("response_sha256") != null
+                        || !owner.ownerId().equals(row.getString("issued_owner_id"))
+                        || !owner.ownerIncarnation().equals(row.getString("issued_owner_incarnation"))
+                        || owner.fencingToken() != row.getLong("issued_owner_token")) {
+                    throw new IllegalStateException("Scalar index command lacks its original pending SDK invocation");
                 }
             }
         }

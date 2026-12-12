@@ -2,6 +2,7 @@
 
 #include "engine/split/RetrievalCandidateRows.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -18,9 +19,12 @@ class DeletionVectorReference;
 class IndexEvalHintDetail;
 }  // namespace pangrova::protocol::v2
 
+namespace pangrova::lance { struct SelectedLanceReadUnit; }
+
 namespace pangrova::split {
 
 struct ExactSourceReadContext;
+class ExactPaimonMorReadContext;
 
 // File format for data files. Mirrors proto FileFormat enum.
 enum class FileFormatType : uint8_t {
@@ -174,11 +178,24 @@ struct SplitConfig {
   std::string data_object_id;   // Stable object identity within source_snapshot.
   // Original snapshot member and the Worker-local lease chosen during admission.
   std::shared_ptr<const ExactSourceReadContext> exact_source;
+  // Whole original merge-group context is shared across its actual members.
+  // Only the merge reader selects a process-local ordinal of that group.
+  std::shared_ptr<const ExactPaimonMorReadContext> exact_paimon_mor;
+  std::optional<size_t> exact_paimon_member;
   // JNI-local catalog credentials.
   std::string storage_binding;
   std::shared_ptr<const facebook::velox::config::ConfigBase> file_system_config;
   // Only Lance's C FFI needs a serialized read unit.
   std::string lance_read_unit;
+  // Only the independently qualified process-local original task assembler
+  // can bind this value. The ordinary wire parser leaves it absent.
+  std::shared_ptr<const lance::SelectedLanceReadUnit> selected_lance;
+  // Only the admitted JNI parser sets this after the original task and selection seal are both checked.
+  bool selected_scalar_qualified = false;
+  bool selected_official_index_qualified = false;
+  bool selected_realtime_history_qualified = false;
+  // Derived from the exact locally qualified selected split; not client authorization.
+  std::string official_read_intent;
   std::shared_ptr<const std::vector<protocol::v2::IndexEvalHintDetail>> index_hints;
   std::shared_ptr<const protocol::v2::DeletionVectorReference> deletion_vector;
   bool physical_lance_file = false;

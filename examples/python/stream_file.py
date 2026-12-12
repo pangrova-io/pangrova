@@ -25,11 +25,7 @@ def durable_receipt(path: Path, receipt):
             os.fsync(target.fileno())
         os.replace(name, path)
         # Persist rename on systems supporting directory fsync.
-        directory = os.open(path.parent, os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_directory(path.parent)
     finally:
         if os.path.exists(name):
             os.unlink(name)
@@ -56,14 +52,17 @@ def upload_source(files, location, source, receipt_path: Path, *, content_type=N
     return files.complete_upload(receipt, save), receipt
 
 
-def consume_file(files, version, consume):
+def consume_file(files, version, consume, *, checkpoint=None, commit=None, window_bytes=64 * 1024 * 1024):
     """Consume exactly the original current version in fresh bounded windows.
 
-    Progress advances only after the caller successfully consumes a full
-    window. This in-process example is not a durable download checkpoint.
+    The optional external commit callback receives a candidate only after
+    a full window is consumed and the conditional read has closed. It owns
+    the durable sink/offset transaction. Never advance on a partial window.
     """
-    checkpoint = FileRangeCheckpoint.begin(version)
-    if checkpoint.complete:
+    checkpoint = FileRangeCheckpoint.begin(version) if checkpoint is None else checkpoint
+    if checkpoint.version != version:
+        raise ValueError("Checkpoint must refer to the original FILE version")
+    if version.size == 0:
         # Preserve the actual conditional empty-object request: an empty
         # local range alone is not evidence of the observed current object.
         with files.open_range(version) as chunks:
@@ -71,16 +70,87 @@ def consume_file(files, version, consume):
                 raise RuntimeError("Empty FILE returned unexpected content")
         return 0
     while not checkpoint.complete:
-        start, stop = checkpoint.next_window()
+        start, stop = checkpoint.next_window(window_bytes)
         position = start
-        with files.open_checkpoint(checkpoint) as chunks:
+        with files.open_checkpoint(checkpoint, max_bytes=window_bytes) as chunks:
             for chunk in chunks:
                 consume(chunk)
                 position += len(chunk)
         if position != stop:
             raise RuntimeError("Consumed byte count differs from exact FILE window")
         checkpoint = checkpoint.advance(start, stop)
+        if commit is not None:
+            commit(checkpoint)
     return checkpoint.next_offset
+
+
+def _sync_directory(directory: Path):
+    descriptor = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def download_checkpointed(files, location, directory: Path, *, resume=False, window_bytes=64 * 1024 * 1024):
+    """Download the original complete FILE into one private, single-writer POSIX directory.
+
+    Commit bytes before the cursor; reconcile only the uncommitted tail after
+    interruption. Publish the final payload by rename only after exact coverage.
+    The directory and saved state belong to the external application.
+    """
+    if type(window_bytes) is not int or not 1 <= window_bytes <= 64 * 1024 * 1024:
+        raise ValueError("FILE window size must be 1 to 64 MiB in bytes")
+    directory = Path(directory)
+    partial, output, state = (directory / name for name in ("payload.part", "payload", "checkpoint.json"))
+    if resume:
+        checkpoint = FileRangeCheckpoint.from_dict(json.loads(state.read_text(encoding="utf-8")))
+        version = checkpoint.version
+        if version.location != location or checkpoint.start != 0 or checkpoint.stop != version.size:
+            raise ValueError("Resume requires the original complete FILE checkpoint")
+        if output.exists():
+            if partial.exists() or not checkpoint.complete or output.stat().st_size != version.size:
+                raise ValueError("Published payload and checkpoint disagree")
+            return version
+        if partial.stat().st_size < checkpoint.next_offset:
+            raise ValueError("Local payload is shorter than its durable checkpoint")
+        sink = partial.open("r+b")
+    else:
+        version = files.stat(location)
+        checkpoint = FileRangeCheckpoint.begin(version)
+        directory.mkdir(mode=0o700)
+        _sync_directory(directory.parent)
+        sink = partial.open("x+b")
+
+    with sink:
+        if resume:
+            # This is only the dedicated unfinished payload, never a published
+            # output. A crash may leave bytes beyond the application's cursor.
+            sink.truncate(checkpoint.next_offset)
+            sink.seek(checkpoint.next_offset)
+        else:
+            sink.flush()
+            os.fsync(sink.fileno())
+            durable_receipt(state, checkpoint)
+
+        def consume(chunk):
+            if sink.write(chunk) != len(chunk):
+                raise IOError("Incomplete application output")
+
+        def commit(candidate):
+            sink.flush()
+            os.fsync(sink.fileno())
+            durable_receipt(state, candidate)
+
+        count = consume_file(files, version, consume, checkpoint=checkpoint,
+                             commit=commit, window_bytes=window_bytes)
+        if count != version.size:
+            raise RuntimeError("Downloaded byte count differs from observed current version")
+        sink.flush()
+        os.fsync(sink.fileno())
+    os.replace(partial, output)
+    _sync_directory(directory)
+    return version
 
 
 def main():
@@ -103,6 +173,11 @@ def main():
                         help="Original content-bound private receipt without an uncertain attempt")
     download = commands.add_parser("download")
     download.add_argument("--output", type=Path, required=True)
+    for mode in ("download-checkpointed", "resume-download"):
+        command = commands.add_parser(mode)
+        command.add_argument("--directory", type=Path, required=True,
+                             help="Dedicated private single-writer directory containing payload and checkpoint")
+        command.add_argument("--window-bytes", type=int, default=64 * 1024 * 1024)
     args = parser.parse_args()
 
     location = FileLocation(args.kind, args.catalog, args.schema, args.space, args.path)
@@ -118,6 +193,10 @@ def main():
                   f"client source SHA256 {receipt.source_manifest.sha256}")
             # Keep the attempted-completion receipt for reconciliation/audit.
             # Save version separately in the application's own state.
+        elif args.mode in ("download-checkpointed", "resume-download"):
+            version = download_checkpointed(files, location, args.directory,
+                            resume=args.mode == "resume-download", window_bytes=args.window_bytes)
+            print(f"Published {version.size} bytes in the local payload")
         else:
             version = files.stat(location)
             digest = hashlib.sha256()

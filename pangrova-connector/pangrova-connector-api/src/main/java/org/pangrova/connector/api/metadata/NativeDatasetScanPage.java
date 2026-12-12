@@ -8,11 +8,24 @@ import java.util.OptionalLong;
 @Experimental
 public record NativeDatasetScanPage(long version, byte[] manifestSha256, byte[] schemaFingerprint,
         byte[] serializedCatalogBinding, long totalPartitions, List<Partition> partitions, OptionalLong nextAfter) {
-    /** Format-owned physical numeric ID scoped to the exact dataset version. */
+    /**
+     * Format-owned physical numeric ID scoped to the exact dataset version.
+     * Visible rows must be independently established by the format's exact manifest metadata;
+     * absence conveys no deletion or visibility proof. Physical bounds remain authoritative
+     * for row addresses, split ranges and exact partition readers.
+     */
     @Experimental
-    public record Partition(long id, long physicalRows) {
+    public record Partition(long id, long physicalRows, OptionalLong visibleRows) {
+        public Partition(long id, long physicalRows) {
+            this(id, physicalRows, OptionalLong.empty());
+        }
+
         public Partition {
-            if (id < 0 || physicalRows < 0) throw new IllegalArgumentException("Invalid scan partition bounds");
+            if (id < 0 || physicalRows < 0 || visibleRows == null
+                    || (visibleRows.isPresent()
+                            && (visibleRows.getAsLong() < 0 || visibleRows.getAsLong() > physicalRows))) {
+                throw new IllegalArgumentException("Invalid scan partition bounds");
+            }
         }
     }
 

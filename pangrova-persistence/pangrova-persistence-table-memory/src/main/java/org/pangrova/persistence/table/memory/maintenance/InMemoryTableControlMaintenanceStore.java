@@ -10,7 +10,11 @@ import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
 import org.pangrova.common.concurrency.ThreadSafe;
 
+import java.time.Instant;
 import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -37,14 +41,29 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
+    public Map<UUID, TableMaintenancePolicy> findPolicies(Set<UUID> tableIds) {
+        if (tableIds.isEmpty()) return Map.of();
+        org.pangrova.table.api.ownership.TableControlStore.requirePageLimit(tableIds.size());
+        Map<UUID, TableMaintenancePolicy> result = new HashMap<>();
+        for (UUID id : tableIds) {
+            var policy = policies.get(id);
+            if (policy != null) result.put(id, policy);
+        }
+        return Map.copyOf(result);
+    }
+
+    @Override
     public void savePolicy(TableMaintenancePolicy policy) {
         policies.put(policy.tableId(), policy);
     }
 
     @Override
-    public void createRun(TableMaintenanceRun run) {
+    public synchronized void createRun(TableMaintenanceRun run) {
         if (run.state() != MaintenanceRunState.RUNNING) {
             throw new IllegalArgumentException("A maintenance admission must be RUNNING");
+        }
+        if (run.isWorkerCompaction() && findPendingWorkerCompaction(run.tableId()).isPresent()) {
+            throw TableControlException.staleWrite("Original Worker compaction must settle first: " + run.tableId());
         }
         if (runs.putIfAbsent(run.runId(), run) != null) {
             throw TableControlException.staleWrite("Maintenance run already exists: " + run.runId());
@@ -69,9 +88,43 @@ public final class InMemoryTableControlMaintenanceStore implements TableControlM
     }
 
     @Override
+    public Optional<TableMaintenanceRun> findRun(UUID runId) {
+        return Optional.ofNullable(runs.get(runId));
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId) {
+        return runs.values().stream().filter(run -> run.tableId().equals(tableId)
+                        && run.state() == MaintenanceRunState.RUNNING && run.isWorkerCompaction())
+                .min(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant) {
+        return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.isWorkerCompaction()
+                        && tenant.equals(run.details().get("maintenance_tenant")))
+                .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
+    }
+
+    @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return runs.values().stream().filter(run -> run.tableId().equals(tableId) && run.operation() == operation)
                 .max(Comparator.comparing(TableMaintenanceRun::startedAt).thenComparing(TableMaintenanceRun::runId));
+    }
+
+    @Override
+    public Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId,
+            Set<MaintenanceOperation> operations) {
+        if (operations.isEmpty()) return Map.of();
+        var completed = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+        for (var run : runs.values()) {
+            if (run.tableId().equals(tableId) && operations.contains(run.operation())
+                    && run.state() != MaintenanceRunState.RUNNING) {
+                completed.merge(run.operation(), run.finishedAt(),
+                        (first, second) -> first.isAfter(second) ? first : second);
+            }
+        }
+        return Map.copyOf(completed);
     }
 
     @Override

@@ -13,7 +13,6 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -99,24 +98,21 @@ class MaintenanceImmediateDispatchTest {
         final AtomicInteger compactionCount = new AtomicInteger(0);
 
         @Override
-        public CompletableFuture<CompactionResult> compactAsync(String tableName) {
+        public CompactionResult compact(String tableName, Runnable requireActive) {
             compactionCount.incrementAndGet();
             executionLatch.countDown();
             multiLatch.countDown();
-            return CompletableFuture.completedFuture(
-                CompactionResult.completed(tableName, 5, 1, 1000L));
+            return CompactionResult.completed(tableName, 5, 1, 1000L);
         }
 
         @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                OrphanCleanupResult.completed(tableName, 0, 0L));
+        public OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive) {
+            return OrphanCleanupResult.completed(tableName, 0, 0L);
         }
 
         @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                SnapshotExpirationResult.completed(tableName, 0));
+        public SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive) {
+            return SnapshotExpirationResult.completed(tableName, 0);
         }
 
         @Override

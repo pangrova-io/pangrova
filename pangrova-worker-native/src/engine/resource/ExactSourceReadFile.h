@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,15 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
       std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
       const ScopedSourceReaderFactory& ossProvider = {});
 
+  static std::shared_ptr<ExactSourceReadFile> openPaimonMorMember(
+      const split::ExactPaimonMorReadContext& group, size_t ordinal,
+      std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
+
+  static std::shared_ptr<ExactSourceReadFile> openPaimonDeletionVector(
+      const split::ExactSourceReadContext& context, std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation);
+
   std::string pread(uint64_t offset, uint64_t length,
       const facebook::velox::FileIoContext& context = {}) const override;
   std::string_view pread(uint64_t offset, uint64_t length, void* buffer,
@@ -46,6 +56,12 @@ class ExactSourceReadFile final : public facebook::velox::ReadFile {
   uint64_t getNaturalReadSize() const override;
 
  private:
+  using OriginalReader = std::function<std::unique_ptr<ScopedObjectVersionReader>()>;
+  static std::shared_ptr<ExactSourceReadFile> openOriginal(const split::ExactSourceIdentity& source,
+      uint64_t deadlineEpochMs, std::shared_ptr<TaskObjectReadBudget> budget,
+      std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,
+      const OriginalReader& readerFactory);
+
   ExactSourceReadFile(std::unique_ptr<ScopedObjectVersionReader> reader, std::string name, uint64_t size,
       std::shared_ptr<TaskObjectReadBudget> budget,
       std::shared_ptr<facebook::velox::memory::MemoryPool> pool, folly::CancellationToken cancellation,

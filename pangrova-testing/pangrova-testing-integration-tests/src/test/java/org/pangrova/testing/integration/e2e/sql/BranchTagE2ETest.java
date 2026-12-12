@@ -13,6 +13,8 @@
  */
 package org.pangrova.testing.integration.e2e.sql;
 
+// behaviour: versioning.branch-session-isolation
+
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;

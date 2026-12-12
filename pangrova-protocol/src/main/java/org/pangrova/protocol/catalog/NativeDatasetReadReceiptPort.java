@@ -1,12 +1,18 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
+import io.substrait.proto.Plan;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority.SelectedMembers;
 import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -16,6 +22,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Private catalog-side hydration of format-selected Lance partition requirements.
@@ -24,6 +31,7 @@ import java.util.Objects;
  */
 public interface NativeDatasetReadReceiptPort {
     long MAX_PARTITION_ROWS = 1_048_576;
+    long MAX_INITIAL_INDEX_ROWS = 4096;
     long PARTITION_ID_LIMIT = Integer.toUnsignedLong(-1);
 
     /** A format-derived exact root-relative requirement; -1 means no recorded size. */
@@ -113,25 +121,170 @@ public interface NativeDatasetReadReceiptPort {
         return NativeDatasetReadReceiptCodec.bind(partition, hydrateReadReceipts(session, snapshot, requirements));
     }
 
+    /** Caller deadline and reserved metadata grant; neither extends the ordinary Native limit. */
+    record ReadPlanningLimits(long deadlineEpochMs, long metadataBytes) {
+        private static final long DEFAULT_TIMEOUT_MS = 60_000;
+
+        public ReadPlanningLimits {
+            if (deadlineEpochMs <= 0 || metadataBytes <= 0
+                    || metadataBytes > NativeDatasetReadPlanCodec.MAX_METADATA_BYTES) {
+                throw new IllegalArgumentException("Invalid Native read planning limits");
+            }
+        }
+
+        public static ReadPlanningLimits standard() {
+            return new ReadPlanningLimits(Math.addExact(System.currentTimeMillis(), DEFAULT_TIMEOUT_MS),
+                    NativeDatasetReadPlanCodec.MAX_METADATA_BYTES);
+        }
+
+        public void requireCurrent() {
+            if (System.currentTimeMillis() >= deadlineEpochMs) {
+                throw new IllegalStateException("Retained partition planning deadline expired");
+            }
+        }
+    }
+
+    /** Internal logical source cell selector. No path, provider revision or credentials supplied by the caller. */
+    record RetainedMediaCell(String column, long partitionId, int physicalOffset, long stableRowId,
+            int fieldId, long rangeOffset, long rangeLength) {
+        public RetainedMediaCell {
+            if (column == null || column.isBlank() || partitionId < 0 || partitionId >= PARTITION_ID_LIMIT
+                    || physicalOffset < 0 || physicalOffset >= MAX_PARTITION_ROWS || fieldId < 0
+                    || rangeOffset < 0 || rangeLength <= 0
+                    || rangeLength > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES) {
+                throw new IllegalArgumentException("Original retained-media cell exceeds its typed selection");
+            }
+        }
+    }
+
+    /** Only an already-authorized raw read owner and its original live pin can supply this private input. */
+    default OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
+            SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, RetainedMediaCell cell) {
+        throw new UnsupportedOperationException("Connector has no qualified retained media input");
+    }
+
+    /** Private current original source, with the independent actual retained read owner. */
+    @org.pangrova.common.api.annotation.Internal
+    default OriginalArrowRetainedMediaInput originalPinnedOssRetainedMedia(ConnectorSession session,
+            SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, RetainedMediaCell cell,
+            org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("Connector has no qualified original OSS held media owner");
+    }
+
     /** The existing authenticated metadata control plans exact SDK requirements, then the same
      * original catalog authority hydrates those selected members. Not a public scan admission. */
     ScanPartitionDetail planPartitionReadReceipts(ConnectorSession session,
-            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection);
+            ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot, List<String> physicalProjection,
+            ReadPlanningLimits limits);
 
     /** Plan one actual physical split from the already bound ordinary stage.
      * This is the private exact receipt path; it does not select a Worker or
      * activate unqualified production admission. */
     default DataSplit planReadSplit(ConnectorSession session, DataSplit split, PhysicalProjection finalProjection) {
+        return planReadSplit(session, split, finalProjection, ReadPlanningLimits.standard());
+    }
+
+    /** Hydrates the same original physical scan within a caller-owned metadata reservation. */
+    default DataSplit planReadSplit(ConnectorSession session, DataSplit split, PhysicalProjection finalProjection,
+            ReadPlanningLimits limits) {
+        limits.requireCurrent();
         var projection = finalProjection.requireSplit(split);
         DataSplitProtoCodec.requireStableSplitId(split);
         var partition = split.getFileDetail().getScanPartition();
         var snapshot = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), split.getCatalog());
-        var selected = planPartitionReadReceipts(session, partition, snapshot, projection);
+        if (snapshot.manifestSize() > limits.metadataBytes()) {
+            throw new IllegalArgumentException("Accepted manifest exceeds its reserved read planning grant");
+        }
+        var selected = planPartitionReadReceipts(session, partition, snapshot, projection, limits);
+        limits.requireCurrent();
         if (!selected.getExactReadReceipts().getPhysicalProjectionList().equals(projection)
                 || !selected.toBuilder().clearExactReadReceipts().build().equals(partition)) {
             throw new IllegalArgumentException("Selected receipts differ from the final physical scan");
         }
         return split.toBuilder().setFileDetail(split.getFileDetail().toBuilder().setScanPartition(selected)).build();
+    }
+
+    /** The private qualification is fixed to one real current Worker incarnation and inventory. */
+    /** Same original authenticated process identity for each independently qualified index role. */
+    sealed interface QualifiedIndexReadTarget permits ScalarReadTarget, OfficialReadTarget {
+        String workerId();
+        WorkerExecutionIdentity identity();
+        CapabilityInventory inventory();
+    }
+
+    record ScalarReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory)
+            implements QualifiedIndexReadTarget {
+        public ScalarReadTarget {
+            if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Missing scalar Worker");
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(inventory);
+            if (identity.getAdmissionDomainId().isBlank() || identity.getIncarnationId().isBlank()
+                    || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                            .equals(inventory.getProtocol())) {
+                throw new IllegalArgumentException("Original scalar Worker identity/protocol differs");
+            }
+        }
+    }
+
+    /** The actual previously acquired hold and whole ordinary scan, not a new source selector. */
+    record ScalarReadRequest(SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            List<DataSplit> originalSplits, Plan originalPlan, int fieldId,
+            NativeScalarIndexReadCodec.OriginalEquality equality, ReadPlanningLimits limits,
+            ScalarReadTarget worker) {
+        public ScalarReadRequest {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(pin);
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(originalPlan);
+            Objects.requireNonNull(equality);
+            Objects.requireNonNull(limits);
+            Objects.requireNonNull(worker);
+            originalSplits = List.copyOf(originalSplits);
+            if (originalSplits.isEmpty() || originalSplits.size() > NativeScalarIndexReadCodec.MAX_SELECTED_OBJECTS
+                    || fieldId < 0) {
+                throw new IllegalArgumentException("Original scalar scan lacks its bound source or field");
+            }
+        }
+    }
+
+    /** Optional private optimization only. An absent independent qualified implementation keeps the full scan. */
+    default Optional<DataSplit> planScalarRead(ConnectorSession session, ScalarReadRequest original) {
+        return Optional.empty();
+    }
+
+    record OfficialReadTarget(String workerId, WorkerExecutionIdentity identity, CapabilityInventory inventory)
+            implements QualifiedIndexReadTarget {
+        public OfficialReadTarget {
+            if (workerId == null || workerId.isBlank() || identity == null || inventory == null
+                    || identity.getAdmissionDomainId().isBlank() || identity.getIncarnationId().isBlank()
+                    || !org.pangrova.protocol.descriptor.CanonicalProtocolIdentity.current()
+                            .equals(inventory.getProtocol())) {
+                throw new IllegalArgumentException("Original official ranked Worker identity/protocol differs");
+            }
+        }
+    }
+
+    record OfficialReadRequest(SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            List<DataSplit> originalSplits, Plan originalPlan, ReadPlanningLimits limits,
+            OfficialReadTarget worker) {
+        public OfficialReadRequest {
+            Objects.requireNonNull(key);
+            Objects.requireNonNull(pin);
+            Objects.requireNonNull(snapshot);
+            Objects.requireNonNull(originalPlan);
+            Objects.requireNonNull(limits);
+            Objects.requireNonNull(worker);
+            originalSplits = List.copyOf(originalSplits);
+            if (originalSplits.isEmpty() || originalSplits.size() > NativeOfficialIndexReadCodec.MAX_SELECTED_OBJECTS) {
+                throw new IllegalArgumentException("Original official ranked read lacks its complete bound source");
+            }
+            NativeOfficialIndexReadCodec.inspect(originalPlan);
+        }
+    }
+
+    /** A semantic ranked query is not an optional ordinary scan optimization. */
+    default DataSplit planOfficialRead(ConnectorSession session, OfficialReadRequest original) {
+        throw new UnsupportedOperationException("Original official ranked read is not qualified");
     }
 
     Hydrated hydrateReadReceipts(ConnectorSession session, AcceptedSourceSnapshot snapshot,

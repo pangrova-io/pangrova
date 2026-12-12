@@ -34,6 +34,7 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public WriteCommitState recordIntent(WriteCommitEntry entry) {
+        requireSynchronousWrite(entry);
         java.util.Objects.requireNonNull(entry, "entry");
         if (entry.state() != WriteCommitState.PENDING) {
             throw new IllegalArgumentException("Only PENDING write intents may be recorded");
@@ -221,6 +222,27 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
             throw new IllegalStateException("Deferred status requires a committed write");
         }
         return acknowledged.contains(fingerprint);
+    }
+
+    private static boolean requireSynchronousWrite(WriteCommitEntry entry) {
+        boolean synchronous = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .requireCompletedSynchronousWriteIfPresent(entry.authorizationReceipt(), entry.queryId(),
+                        entry.fragments());
+        if (synchronous && (!"INSERT".equals(entry.writeMode()) || entry.copyFile() != null
+                || entry.cdcSource() != null)) {
+            throw new IllegalArgumentException("Synchronous generated write requires its original ordinary INSERT");
+        }
+        return synchronous;
+    }
+
+    @Override
+    public void acknowledgeSynchronousGeneratedWrite(String fingerprint) {
+        var entry = findByFingerprint(fingerprint).orElseThrow(() ->
+                new IllegalStateException("Synchronous acknowledgement needs its original committed intent"));
+        if (entry.state() != WriteCommitState.COMMITTED || !requireSynchronousWrite(entry)) {
+            throw new IllegalStateException("Synchronous acknowledgement needs a COMMITTED Native output proof");
+        }
+        acknowledged.add(fingerprint);
     }
 
     @Override

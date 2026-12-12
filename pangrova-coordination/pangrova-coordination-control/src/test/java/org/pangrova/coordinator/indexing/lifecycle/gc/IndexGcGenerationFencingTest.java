@@ -39,6 +39,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 
 /**
  * Verifies index versioning with generation fencing in GC:
@@ -227,7 +228,10 @@ class IndexGcGenerationFencingTest {
         }
         gc = buildGc(store);
 
-        assertThat(gc.runGc().orphanedCount()).isEqualTo(100);
+        GcResult result = gc.runGc();
+        assertThat(result.orphanedCount()).isEqualTo(100);
+        assertThat(result.mappedArtifactsReclaimed()).isEqualTo(100);
+        assertThat(result.scalarArtifactsReclaimed()).isZero();
         assertThat(obsolete).noneMatch(Files::exists);
         assertThat(Files.readString(current)).isEqualTo("serving");
         assertThat(store.mappingReadCalls).as("complete index mapping reloads").isZero();
@@ -261,6 +265,104 @@ class IndexGcGenerationFencingTest {
     }
 
     @Test
+    void mappingWindowAdvancesPastProtectedPagesAndResumes() {
+        var store = new GenerationTrackingStore();
+        store.addDescriptor(buildDescriptor("idx-1", 3, IndexState.READY));
+        int window = IndexGarbageCollector.MAPPING_PAGE_SIZE * IndexGarbageCollector.MAX_MAPPING_PAGES_PER_RUN;
+        for (int i = 0; i < window; i++) {
+            store.addStaleMapping(buildMapping("idx-1", "/protected/" + i, "/protected/index", 3));
+        }
+        store.addStaleMapping(buildMapping("idx-1", "/obsolete", "/obsolete/index", 1));
+        gc = buildGc(store);
+
+        GcResult first = gc.runGc();
+        assertThat(first.mappingPagesVisited()).isEqualTo(IndexGarbageCollector.MAX_MAPPING_PAGES_PER_RUN);
+        assertThat(first.mappingRowsVisited()).isEqualTo(window);
+        assertThat(first.orphanedCount()).isZero();
+        assertThat(store.mappingLastId).isEqualTo(window);
+
+        GcResult next = gc.runGc();
+        assertThat(next.mappingPagesVisited()).isEqualTo(1);
+        assertThat(next.mappingRowsVisited()).isEqualTo(1);
+        assertThat(next.orphanedCount()).isEqualTo(1);
+        assertThat(store.removedMappings).containsExactly("idx-1:/obsolete");
+        assertThat(store.mappingLastId).isZero();
+        assertThat(store.getIndexFileMappings("idx-1")).hasSize(window);
+    }
+
+    @Test
+    void droppedSweepResumesDurableCursorAfterBoundedPageWindow() {
+        var store = new GenerationTrackingStore();
+        Instant old = Instant.now().minusSeconds(172800);
+        int count = 1705;
+        for (int i = 0; i < count; i++) {
+            String id = "dropped-" + String.format(java.util.Locale.ROOT, "%04d", i);
+            store.addDescriptor(new IndexDescriptor(id, id, "cat", "sch", "tbl", List.of("col1"),
+                    IndexType.BITMAP, Map.of(), IndexState.DROPPED, null, 0, null, null,
+                    old, old, "default"));
+        }
+        gc = buildGc(store);
+
+        GcResult first = gc.runGc();
+        assertThat(first.droppedPagesVisited()).isEqualTo(IndexGarbageCollector.MAX_DROPPED_PAGES_PER_RUN);
+        assertThat(first.purgedCount()).isEqualTo(1600);
+        assertThat(store.sweepLastIndexId).isEqualTo("dropped-1599");
+        assertThat(store.sweepUpperIndexId).isEqualTo("dropped-1704");
+
+        GcResult next = gc.runGc();
+        assertThat(next.droppedPagesVisited()).isEqualTo(2);
+        assertThat(next.purgedCount()).isEqualTo(105);
+        assertThat(store.findIndexesByState(IndexState.DROPPED)).isEmpty();
+        assertThat(store.purgedIndexes).hasSize(count).doesNotHaveDuplicates();
+        assertThat(store.sweepLastIndexId).isNull();
+        assertThat(store.sweepUpperIndexId).isNull();
+    }
+
+    @Test
+    void droppedDescriptorWaitsForEveryBoundedMappingPageAndPhysicalReceipt() throws Exception {
+        var store = new GenerationTrackingStore();
+        Instant old = Instant.now().minusSeconds(172800);
+        var descriptor = new IndexDescriptor("idx-large", "idx-large", "cat", "sch", "tbl", List.of("col1"),
+                IndexType.BITMAP, Map.of(), IndexState.DROPPED, null, 0, null, null,
+                old, old, "default");
+        store.addDescriptor(descriptor);
+        var layout = new IndexStorageLayout(files.toString());
+        int count = IndexGarbageCollector.DROPPED_MAPPING_PAGE_SIZE + 1;
+        List<Path> artifacts = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            String source = "/data/file-" + String.format(java.util.Locale.ROOT, "%04d", i);
+            Path path = Path.of(layout.indexFilePath(descriptor, UUID.randomUUID(), source));
+            Files.createDirectories(path.getParent());
+            Files.writeString(path, "index");
+            artifacts.add(path);
+            store.addStaleMapping(buildMapping(descriptor.indexId(), source, path.toString(), 0));
+        }
+        gc = buildGc(store);
+
+        GcResult first = gc.runGc();
+        assertThat(first.dropped().mappingsRetired()).isEqualTo(count - 1);
+        assertThat(first.dropped().deferredCount()).isEqualTo(1);
+        assertThat(first.purgedCount()).isZero();
+        assertThat(store.getIndexFileMappings(descriptor.indexId())).hasSize(1);
+        assertThat(artifacts).allMatch(Files::exists);
+
+        GcResult second = gc.runGc();
+        assertThat(second.mappedArtifactsReclaimed()).isEqualTo(count - 1);
+        assertThat(second.dropped().mappingsRetired()).isEqualTo(1);
+        assertThat(second.dropped().deferredCount()).isEqualTo(1);
+        assertThat(second.purgedCount()).isZero();
+        assertThat(store.findIndex(descriptor.indexId())).isPresent();
+        assertThat(artifacts.get(count - 1)).exists();
+
+        GcResult last = gc.runGc();
+        assertThat(last.mappedArtifactsReclaimed()).isEqualTo(1);
+        assertThat(last.purgedCount()).isEqualTo(1);
+        assertThat(store.findIndex(descriptor.indexId())).isEmpty();
+        assertThat(artifacts).noneMatch(Files::exists);
+        assertThat(store.purgedIndexes).containsExactly(descriptor.indexId());
+    }
+
+    @Test
     void failedSnapshotUnpinKeepsDroppedIndexForRetry() {
         var store = new GenerationTrackingStore();
         store.addDescriptor(new IndexDescriptor(
@@ -271,7 +373,10 @@ class IndexGcGenerationFencingTest {
         var pin = new RetryablePinProvider();
         gc = buildGc(store, pin);
 
-        assertThat(gc.runGc().purgedCount()).isZero();
+        GcResult failed = gc.runGc();
+        assertThat(failed.purgedCount()).isZero();
+        assertThat(failed.dropped().failedCount()).isEqualTo(1);
+        assertThat(failed.dropped().deferredCount()).isZero();
         assertThat(store.purgedIndexes).isEmpty();
 
         pin.fail = false;
@@ -361,7 +466,7 @@ class IndexGcGenerationFencingTest {
         return new IndexFileMapping(
                 indexId, dataFile, indexFile,
                 100L, 1024L, "a".repeat(64), generation, "snap-1", 1L,
-                Instant.now().minusSeconds(7200), 0L);
+                Instant.now().minusSeconds(172800), 0L);
     }
 
     private static final class FailingDeleteAccessor implements org.pangrova.connector.api.index.FileSystemAccessor {
@@ -388,13 +493,24 @@ class IndexGcGenerationFencingTest {
         int mappingReadCalls;
         private final Map<String, IndexDescriptor> descriptors = new HashMap<>();
         private final List<IndexFileMapping> staleMappings = new ArrayList<>();
+        private final Map<Long, IndexFileMapping> mappingIds = new LinkedHashMap<>();
+        private long nextMappingId;
+        private long mappingLastId;
+        private long mappingUpperId;
+        private long mappingRevision;
         private final Map<UUID, MappedArtifactRetirement> pendingRetirements = new LinkedHashMap<>();
         final CopyOnWriteArrayList<String> removedMappings = new CopyOnWriteArrayList<>();
         boolean rejectMappingRemoval;
+        private long sweepRevision;
+        private String sweepLastIndexId;
+        private String sweepUpperIndexId;
         final CopyOnWriteArrayList<String> purgedIndexes = new CopyOnWriteArrayList<>();
 
         void addDescriptor(IndexDescriptor d) { descriptors.put(d.indexId(), d); }
-        void addStaleMapping(IndexFileMapping m) { staleMappings.add(m); }
+        void addStaleMapping(IndexFileMapping m) {
+            staleMappings.add(m);
+            mappingIds.put(++nextMappingId, m);
+        }
 
         @Override public void withIndexLifecycleLock(String indexId, Runnable action) {
             action.run();
@@ -412,19 +528,22 @@ class IndexGcGenerationFencingTest {
             return Optional.ofNullable(descriptors.get(id));
         }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return List.of(); }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
-        @Override public boolean retireDroppedIndexMappings(String id, Instant expectedUpdatedAt,
-                int expectedGeneration) {
+        @Override public DroppedMappingRetirement retireDroppedIndexMappingPage(String id,
+                Instant expectedUpdatedAt, int expectedGeneration, int limit) {
             var descriptor = descriptors.get(id);
             if (descriptor == null || !descriptor.updatedAt().equals(expectedUpdatedAt)
                     || descriptor.state() != IndexState.DROPPED || descriptor.generation() != expectedGeneration) {
-                return false;
+                return new DroppedMappingRetirement(MappingRetirementState.FENCE_CHANGED, 0);
             }
-            var mappings = staleMappings.stream().filter(item -> item.indexId().equals(id)).toList();
-            return removeOrphanMappings(id, IndexState.DROPPED, expectedGeneration, mappings)
-                    .mappingsRemoved() == mappings.size();
+            var mappings = staleMappings.stream().filter(item -> item.indexId().equals(id))
+                    .sorted(java.util.Comparator.comparingInt(IndexFileMapping::generation)
+                            .thenComparing(IndexFileMapping::dataFilePath)).limit(limit).toList();
+            int removed = removeOrphanMappings(id, IndexState.DROPPED, expectedGeneration, mappings).mappingsRemoved();
+            if (removed != mappings.size()) throw new IllegalStateException("Incomplete page retirement");
+            boolean remains = staleMappings.stream().anyMatch(item -> item.indexId().equals(id));
+            return new DroppedMappingRetirement(remains ? MappingRetirementState.MORE_MAPPINGS
+                    : MappingRetirementState.DRAINED, removed);
         }
         @Override public void purgeIndex(String id) {
             purgedIndexes.add(id);
@@ -457,6 +576,7 @@ class IndexGcGenerationFencingTest {
             for (var mapping : mappings) {
                 if (staleMappings.remove(mapping)) {
                     removedMappings.add(mapping.indexId() + ":" + mapping.dataFilePath());
+                    mappingIds.values().remove(mapping);
                     removedRows.put(mapping.indexFilePath(), mapping);
                     removed++;
                 }
@@ -484,11 +604,23 @@ class IndexGcGenerationFencingTest {
         }
 
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) {
-            return List.copyOf(staleMappings);
+        @Override public StaleMappingPage loadStaleMappingPage(long ms, Instant createdBefore, int limit) {
+            long upper = mappingUpperId == 0 ? nextMappingId : mappingUpperId;
+            var visited = mappingIds.entrySet().stream()
+                    .filter(row -> row.getKey() > mappingLastId && row.getKey() <= upper).limit(limit).toList();
+            long last = visited.isEmpty() ? mappingLastId : visited.get(visited.size() - 1).getKey();
+            var candidates = visited.stream().map(Map.Entry::getValue)
+                    .filter(mapping -> mapping.lastVerifiedAt() < ms && mapping.createdAt().isBefore(createdBefore))
+                    .toList();
+            return new StaleMappingPage(mappingRevision, upper, last, visited.size(), candidates,
+                    visited.size() < limit || last == upper);
         }
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms, Instant createdBefore) {
-            return List.copyOf(staleMappings);
+        @Override public boolean completeStaleMappingPage(StaleMappingPage page) {
+            if (page.revision() != mappingRevision) return false;
+            mappingRevision++;
+            mappingLastId = page.exhausted() ? 0 : page.lastVisitedId();
+            mappingUpperId = page.exhausted() ? 0 : page.upperMappingId();
+            return true;
         }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(
@@ -502,11 +634,24 @@ class IndexGcGenerationFencingTest {
         }
         @Override
         public MaintenancePage loadMaintenancePage(IndexState state, Instant cutoff, int limit) {
+            String upper = sweepUpperIndexId == null
+                    ? findIndexesByState(state).stream().map(IndexDescriptor::indexId)
+                            .max(String::compareTo).orElse(null)
+                    : sweepUpperIndexId;
             List<IndexDescriptor> candidates = findIndexesByState(state).stream()
-                    .filter(d -> d.updatedAt().isBefore(cutoff)).limit(limit).toList();
-            return new MaintenancePage(state, 0, null, candidates, true);
+                    .filter(d -> d.updatedAt().isBefore(cutoff))
+                    .filter(d -> upper != null && d.indexId().compareTo(upper) <= 0)
+                    .filter(d -> sweepLastIndexId == null || d.indexId().compareTo(sweepLastIndexId) > 0)
+                    .sorted(java.util.Comparator.comparing(IndexDescriptor::indexId)).limit(limit).toList();
+            return new MaintenancePage(state, sweepRevision, upper, candidates, candidates.size() < limit);
         }
-        @Override public boolean completeMaintenancePage(MaintenancePage page) { return true; }
+        @Override public boolean completeMaintenancePage(MaintenancePage page) {
+            if (page.revision() != sweepRevision) return false;
+            sweepRevision++;
+            sweepUpperIndexId = page.exhausted() ? null : page.upperIndexId();
+            sweepLastIndexId = page.exhausted() ? null : page.candidates().get(page.candidates().size() - 1).indexId();
+            return true;
+        }
         @Override public void updateLastIndexedSnapshotId(String id, String snap) {}
         @Override public Map<String, IndexDescriptor> findIndexesByIds(List<String> indexIds) {
             Map<String, IndexDescriptor> result = new HashMap<>();

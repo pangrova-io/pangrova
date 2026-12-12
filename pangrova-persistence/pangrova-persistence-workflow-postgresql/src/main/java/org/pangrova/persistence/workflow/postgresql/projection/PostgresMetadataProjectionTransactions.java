@@ -333,11 +333,7 @@ public final class PostgresMetadataProjectionTransactions implements MetadataPro
                 "INSERT INTO metadata_projection_mutations"
                         + "(operation_id,catalog_name,incarnation_id,revision,request_json,receipt_json) "
                         + "VALUES (?,?,?,?,?::jsonb,?::jsonb)")) {
-            statement.setObject(1, mutation.operationId());
-            statement.setString(2, mutation.deployment().catalogName());
-            statement.setString(3, mutation.deployment().incarnationId());
-            statement.setLong(4, mutation.deployment().revision());
-            statement.setString(5, ProjectionReceiptCodec.request(mutation));
+            ProjectionRequestRow.bind(statement, mutation);
             statement.setString(6, ProjectionReceiptCodec.result(receipt));
             statement.executeUpdate();
         }
@@ -350,8 +346,7 @@ public final class PostgresMetadataProjectionTransactions implements MetadataPro
             statement.setObject(1, id);
             try (ResultSet rows = statement.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
-                var scope = new CatalogDeploymentIdentity(rows.getString(1), rows.getString(2), rows.getLong(3));
-                return Optional.of(ProjectionReceiptCodec.decode(id, scope, rows.getString(4), rows.getString(5)));
+                return Optional.of(ProjectionRequestRow.read(rows, id).receipt(rows.getString(5)));
             }
         }
     }

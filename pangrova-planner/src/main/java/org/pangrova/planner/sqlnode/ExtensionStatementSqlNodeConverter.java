@@ -16,6 +16,7 @@ import org.pangrova.parser.api.ast.statement.DescribeCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DescribeTableStatement;
 import org.pangrova.parser.api.ast.statement.DropCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.dml.MergeStatement;
 import org.pangrova.parser.api.ast.statement.ShowCatalogsStatement;
 import org.pangrova.parser.api.ast.statement.ShowTablesStatement;
@@ -114,6 +115,15 @@ final class ExtensionStatementSqlNodeConverter {
     private void addDdlHandlers(Map<Class<? extends Statement>, Function<Statement, SqlNode>> map) {
         map.put(CreateTableStatement.class, s -> ext(PangrovaOperatorTable.CREATE_TABLE));
         map.put(DropTableStatement.class, s -> ext(PangrovaOperatorTable.DROP_TABLE));
+        map.put(ExternalTableStatement.Register.class, s -> {
+            var registration = (ExternalTableStatement.Register) s;
+            return ext(PangrovaOperatorTable.REGISTER_TABLE, id(registration.tableName()),
+                    str(registration.location()),
+                    SqlLiteral.createExactNumeric(Long.toString(registration.version()), POS));
+        });
+        map.put(ExternalTableStatement.Unregister.class,
+                s -> ext(PangrovaOperatorTable.UNREGISTER_TABLE,
+                        id(((ExternalTableStatement.Unregister) s).tableName())));
         map.put(AlterTableStatement.class,
                 s -> ext(PangrovaOperatorTable.ALTER_TABLE, id(((AlterTableStatement) s).tableName())));
         map.put(CreateSchemaStatement.class, s -> ext(

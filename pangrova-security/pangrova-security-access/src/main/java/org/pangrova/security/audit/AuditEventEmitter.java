@@ -7,6 +7,7 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.pangrova.security.api.audit.AuditEvent;
@@ -20,7 +21,8 @@ import org.pangrova.security.api.audit.AuditEventWriter;
  * <ul>
  *   <li>{@code closed} — AtomicBoolean for idempotent shutdown signaling</li>
  *   <li>{@code eventsRejectedAfterClose} — AtomicLong for lock-free rejected event counting</li>
- *   <li>{@code executor} — single-thread executor serializes all writes;
+ *   <li>{@code eventsDroppedTotal} — AtomicLong for lock-free overflow counting</li>
+ *   <li>{@code executor} — single-thread executor with a bounded queue serializes all writes;
  *       {@link #emit} can be called from any thread</li>
  * </ul>
  * </p>
@@ -30,6 +32,8 @@ public class AuditEventEmitter {
 
     private static final Logger LOG = LoggerFactory.getLogger(AuditEventEmitter.class);
     private static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
+    private static final int QUEUE_CAPACITY = 1000;
+    private static final long DROPPED_EVENTS_ALERT_THRESHOLD = 100;
 
     private final ExecutorService executor;
     private final AuditEventWriter writer;
@@ -37,6 +41,7 @@ public class AuditEventEmitter {
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final AtomicLong eventsRejectedAfterClose = new AtomicLong(0);
     private final AtomicLong eventsLostDuringShutdownCount = new AtomicLong(0);
+    private final AtomicLong eventsDroppedTotal = new AtomicLong(0);
     private volatile boolean shutdownTimedOut = false;
 
     /**
@@ -63,7 +68,7 @@ public class AuditEventEmitter {
             throw new IllegalArgumentException("shutdownTimeoutMs must be positive");
         }
         this.shutdownTimeoutMs = shutdownTimeoutMs;
-        this.executor = ManagedExecutorFactory.newSingleThreadExecutor("audit-emitter");
+        this.executor = ManagedExecutorFactory.newBoundedThreadPool("audit-emitter", 1, QUEUE_CAPACITY);
     }
 
     /**
@@ -81,7 +86,15 @@ public class AuditEventEmitter {
                     event.eventId());
             return;
         }
-        executor.submit(() -> writeQuietly(event));
+        try {
+            executor.execute(() -> writeQuietly(event));
+        } catch (RejectedExecutionException rejected) {
+            long dropped = eventsDroppedTotal.incrementAndGet();
+            if (dropped % DROPPED_EVENTS_ALERT_THRESHOLD == 0) {
+                LOG.warn("action=audit_events_dropped_alert droppedEventsTotal={} threshold={}",
+                        dropped, DROPPED_EVENTS_ALERT_THRESHOLD);
+            }
+        }
     }
 
     /**
@@ -130,6 +143,13 @@ public class AuditEventEmitter {
      */
     public long eventsRejectedAfterClose() {
         return eventsRejectedAfterClose.get();
+    }
+
+    /**
+     * Returns the total number of events dropped because the bounded write queue was full.
+     */
+    public long eventsDroppedTotal() {
+        return eventsDroppedTotal.get();
     }
 
     private void writeQuietly(AuditEvent event) {

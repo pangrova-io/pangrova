@@ -20,6 +20,7 @@ import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.api.ast.statement.DropDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DropIndexStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.ReclusterTableStatement;
 import org.pangrova.parser.api.ast.statement.SetClusteringOrderStatement;
 import org.pangrova.parser.api.ast.statement.ShowClusteringStatusStatement;
@@ -69,6 +70,8 @@ public final class StatementTableTargets {
         put(map, org.pangrova.parser.api.ast.statement.DropViewStatement.class,
                 org.pangrova.parser.api.ast.statement.DropViewStatement::viewName);
         put(map, DropTableStatement.class, DropTableStatement::tableName);
+        put(map, ExternalTableStatement.Register.class, ExternalTableStatement.Register::tableName);
+        put(map, ExternalTableStatement.Unregister.class, ExternalTableStatement.Unregister::tableName);
         put(map, InsertStatement.class, InsertStatement::tableName);
         put(map, InsertOverwriteStatement.class, InsertOverwriteStatement::tableName);
         put(map, InsertSelectStatement.class, InsertSelectStatement::tableName);
@@ -78,6 +81,10 @@ public final class StatementTableTargets {
         put(map, CreateIndexStatement.class, CreateIndexStatement::tableName);
         put(map, DropIndexStatement.class, DropIndexStatement::tableName);
         put(map, AlterIndexStatement.class, AlterIndexStatement::tableName);
+        put(map, org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement.class,
+                org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement::tableName);
+        put(map, org.pangrova.parser.api.ast.statement.CancelBackfillStatement.class,
+                org.pangrova.parser.api.ast.statement.CancelBackfillStatement::tableName);
         put(map, SetClusteringOrderStatement.class, SetClusteringOrderStatement::tableName);
         put(map, ReclusterTableStatement.class, ReclusterTableStatement::tableName);
         put(map, ShowClusteringStatusStatement.class, ShowClusteringStatusStatement::tableName);

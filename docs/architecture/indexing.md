@@ -177,6 +177,8 @@ names are rejected before dispatch.
 
 ## Durable build flow
 
+<!-- behaviour: index.build-claim-ownership -->
+
 1. Index DDL stores an `IndexDescriptor` in `BUILDING` state.
 2. `DurableIndexBuildService` validates the indexed column and resolves the
    declared algorithm to a canonical build `CapabilityRef` and
@@ -634,6 +636,14 @@ an online failure marks only the matching staging row `FAILED` and leaves the
 active manifest readable. A DROP, publication, or replacement that wins the race
 causes the late failure to lose its fence, with no unconditional state-update
 fallback.
+
+Scalar DDL registers every submitted build completion with its executor, and
+closing that executor drains the registered completions within the existing
+shutdown timeout. Closing an executor therefore cannot abandon an admitted
+build with its descriptor still `BUILDING`. A failure while processing a
+completed build is recorded through the same reason-preserving failure fence as
+a build failure, so a publication error never leaves a descriptor `BUILDING`
+without a recorded reason.
 
 Startup and periodic recovery inspect initial `BUILDING` descriptors, failed
 initial-generation rows left by a committed failure fence, and `READY`/`STALE`

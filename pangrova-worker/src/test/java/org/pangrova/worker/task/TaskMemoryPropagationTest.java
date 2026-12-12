@@ -50,7 +50,7 @@ class TaskMemoryPropagationTest {
                     info.request().taskRequest().getResourceGrant().getShuffleBufferBytes());
             assertThat(tasks.consume(info).values()).containsExactly(0L);
             awaitActualTerminal(tasks, info);
-            assertThat(info.allocatedMemory()).isZero();
+            assertThat(info.memoryAccount().reservedJvmHeap()).isZero();
             assertActualOutcome(tasks, info);
             assertThat(runtime.arbitrator().getUsedMemory()).isEqualTo(baseline);
             assertThat(runtime.nodePool().getUsedBytes()).isEqualTo(nodeBaseline);

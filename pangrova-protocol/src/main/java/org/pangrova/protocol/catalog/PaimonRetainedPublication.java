@@ -1,6 +1,9 @@
 package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.file.StorageObjectScope;
+import java.util.Iterator;
+import java.util.List;
+import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -49,32 +52,47 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
                 + utf8(object.version()) + utf8(object.namespaceId()) + object.sha256().length() + 64;
     }
 
-    /** Load exactly the accepted number of SDK members within the shared path and count budgets. */
-    public java.util.List<CatalogObjectMembership.Receipt> sdkMembers(
-            java.util.function.IntFunction<java.util.List<CatalogObjectMembership.Receipt>> pageAt,
-            Runnable checkpoint) {
+    /**
+     * Borrow one ordinal page at a time from the original owner. Only next() requests a page;
+     * callers can check complete consumption without fetching or certifying an unread suffix.
+     */
+    public Iterator<CatalogObjectMembership.Receipt> sdkMembers(
+            java.util.function.IntFunction<List<CatalogObjectMembership.Receipt>> pageAt, Runnable checkpoint) {
+        Objects.requireNonNull(pageAt);
+        Objects.requireNonNull(checkpoint);
         if (memberCount > MAX_SDK_INVENTORY_OBJECTS) {
             throw new IllegalStateException("Paimon retained membership exceeds SDK limits");
         }
-        var members = new java.util.ArrayList<CatalogObjectMembership.Receipt>();
-        long bytes = 0;
-        while (members.size() < memberCount) {
-            checkpoint.run();
-            var page = pageAt.apply(members.size());
-            if (page.isEmpty() || page.size() > memberCount - members.size()) {
-                throw new IllegalStateException("Paimon retained membership differs from its accepted count");
-            }
-            for (var receipt : page) {
+        return new Iterator<>() {
+            private Iterator<CatalogObjectMembership.Receipt> page = java.util.Collections.emptyIterator();
+            private int delivered;
+            private long bytes;
+
+            @Override public boolean hasNext() { return delivered < memberCount; }
+
+            @Override public CatalogObjectMembership.Receipt next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                if (!page.hasNext()) {
+                    checkpoint.run();
+                    var rows = pageAt.apply(delivered);
+                    if (rows.isEmpty() || rows.size() > PaimonRetainedFileRead.MAX_BATCH
+                            || rows.size() > memberCount - delivered) {
+                        throw new IllegalStateException("Paimon retained membership differs from its accepted count");
+                    }
+                    page = List.copyOf(rows).iterator();
+                }
                 checkpoint.run();
-                bytes += sdkIdentityBytes(receipt);
+                var receipt = page.next();
+                bytes = Math.addExact(bytes, sdkIdentityBytes(receipt));
                 if (bytes > MAX_SDK_IDENTITY_BYTES) {
                     throw new IllegalStateException("Paimon retained membership exceeds its identity budget");
                 }
-                members.add(receipt);
+                if (!page.hasNext()) page = java.util.Collections.emptyIterator();
+                if (delivered + 1 == memberCount) checkpoint.run();
+                delivered++;
+                return receipt;
             }
-        }
-        checkpoint.run();
-        return java.util.List.copyOf(members);
+        };
     }
 
     private static int utf8(String value) { return value.getBytes(StandardCharsets.UTF_8).length; }
@@ -117,6 +135,22 @@ public record PaimonRetainedPublication(Root root, UUID revision, long snapshot,
         /** Persist in the existing source read identity; this token alone grants no read authority. */
         public String readIdentity() {
             return PREFIX + revision + ":" + fingerprint;
+        }
+
+        /** Return only the indexed locator from a canonical read identity, never a read authorization. */
+        static UUID revisionFromReadIdentity(String readIdentity) {
+            if (readIdentity == null || !readIdentity.startsWith(PREFIX)) {
+                throw new IllegalArgumentException("Expected a retained publication identity");
+            }
+            String[] parts = readIdentity.substring(PREFIX.length()).split(":", -1);
+            if (parts.length != 2 || !Sha256Digests.isSha256Hex(parts[1])) {
+                throw new IllegalArgumentException("Invalid retained publication identity");
+            }
+            UUID revision = UUID.fromString(parts[0]);
+            if (!revision.toString().equals(parts[0])) {
+                throw new IllegalArgumentException("Noncanonical retained publication identity");
+            }
+            return revision;
         }
 
         /** Reconstruct the exact locator using the separately retained physical and deployment identities. */

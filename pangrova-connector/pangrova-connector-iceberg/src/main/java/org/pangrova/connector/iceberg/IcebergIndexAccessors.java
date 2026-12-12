@@ -9,6 +9,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.iceberg.fs.IcebergFileSystemAccessor;
+import org.pangrova.connector.iceberg.index.IcebergFileStatistics;
 import org.pangrova.connector.iceberg.index.IcebergNativeIndexEvaluator;
 import org.pangrova.connector.iceberg.index.IcebergSnapshotAwareMetadata;
 import org.pangrova.connector.api.index.ColumnValueReader;
@@ -21,7 +22,6 @@ import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.index.statistics.DataFileStatistics;
-import org.pangrova.connector.api.index.statistics.FileColumnStatistics;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Schema;
@@ -37,7 +37,6 @@ import org.slf4j.LoggerFactory;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -203,7 +202,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
         return new IcebergSnapshotPinProvider(catalog, reads, session);
     }
 
-    SnapshotPinProvider qualificationSnapshotPinProvider(ConnectorSession session) {
+    SnapshotPinProvider datasetSourceHoldPinProvider(ConnectorSession session) {
         return new IcebergSnapshotPinProvider(catalog, reads, Objects.requireNonNull(session), true);
     }
 
@@ -262,15 +261,7 @@ final class IcebergIndexAccessors implements ConnectorIndexCapabilities {
                 if (!targetPaths.contains(filePath)) {
                     continue;
                 }
-                long liveRowCount = IcebergFileStatisticsReader.liveRowCount(table, task);
-                List<FileColumnStatistics> colStats =
-                        IcebergFileStatisticsReader.extractColumnStatistics(dataFile, schema, Map.of(), liveRowCount);
-                result.add(new DataFileStatistics(
-                        filePath,
-                        String.valueOf(snapshot.snapshotId()),
-                        liveRowCount,
-                        dataFile.fileSizeInBytes(),
-                        colStats));
+                result.add(IcebergFileStatistics.read(table, task, schema, snapshot.snapshotId()));
             }
         }
         return result;

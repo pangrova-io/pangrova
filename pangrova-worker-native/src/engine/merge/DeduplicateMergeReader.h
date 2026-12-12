@@ -62,7 +62,8 @@ class DeduplicateMergeReader final : public MergeReader {
 
   facebook::velox::RowVectorPtr next(
       uint64_t size,
-      facebook::velox::memory::MemoryPool* pool) override;
+      facebook::velox::memory::MemoryPool* pool,
+      const MergeCheckpoint& checkpoint = [] {}) override;
 
   bool hasNext() const override;
   MergeStats getStats() const override;
@@ -77,13 +78,13 @@ class DeduplicateMergeReader final : public MergeReader {
   };
 
   void advanceReader(int reader_index,
-                     facebook::velox::memory::MemoryPool* pool);
+                     facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint);
   void pushCurrentRow(int reader_index);
   bool keysEqual(const HeapEntry& a, const HeapEntry& b) const;
   int64_t extractSequenceNumber(const HeapEntry& entry) const;
   facebook::velox::RowVectorPtr assembleOutput(
       const std::vector<SourceRow>& source_rows,
-      facebook::velox::memory::MemoryPool* pool) const;
+      facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const;
 
   std::vector<facebook::velox::column_index_t> key_indices_;
   facebook::velox::column_index_t sequence_index_;

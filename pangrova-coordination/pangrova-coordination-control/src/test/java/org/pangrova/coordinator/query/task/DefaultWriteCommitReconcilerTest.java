@@ -14,6 +14,7 @@ import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputHandleCodec;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -79,9 +80,14 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
 
     private static WriteCommitEntry pending(String tableName, List<byte[]> fragments, String writeMode,
             CdcSourceCommitIdentity cdcSource) {
+        return pending(tableName, fragments, writeMode, cdcSource, false);
+    }
+
+    private static WriteCommitEntry pending(String tableName, List<byte[]> fragments, String writeMode,
+            CdcSourceCommitIdentity cdcSource, boolean originalSdk) {
         byte[] binding = ConnectorWriteBindingFactory.create(
                 catalog(new RecordingMetadata()),
-                new TestOutputHandle(new SchemaTableName("sales", "orders"), writeMode, false))
+                new TestOutputHandle(new SchemaTableName("sales", "orders"), writeMode, false, originalSdk))
                 .toByteArray();
         String fingerprint = WriteCommitFingerprint.compute(
                 new org.pangrova.persistence.query.api.commit.WriteCommitFingerprint.Intent(
@@ -129,6 +135,55 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         assertThat(outcome).isEqualTo(WriteRecoveryOutcome.QUARANTINED);
         assertThat(metadata.decodeCount.get()).isZero();
         assertThat(metadata.finishCount.get()).isZero();
+    }
+
+    @Test
+    void originalCdcRecoveryUsesTheExplicitFormatRole() {
+        var metadata = new RecordingMetadata();
+        metadata.orderedCdc = true;
+        var source = new CdcSourceCommitIdentity("orders", "checkpoint-1",
+                List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 11)), Optional.empty(),
+                Optional.empty(), Optional.of(new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "fixture")));
+        var entry = pending(TABLE, List.of(new byte[]{1}), "MERGE", source, true);
+        var mdCatalog = catalog(metadata);
+        var calls = new AtomicInteger();
+        var role = new org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime() {
+            @Override public boolean qualifies(CatalogDescriptor descriptor, String tenant) {
+                return descriptor.equals(mdCatalog.getDescriptor()) && tenant.equals(entry.tenantId());
+            }
+            @Override public boolean supportsCdcRecovery(CatalogDescriptor descriptor,
+                    ConnectorOutputTableHandle handle, WriteCommitEntry actual) {
+                return handle.requiresOriginalSdkPublication() && actual.equals(entry);
+            }
+            @Override public WriteRecoveryOutcome recover(CatalogDescriptor descriptor,
+                    ConnectorOutputTableHandle handle, WriteCommitEntry actual, long token) {
+                assertThat(actual).isEqualTo(entry);
+                assertThat(token).isEqualTo(19L);
+                calls.incrementAndGet();
+                return WriteRecoveryOutcome.COMMITTED;
+            }
+            @Override public org.pangrova.execution.authority.OriginalSdkWritePlan prepare(
+                    org.pangrova.execution.api.ownership.ExecutionAnchor owner, String tenant,
+                    CatalogDescriptor descriptor, ConnectorOutputTableHandle handle,
+                    org.pangrova.protocol.v2.WriteOutputBinding output) {
+                throw new UnsupportedOperationException("Not a recovery operation");
+            }
+            @Override public org.pangrova.connector.api.write.CommittedWrite commit(
+                    org.pangrova.execution.api.ownership.ExecutionAnchor owner, CatalogDescriptor descriptor,
+                    ConnectorOutputTableHandle handle, WriteCommitEntry actual) {
+                throw new UnsupportedOperationException("Not a recovery operation");
+            }
+            @Override public void create(CatalogDescriptor descriptor,
+                    org.pangrova.query.dispatch.StatementExecutionContext context) {
+                throw new UnsupportedOperationException("Not a recovery operation");
+            }
+        };
+        var composite = new org.pangrova.coordinator.query.task.write.CompositeOriginalSdkWriteRuntime(List.of(role));
+        var reconciler = new DefaultWriteCommitReconciler(new InMemoryWriteCommitJournal(), ignored -> mdCatalog,
+                Optional.of(composite));
+        assertThat(reconciler.reconcile(entry, 19L)).isEqualTo(WriteRecoveryOutcome.COMMITTED);
+        assertThat(calls).hasValue(1);
+        assertThat(metadata.finishCount).hasValue(0);
     }
 
     @Test
@@ -334,9 +389,12 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         volatile boolean codecUnavailable = false;
         volatile boolean tableGone = false;
         boolean gatedPublication;
+        boolean orderedCdc;
         volatile List<byte[]> lastFragments;
         volatile SchemaTableName lastTable;
         volatile String lastWriteMode;
+
+        @Override public boolean supportsCdcMutations() { return orderedCdc; }
 
         @Override
         public boolean requiresPublicationClaim() {
@@ -344,7 +402,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         }
 
         @Override
-        public void finishDistributedWrite(ConnectorSession session,
+        public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                 ConnectorOutputTableHandle outputHandle, List<byte[]> fragments,
                 org.pangrova.connector.api.commit.DistributedWriteCommitContext context) {
             if (tableGone) {
@@ -356,6 +414,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
             lastWriteMode = outputHandle.writeMode();
             assertThat(context.baseSnapshotId()).isEqualTo(37L);
             assertThat(session.getProperties()).containsEntry("tenant_id", "tenant-a");
+            return org.pangrova.connector.api.write.CommittedWrite.unproven();
         }
 
         @Override
@@ -366,6 +425,16 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         @Override
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schemaName) {
             return List.of();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            throw new SchemaNotFoundException(schemaName);
         }
 
         @Override
@@ -389,8 +458,14 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         }
     }
 
-    private record TestOutputHandle(SchemaTableName table, String mode, boolean nativeOutput)
+    private record TestOutputHandle(SchemaTableName table, String mode, boolean nativeOutput, boolean originalSdk)
             implements ConnectorOutputTableHandle {
+        TestOutputHandle(SchemaTableName table, String mode, boolean nativeOutput) {
+            this(table, mode, nativeOutput, false);
+        }
+
+        @Override public boolean requiresOriginalSdkPublication() { return originalSdk; }
+
         @Override
         public Optional<SchemaTableName> targetTable() {
             return Optional.of(table);
@@ -421,7 +496,7 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
         @Override public byte[] serialize(ConnectorOutputTableHandle handle) {
             TestOutputHandle value = (TestOutputHandle) handle;
             encoded.incrementAndGet();
-            return (value.table() + "\n" + value.mode() + "\n" + value.nativeOutput())
+            return (value.table() + "\n" + value.mode() + "\n" + value.nativeOutput() + "\n" + value.originalSdk())
                     .getBytes(StandardCharsets.UTF_8);
         }
         @Override public ConnectorOutputTableHandle deserialize(int version, byte[] payload) {
@@ -429,12 +504,14 @@ class DefaultWriteCommitReconcilerTest extends org.pangrova.testing.testkit.Cont
                 throw new IllegalArgumentException("unsupported codec version");
             }
             String[] parts = new String(payload, StandardCharsets.UTF_8).split("\n", -1);
-            if (parts.length != 3 || !TABLE.equals(parts[0])
-                    || (!parts[2].equals("true") && !parts[2].equals("false"))) {
+            if (parts.length != 4 || !TABLE.equals(parts[0])
+                    || (!parts[2].equals("true") && !parts[2].equals("false"))
+                    || (!parts[3].equals("true") && !parts[3].equals("false"))) {
                 throw new IllegalArgumentException("invalid test output handle");
             }
             decoded.incrementAndGet();
-            return new TestOutputHandle(new SchemaTableName("sales", "orders"), parts[1], Boolean.parseBoolean(parts[2]));
+            return new TestOutputHandle(new SchemaTableName("sales", "orders"), parts[1],
+                    Boolean.parseBoolean(parts[2]), Boolean.parseBoolean(parts[3]));
         }
         @Override public List<String> writeColumnNames(ConnectorOutputTableHandle handle) {
             return List.of("id");

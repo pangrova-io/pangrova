@@ -5,12 +5,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.LocalTime;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.MetricsConfig;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionKey;
@@ -20,15 +28,26 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.InternalRecordWrapper;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetReaders;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.InputFile;
+import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.io.SeekableInputStream;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.util.DateTimeUtil;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.PartitionChange;
@@ -36,6 +55,7 @@ import org.pangrova.connector.api.materialization.PartitionValue;
 import org.pangrova.connector.api.materialization.PinnedSource;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 
 /** Real Parquet rows and official Iceberg snapshot scans, not Native execution qualification. */
@@ -60,6 +80,8 @@ class IcebergExactMaterializationRefreshTest {
             var from = pin(provider, table, before, "from-owner");
 
             table.newAppend().appendFile(write(table, List.of(new Row(2, "us", 7), new Row(3, "eu", 5)))).commit();
+            table.newAppend().appendFile(write(table, List.of(new Row(4, "africa", 8)))).commit();
+            table.newAppend().appendFile(write(table, List.of(new Row(5, "apac", 11)))).commit();
             long target = table.currentSnapshot().snapshotId();
             var to = pin(provider, table, target, "to-owner");
             var plan = provider.changeSet(from, to, ChangeSetMode.APPEND_ONLY);
@@ -74,7 +96,7 @@ class IcebergExactMaterializationRefreshTest {
             assertThat(incremental).containsExactlyInAnyOrderElementsOf(
                     read(table, table.newScan().useSnapshot(target).planFiles()));
             assertThat(incremental).containsExactlyInAnyOrder(new Row(1, "eu", 4), new Row(1, "eu", 4),
-                    new Row(2, "us", 7), new Row(3, "eu", 5));
+                    new Row(2, "us", 7), new Row(3, "eu", 5), new Row(4, "africa", 8), new Row(5, "apac", 11));
 
             provider.unpin(from);
             assertThat(table.snapshot(before)).isNotNull();
@@ -96,9 +118,11 @@ class IcebergExactMaterializationRefreshTest {
             table.newAppend().appendFile(eu).appendFile(us).appendFile(apac).commit();
             long before = table.currentSnapshot().snapshotId();
             var from = pin(provider, table, before, "before-owner");
-            table.newOverwrite().deleteFile(eu).deleteFile(us)
-                    .addFile(write(table, List.of(new Row(1, "eu", 5))))
-                    .addFile(write(table, List.of(new Row(4, "africa", 11)))).commit();
+            DataFile updated = write(table, List.of(new Row(1, "eu", 5)));
+            table.newOverwrite().deleteFile(eu).deleteFile(us).addFile(updated).commit();
+            table.newAppend().appendFile(write(table, List.of(new Row(4, "africa", 11)))).commit();
+            table.newOverwrite().deleteFile(updated)
+                    .addFile(write(table, List.of(new Row(1, "eu", 6)))).commit();
             long target = table.currentSnapshot().snapshotId();
             var to = pin(provider, table, target, "target-owner");
             var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
@@ -117,7 +141,7 @@ class IcebergExactMaterializationRefreshTest {
                     .stream().filter(row -> changed.contains("'" + row.region() + "'")).toList());
             assertThat(incremental).containsExactlyInAnyOrderElementsOf(
                     read(table, table.newScan().useSnapshot(target).planFiles()));
-            assertThat(incremental).containsExactlyInAnyOrder(new Row(1, "eu", 5), new Row(4, "africa", 11),
+            assertThat(incremental).containsExactlyInAnyOrder(new Row(1, "eu", 6), new Row(4, "africa", 11),
                     new Row(3, "apac", 9), new Row(3, "apac", 9));
 
             table.refresh();
@@ -125,6 +149,292 @@ class IcebergExactMaterializationRefreshTest {
             assertThat(provider.verify(from, to, plan).complete()).isFalse();
             provider.unpin(from);
             provider.unpin(to);
+        }
+    }
+
+    @Test
+    void timeIdentityPartitionReplacementKeepsExactMicrosecondsNullAndUnchangedRows() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "event_time", Types.TimeType.get()),
+                    Types.NestedField.required(3, "amount", Types.LongType.get()));
+            var spec = PartitionSpec.builderFor(schema).identity("event_time").build();
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), schema, spec,
+                    Map.of("format-version", "2"));
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.PARTITION_REPLACE)).isTrue();
+            var updated = LocalTime.of(12, 34, 56, 123_456_000);
+            var stable = LocalTime.of(12, 34, 56, 123_457_000);
+            var late = LocalTime.of(23, 59, 59, 999_999_000);
+            var previous = writeTime(table, new TimeRow(1, updated, 4));
+            var unchanged = writeTime(table, new TimeRow(2, stable, 7));
+            var missing = writeTime(table, new TimeRow(3, null, 9));
+            var midnight = writeTime(table, new TimeRow(4, LocalTime.MIDNIGHT, 11));
+            table.newAppend().appendFile(previous).appendFile(unchanged).appendFile(missing)
+                    .appendFile(midnight).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var from = pin(provider, table, before, "before-time");
+            table.newOverwrite().deleteFile(previous).deleteFile(missing).deleteFile(midnight)
+                    .addFile(writeTime(table, new TimeRow(1, updated, 6))).commit();
+            table.newAppend().appendFile(writeTime(table, new TimeRow(5, late, 13))).commit();
+            long target = table.currentSnapshot().snapshotId();
+            var to = pin(provider, table, target, "target-time");
+
+            var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            assertThat(plan.changedPartitions()).containsExactlyInAnyOrder(
+                    timePartition("TIME '12:34:56.123456'"), timePartition(null),
+                    timePartition("TIME '00:00:00.000000'"), timePartition("TIME '23:59:59.999999'"));
+            var reopened = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(reopened.verify(from, to, plan).complete()).isTrue();
+            Set<LocalTime> changed = plan.changedPartitions().stream().flatMap(partition -> partition.values().stream())
+                    .map(PartitionValue::literal).map(literal -> literal == null ? null
+                            : LocalTime.parse(literal.substring(6, literal.length() - 1)))
+                    .collect(java.util.stream.Collectors.toSet());
+            var incremental = new ArrayList<>(readTime(table, before).stream()
+                    .filter(row -> !changed.contains(row.time())).toList());
+            incremental.addAll(readTime(table, target).stream().filter(row -> changed.contains(row.time())).toList());
+            assertThat(incremental).containsExactlyInAnyOrderElementsOf(readTime(table, target));
+            assertThat(incremental).containsExactlyInAnyOrder(
+                    new TimeRow(1, updated, 6), new TimeRow(2, stable, 7), new TimeRow(5, late, 13));
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"6,2", "9,3"})
+    void localTimestampIdentityReplacementPreservesExactHistoricalRows(int precision, int formatVersion)
+            throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            var timestamp = precision == 6 ? Types.TimestampType.withoutZone() : Types.TimestampNanoType.withoutZone();
+            var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
+                    Types.NestedField.optional(2, "event_time", timestamp),
+                    Types.NestedField.required(3, "amount", Types.LongType.get()));
+            var spec = PartitionSpec.builderFor(schema).identity("event_time").build();
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), schema, spec,
+                    Map.of("format-version", Integer.toString(formatVersion)));
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(provider.capabilities(SOURCE).supports(ChangeSetMode.PARTITION_REPLACE)).isTrue();
+            long step = precision == 6 ? 1_000L : 1L;
+            var epoch = LocalDateTime.parse("1970-01-01T00:00:00");
+            var changed = epoch.minusNanos(step * 2);
+            var stable = epoch.minusNanos(step);
+            var later = LocalDateTime.parse(precision == 6 ? "2026-12-09T08:30:00.123456"
+                    : "2026-12-09T08:30:00.123456789");
+            var previous = writeTemporal(table, 1, changed, 4);
+            var unchanged = writeTemporal(table, 2, stable, 7);
+            var missing = writeTemporal(table, 3, null, 9);
+            var atEpoch = writeTemporal(table, 4, epoch, 11);
+            table.newAppend().appendFile(previous).appendFile(unchanged).appendFile(missing)
+                    .appendFile(atEpoch).commit();
+            long before = table.currentSnapshot().snapshotId();
+            var from = pin(provider, table, before, "before-local-timestamp");
+            table.newOverwrite().deleteFile(previous).deleteFile(missing).deleteFile(atEpoch)
+                    .addFile(writeTemporal(table, 1, changed, 6)).commit();
+            table.newAppend().appendFile(writeTemporal(table, 5, later, 13)).commit();
+            long target = table.currentSnapshot().snapshotId();
+            var to = pin(provider, table, target, "target-local-timestamp");
+
+            var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            assertThat(plan.changedPartitions()).containsExactlyInAnyOrder(timePartition(null),
+                    timePartition(precision == 6 ? "TIMESTAMP '1969-12-31 23:59:59.999998'"
+                            : "TIMESTAMP '1969-12-31 23:59:59.999999998'"),
+                    timePartition(precision == 6 ? "TIMESTAMP '1970-01-01 00:00:00.000000'"
+                            : "TIMESTAMP '1970-01-01 00:00:00.000000000'"),
+                    timePartition(precision == 6 ? "TIMESTAMP '2026-12-09 08:30:00.123456'"
+                            : "TIMESTAMP '2026-12-09 08:30:00.123456789'"));
+            var reopened = new IcebergMaterializationSourceProvider("lake", catalog);
+            assertThat(reopened.verify(from, to, plan).complete()).isTrue();
+            Set<LocalDateTime> changedTimes = plan.changedPartitions().stream()
+                    .flatMap(partition -> partition.values().stream()).map(PartitionValue::literal)
+                    .map(literal -> literal == null ? null
+                            : LocalDateTime.parse(literal.substring(11, literal.length() - 1).replace(' ', 'T')))
+                    .collect(java.util.stream.Collectors.toSet());
+            var incremental = new ArrayList<>(readTimestamp(table, before).stream()
+                    .filter(row -> !changedTimes.contains(row.time())).toList());
+            incremental.addAll(readTimestamp(table, target).stream()
+                    .filter(row -> changedTimes.contains(row.time())).toList());
+            assertThat(incremental).containsExactlyInAnyOrderElementsOf(readTimestamp(table, target));
+            assertThat(incremental).containsExactlyInAnyOrder(
+                    new TimestampRow(1, changed, 6), new TimestampRow(2, stable, 7), new TimestampRow(5, later, 13));
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    private static List<TimestampRow> readTimestamp(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<TimestampRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                Object value = row.getField("event_time");
+                // Iceberg's generic reader supplies TIMESTAMP_NANO identity constants
+                // in its physical long representation. Convert with the official SDK.
+                LocalDateTime time = value instanceof Long nanos ? DateTimeUtil.timestampFromNanos(nanos)
+                        : (LocalDateTime) value;
+                result.add(new TimestampRow(((Number) row.getField("id")).longValue(),
+                        time, ((Number) row.getField("amount")).longValue()));
+            }
+        }
+        return result;
+    }
+
+    private record TimestampRow(long id, LocalDateTime time, long amount) {}
+
+    private static PartitionChange timePartition(String literal) {
+        return new PartitionChange(List.of(new PartitionValue("event_time", literal)));
+    }
+
+    private static DataFile writeTime(Table table, TimeRow row) throws IOException {
+        return writeTemporal(table, row.id(), row.time(), row.amount());
+    }
+
+    private static DataFile writeTemporal(Table table, long id, Object time, long amount) throws IOException {
+        var schema = table.schema();
+        var record = GenericRecord.create(schema);
+        record.setField("id", id);
+        record.setField("event_time", time);
+        record.setField("amount", amount);
+        var partition = new PartitionKey(table.spec(), schema);
+        partition.partition(new InternalRecordWrapper(schema.asStruct()).wrap(record));
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        var writer = Parquet.writeData(output).schema(schema).withSpec(table.spec()).withPartition(partition)
+                .createWriterFunc(GenericParquetWriter::create).build();
+        try (writer) {
+            writer.write(record);
+        }
+        return writer.toDataFile();
+    }
+
+    private static List<TimeRow> readTime(Table table, long snapshot) throws IOException {
+        var result = new ArrayList<TimeRow>();
+        try (var records = IcebergGenerics.read(table).useSnapshot(snapshot).build()) {
+            for (var row : records) {
+                result.add(new TimeRow(((Number) row.getField("id")).longValue(),
+                        (LocalTime) row.getField("event_time"), ((Number) row.getField("amount")).longValue()));
+            }
+        }
+        return result;
+    }
+
+    private record TimeRow(long id, LocalTime time, long amount) {}
+
+    @ParameterizedTest
+    @CsvSource({"1,1", "2,1000"})
+    void streamsOnlyOriginalChangedManifestsAndPreservesActualPartitionMembership(
+            int version, int mergeThreshold) throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = catalog()) {
+            var spec = PartitionSpec.builderFor(SCHEMA).identity("region").build();
+            var table = catalog.createTable(TableIdentifier.of("db", "items"), SCHEMA, spec,
+                    Map.of("format-version", Integer.toString(version),
+                            "commit.manifest.min-count-to-merge", Integer.toString(mergeThreshold)));
+            DataFile eu = write(table, List.of(new Row(1, "eu", 4)));
+            DataFile us = write(table, List.of(new Row(2, "us", 7), new Row(3, "us", 9)));
+            table.newFastAppend().appendFile(eu).commit();
+            table.newFastAppend().appendFile(us).commit();
+            var provider = new IcebergMaterializationSourceProvider("lake", catalog);
+            var from = pin(provider, table, table.currentSnapshot().snapshotId(), "before");
+            table.refresh();
+            table.newOverwrite().deleteFile(eu).addFile(write(table, List.of(new Row(1, "eu", 5)))).commit();
+            verifyChangedManifestStreams(table, version == 2);
+
+            if (version == 2) {
+                table.newRowDelta().addDeletes(positionDelete(table, us)).commit();
+            }
+            var to = pin(provider, table, table.currentSnapshot().snapshotId(), "target");
+            var plan = provider.changeSet(from, to, ChangeSetMode.PARTITION_REPLACE);
+            var expected = version == 2 ? List.of(partition("eu"), partition("us")) : List.of(partition("eu"));
+            assertThat(plan.changedPartitions()).containsExactlyInAnyOrderElementsOf(expected);
+            assertThat(provider.verify(from, to, plan).complete()).isTrue();
+            var logicalRows = new ArrayList<Row>();
+            try (var records = IcebergGenerics.read(table).useSnapshot(table.currentSnapshot().snapshotId()).build()) {
+                for (var record : records) {
+                    logicalRows.add(new Row((Long) record.getField("id"), record.getField("region").toString(),
+                            (Long) record.getField("amount")));
+                }
+            }
+            var expectedRows = new ArrayList<>(List.of(new Row(1, "eu", 5), new Row(3, "us", 9)));
+            if (version == 1) expectedRows.add(new Row(2, "us", 7));
+            assertThat(logicalRows).containsExactlyInAnyOrderElementsOf(expectedRows);
+            provider.unpin(from);
+            provider.unpin(to);
+        }
+    }
+
+    private static DeleteFile positionDelete(Table table, DataFile file) throws IOException {
+        var output = table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + ".parquet");
+        PositionDeleteWriter<Record> writer = Parquet.writeDeletes(output).withSpec(table.spec())
+                .withPartition(file.partition()).metricsConfig(MetricsConfig.forPositionDelete()).buildPositionWriter();
+        try (writer) {
+            writer.write(PositionDelete.<Record>create().set(file.location(), 0));
+        }
+        return writer.toDeleteFile();
+    }
+
+    private static void verifyChangedManifestStreams(Table table, boolean separateUnchangedManifest) {
+        var snapshot = table.currentSnapshot();
+        var manifests = snapshot.allManifests(table.io());
+        Set<String> changed = manifests.stream().filter(manifest -> Long.valueOf(snapshot.snapshotId())
+                .equals(manifest.snapshotId())).map(org.apache.iceberg.ManifestFile::path)
+                .collect(java.util.stream.Collectors.toSet());
+        Set<String> unchanged = manifests.stream().filter(manifest -> !changed.contains(manifest.path()))
+                .map(org.apache.iceberg.ManifestFile::path).collect(java.util.stream.Collectors.toSet());
+        if (separateUnchangedManifest) assertThat(unchanged).isNotEmpty();
+        var io = new TrackingManifestIo(table.io());
+        var selected = new BaseTable(new StaticTableOperations(
+                ((HasTableOperations) table).operations().current(), io), table.name());
+        var observed = new ArrayList<String>();
+        new IcebergMaterializationPartitionEntries(selected, table.spec(), SOURCE, SplitPlanningBudget.standard())
+                .visit(snapshot, partition -> observed.add(partition.get(0, CharSequence.class).toString()));
+        // A merged manifest retains existing US entries, but only EU's add/delete are changes.
+        assertThat(observed).containsExactly("eu", "eu");
+        assertThat(io.opens.keySet()).containsAll(changed);
+        assertThat(unchanged.stream().filter(io.opens::containsKey).toList()).isEmpty();
+        assertThat(io.closed).isEqualTo(io.opens);
+    }
+
+    /** Real SDK reads are delegated, counting physical stream lifetime rather than metadata task objects. */
+    private static final class TrackingManifestIo implements FileIO {
+        private final FileIO delegate;
+        private final Map<String, Integer> opens = new HashMap<>();
+        private final Map<String, Integer> closed = new HashMap<>();
+
+        private TrackingManifestIo(FileIO delegate) { this.delegate = delegate; }
+
+        @Override public InputFile newInputFile(String path) {
+            var input = delegate.newInputFile(path);
+            return new InputFile() {
+                @Override public long getLength() { return input.getLength(); }
+                @Override public String location() { return input.location(); }
+                @Override public boolean exists() { return input.exists(); }
+                @Override public SeekableInputStream newStream() {
+                    var stream = input.newStream();
+                    opens.merge(path, 1, Integer::sum);
+                    return new SeekableInputStream() {
+                        private boolean released;
+                        @Override public long getPos() throws IOException { return stream.getPos(); }
+                        @Override public void seek(long position) throws IOException { stream.seek(position); }
+                        @Override public int read() throws IOException { return stream.read(); }
+                        @Override public int read(byte[] buffer, int offset, int length) throws IOException {
+                            return stream.read(buffer, offset, length);
+                        }
+                        @Override public void close() throws IOException {
+                            if (released) return;
+                            released = true;
+                            stream.close();
+                            closed.merge(path, 1, Integer::sum);
+                        }
+                    };
+                }
+            };
+        }
+        @Override public OutputFile newOutputFile(String path) {
+            throw new UnsupportedOperationException("Read-only manifest fixture");
+        }
+        @Override public void deleteFile(String path) {
+            throw new UnsupportedOperationException("Read-only manifest fixture");
         }
     }
 

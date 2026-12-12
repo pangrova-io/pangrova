@@ -2,6 +2,7 @@ package org.pangrova.coordinator.feature;
 
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -15,16 +16,21 @@ import org.pangrova.coordinator.feature.TrainingDatasetDefinitionValidator.Sourc
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication.ObservedMetadata;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
+import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
-import org.pangrova.protocol.v2.DataSplit;
 import java.util.function.Consumer;
 import org.pangrova.query.api.session.QuerySession;
 
 import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
@@ -43,21 +49,109 @@ final class TrainingDatasetSourceRetention {
     }
 
     record SourceContext(SourceSelector selector, ConnectorSession connector,
-            RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon) {}
+            RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon,
+            boolean materializedVector) {}
 
     SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification) {
+        return sourceContext(session, selector, qualification, false);
+    }
+
+    SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification,
+            boolean materializedVector) {
+        if (qualification && materializedVector) {
+            throw new IllegalArgumentException("Materialized vectors require serving source contexts");
+        }
         var name = selector.name();
         var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
         var deployment = qualification ? qualificationDeployment(name, connector) : deployment(name, connector, null);
         boolean paimon = "paimon".equals(deployment.descriptor().provider());
-        var properties = deployment.descriptor().properties();
-        if (paimon && !qualification && (!"pangrova".equals(properties.get("metastore"))
-                || !properties.getOrDefault("warehouse", "").startsWith("s3://"))) {
-            throw new IllegalStateException("Public Paimon Dataset reads require the enrolled S3 catalog");
-        }
+        if (paimon && !qualification) requireServingPaimon(deployment);
         Optional<ObservedMetadata> observed = paimon
                 ? Optional.of(observePaimon(selector, connector, deployment)) : Optional.empty();
-        return new SourceContext(selector, connector, deployment, observed);
+        return new SourceContext(selector, connector, deployment, observed, materializedVector);
+    }
+
+    /** Translate the actual connector-owned selection once, at the Coordinator boundary. */
+    static DatasetRealtimeHistorySelector historySelector(RealtimeEventHistoryAuthority.Selection selection) {
+        var publication = selection.base();
+        return new DatasetRealtimeHistorySelector(historyQualifiedName(selection.key(), publication),
+                SourceSnapshotCodec.publication(publication).identity(), publication.exactRevisionScopeSha256(),
+                selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
+    }
+
+    private static String historyQualifiedName(SourceTableKey key,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot publication) {
+        if (!key.tenant().equals(publication.tenant())) {
+            throw new IllegalArgumentException("Retained event history differs from its original tenant");
+        }
+        return publication.deployment().catalog() + "." + key.table().schema() + "." + key.table().table();
+    }
+
+    /** The history-only base metadata selection never substitutes the connector's ordinary read binding. */
+    record HistoryContext(SourceContext context, ConnectorSnapshotMetadata.RealtimeHistoryBase base,
+            DatasetSourceHold hold) {
+        RealtimeEventHistoryAuthority.Selection restore(DatasetRealtimeHistorySelector selector) {
+            var name = context.selector().name();
+            var key = new SourceTableKey(context.connector().getProperties().get("tenant_id"),
+                    new SchemaTableName(name.schema(), name.table()));
+            var publication = base.publication();
+            var actual = SourceSnapshotCodec.publication(publication);
+            selector.requireHold(hold);
+            if (!selector.sourceId().equals(historyQualifiedName(key, publication))
+                    || !selector.base().equals(actual.identity())
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                            selector.exactScopeSha256(), actual.exactRevisionScopeSha256())
+                    || !hold.source().uuid().equals(actual.tableId())
+                    || !hold.source().location().equals(actual.datasetUri())) {
+                throw new IllegalArgumentException("Retained event history differs from its original accepted source");
+            }
+            return new RealtimeEventHistoryAuthority.Selection(key, publication,
+                    SnapshotPinOwner.fromId(hold.owner()), selector.commitFingerprint(), selector.stream(),
+                    selector.checkpoint(), selector.source());
+        }
+    }
+
+    HistoryContext historyContext(QuerySession session, SourceSelector selector,
+            DatasetRealtimeHistorySelector history, String owner) {
+        var context = historyContext(session, selector, owner);
+        context.restore(history);
+        return context;
+    }
+
+    HistoryContext historyContext(QuerySession session, SourceSelector selector, String owner) {
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = deployment(name, connector, null);
+        var metadata = deployment.queryCatalog(connector).metadata();
+        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
+        if (table == null) throw new IllegalStateException("Retained history source disappeared");
+        var base = metadata.retainedRealtimeHistoryBase(connector, table.withTimeTravelSnapshot(selector.snapshot()))
+                .orElseThrow(() -> new IllegalStateException(
+                        "Source does not provide retained event history metadata"));
+        var selected = base.selection();
+        var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                .or(() -> selected.handle().tableIdentity()).orElseThrow();
+        var source = new Source(name.toString(), selector.snapshot(), identity.format(), identity.formatTableUuid(),
+                identity.location(), identity.schemaFingerprint());
+        var hold = new DatasetSourceHold(source, deployment.fingerprint(), selected.sourceIdentity(), owner);
+        var context = new HistoryContext(new SourceContext(selector, connector, deployment, Optional.empty(), false),
+                base, hold);
+        provider(metadata, connector);
+        deployment.verifyCurrent();
+        return context;
+    }
+
+    /** Both enrollment and retained export require the original serving S3 metadata owner. */
+    static void requireServingPaimon(RetainedCatalogDeployment deployment) {
+        var descriptor = deployment.descriptor();
+        var properties = descriptor.properties();
+        if (!"paimon".equals(descriptor.provider())
+                || descriptor.deploymentUse()
+                        != org.pangrova.metadata.api.enums.CatalogDeploymentUse.SERVING
+                || !"pangrova".equals(properties.get("metastore"))
+                || !properties.getOrDefault("warehouse", "").startsWith("s3://")) {
+            throw new IllegalStateException("Serving Paimon Dataset inputs require the enrolled S3 catalog");
+        }
     }
 
     private ObservedMetadata observePaimon(SourceSelector selector, ConnectorSession connector,
@@ -120,21 +214,24 @@ final class TrainingDatasetSourceRetention {
 
     Source observe(SourceContext context, TrainingDatasetReadStrategy strategy, ConnectorReadSelection selected) {
         var selector = context.selector();
+        if (context.paimon().isPresent() && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
+            if (!context.materializedVector()) {
+                throw new IllegalStateException("Paimon materialized input requires a retained source vector");
+            }
+            requireServingPaimon(context.deployment());
+        }
         return context.paimon().isPresent()
-                ? observePaimon(selector.name(), selector.snapshot(), strategy,
-                        context.paimon().orElseThrow(), selected)
+                ? observePaimon(selector.name(), selector.snapshot(), context.paimon().orElseThrow(), selected)
                 : observe(selector.name(), selector.snapshot(), context.connector(), strategy, selected,
                         context.deployment().fingerprint());
     }
 
-    private Source observePaimon(QualifiedTableName name, String snapshot, TrainingDatasetReadStrategy strategy,
-            ObservedMetadata observation,
+    private Source observePaimon(QualifiedTableName name, String snapshot, ObservedMetadata observation,
             ConnectorReadSelection selected) {
         var publication = observation.publication();
         var root = publication.root();
         var observed = observation.selection();
-        if (strategy != TrainingDatasetReadStrategy.SNAPSHOT
-                || !observed.handle().tableIdentity().equals(selected.handle().tableIdentity())
+        if (!observed.handle().tableIdentity().equals(selected.handle().tableIdentity())
                 || !observed.withHandle(selected.handle()).equals(selected)
                 || !name.catalog().equals(root.deployment().catalog()) || !name.schema().equals(root.schema())
                 || !name.table().equals(root.table()) || !snapshot.equals(Long.toString(publication.snapshot()))) {
@@ -157,22 +254,49 @@ final class TrainingDatasetSourceRetention {
         var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
                 .or(() -> selected.handle().tableIdentity()).orElseThrow(
                         () -> new IllegalStateException("Dataset selection lacks exact physical table identity"));
-        requireSupported(strategy, identity.format());
-        if (!identity.hasFormatUuid() || ("LANCE".equals(identity.format())
-                && !selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}"))) {
-            throw new IllegalStateException("Dataset source lacks accepted incarnation or manifest evidence");
+        if (!identity.hasFormatUuid()) {
+            throw new IllegalStateException("Dataset source lacks accepted incarnation evidence");
         }
-        provider(metadata, session);
+        requireRetainedSnapshotUse(metadata, session, selected, strategy);
+        requireOrdinaryRetentionCapability(metadata, session, selected.handle());
         deployment.verifyCurrent();
         return new Source(name.toString(), snapshot, identity.format(), identity.formatTableUuid(),
                 identity.location(), identity.schemaFingerprint());
     }
 
-    static void requireSupported(TrainingDatasetReadStrategy strategy, String format) {
-        if (!"ICEBERG".equals(format) && !(strategy == TrainingDatasetReadStrategy.SNAPSHOT
-                && "LANCE".equals(format))) {
-            throw new IllegalStateException("Dataset retained read strategy is not qualified for this source format");
+    /**
+     * Ordinary Dataset enrollment requires a positive declaration from the selected
+     * connector, independently of its qualified use of the selected snapshot.
+     * The dedicated authoritative metadata path does not borrow ordinary capabilities.
+     */
+    static void requireOrdinaryRetentionCapability(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorTableHandle selected) {
+        if (!metadata.getTableCapabilities(session, selected).supportsSnapshotIsolation()) {
+            throw new IllegalStateException(
+                    "Dataset connector does not declare snapshot isolation for the selected table");
         }
+        provider(metadata, session);
+    }
+
+    static void requireRetainedSnapshotUse(ConnectorMetadata metadata, ConnectorSession session,
+            ConnectorReadSelection selected, TrainingDatasetReadStrategy strategy) {
+        var use = switch (strategy) {
+            case SNAPSHOT -> RetainedSnapshotUse.DIRECT_READ;
+            case MATERIALIZED -> RetainedSnapshotUse.MATERIALIZATION_INPUT;
+        };
+        if (!metadata.retainedSnapshotUses(session, selected).contains(use)) {
+            throw new IllegalStateException(
+                    "Dataset retained read strategy is not qualified for this selected snapshot");
+        }
+    }
+
+    /** Recheck the selected use during metadata inspection against the original deployment. */
+    void requireQualifiedReadUse(Version version, DatasetSourceHold hold, ConnectorReadSelection selected) {
+        var session = retainedSession(version, hold.source());
+        var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+        requireRetainedSnapshotUse(deployment.serving().getMetadata(session), session, selected,
+                version.definition().strategy());
+        deployment.verifyCurrent();
     }
 
     private TrainingDatasetStatementService.PaimonSourceAuthority requirePaimonAuthority() {
@@ -181,15 +305,24 @@ final class TrainingDatasetSourceRetention {
     }
 
     void pin(DatasetSourceHold hold, SourceContext context) {
-        if (!"PAIMON".equals(hold.source().format())) {
+        if (!context.selector().name().equals(name(hold.source()))
+                || !context.selector().snapshot().equals(hold.source().snapshot())) {
+            throw new IllegalStateException("Dataset retained member differs from the selected source context");
+        }
+        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
+        // The captured publication observation selects its own owner authority. A stored
+        // format name is only a cohort/identity fence and cannot select an ordinary pin.
+        var observed = context.paimon();
+        if (observed.isEmpty()) {
+            if ("PAIMON".equals(hold.source().format())) {
+                throw new IllegalStateException("Authoritative Paimon Dataset observation is unavailable");
+            }
             pin(hold.source(), hold.owner(), context.connector(), hold.catalogSha256());
             return;
         }
-        context.deployment().requireExpected(hold.catalogSha256()).verifyCurrent();
-        var observation = context.paimon().orElseThrow();
+        var observation = observed.orElseThrow();
         var publication = observation.publication();
         var actual = observePaimon(context.selector().name(), context.selector().snapshot(),
-                TrainingDatasetReadStrategy.SNAPSHOT,
                 observation, observation.selection());
         if (!hold.source().equals(actual) || !hold.readIdentity().equals(publication.reference().readIdentity())) {
             throw new IllegalStateException("Paimon retained owner differs from the compiled Dataset member");
@@ -206,23 +339,65 @@ final class TrainingDatasetSourceRetention {
     Consumer<DatasetSourceHold> ownerValidator(Version version, java.util.List<SourceHoldStatus> members) {
         var statuses = new java.util.HashMap<DatasetSourceHold, SourceHoldStatus>();
         members.forEach(member -> statuses.put(member.hold(), member));
-        return hold -> validate(version, Objects.requireNonNull(statuses.get(hold), "enrolled Dataset owner"));
+        return hold -> validate(version, Objects.requireNonNull(statuses.get(hold), "enrolled Dataset owner"),
+                members.size());
+    }
+
+    /** Select the existing retained-publication authority for this enrolled owner. */
+    boolean usesAuthoritativePublication(DatasetSourceHold hold) {
+        return "PAIMON".equals(Objects.requireNonNull(hold, "enrolled Dataset source").source().format());
     }
 
     void validate(Version version, SourceHoldStatus member) {
+        validate(version, member, 1);
+    }
+
+    void validate(Version version, SourceHoldStatus member, int memberCount) {
         var hold = member.hold();
-        if ("PAIMON".equals(hold.source().format())) {
-            PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore);
+        if (usesAuthoritativePublication(hold)) {
+            PaimonDatasetRetainedSource.restore(version, member, catalogs, requirePaimonAuthority()::restore,
+                    memberCount);
         } else {
             validate(hold.source(), hold.owner(), retainedSession(version, hold.source()), hold.catalogSha256());
         }
     }
 
+    /** Verify the original authoritative namespace even when its selected file inventory is empty. */
+    void requirePhysicalPublicationScope(Version version, SourceHoldStatus member,
+            org.pangrova.filesystem.api.object.ObjectLocation route) {
+        if (!usesAuthoritativePublication(member.hold())) return;
+        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs,
+                requirePaimonAuthority()::restore);
+        if (!publication.root().scope().namespaceId().equals(route.revisionScopeSha256())) {
+            throw new IllegalStateException("Physical Dataset scope differs from its original retained publication");
+        }
+    }
+
+    /** Borrow the selected connector's exact publication metadata, including zero-partition inventories. */
+    org.pangrova.connector.api.metadata.AcceptedSourceSnapshot requirePartitionPublication(
+            Version version, SourceHoldStatus member, ConnectorReadSelection selected, ConnectorSession session) {
+        var hold = member.hold();
+        var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+        var metadata = deployment.serving().getMetadata(session);
+        requireRetainedSnapshotUse(metadata, session, selected, version.definition().strategy());
+        var accepted = metadata.retainedPublication(session, selected).orElseThrow(() ->
+                new IllegalStateException("Partition source lacks its accepted managed publication"));
+        deployment.verifyCurrent();
+        return accepted;
+    }
+
+    /** Preserve the accepted membership proof for the caller's explicit descriptor use. */
     ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, Runnable checkpoint,
-            Consumer<DataSplit> visitor) {
+            Consumer<org.pangrova.protocol.catalog.PaimonRetainedFileRead> visitor) {
+        return inspectPaimon(version, member, 1, checkpoint, visitor);
+    }
+
+    private ConnectorReadSelection inspectPaimon(Version version, SourceHoldStatus member, int memberCount,
+            Runnable checkpoint, Consumer<org.pangrova.protocol.catalog.PaimonRetainedFileRead> visitor) {
         checkpoint.run();
         var authority = requirePaimonAuthority();
-        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore);
+        var publication = PaimonDatasetRetainedSource.restore(version, member, catalogs, authority::restore,
+                memberCount);
         var owner = SnapshotPinOwner.fromId(member.hold().owner());
         checkpoint.run();
         try {
@@ -230,10 +405,10 @@ final class TrainingDatasetSourceRetention {
                 if (!publication.equals(file.publication())) {
                     throw new IllegalStateException("Paimon file differs from the retained Dataset publication");
                 }
-                visitor.accept(file.candidate().descriptor());
+                visitor.accept(file);
             });
             checkpoint.run();
-            validate(version, member);
+            validate(version, member, memberCount);
             checkpoint.run();
             return selection;
         } catch (RuntimeException failure) {
@@ -241,6 +416,25 @@ final class TrainingDatasetSourceRetention {
         } catch (Exception failure) {
             throw new IllegalStateException("Paimon retained Dataset metadata inspection failed", failure);
         }
+    }
+
+    /** Only an enrolled, confirmed vector supplies the authoritative export reader. */
+    RetainedTrainingExportSources.Member exportMember(Version version, SourceHoldStatus member,
+            int memberCount, SourceContext context, Runnable checkOwner) {
+        if (!usesAuthoritativePublication(member.hold())) {
+            return new RetainedTrainingExportSources.Member(member.hold(), context.connector(), context.deployment());
+        }
+        if (!version.definition().retainedMaterializedVector(memberCount) || !context.materializedVector()
+                || context.paimon().isEmpty()) {
+            throw new IllegalStateException("Paimon export requires its confirmed materialized source vector");
+        }
+        requireServingPaimon(context.deployment());
+        return new RetainedTrainingExportSources.Member(member.hold(), context.connector(), context.deployment(),
+                Optional.of((checkpoint, visitor) -> inspectPaimon(version, member, memberCount, () -> {
+                    checkOwner.run();
+                    checkpoint.run();
+                    context.deployment().verifyCurrent();
+                }, visitor)));
     }
 
     boolean release(Version version, SourceReleaseClaim claim) {
@@ -321,7 +515,7 @@ final class TrainingDatasetSourceRetention {
     }
 
     private static SnapshotPinProvider provider(ConnectorMetadata metadata, ConnectorSession session) {
-        return metadata.getRetainedSnapshotPinProvider(session)
+        return metadata.getDatasetSourceHoldPinProvider(session)
                 .orElseThrow(() -> new IllegalStateException("Connector does not provide durable snapshot holds"));
     }
 

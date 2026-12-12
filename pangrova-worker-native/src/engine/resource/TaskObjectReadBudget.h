@@ -59,6 +59,9 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
     // still complete and publish its real byte count after cancellation.
     void startCall();
     void completeCall(uint64_t bytes);
+    // One whole-file prospective allowance, consumed exactly once by its
+    // already admitted read owner after the original write completes.
+    void requireUnusedPayloadReservation(const TaskObjectReadBudget& owner, uint64_t bytes) const;
 
    private:
     friend class TaskObjectReadBudget;
@@ -93,6 +96,8 @@ class TaskObjectReadBudget final : public std::enable_shared_from_this<TaskObjec
   void stopAndDrain();
   // A coherent snapshot of admitted reservations and finished adapter operations.
   Counters snapshot() const;
+  // Read-only view of the existing admitted bytes, never a new reservation.
+  uint64_t admittedReadBytes() const noexcept { return limit_; }
   uint64_t requestedBytes() const { return snapshot().requested_bytes; }
   uint64_t completedReturnedBytes() const { return snapshot().returned_bytes; }
   uint64_t activeReads() const;

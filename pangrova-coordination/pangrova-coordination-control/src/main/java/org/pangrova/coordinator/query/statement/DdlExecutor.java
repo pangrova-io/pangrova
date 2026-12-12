@@ -1,6 +1,10 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.parser.api.ast.statement.AlterCatalogStatement;
+import org.pangrova.parser.lexical.PartitionTransformColumnTokens;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.query.session.SessionTableNames;
 import org.pangrova.metadata.resolution.ConnectorTableLookup;
 import org.pangrova.metadata.resolution.QualifiedTableNames;
@@ -10,6 +14,7 @@ import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.coordinator.query.statement.dml.DmlExpressionEvaluator;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.catalog.CatalogMetadata;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -24,18 +29,23 @@ import org.pangrova.parser.api.ast.statement.DropTableStatement;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
 import org.pangrova.protocol.v2.GeneratedColumnSet;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
+import org.pangrova.common.enums.CdcTargetKind;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.planner.metadata.DdlTypeMapper;
 import org.pangrova.planner.metadata.TableDeclarationCompiler;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Executes table mutations, schema creation and catalog lifecycle SQL against their metadata authorities.
@@ -49,11 +59,27 @@ public final class DdlExecutor {
     private final TableControlDdlOperations tableControlOperations;
     private volatile org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler;
     private final Runnable schemaInvalidator;
+    private final SynchronousDefinitionCheck synchronousDefinitions;
+
+    @FunctionalInterface
+    private interface SynchronousDefinitionCheck {
+        void check(QualifiedTableName table, GeneratedColumnSet definitions, UserIdentity user,
+                ConnectorSession session, ConnectorMetadata metadata);
+    }
 
     /** Creates the executor with optional index invalidation hooks. */
     public DdlExecutor(CatalogRegistry catalogRegistry,
                 org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler,
                 Runnable schemaInvalidator) {
+        this(catalogRegistry, schemaEvolutionHandler, schemaInvalidator, null);
+    }
+
+    /** Uses the existing generated-value owner for independently qualified declarations. */
+    public DdlExecutor(CatalogRegistry catalogRegistry,
+            org.pangrova.indexing.evolution.IndexSchemaEvolutionHandler schemaEvolutionHandler,
+            Runnable schemaInvalidator,
+            org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator generatedValues) {
+        this.synchronousDefinitions = generatedValues == null ? null : generatedValues::requireSynchronousDefinition;
         this.catalogRegistry = catalogRegistry;
         this.tableControlOperations = new TableControlDdlOperations(catalogRegistry);
         this.schemaEvolutionHandler = schemaEvolutionHandler;
@@ -107,25 +133,85 @@ public final class DdlExecutor {
         }
     }
 
-    /** Creates a table using the resolved catalog and session. */
-    public List<TypedRow> executeCreateTable(
+    /** Returns true when this statement created the table. */
+    public boolean executeCreateTable(
             CreateTableStatement stmt, QuerySession context) {
+        return createTable(stmt, context, null, java.util.Optional.empty()).isPresent();
+    }
+
+    public boolean executeCreateTable(CreateTableStatement stmt,
+            org.pangrova.query.dispatch.StatementExecutionContext statement,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
+        return createTable(stmt, statement.session(), statement, originalSdkWrites).isPresent();
+    }
+
+    private Optional<CreatedTable> createTable(CreateTableStatement stmt, QuerySession context,
+            org.pangrova.query.dispatch.StatementExecutionContext statement,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         QualifiedTableName ref = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
         var catalogHandle = catalogRegistry.getCatalog(ref.catalog());
         ConnectorMetadata metadata = catalogHandle.getMetadata(session);
+        if (CdcTargetKind.fromProperties(stmt.properties()) == CdcTargetKind.EVENT_TABLE
+                && !(metadata instanceof RealtimeCdcTableInitialization)) {
+            throw new UnsupportedOperationException("Connector does not support an explicit realtime event CREATE");
+        }
         catalogRegistry.tableControl().registrations().requireCreatableName(ref.catalog(), ref.schema(), ref.table());
         if (stmt.ifNotExists() && ConnectorTableLookup.tableExists(metadata, session, ref)) {
             LOG.info("event=table_exists_skip table={}", ref);
-            return List.of();
+            return Optional.empty();
         }
         var descriptor = catalogHandle.getDescriptor();
-        metadata.createTable(session, TableDeclarationCompiler.compile(new SchemaTableName(ref.schema(), ref.table()),
-                stmt));
-        registerCreatedTable(descriptor, metadata, session, ref, context);
+        var name = new SchemaTableName(ref.schema(), ref.table());
+        var declaration = synchronousDefinitions == null ? TableDeclarationCompiler.compile(name, stmt)
+                : TableDeclarationCompiler.compile(name, stmt, definitions -> {
+                    var user = context.userIdentity();
+                    if (user == null || context.tenantId() == null || context.tenantId().isBlank()) {
+                        throw invalidGeneratedColumn("SYNC DDL requires the original authenticated user and tenant");
+                    }
+                    var attributes = new java.util.HashMap<>(user.attributes());
+                    attributes.remove("tenantId");
+                    attributes.put("tenant_id", context.tenantId());
+                    synchronousDefinitions.check(ref, definitions,
+                            new UserIdentity(user.principal(), user.groups(),
+                                    attributes, user.authenticatedAt()), session, metadata);
+                });
+        var original = originalSdkWrites.filter(
+                runtime -> runtime.supportsCreate(descriptor, context.tenantId(), statement));
+        ConnectorOutputTableHandle output = null;
+        if (original.isPresent()) {
+            if (statement == null || !GeneratedColumnMetadataCodec.decode(declaration.properties())
+                    .getDefinitionsList().isEmpty()) {
+                throw new IllegalStateException("Original SDK CREATE requires its foreground ordinary declaration");
+            }
+            original.orElseThrow().create(descriptor, statement);
+        } else {
+            output = metadata.createTable(session, declaration);
+            registerCreatedTable(descriptor, metadata, session, ref, context);
+        }
         invalidateSchemaCache();
         LOG.info("event=table_created table={}", ref);
-        return List.of();
+        return Optional.of(new CreatedTable(ref, descriptor.identity(), output));
+    }
+
+    record CreatedTable(QualifiedTableName table, CatalogDeploymentIdentity deployment,
+                                ConnectorOutputTableHandle output) {}
+
+    /** Captures the real newly-created definition. An IF NOT EXISTS no-op has no continuation. */
+    @Internal
+    public Optional<OriginalRealtimeEventCreate> executeRealtimeEventCreate(CreateTableStatement statement,
+            org.pangrova.query.dispatch.StatementExecutionContext context,
+            Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
+        if (CdcTargetKind.fromProperties(statement.properties()) != CdcTargetKind.EVENT_TABLE) {
+            throw new IllegalArgumentException("Expected the original realtime event CREATE statement");
+        }
+        var original = context.session();
+        if (!context.queryId().equals(original.queryId()) || original.queryAuthority().isEmpty()) {
+            throw new IllegalArgumentException("Realtime event CREATE requires its original admitted query");
+        }
+        return createTable(statement, original, context, originalSdkWrites)
+                .map(result -> RealtimeCreateContinuation.prepare(catalogRegistry, result, original, statement,
+                        this::invalidateSchemaCache));
     }
 
     private void registerCreatedTable(CatalogDescriptor descriptor, ConnectorMetadata metadata,
@@ -185,6 +271,34 @@ public final class DdlExecutor {
         invalidateSchemaCache();
         applySchemaChange(schemaOperation);
         LOG.info("event=table_dropped table={}", ref);
+        return List.of();
+    }
+
+    /** Registers or retires an external reference only; never a managed CREATE or DROP. */
+    public List<TypedRow> executeExternalTable(org.pangrova.parser.api.ast.statement.ExternalTableStatement stmt,
+            QuerySession context) {
+        QualifiedTableName ref = SessionTableNames.resolveTableRef(stmt.tableName().parts(), context);
+        ConnectorSession session = SessionContextConverter.toConnectorSession(context, ref.catalog(), ref.schema());
+        var scope = org.pangrova.coordinator.metadata.RetainedCatalogDeployment.open(
+                catalogRegistry, ref.catalog(), context.tenantId());
+        var metadata = scope.queryCatalog(session).metadata();
+        var service = metadata.externalSourceRegistration(session).orElseThrow(
+                () -> new UnsupportedOperationException("External registration has no qualified release"));
+        var name = new SchemaTableName(ref.schema(), ref.table());
+        // The ordinary DDL dispatcher already checks CREATE or ALTER/UNLINK and the reserved generation namespace.
+        var authority = session.getQueryAuthority().orElseThrow(
+                () -> new IllegalStateException("External registration requires its original query owner"));
+        try (var operation = authority.enterOperation()) {
+            if (stmt instanceof org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register register) {
+                catalogRegistry.tableControl().registrations().requireCreatableName(
+                        ref.catalog(), ref.schema(), ref.table());
+                service.register(session, name, register.location(), register.version());
+            } else {
+                service.unregister(session, name);
+            }
+            scope.verifyCurrent();
+        }
+        invalidateSchemaCache();
         return List.of();
     }
 
@@ -428,8 +542,8 @@ public final class DdlExecutor {
             ConnectorMetadata metadata, ConnectorSession session,
             ConnectorTableHandle handle, AlterTableStatement.SetPartitionSpec spec) {
         List<ConnectorMetadata.PartitionTransform> transforms = spec.transforms().stream()
-                .map(t -> new ConnectorMetadata.PartitionTransform(
-                        t.functionName(), t.arguments()))
+                .map(t -> new ConnectorMetadata.PartitionTransform(t.functionName(),
+                        PartitionTransformColumnTokens.connectorArguments(t.functionName(), t.arguments())))
                 .toList();
         metadata.setPartitionSpec(session, handle, transforms);
     }
@@ -589,8 +703,16 @@ public final class DdlExecutor {
         String schema = parts.size() >= 2 ? parts.get(1) : parts.get(0);
         ConnectorSession session = SessionContextConverter.toConnectorSession(context, catalog, schema);
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(catalogRegistry, catalog, session);
-        metadata.createSchema(session, schema);
-        invalidateSchemaCache();
+        try {
+            CatalogMetadata.createConfirmedSchema(metadata, session, catalog, schema, Map.of(),
+                    this::invalidateSchemaCache);
+        } catch (SchemaAlreadyExistsException alreadyExists) {
+            if (!stmt.ifNotExists()) {
+                throw alreadyExists;
+            }
+            LOG.info("event=schema_already_exists catalog={} schema={}", catalog, schema);
+            return List.of();
+        }
         LOG.info("event=schema_created catalog={} schema={}", catalog, schema);
         return List.of();
     }

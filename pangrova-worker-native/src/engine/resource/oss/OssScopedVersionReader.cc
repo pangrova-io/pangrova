@@ -1,4 +1,10 @@
 #include "engine/resource/oss/OssScopedVersionReader.h"
+#include "engine/resource/oss/OssSdkSigner.h"
+#include "engine/resource/oss/OssProviderSession.h"
+#include "engine/resource/oss/OssSdkMultipartClient.h"
+#include "engine/resource/oss/OssPutReceipt.h"
+#include "engine/resource/oss/OssVersionedPutBody.h"
+#include "engine/resource/oss/WorkerOssTrust.h"
 
 #include "engine/resource/ExactObjectRoute.h"
 #include "engine/resource/ExactRangePlan.h"
@@ -6,7 +12,6 @@
 #include "engine/split/ExactSourceIdentity.h"
 
 #include <alibabacloud/oss/OssClient.h>
-#include <alibabacloud/oss/http/HttpClient.h>
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -14,7 +19,7 @@
 #include <charconv>
 #include <cstring>
 #include <ctime>
-#include <mutex>
+#include <exception>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -81,56 +86,6 @@ std::string exactOrigin(std::string_view endpoint, std::string_view bucket,
       : "https://" + std::string(bucket) + "." + std::string(endpoint);
 }
 
-// The upstream C++ SDK may only sign. No SDK retry, ambient metadata
-// fetch, or private HTTP path can issue a second backend call.
-class LocalSigningOnly final : public sdk::HttpClient {
- public:
-  std::shared_ptr<sdk::HttpResponse> makeRequest(const std::shared_ptr<sdk::HttpRequest>&) override {
-    throw std::logic_error("Private OSS signer cannot perform transport I/O");
-  }
-};
-// InitializeSdk/ShutdownSdk mutate an unprotected SDK-global flag and each
-// acquire/release one libcurl global reference. Serialize both transitions.
-class OssSdkLease final {
- public:
-  OssSdkLease() {
-    auto& state = shared();
-    std::lock_guard lock(state.mutex);
-    if (state.readers == 0) {
-      if (sdk::IsSdkInitialized()) throw std::logic_error("OSS SDK already has an external owner");
-      sdk::InitializeSdk();
-      const auto* curl = curl_version_info(CURLVERSION_NOW);
-      constexpr int required = CURL_VERSION_SSL | CURL_VERSION_ASYNCHDNS | CURL_VERSION_THREADSAFE;
-      if (!curl || (curl->features & required) != required) {
-        sdk::ShutdownSdk();
-        throw std::runtime_error("Native OSS requires TLS, asynchronous DNS and thread-safe libcurl initialization");
-      }
-      sdk::SetLogLevel(sdk::LogLevel::LogOff);
-      sdk::SetLogCallback(nullptr);
-    }
-    ++state.readers;
-  }
-
-  OssSdkLease(const OssSdkLease&) = delete;
-  OssSdkLease& operator=(const OssSdkLease&) = delete;
-
-  ~OssSdkLease() {
-    auto& state = shared();
-    std::lock_guard lock(state.mutex);
-    if (--state.readers == 0) sdk::ShutdownSdk();
-  }
-
- private:
-  struct State {
-    std::mutex mutex;
-    size_t readers{0};
-  };
-  static State& shared() {
-    static State state;
-    return state;
-  }
-};
-
 bool equalHeader(std::string_view value, std::string_view lower) {
   if (value.size() != lower.size()) return false;
   for (size_t i = 0; i < value.size(); ++i) {
@@ -169,6 +124,7 @@ struct Transfer {
   std::string length, range;
   std::string_view version;
   StatHeaders* metadata = nullptr;
+  const OssEncryptionPolicy* encryption = nullptr;
   size_t headerBytes = 0, used = 0;
   RangeStatus failure = RangeStatus::TRANSPORT;
   unsigned matched = 0;
@@ -196,7 +152,11 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
   }
   if (!transfer.status || transfer.admitted) return 0;
   if (header.empty()) {
-    const unsigned required = transfer.metadata ? 21U : 7U;  // length, version, actual modified; or range.
+    unsigned required = transfer.metadata ? 21U : 7U;  // length, version, actual modified; or range.
+    if (transfer.encryption) {
+      required |= 64U;  // actual encryption algorithm
+      if (!transfer.encryption->kmsKeyId().empty()) required |= 128U;  // actual KMS key
+    }
     transfer.admitted = (transfer.matched & required) == required;
     if (transfer.admitted) transfer.failure = RangeStatus::TRANSPORT;
     return transfer.admitted ? count : 0;
@@ -235,6 +195,14 @@ size_t responseHeader(char* data, size_t size, size_t count, void* context) noex
     std::copy(value.begin(), value.end(), metadata.etag.begin());
     metadata.etagLength = value.size();
     bit = 32;
+  } else if (transfer.metadata && transfer.encryption &&
+      equalHeader(name, "x-oss-server-side-encryption")) {
+    if (value != transfer.encryption->algorithm()) return 0;
+    bit = 64;
+  } else if (transfer.metadata && transfer.encryption &&
+      equalHeader(name, "x-oss-server-side-encryption-key-id")) {
+    if (value != transfer.encryption->kmsKeyId()) return 0;
+    bit = 128;
   } else if (equalHeader(name, "transfer-encoding")) {
     return 0;
   } else if (equalHeader(name, "content-encoding")) {
@@ -275,24 +243,15 @@ std::chrono::sys_seconds observedLastModified(const StatHeaders& metadata) {
   return std::chrono::sys_seconds{std::chrono::seconds{seconds}};
 }
 
+}  // namespace
+
 class OssScopedVersionReader final : public ScopedObjectVersionReader {
  public:
   OssScopedVersionReader(std::string objectKey, std::string version, uint64_t size,
-      ExactObjectRoute route, const pb::OssExecutionSettings& settings,
-      std::string workerCaBundle)
-      : bucket_(std::move(route.bucket)), objectKey_(std::move(objectKey)),
-        version_(std::move(version)), size_(size),
-        origin_(exactOrigin(route.endpoint, bucket_, route)),
-        workerCaBundle_(std::move(workerCaBundle)) {
-    sdk::ClientConfiguration config;
-    config.scheme = sdk::Http::HTTPS;
-    config.isPathStyle = route.pathStyle();
-    config.isCname = route.cname();
-    config.signatureVersion = sdk::SignatureVersionType::V4;
-    config.httpClient = std::make_shared<LocalSigningOnly>();
-    signer_ = std::make_unique<sdk::OssClient>(route.endpoint, settings.access_key(),
-        settings.secret_key(), settings.security_token(), config);
-    signer_->SetRegion(route.region);
+      std::shared_ptr<const OssProviderSession> session,
+      std::optional<OssEncryptionPolicy> encryption = std::nullopt)
+      : objectKey_(std::move(objectKey)), version_(std::move(version)), size_(size),
+        session_(std::move(session)), encryption_(std::move(encryption)) {
   }
 
   void readRange(uint64_t offset, uint64_t count, char* destination,
@@ -320,7 +279,8 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     context.deadline = std::min(context.deadline, Clock::now() + std::chrono::seconds(30));
     requireActive(context);
     StatHeaders metadata;
-    Transfer transfer{context, {}, std::to_string(size_), {}, version_, &metadata};
+    Transfer transfer{context, {}, std::to_string(size_), {}, version_, &metadata,
+        encryption_ ? &*encryption_ : nullptr};
     perform(transfer, {});
     std::optional<std::string> etag;
     if (metadata.etagLength) etag.emplace(metadata.etag.data(), metadata.etagLength);
@@ -336,21 +296,13 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(context.deadline - Clock::now()).count();
     if (seconds <= 0) throw ScopedRangeReadError(RangeStatus::DEADLINE);
     const bool metadata = transfer.metadata != nullptr;
-    sdk::GeneratePresignedUrlRequest request(bucket_, objectKey_, metadata ? sdk::Http::Head : sdk::Http::Get);
+    sdk::GeneratePresignedUrlRequest request(session_->bucket(), objectKey_, metadata ? sdk::Http::Head : sdk::Http::Get);
     request.setVersionId(version_);
     request.setExpires(std::time(nullptr) + seconds);
     if (!metadata) request.HttpMetaData()["x-oss-range-behavior"] = "standard";
     // Official SDK owns the signing algorithm. Presigned URL is an in-process
     // bearer for the original version; never log, return, or expose it.
-    std::string signedUrl;
-    {
-      std::lock_guard lock(signing_);
-      const auto result = signer_->GeneratePresignedUrl(request);
-      if (!result.isSuccess() || !result.result().starts_with(origin_ + "/")) {
-        throw ScopedRangeReadError(RangeStatus::SIGNING);
-      }
-      signedUrl = result.result();
-    }
+    const auto signedUrl = session_->sign(request);
     using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
     using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
     Curl curl(curl_easy_init(), curl_easy_cleanup);
@@ -377,7 +329,7 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     opt(CURLOPT_SSL_VERIFYPEER, 1L);
     opt(CURLOPT_SSL_VERIFYHOST, 2L);
     opt(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
-    if (!workerCaBundle_.empty()) opt(CURLOPT_CAINFO, workerCaBundle_.c_str());
+    if (!session_->workerCaBundle().empty()) opt(CURLOPT_CAINFO, session_->workerCaBundle().c_str());
     opt(CURLOPT_NOSIGNAL, 1L);
     // No hidden replay of a stale pooled connection or HTTP/2 stream.
     // This first private cohort favors a provable single provider call over pooling.
@@ -417,36 +369,270 @@ class OssScopedVersionReader final : public ScopedObjectVersionReader {
     throw ScopedRangeReadError(result == CURLE_OPERATION_TIMEDOUT ? RangeStatus::DEADLINE : transfer.failure);
   }
 
-  // Release the SDK after the signer and all reader-owned transport state.
-  OssSdkLease sdkLease_;
-  const std::string bucket_, objectKey_, version_;
+  const std::string objectKey_, version_;
   const uint64_t size_;
-  const std::string origin_, workerCaBundle_;
-  mutable std::mutex signing_;
-  std::unique_ptr<sdk::OssClient> signer_;
+  const std::shared_ptr<const OssProviderSession> session_;
+  const std::optional<OssEncryptionPolicy> encryption_;
 };
 
+namespace {
 std::unique_ptr<ScopedObjectVersionReader> openOssReader(std::string objectKey,
     std::string version, uint64_t size, ExactObjectRoute route,
     const pb::ObjectStoreExecutionBinding& storage, const std::string& workerCaBundle) {
-  const auto& settings = storage.oss();
-  if (!route.tls || route.bucket.size() < 3 || !label(route.bucket)
-      || !label(route.region) || !clean(settings.access_key(), 4096)
-      || !clean(settings.secret_key(), 4096)
-      || (!settings.security_token().empty() && !clean(settings.security_token(), 4096))
-      || (!workerCaBundle.empty() && (!clean(workerCaBundle, 4096) || workerCaBundle.front() != '/'))) {
-    invalidScope();
-  }
-  return std::make_unique<OssScopedVersionReader>(std::move(objectKey), std::move(version), size,
-      std::move(route), settings, workerCaBundle);
+  const auto uri = "oss://" + route.bucket + "/" + objectKey;
+  auto session = std::make_shared<OssProviderSession>(std::move(route), storage, workerCaBundle);
+  return session->openVersion(uri, std::move(version), size);
 }
 
 }  // namespace
 
+OssEncryptionPolicy::OssEncryptionPolicy(std::string algorithm, std::string kmsKeyId)
+    : algorithm_(std::move(algorithm)), kmsKeyId_(std::move(kmsKeyId)) {
+  if ((algorithm_ != "AES256" && algorithm_ != "KMS")
+      || (algorithm_ == "AES256" && !kmsKeyId_.empty())
+      || (algorithm_ == "KMS" && (!clean(kmsKeyId_, 4096) || trim(kmsKeyId_) != kmsKeyId_))) {
+    throw std::invalid_argument("Native OSS requires its original explicit encryption policy");
+  }
+}
+
+OssProviderSession::OssProviderSession(ExactObjectRoute route,
+    const pb::ObjectStoreExecutionBinding& storage, std::string workerCaBundle)
+    : route_(std::move(route)), warehouse_(storage.warehouse_uri()),
+      workerCaBundle_(workerOssCaBundle(std::move(workerCaBundle))),
+      signer_([&] {
+        const auto& settings = storage.oss();
+        if (!route_.tls || route_.bucket.size() < 3 || !label(route_.bucket) || !label(route_.region)
+            || !clean(settings.access_key(), 4096) || !clean(settings.secret_key(), 4096)
+            || (!settings.security_token().empty() && !clean(settings.security_token(), 4096))
+            || (!workerCaBundle_.empty() && (!clean(workerCaBundle_, 4096) || workerCaBundle_.front() != '/'))) {
+          invalidScope();
+        }
+        return std::make_unique<OssSdkSigner>(route_.endpoint, route_.region,
+            settings.access_key(), settings.secret_key(), settings.security_token(), route_.pathStyle(), route_.cname());
+      }()),
+      origin_(exactOrigin(route_.endpoint, route_.bucket, route_)) {
+}
+
+OssProviderSession::~OssProviderSession() = default;
+
+std::string OssProviderSession::requireObjectKey(std::string_view uri) const {
+  const auto [bucket, key] = requireExactObjectLocation(pb::ExactObjectRevisionRef::PROVIDER_OSS, uri, false);
+  const auto [rootBucket, root] = requireExactObjectLocation(
+      pb::ExactObjectRevisionRef::PROVIDER_OSS, warehouse_, true);
+  if (bucket != route_.bucket || rootBucket != bucket ||
+      (!root.empty() && !key.starts_with(std::string(root) + "/"))) invalidScope();
+  return std::string(key);
+}
+
+std::string OssProviderSession::sign(const sdk::GeneratePresignedUrlRequest& request) const {
+  const auto signedResult = signer_->sign(request);
+  if (!signedResult || !signedResult->starts_with(origin_ + "/")) {
+    throw ScopedRangeReadError(RangeStatus::SIGNING);
+  }
+  return *signedResult;
+}
+
+std::unique_ptr<ScopedObjectVersionReader> OssProviderSession::openVersion(
+    std::string_view uri, std::string version, uint64_t size) const {
+  if (!boundedExactObjectField(version, 1024) || version == "null" || version.find(' ') != version.npos) invalidScope();
+  return std::make_unique<OssScopedVersionReader>(requireObjectKey(uri), std::move(version), size, shared_from_this());
+}
+
+std::unique_ptr<ScopedObjectVersionReader> OssProviderSession::openVersion(
+    std::string_view uri, std::string version, uint64_t size, const OssEncryptionPolicy& encryption) const {
+  if (!boundedExactObjectField(version, 1024) || version == "null" || version.find(' ') != version.npos) invalidScope();
+  return std::make_unique<OssScopedVersionReader>(
+      requireObjectKey(uri), std::move(version), size, shared_from_this(), encryption);
+}
+
+std::shared_ptr<const OssProviderSession> openScopedOssProviderSession(
+    const pb::ObjectStoreExecutionBinding& storage, const std::string& workerCaBundle) {
+  if (!storage.has_oss() || storage.has_s3() || !storage.has_catalog() || storage.tenant_id().empty()) invalidScope();
+  const auto [bucket, prefix] = requireExactObjectLocation(
+      pb::ExactObjectRevisionRef::PROVIDER_OSS, storage.warehouse_uri(), true);
+  (void)prefix;
+  const auto& settings = storage.oss();
+  ExactObjectRoute route{std::string(bucket), settings.endpoint(), settings.region(),
+      settings.path_style_access() ? ObjectAddressingMode::PathStyle : ObjectAddressingMode::VirtualHosted,
+      settings.tls_enabled()};
+  using Mode = pb::OssExecutionSettings;
+  switch (settings.addressing_mode()) {
+    case Mode::ADDRESSING_MODE_UNSPECIFIED: break;
+    case Mode::ADDRESSING_MODE_VIRTUAL_HOSTED:
+      if (settings.path_style_access()) invalidScope();
+      break;
+    case Mode::ADDRESSING_MODE_PATH_STYLE:
+      if (!settings.path_style_access()) invalidScope();
+      break;
+    case Mode::ADDRESSING_MODE_CNAME:
+      if (settings.path_style_access() || !route.tls) invalidScope();
+      route.addressing = ObjectAddressingMode::Cname;
+      break;
+    default: invalidScope();
+  }
+  return std::make_shared<OssProviderSession>(std::move(route), storage, workerCaBundle);
+}
+
+std::unique_ptr<OssSdkMultipartClient> openScopedOssMultipartClient(
+    const pb::ObjectStoreExecutionBinding& storage, std::string_view uri, const std::string& workerCaBundle) {
+  // Reuse the existing canonical provider scope and explicit Worker trust,
+  // without changing the ordinary single-PUT or reader admission.
+  auto session = openScopedOssProviderSession(storage, workerCaBundle);
+  auto key = session->requireObjectKey(uri);
+  const auto& route = session->route_;
+  const auto& settings = storage.oss();
+  OssSdkMultipartClient::Settings configuration{route.endpoint, route.region, settings.access_key(),
+      settings.secret_key(), settings.security_token(), session->workerCaBundle_, route.pathStyle(), route.cname()};
+  return std::make_unique<OssSdkMultipartClient>(std::move(configuration), route.bucket, std::move(key), std::string(uri));
+}
+
+std::string OssProviderSession::putVersioned(std::string_view uri, OssVersionedPutBody& body) const {
+  return putVersionedImpl(uri, body, nullptr);
+}
+
+std::string OssProviderSession::putVersioned(
+    std::string_view uri, OssVersionedPutBody& body, const OssEncryptionPolicy& encryption) const {
+  return putVersionedImpl(uri, body, &encryption);
+}
+
+std::string OssProviderSession::putVersionedImpl(
+    std::string_view uri, OssVersionedPutBody& body, const OssEncryptionPolicy* encryption) const {
+  if (body.started()) throw std::invalid_argument("Scoped OSS artifact PUT body already consumed");
+  const auto size = body.size();
+  const auto objectKey = requireObjectKey(uri);
+  const auto& contentMd5 = body.contentMd5();
+
+  // Versioned OSS writes acknowledge a new immutable provider generation.
+  // Unlike S3 conditional create, forbid-overwrite is not effective on a
+  // versioned OSS bucket. Durable original-attempt custody remains upstream.
+  sdk::GeneratePresignedUrlRequest request(bucket(), objectKey, sdk::Http::Put);
+  request.setExpires(std::time(nullptr) + 30);
+  request.HttpMetaData()["content-md5"] = contentMd5;
+  request.HttpMetaData()["content-type"] = "application/octet-stream";
+  if (encryption) {
+    request.HttpMetaData()["x-oss-server-side-encryption"] = encryption->algorithm();
+    if (!encryption->kmsKeyId().empty()) {
+      request.HttpMetaData()["x-oss-server-side-encryption-key-id"] = encryption->kmsKeyId();
+    }
+  }
+  const auto signedUrl = sign(request);
+
+  // Execute the PUT via libcurl.
+  OssPutReceipt transfer;
+  using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+  using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+  Curl curl(curl_easy_init(), curl_easy_cleanup);
+  if (!curl) throw std::runtime_error("Cannot initialize OSS artifact PUT transport");
+
+  std::string lengthStr = std::to_string(size);
+  Headers headers(curl_slist_append(nullptr, ("Content-Length: " + lengthStr).c_str()), curl_slist_free_all);
+  if (!headers) throw std::bad_alloc();
+  auto* extended = curl_slist_append(headers.get(), ("Content-MD5: " + contentMd5).c_str());
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+  extended = curl_slist_append(headers.get(), "Content-Type: application/octet-stream");
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+  extended = curl_slist_append(headers.get(), "Accept-Encoding: identity");
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+
+  if (encryption) {
+    auto append = [&](const std::string& header) {
+      auto* next = curl_slist_append(headers.get(), header.c_str());
+      if (!next) throw std::bad_alloc();
+      (void)headers.release();
+      headers.reset(next);
+    };
+    append("x-oss-server-side-encryption: " + encryption->algorithm());
+    if (!encryption->kmsKeyId().empty()) {
+      append("x-oss-server-side-encryption-key-id: " + encryption->kmsKeyId());
+    }
+  }
+  extended = curl_slist_append(headers.get(), "Expect:");
+  if (!extended) throw std::bad_alloc();
+  (void)headers.release();
+  headers.reset(extended);
+
+  auto opt = [&](CURLoption option, auto value) {
+    if (curl_easy_setopt(curl.get(), option, value) != CURLE_OK) {
+      throw std::runtime_error("OSS artifact PUT option failed");
+    }
+  };
+  opt(CURLOPT_URL, signedUrl.c_str());
+  opt(CURLOPT_PROTOCOLS_STR, "https");
+  opt(CURLOPT_PROXY, "");
+  opt(CURLOPT_NETRC, static_cast<long>(CURL_NETRC_IGNORED));
+  opt(CURLOPT_FOLLOWLOCATION, 0L);
+  opt(CURLOPT_SSL_VERIFYPEER, 1L);
+  opt(CURLOPT_SSL_VERIFYHOST, 2L);
+  opt(CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2));
+  if (!workerCaBundle_.empty()) opt(CURLOPT_CAINFO, workerCaBundle_.c_str());
+  opt(CURLOPT_NOSIGNAL, 1L);
+  opt(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+  opt(CURLOPT_FRESH_CONNECT, 1L);
+  opt(CURLOPT_FORBID_REUSE, 1L);
+  opt(CURLOPT_HTTP_CONTENT_DECODING, 0L);
+  opt(CURLOPT_CUSTOMREQUEST, "PUT");
+  opt(CURLOPT_UPLOAD, 1L);
+  opt(CURLOPT_UPLOAD_BUFFERSIZE, static_cast<long>(OssVersionedPutBody::kWindowBytes));
+  opt(CURLOPT_INFILESIZE_LARGE, static_cast<curl_off_t>(size));
+
+  struct ReadCtx {
+    OssVersionedPutBody& body;
+    std::exception_ptr failure;
+  } readCtx{body, {}};
+  opt(CURLOPT_READDATA, &readCtx);
+  opt(CURLOPT_READFUNCTION, +[](char* buffer, size_t size, size_t nmemb, void* ctx) noexcept -> size_t {
+    auto& r = *static_cast<ReadCtx*>(ctx);
+    if (size != 1 || r.failure) return CURL_READFUNC_ABORT;
+    try {
+      return r.body.read({buffer, nmemb});
+    } catch (...) {
+      r.failure = std::current_exception();
+      return CURL_READFUNC_ABORT;
+    }
+  });
+
+  opt(CURLOPT_HTTPHEADER, headers.get());
+  opt(CURLOPT_HEADERFUNCTION, +[](char* data, size_t size, size_t count, void* ctx) noexcept -> size_t {
+    if (size != 1) return 0;
+    return static_cast<OssPutReceipt*>(ctx)->observe({data, count}) ? count : 0;
+  });
+  opt(CURLOPT_HEADERDATA, &transfer);
+  // A successful PutObject has no response body. Do not silently consume
+  // unbounded provider payloads on this small control response.
+  opt(CURLOPT_WRITEFUNCTION, +[](char*, size_t, size_t, void*) noexcept -> size_t { return 0; });
+  opt(CURLOPT_CONNECTTIMEOUT_MS, 10000L);
+  opt(CURLOPT_TIMEOUT_MS, 60000L);
+
+  const auto result = curl_easy_perform(curl.get());
+  if (readCtx.failure) std::rethrow_exception(readCtx.failure);
+  if (result != CURLE_OK) {
+    throw std::runtime_error("OSS artifact PUT transport failed");
+  }
+  long httpCode = 0;
+  curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &httpCode);
+  const auto version = transfer.version();
+  if (httpCode != 200 || !transfer.admitted() || !body.complete()
+      || !boundedExactObjectField(version, 1024)) {
+    throw std::runtime_error("OSS artifact PUT lacks an authoritative version");
+  }
+  return version;
+}
+
 std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
     const pb::DataSplit& split, const pb::ObjectStoreExecutionBinding& storage,
     const std::string& tenant, const std::string& workerCaBundle) {
-  const auto source = pangrova::split::requireExactSourceIdentity(split);
+  return openPrivateOssSourceReader(pangrova::split::requireExactSourceIdentity(split), storage, tenant,
+      workerCaBundle);
+}
+std::unique_ptr<ScopedObjectVersionReader> openPrivateOssSourceReader(
+    const split::ExactSourceIdentity& source, const pb::ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, const std::string& workerCaBundle) {
   if (source.provider != pb::ExactObjectRevisionRef::PROVIDER_OSS) invalidScope();
   auto route = pangrova::split::requireExactSourceStorageRoute(source, storage, tenant);
   return openOssReader(source.object_key, source.provider_version, source.size,

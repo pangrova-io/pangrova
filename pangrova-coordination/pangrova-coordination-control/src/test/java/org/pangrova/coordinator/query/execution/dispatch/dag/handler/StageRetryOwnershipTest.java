@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.handler;
 
+// behaviour: query.stage-retry-ownership
+
 import org.pangrova.query.api.enums.StageState;
 
 import org.apache.calcite.jdbc.JavaTypeFactoryImpl;

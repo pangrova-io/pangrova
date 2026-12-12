@@ -82,11 +82,9 @@ else
 fi
 
 DEFAULT_JAVA_OPTS="-Xms512m -Xmx2g -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError -Djava.net.preferIPv4Stack=true"
-JAVA_OPTS="${PANGROVA_JAVA_OPTS:-$DEFAULT_JAVA_OPTS}"
-JAVA_OPTS="${JAVA_OPTS} -DPANGROVA_LOG_DIR=${PANGROVA_LOG_DIR} -DPANGROVA_ROLE=${ROLE}"
-if [[ -f "${PANGROVA_CONF_DIR}/logback.xml" ]]; then
-    JAVA_OPTS="-Dlogback.configurationFile=${PANGROVA_CONF_DIR}/logback.xml ${JAVA_OPTS}"
-fi
+# shellcheck source=pangrova-java-options.sh
+source "$SCRIPT_DIR/pangrova-java-options.sh"
+pangrova_java_options "$DEFAULT_JAVA_OPTS" "" false
 
 CONFIG_FILE="${PANGROVA_CONF_DIR}/shuffle.yml"
 DAEMON=false
@@ -117,10 +115,10 @@ fi
 echo "Starting Pangrova Shuffle Service..."
 echo "  CONFIG: $CONFIG_FILE"
 if [[ "$DAEMON" == "true" ]]; then
-    nohup "$JAVA" $JAVA_OPTS -cp "$CLASSPATH" "$MAIN_CLASS" "$CONFIG_FILE" \
+    nohup "$JAVA" "${JAVA_OPTS[@]}" -cp "$CLASSPATH" "$MAIN_CLASS" "$CONFIG_FILE" \
         > "$PANGROVA_LOG_DIR/${ROLE}.out" 2>&1 &
     echo $! > "$PID_FILE"
     echo "  PID:    $(cat "$PID_FILE") (daemon)"
 else
-    exec "$JAVA" $JAVA_OPTS -cp "$CLASSPATH" "$MAIN_CLASS" "$CONFIG_FILE"
+    exec "$JAVA" "${JAVA_OPTS[@]}" -cp "$CLASSPATH" "$MAIN_CLASS" "$CONFIG_FILE"
 fi

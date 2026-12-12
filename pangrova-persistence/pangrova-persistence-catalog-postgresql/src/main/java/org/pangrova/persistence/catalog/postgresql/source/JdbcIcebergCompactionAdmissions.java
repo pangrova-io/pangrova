@@ -13,6 +13,12 @@ final class JdbcIcebergCompactionAdmissions {
 
     static IcebergCompactionAdmission.Recorded record(Connection c, IcebergCompactionAdmission admission)
             throws SQLException {
+        var recorded = record(c, admission.reference());
+        return new IcebergCompactionAdmission.Recorded(admission, recorded.admittedAt());
+    }
+
+    static IcebergCompactionAdmission.RecordedReference record(Connection c,
+            IcebergCompactionAdmission.Reference admission) throws SQLException {
         if (c.getAutoCommit()) {
             throw new IllegalArgumentException("Iceberg compaction admission requires its catalog transaction");
         }
@@ -25,6 +31,29 @@ final class JdbcIcebergCompactionAdmissions {
             bind(insert, fingerprint, admission);
             insert.executeUpdate();
         }
+        return readRecorded(c, admission, fingerprint);
+    }
+
+    /** A Worker can only reopen the existing immutable run admission; never insert a replacement. */
+    static IcebergCompactionAdmission.RecordedReference reopen(Connection c,
+            IcebergCompactionAdmission.Reference admission) throws SQLException {
+        if (c.getAutoCommit()) {
+            throw new IllegalArgumentException("Original Iceberg admission requires its catalog transaction");
+        }
+        return readRecorded(c, admission, admission.plan().fingerprint());
+    }
+
+    /** Read only: a projected Worker group must retain the same original admission timestamp. */
+    static void requireRecorded(Connection c, IcebergCompactionAdmission.RecordedReference original)
+            throws SQLException {
+        if (c.getAutoCommit() || !readRecorded(c, original.admission(), original.admission().plan().fingerprint())
+                .equals(original)) {
+            throw new IllegalStateException("Original Iceberg compaction admission differs on projection");
+        }
+    }
+
+    private static IcebergCompactionAdmission.RecordedReference readRecorded(Connection c,
+            IcebergCompactionAdmission.Reference admission, String fingerprint) throws SQLException {
         // Reopen only the same input. An original run can never be reused for a different observed parent.
         try (var read = c.prepareStatement("""
                 SELECT admitted_at FROM iceberg_compaction_admissions
@@ -36,14 +65,14 @@ final class JdbcIcebergCompactionAdmissions {
                 if (!rows.next()) {
                     throw new IllegalStateException("Original Iceberg compaction admission differs");
                 }
-                return new IcebergCompactionAdmission.Recorded(admission,
+                return new IcebergCompactionAdmission.RecordedReference(admission,
                         rows.getObject(1, OffsetDateTime.class).toInstant());
             }
         }
     }
 
-    private static void bind(PreparedStatement statement, String fingerprint, IcebergCompactionAdmission admission)
-            throws SQLException {
+    private static void bind(PreparedStatement statement, String fingerprint,
+            IcebergCompactionAdmission.Reference admission) throws SQLException {
         var run = admission.run();
         statement.setString(1, fingerprint);
         statement.setObject(2, run.runId());

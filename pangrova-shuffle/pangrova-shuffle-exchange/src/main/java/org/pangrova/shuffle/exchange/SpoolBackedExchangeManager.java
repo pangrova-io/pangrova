@@ -8,7 +8,7 @@ import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.function.Function;
 
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.api.page.NativePage;
 import org.pangrova.shuffle.api.identity.ExchangeChannelContext;
 import org.pangrova.shuffle.api.spool.SpoolReadSelection;

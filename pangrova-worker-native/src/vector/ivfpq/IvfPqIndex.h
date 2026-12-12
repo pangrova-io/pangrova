@@ -55,7 +55,14 @@ class IvfPqIndex final {
       const IvfPqBuildContext& context = {});
   std::vector<IvfPqCandidate> search(
       const float* query, int64_t limit, int64_t probes) const;
-  bool save(const std::string& path) const;
+  // The process-cache index remains immutable; live search allocations
+  // and returned candidates use the executing task's owner.
+  resource::OwnerVector<IvfPqCandidate> search(
+      const float* query, int64_t limit, int64_t probes,
+      resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) const;
+  /** Write the immutable format in bounded chunks under the executing task. */
+  bool save(const std::string& path,
+      const std::function<void()>& checkpoint = [] {}) const;
   bool load(const std::string& path, uint64_t max_resident_bytes);
 
   static std::optional<uint64_t> residentBytesFromDisk(

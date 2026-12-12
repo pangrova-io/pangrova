@@ -35,6 +35,8 @@ statement
     | alterTable                     #alterTableStatement
     | callStatement                  #callProcedureStatement
     | createTable                    #createTableStatement
+    | registerTable                  #registerTableStatement
+    | unregisterTable                #unregisterTableStatement
     | createView                     #createViewStatement
     | createSemanticView             #createSemanticViewStatement
     | publishSemanticView            #publishSemanticViewStatement
@@ -144,7 +146,7 @@ privilegeName
     ;
 
 privilegeObjectType
-    : TABLE | SCHEMA | CATALOG | VOLUME | STAGE | STORAGE PROFILE | STORAGE_PROFILE
+    : TABLE | SCHEMA | CATALOG | VOLUME | STAGE | STORAGE PROFILE | STORAGE_PROFILE | MODEL
     ;
 
 // --- Incremental Read ---
@@ -401,7 +403,7 @@ expression
 primaryExpression
     : literal                                                       #literalExpr
     | QUESTION                                                      #parameterMarkerExpr
-    | CAST LPAREN expression AS castType RPAREN                     #castExpr
+    | CAST LPAREN expression AS columnType RPAREN                     #castExpr
     | EXTRACT LPAREN extractField FROM expression RPAREN            #extractExpr
     | SUBSTRING LPAREN expression FROM expression FOR expression RPAREN #substringFromForExpr
     | ARRAY LBRACKET (expression (COMMA expression)*)? RBRACKET     #arrayConstructorExpr
@@ -426,16 +428,6 @@ namedField
 
 extractField
     : YEAR | MONTH | DAY | HOUR | MINUTE | SECOND
-    ;
-
-castType
-    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIMESTAMP | STRING_TYPE
-    | FLOAT | TINYINT | SMALLINT | VARBINARY | UUID
-    | (DECIMAL | NUMERIC) (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
-    | VARCHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
-    | ARRAY LPAREN castType RPAREN
-    | MAP LPAREN castType COMMA castType RPAREN
-    | STRUCT LPAREN structField (COMMA structField)* RPAREN
     ;
 
 windowSpec
@@ -479,6 +471,7 @@ literal
     | FALSE                             #booleanFalse
     | NULL                              #nullLiteral
     | DATE STRING_LITERAL               #dateLiteral
+    | TIME STRING_LITERAL               #timeLiteral
     | UUID STRING_LITERAL               #uuidLiteral
     | TIMESTAMP WITH TIME ZONE STRING_LITERAL  #timestampWithTimeZoneLiteral
     | TIMESTAMP STRING_LITERAL          #timestampLiteral
@@ -735,11 +728,12 @@ dtRefreshMode
     ;
 
 incrementalStrategy
-    : AUTO                 #autoIncrementalStrategy
-    | APPEND_ONLY          #appendOnlyIncrementalStrategy
-    | PARTITION_REPLACE    #partitionReplaceIncrementalStrategy
-    | AFFECTED_KEY         #affectedKeyIncrementalStrategy
-    | CDC                  #cdcIncrementalStrategy
+    : AUTO
+    | namedIncrementalStrategy
+    ;
+
+namedIncrementalStrategy
+    : APPEND_ONLY | PARTITION_REPLACE | AFFECTED_KEY | CDC
     ;
 
 alterDynamicTable
@@ -747,7 +741,8 @@ alterDynamicTable
     | ALTER DYNAMIC TABLE qualifiedName RESUME                                  #alterDtResume
     | ALTER DYNAMIC TABLE qualifiedName REFRESH                                 #alterDtRefresh
     | ALTER DYNAMIC TABLE qualifiedName SET TARGET_LAG EQ STRING_LITERAL        #alterDtSetTargetLag
-    | ALTER DYNAMIC TABLE qualifiedName SET REFRESH_MODE EQ dtRefreshMode       #alterDtSetRefreshMode
+    | ALTER DYNAMIC TABLE qualifiedName SET REFRESH_MODE EQ dtRefreshMode
+        (INCREMENTAL_STRATEGY EQ namedIncrementalStrategy)?                      #alterDtSetRefreshMode
     | ALTER DYNAMIC TABLE qualifiedName RENAME TO qualifiedName                 #alterDtRename
     | ALTER DYNAMIC TABLE qualifiedName REDEFINE AS query                       #alterDtRedefine
     | ALTER DYNAMIC TABLE qualifiedName BACKFILL EMBEDDING columnName=identifier #alterDtBackfillEmbedding
@@ -1118,6 +1113,14 @@ createTable
       AS setQuery                                                   #createTableAsSelect
     ;
 
+registerTable
+    : REGISTER TABLE qualifiedName LOCATION STRING_LITERAL VERSION INTEGER_LITERAL
+    ;
+
+unregisterTable
+    : UNREGISTER TABLE qualifiedName
+    ;
+
 createSchema
     : CREATE SCHEMA (IF NOT EXISTS)? qualifiedName
     ;
@@ -1142,8 +1145,10 @@ autoEmbeddingClause
     ;
 
 columnType
-    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIMESTAMP | STRING_TYPE | UUID
+    : BIGINT | INT | INTEGER | DOUBLE PRECISION_KW? | BOOLEAN | DATE | TIME | TIMESTAMP | STRING_TYPE | UUID
     | VARCHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
+    | CHAR (LPAREN length=INTEGER_LITERAL RPAREN)?
+    | REAL
     | VARBINARY
     | DECIMAL (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
     | NUMERIC (LPAREN precision=INTEGER_LITERAL (COMMA scale=INTEGER_LITERAL)? RPAREN)?
@@ -1191,7 +1196,20 @@ dropTable
 
 insertInto
     : INSERT INTO qualifiedName (LPAREN columnNameList RPAREN)?
-      VALUES valuesList
+      VALUES insertValuesList
+    ;
+
+insertValuesList
+    : insertValueTuple (COMMA insertValueTuple)*
+    ;
+
+insertValueTuple
+    : LPAREN insertValue (COMMA insertValue)* RPAREN
+    ;
+
+insertValue
+    : DEFAULT
+    | expression
     ;
 
 // --- INSERT OVERWRITE ---
@@ -1401,6 +1419,8 @@ TBLPROPERTIES : T B L P R O P E R T I E S;
 BIGINT      : B I G I N T;
 INT         : I N T;
 VARCHAR     : V A R C H A R;
+CHAR        : C H A R;
+REAL        : R E A L;
 VARBINARY   : V A R B I N A R Y;
 DOUBLE      : D O U B L E;
 BOOLEAN     : B O O L E A N;
@@ -1624,6 +1644,8 @@ BRANCHES    : B R A N C H E S;
 TAG         : T A G;
 TAGS        : T A G S;
 ADOPT       : A D O P T;
+REGISTER    : R E G I S T E R;
+UNREGISTER  : U N R E G I S T E R;
 UNLINK      : U N L I N K;
 MAIN        : M A I N;
 USE         : U S E;
@@ -1758,7 +1780,7 @@ nonReservedKeyword
     | TBLPROPERTIES | BIGINT | INT | VARCHAR | VARBINARY | DOUBLE | BOOLEAN | DATE | OFFSET
     | TIMESTAMP | STRING_TYPE | INTEGER | UUID
     | OUTER | OVER | PARTITION | FILTER
-    | DECIMAL | NUMERIC | FLOAT | TINYINT | SMALLINT | VECTOR | ARRAY | MAP | STRUCT
+    | DECIMAL | NUMERIC | FLOAT | TINYINT | SMALLINT | VECTOR | ARRAY | MAP | STRUCT | CHAR | REAL
     | PRIMARY | KEY | ENFORCED
     | DELETE | UPDATE | MERGE | USING | MATCHED | THEN | IS
     | OVERWRITE | ADD | COLUMN | RENAME | TO | SCHEMAS | SCHEMA | TABLES | CONTROLS
@@ -1796,5 +1818,6 @@ nonReservedKeyword
     | STORAGE | STORAGE_PROFILE | PROFILE | PROFILES | COPY | FILE_FORMAT | PATTERN
     | VOLUME | VOLUMES | STAGE | STAGES | MANAGED | EXTERNAL | INTERNAL
     | LOCATION | URL | OWNER | DIRECTORY | ENABLE | SUBPATH | LIST | REMOVE
+    | REGISTER | UNREGISTER
     | RETAIN | DAYS | REPLACE
     ;

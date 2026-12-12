@@ -1,5 +1,8 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.protocol.catalog.LanceSourceDefinitions;
+import org.pangrova.protocol.catalog.enums.RealtimeInitializationOperation;
+import org.pangrova.protocol.catalog.enums.LanceIndexCommandOperation;
 import org.pangrova.persistence.catalog.postgresql.enums.RetainedSourceSnapshotOperation;
 import org.pangrova.connector.api.enums.LogicalRowIdOperation;
 import java.util.OptionalLong;
@@ -7,6 +10,8 @@ import org.pangrova.connector.api.metadata.RetainedIcebergSnapshot;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.rollbackAfterFailure;
 
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
+import org.pangrova.connector.api.exception.SchemaNotEmptyException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.exception.SourcePublicationRetryableException;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.connector.api.metadata.SourceCleanupAbsenceProof;
@@ -22,9 +27,11 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceRealtimeEventInitializationIntent;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 
 import org.pangrova.persistence.jdbc.api.security.model.CurrentModelAuthority;
 import org.pangrova.persistence.workflow.api.security.TableControlWriteAuthority;
@@ -41,11 +48,31 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
 import org.pangrova.protocol.catalog.IcebergCompactionAdmission;
+import org.pangrova.protocol.catalog.IcebergCatalogPublication;
+import org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.SourcePreparationReceipt;
+import org.pangrova.protocol.catalog.HostSourceMutationAuthority;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
+import org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance;
+import org.pangrova.protocol.catalog.SourceMutationEvidence.Request;
+import org.pangrova.protocol.catalog.SourceMutationEvidence.Response;
+import org.pangrova.protocol.catalog.RealtimeEventInitializationEvidence;
+import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.connector.api.metadata.SourceRowDeletionIntent;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceInitialOssBlobDefinition;
+import org.pangrova.protocol.catalog.SourceMutationOutput;
+import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof;
+import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -63,11 +90,37 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import org.pangrova.protocol.catalog.enums.SourceMutationOutputKind;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.protocol.catalog.CompactionStageRequest;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation;
+import org.pangrova.protocol.catalog.LanceOrdinaryPreparationRequest;
+import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
+import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
+import org.pangrova.protocol.catalog.LanceOfficialIndexEvidence;
+import org.pangrova.protocol.catalog.LanceScalarIndexProposal;
+import org.pangrova.protocol.catalog.LanceOfficialIndexProposal;
+import org.pangrova.protocol.catalog.LanceScalarIndexCommandProof;
+import org.pangrova.protocol.catalog.LanceOfficialIndexCommandProof;
 
 /** Sole metadata authority for managed immutable source manifests and their durable write intents. */
 public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, SourceExactClosureAuthority,
+        HostSourceMutationAuthority, LanceBlobStageAuthority,
         org.pangrova.protocol.catalog.PaimonServingCatalog.Provider,
-        org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider {
+        org.pangrova.protocol.catalog.PaimonCompactionAuthority.Provider, IcebergCompactionAdmission.Provider,
+        LanceCompactionAuthority, LanceCompactionAuthority.Provider, LanceOrdinaryFileAuthority,
+        LanceScalarIndexAuthority, LanceOfficialIndexAuthority, SourceRealtimeEventInitializationAuthority,
+        RealtimeEventHistoryAuthority {
     private static final String HEAD_KEY = "catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
         + "AND schema_name=? AND table_name=?";
     private static final int RESERVATION_GENERATION_PARAMETER = 11;
@@ -89,11 +142,71 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final Function<String, ExecutionAnchor> currentOwner;
     private final ExecutionTransactionFence executionFence;
     private final JdbcCatalogWriteGuard guard;
+    private final IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier;
+    private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
+    private final java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+            paimonOssLogicalRead;
+    private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
+            (source, settlements, request) -> {
+                throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+            };
 
     /** Borrows the assembly-owned source; transactions close connections, never the shared source. */
     public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
         Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
         CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION);
+    }
+
+    /** Installs the trusted format verifier without changing catalog or production admission. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification.NONE);
+    }
+
+    /** Supplies the independent retained MOW role without changing the original catalog or write authority. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, paimonMow, ignored -> false);
+    }
+
+    /** Both independent Paimon roles share the existing catalog, journal and authorization ownership. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+                    paimonOssLogicalRead) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+                    paimonOssLogicalRead) {
+        this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
+        this.paimonMow = Objects.requireNonNull(paimonMow);
+        this.icebergFinalVerifier = Objects.requireNonNull(icebergFinalVerifier);
         this.dataSource = Objects.requireNonNull(dataSource);
         this.deployment = Objects.requireNonNull(deployment);
         this.externalSources = new JdbcExternalSourceRegistrationAuthority(deployment);
@@ -103,13 +216,317 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public LanceOrdinaryFileAuthority.Session openOrdinaryFile(LanceOrdinaryFileAuthority.Original original) {
+        var issued = LanceOrdinaryFileAuthority.Issued.require(original);
+        var owner = currentOwner.apply(issued.executionId());
+        if (!deployment.equals(issued.deployment()) || owner == null
+                || !owner.executionId().equals(issued.executionId())
+                || !owner.ownerId().equals(issued.ownerId())
+                || !owner.ownerIncarnation().equals(issued.ownerIncarnation())
+                || owner.fencingToken() != issued.ownerToken()) {
+            throw new SecurityException("Ordinary file differs from the original execution owner");
+        }
+        var context = transaction(c -> ordinaryFileContext(c, issued, owner));
+        var transactions = new JdbcLanceOrdinaryFileSlots.Transactions() {
+            @Override public <T> T run(JdbcLanceOrdinaryFileSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    if (!ordinaryFileContext(c, issued, owner).equals(context)) {
+                        throw new SecurityException("Ordinary file differs from its original durable scope");
+                    }
+                    return operation.run(c);
+                });
+            }
+        };
+        return new JdbcLanceOrdinaryFileSlots(issued, context, transactions);
+    }
+
+    private JdbcLanceOrdinaryFileSlots.Context ordinaryFileContext(Connection c,
+            LanceOrdinaryFileAuthority.Issued issued, ExecutionAnchor owner) throws SQLException {
+        AuthorizationTransactionGate.lockPublication(c);
+        requireExecutionOwner(c, owner);
+        var source = issued.source();
+        guard.requireCatalog(c, source.key().tenant());
+        if (!issued.matchesCatalog(guard.currentDeclaration(c))) {
+            throw new SecurityException("Ordinary file differs from the original catalog declaration");
+        }
+        guard.requireOrdinaryFileAuthority(c, issued);
+        requireBase(head(c, source.key(), false), source);
+        if (source.version() > 0) {
+            var accepted = exactSnapshot(c, source, true);
+            var manifest = JdbcSourceExactClosures.accepted(c, accepted.reference()).orElseThrow().manifest();
+            if (!issued.baseManifest().equals(Optional.of(manifest))) {
+                throw new IllegalArgumentException("Ordinary APPEND differs from the original accepted manifest");
+            }
+        }
+        var location = JdbcSourceNamespace.projectOrdinaryWriteLocation(c, deployment,
+                source.key().tenant(), source.datasetUri());
+        return JdbcLanceOrdinaryFileSlots.requireActive(c, issued,
+                new org.pangrova.protocol.catalog.CatalogObjectMembership.Scope(
+                        location.revisionScopeSha256(), source.datasetUri()));
+    }
+
+    @Override
     public org.pangrova.protocol.catalog.PaimonServingCatalog paimonServingCatalog() {
-        return new JdbcPaimonServingCatalog(dataSource, deployment);
+        return new JdbcPaimonServingCatalog(dataSource, deployment, paimonOssLogicalRead);
     }
 
     @Override
     public org.pangrova.protocol.catalog.PaimonCompactionAuthority paimonCompactionAuthority() {
         return new JdbcPaimonCompactionAuthority(dataSource, deployment);
+    }
+
+    @Override public org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification
+            paimonMowCompactionQualification() {
+        return (declaration, tenant) -> deployment.equals(declaration.deployment())
+                && paimonMow.qualifies(declaration, tenant);
+    }
+
+    @Override
+    public LanceCompactionAuthority lanceCompactionAuthority() {
+        return this;
+    }
+
+    @Override
+    public LanceCompactionAuthority.StageSource openPlanningSource(
+            LanceCompactionAuthority.PlanningAdmission admission) {
+        Objects.requireNonNull(admission);
+        var request = admission.request();
+        var key = request.key();
+        var expected = currentOwner.apply(request.run().runId().toString());
+        return transaction(c -> {
+            requireExecutionOwner(c, expected);
+            guard.requireCatalog(c, key.tenant());
+            var declaration = guard.currentDeclaration(c);
+            if (!deployment.equals(admission.source().reference().deployment())
+                    || !"lance".equals(declaration.provider())
+                    || !request.matchesDeployment(declaration)) {
+                throw new IllegalStateException("Original Lance planning catalog differs");
+            }
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(c, deployment, request, expected);
+            var original = requireOriginalCompactionHead(c, admission.source());
+            originalCompactionScope(c, original);
+            var inventory = completeCompactionInventory(c, original.reference());
+            return LanceCompactionAuthority.StageSource.complete(original.reference(), request,
+                    inventory.closure(), inventory.data());
+        });
+    }
+
+    @Override
+    public LanceCompactionAuthority.Stage openStage(LanceCompactionAuthority.Admission admission,
+            CompactionStageRequest request) {
+        Objects.requireNonNull(admission);
+        Objects.requireNonNull(request);
+        if (!request.key().equals(admission.source().table().key())
+                || !request.principal().equals(admission.principal())
+                || !request.attempt().plan().equals(admission.plan()) || !request.deployment().equals(deployment)) {
+            throw new IllegalArgumentException("Lance stage differs from the original maintenance admission");
+        }
+        var expected = currentOwner.apply(admission.plan().run().runId().toString());
+        var scope = new CatalogObjectMembership.Scope(admission.source().reference().exactRevisionScopeSha256(),
+                admission.source().table().datasetUri());
+        var transactions = new JdbcMaintenanceObjectSlots.Transactions() {
+            @Override
+            public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    var original = requireOriginalCompactionSource(c, admission, expected);
+                    request.requireDeployment(guard.currentDeclaration(c));
+                    if (!scope.equals(originalCompactionScope(c, original))) {
+                        throw new IllegalStateException("Original Lance maintenance storage scope differs");
+                    }
+                    JdbcMaintenanceObjectSlots.requireOriginalIssuance(c, request);
+                    return operation.run(c);
+                });
+            }
+        };
+        var source = transactions.run(c -> {
+            var reference = admission.source().reference();
+            var inventory = completeCompactionInventory(c, reference);
+            return LanceCompactionAuthority.StageSource.complete(reference, request,
+                    inventory.closure(), inventory.data());
+        });
+        var session = new JdbcMaintenanceObjectSlots(request, scope, transactions);
+        return new LanceCompactionAuthority.Stage(source, session);
+    }
+
+    private record CompleteCompactionInventory(AcceptedSourceClosure closure, List<ExactReceipt> data) {}
+
+    private CompleteCompactionInventory completeCompactionInventory(Connection c,
+            AcceptedSourceSnapshot reference) throws SQLException {
+        var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
+        if (closure.dataObjects() <= 0 || closure.dataObjects() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalStateException("Ordinary maintenance complete source exceeds its bounded cohort");
+        }
+        var data = new ArrayList<CatalogObjectMembership.ExactReceipt>((int) closure.dataObjects());
+        JdbcSourceExactClosures.visitAcceptedMembers(c, reference, member -> {
+            if (data.size() >= closure.dataObjects()) {
+                throw new IllegalStateException("Ordinary maintenance receipt inventory exceeds its seal");
+            }
+            data.add(member);
+        });
+        return new CompleteCompactionInventory(closure, List.copyOf(data));
+    }
+
+    private SourceSnapshot requireOriginalCompactionSource(Connection c, LanceCompactionAuthority.Admission admission,
+            ExecutionAnchor expected) throws SQLException {
+        var key = admission.source().table().key();
+        requireExecutionOwner(c, expected);
+        guard.requireCatalog(c, key.tenant());
+        if (!"lance".equals(guard.currentDeclaration(c).provider())) {
+            throw new SecurityException("Expected the original enrolled Lance catalog");
+        }
+        JdbcCatalogMaintenanceFence.requireWorkerCurrent(c, deployment, key, admission.principal(),
+                admission.plan(), expected);
+        return requireOriginalCompactionHead(c, admission.source());
+    }
+
+    private SourceSnapshot requireOriginalCompactionHead(Connection c, SourceSnapshot source) throws SQLException {
+        var key = source.table().key();
+        var base = head(c, key, true);
+        requireBase(base, source.table());
+        JdbcSourceNamespace.requireCurrent(c, deployment, base.datasetUri());
+        var original = exactSnapshot(c, base);
+        if (!sameReference(original.reference(), source.reference())) {
+            throw new IllegalStateException("Lance compaction lost its exact accepted source");
+        }
+        JdbcSourceExactClosures.accepted(c, original.reference()).orElseThrow(
+                () -> new IllegalStateException("Lance compaction requires original exact closure"));
+        return original;
+    }
+
+    @Override
+    public MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(
+            LanceCompactionAuthority.Admission admission, long pageOrdinal, CompactionStage.Receipt receipt) {
+        Objects.requireNonNull(admission);
+        var expected = currentOwner.apply(admission.plan().run().runId().toString());
+        return transaction(connection -> {
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            var scope = originalCompactionScope(connection, original);
+            return JdbcSettledMaintenanceStageObjects.read(connection, admission.plan(), pageOrdinal, receipt, scope,
+                    LanceCompactionAuthority.stageResultUri(scope.tableRoot(), receipt.identity().attemptId()));
+        });
+    }
+
+    private CatalogObjectMembership.Scope originalCompactionScope(Connection connection, SourceSnapshot original)
+            throws SQLException {
+        var scope = new CatalogObjectMembership.Scope(original.reference().exactRevisionScopeSha256(),
+                original.table().datasetUri());
+        if (!scope.namespaceId().equals(JdbcSourceNamespace.exactRevisionScope(
+                connection, deployment, original.table().datasetUri()))) {
+            throw new IllegalStateException("Original Lance maintenance storage scope differs");
+        }
+        return scope;
+    }
+
+    @Override
+    public SourcePublicationReservation reservePublication(LanceCompactionAuthority.Admission admission,
+            CompactionMaintenance.SettlementSource settlements) {
+        return reserveCompactionPublication(admission, settlements, false);
+    }
+
+    @Override
+    public SourcePublicationReservation reserveVerifiedPublication(LanceCompactionAuthority.Admission admission,
+            CompactionMaintenance.SettlementSource settlements) {
+        return reserveCompactionPublication(admission, settlements, true);
+    }
+
+    @Override
+    public LanceCompactionAuthority.FinalPublication openPublicationObjects(
+            LanceCompactionAuthority.Admission admission, CompactionMaintenance.SettlementSource settlements) {
+        var reservation = reserveVerifiedPublication(admission, settlements);
+        var expected = currentOwner.apply(reservation.executionId());
+        var startedAt = transaction(connection -> {
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            requireFinalCompactionReservation(connection, reservation, expected, original);
+            try (var query = connection.prepareStatement(
+                    "SELECT started_at FROM table_control_maintenance_run WHERE run_id=?")) {
+                query.setObject(1, admission.plan().run().runId());
+                try (var row = query.executeQuery()) {
+                    if (!row.next()) throw new IllegalStateException("Original maintenance run is absent");
+                    return row.getObject(1, java.time.OffsetDateTime.class).toInstant();
+                }
+            }
+        });
+        var scope = new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(),
+                reservation.base().datasetUri());
+        var objects = new JdbcMaintenanceObjectSlots(admission, reservation, scope,
+                new JdbcMaintenanceObjectSlots.Transactions() {
+                    @Override
+                    public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                        return transaction(connection -> {
+                            var original = requireOriginalCompactionSource(connection, admission, expected);
+                            requireFinalCompactionReservation(connection, reservation, expected, original);
+                            return operation.run(connection);
+                        });
+                    }
+                });
+        objects.requireActive();
+        return new LanceCompactionAuthority.FinalPublication(reservation, startedAt, objects);
+    }
+
+    private void requireFinalCompactionReservation(Connection connection, SourcePublicationReservation reservation,
+            ExecutionAnchor expected, SourceSnapshot original) throws SQLException {
+        if (!requireExistingCompactionReservation(connection, reservation, expected)
+                || !sameReference(original.reference(), reservation.baseSnapshot().orElseThrow())
+                || !originalCompactionScope(connection, original).namespaceId()
+                        .equals(reservation.exactRevisionScopeSha256())) {
+            throw new IllegalStateException("Final metadata must retain its original complete maintenance reservation");
+        }
+        String state = requireReservation(connection, reservation, false);
+        if (!"PREPARING".equals(state) && !"PREPARED".equals(state)) {
+            throw new IllegalStateException("Final metadata crossed its original publication barrier");
+        }
+        requireScopedReservation(connection, reservation);
+    }
+
+    private SourcePublicationReservation reserveCompactionPublication(LanceCompactionAuthority.Admission admission,
+            CompactionMaintenance.SettlementSource settlements, boolean physical) {
+        Objects.requireNonNull(admission);
+        var plan = admission.plan();
+        var key = admission.source().table().key();
+        String executionId = plan.run().runId().toString();
+        ExecutionAnchor expected = currentOwner.apply(executionId);
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            String settled = JdbcLanceCompactionSettlement.requireComplete(connection, plan, settlements,
+                    physical ? Optional.of(originalCompactionScope(connection, original)) : Optional.empty());
+            var reservation = mutationReservation(executionId, original, admission.fingerprint(settled));
+            if (!requireExistingCompactionReservation(connection, reservation, expected)) {
+                // Common existing single-version source candidate storage, not the
+                // ordinary write/schema/Blob admission or publication authority.
+                insertMutationReservation(connection, reservation, expected);
+            }
+            String state = requireReservation(connection, reservation, false);
+            if (!"PREPARING".equals(state) && !"PREPARED".equals(state)) {
+                throw new IllegalStateException("Rewrite reservation crossed its source publication barrier");
+            }
+            requireScopedReservation(connection, reservation);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            requireExecutionOwner(connection, expected);
+            JdbcCatalogMaintenanceFence.requireWorkerCurrent(connection, deployment, key,
+                    admission.principal(), plan, expected);
+            return reservation;
+        });
+    }
+
+    private static boolean requireExistingCompactionReservation(Connection connection,
+            SourcePublicationReservation reservation, ExecutionAnchor owner) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT fingerprint,intent_owner_id,intent_owner_incarnation,intent_owner_token
+                FROM managed_source_publications WHERE execution_id=? FOR UPDATE
+                """)) {
+            statement.setString(1, reservation.executionId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) return false;
+                if (!reservation.fingerprint().equals(row.getString(1))
+                        || !owner.ownerId().equals(row.getString(2))
+                        || !owner.ownerIncarnation().equals(row.getString(3))
+                        || owner.fencingToken() != row.getLong(4)) {
+                    throw new IllegalStateException("Original durable Lance compaction reservation differs");
+                }
+                return true;
+            }
+        }
     }
 
     private void requireExecutionOwner(Connection connection, ExecutionAnchor expected) throws SQLException {
@@ -124,32 +541,322 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.metadata.IcebergInitialWriteSeed> initialIcebergWriteSeed(
+            SourceTableKey key) {
+        return transaction(c -> JdbcIcebergInitialSeedReads.current(c, deployment, key)
+                .map(JdbcIcebergInitialSeedReads.Seed::view));
+    }
+
+    @Override
     public Optional<IcebergCompactionAdmission> prepareIcebergCompaction(
             SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
-        return transaction(c -> prepareCompaction(c, key, principal, run));
+        return transaction(c -> {
+            var prepared = prepareCompaction(c, key, principal, run);
+            return prepared.isEmpty() ? Optional.empty() : Optional.of(prepared.orElseThrow().materialize(c));
+        });
     }
 
     @Override
     public Optional<IcebergCompactionAdmission.Recorded> admitIcebergCompaction(
             SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
         return transaction(c -> {
-            var original = prepareCompaction(c, key, principal, run);
-            if (original.isEmpty()) return Optional.empty();
-            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, original.orElseThrow()));
+            var prepared = prepareCompaction(c, key, principal, run);
+            if (prepared.isEmpty()) return Optional.empty();
+            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, prepared.orElseThrow().materialize(c)));
         });
     }
 
-    private Optional<IcebergCompactionAdmission> prepareCompaction(Connection c, SourceTableKey key,
+    @Override
+    public Optional<IcebergCompactionAdmission.Reference> prepareIcebergCompactionReference(
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        return transaction(c -> prepareCompaction(c, key, principal, run).map(PreparedIcebergCompaction::reference));
+    }
+
+    @Override
+    public Optional<IcebergCompactionAdmission.RecordedReference> admitIcebergCompactionReference(
+            SourceTableKey key, String principal, ConnectorMaintenanceRun run) {
+        return transaction(c -> {
+            var prepared = prepareCompaction(c, key, principal, run);
+            if (prepared.isEmpty()) return Optional.empty();
+            return Optional.of(JdbcIcebergCompactionAdmissions.record(c, prepared.orElseThrow().reference()));
+        });
+    }
+
+    @Override
+    public IcebergCompactionAdmission.PlanningSource openIcebergCompactionPlanning(
+            IcebergCompactionAdmission.RecordedReference original,
+            CompactionPlanningRequest request) {
+        var expected = currentOwner.apply(request.run().runId().toString());
+        return transaction(c -> {
+            requireExecutionOwner(c, expected);
+            var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
+                    expected);
+            return new IcebergCompactionAdmission.PlanningSource(original, parent.declaration(), request,
+                    () -> transaction(active -> {
+                        requireExecutionOwner(active, expected);
+                        JdbcIcebergRetainedSnapshots.requirePlanningCurrent(active, deployment, original, request,
+                                expected);
+                        return null;
+                    }), uri -> transaction(active -> {
+                        requireExecutionOwner(active, expected);
+                        return JdbcIcebergRetainedSnapshots.planningMetadata(active, deployment, original, request,
+                                expected, uri);
+                    }));
+        });
+    }
+
+    @Override
+    public IcebergCompactionAdmission.StageSource openIcebergCompactionStage(CompactionStageRequest request) {
+        Objects.requireNonNull(request);
+        var expected = currentOwner.apply(request.attempt().plan().run().runId().toString());
+        var selected = transaction(c -> {
+            requireExecutionOwner(c, expected);
+            return JdbcIcebergRetainedSnapshots.openCompactionStage(c, deployment, request, expected);
+        });
+        var original = selected.original();
+        var scope = original.admission().parent().plan().scope();
+        var transactions = new JdbcMaintenanceObjectSlots.Transactions() {
+            @Override
+            public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requireCompactionStageCurrent(c, original, request, expected);
+                    return operation.run(c);
+                });
+            }
+        };
+        return new IcebergCompactionAdmission.StageSource(original, selected.declaration(), request,
+                selected.metadata(), () -> transactions.run(c -> null), sdkGroup -> {
+                    var members = transaction(c -> {
+                        requireExecutionOwner(c, expected);
+                        return JdbcIcebergRetainedSnapshots.projectCompactionGroup(c, original, request,
+                                expected, sdkGroup);
+                    });
+                    return new IcebergCompactionAdmission.StageObjects(members,
+                            new JdbcMaintenanceObjectSlots(request, scope, transactions));
+                });
+    }
+
+    @Override
+    public void completeIcebergCompactionNoRewrite(IcebergCompactionAdmission.PublicationInput input,
+            CompactionPlanPage empty) {
+        if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
+            throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+        }
+        JdbcIcebergNoRewrite.requireEmpty(input, empty);
+        var expected = currentOwner.apply(input.plan().run().runId().toString());
+        transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            requireIcebergFinalOriginal(c, input);
+            JdbcIcebergNoRewrite.lockRun(c, input.plan().run().runId());
+            if (JdbcIcebergNoRewrite.completed(c, input, empty)) return null;
+            JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, input.original(), input.request(),
+                    expected);
+            requireIssuedIcebergPlan(c, input.plan());
+            JdbcIcebergNoRewrite.complete(c, input, empty);
+            if (!JdbcIcebergNoRewrite.completed(c, input, empty)) {
+                throw new IllegalStateException("Original Iceberg empty settlement is not durably completed");
+            }
+            return null;
+        });
+    }
+
+    @Override
+    public IcebergCompactionAdmission.SettledSource openIcebergCompactionSettlements(
+            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements) {
+        Objects.requireNonNull(input);
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var expected = currentOwner.apply(plan.run().runId().toString());
+        var scope = original.admission().parent().plan().scope();
+        var ready = transaction(c -> {
+            requireExecutionOwner(c, expected);
+            var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
+                    expected);
+            requireIssuedIcebergPlan(c, plan);
+            var seal = JdbcCompactionSettlement.requireComplete(c, plan, settlements,
+                    Optional.of(new JdbcCompactionSettlement.Physical(scope,
+                            id -> IcebergCompactionAdmission.stageResultUri(scope.tableRoot(), id),
+                        IcebergCompactionAdmission::isDeleteAwareReference)),
+                    "Iceberg", "pangrova-iceberg-compaction-physical-settlement-v1");
+            return new IcebergSettledReference(parent.declaration(), seal);
+        });
+        return icebergSettledSource(input, expected, ready);
+    }
+
+    private IcebergCompactionAdmission.SettledSource icebergSettledSource(
+            IcebergCompactionAdmission.PublicationInput input, ExecutionAnchor expected,
+            IcebergSettledReference ready) {
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var scope = original.admission().parent().plan().scope();
+        return new IcebergCompactionAdmission.SettledSource(input, ready.declaration(), ready.seal(),
+                () -> transaction(c -> {
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
+                    return null;
+                }), (pageOrdinal, receipt) -> transaction(c -> {
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
+                    return JdbcSettledMaintenanceStageObjects.read(c, plan, pageOrdinal, receipt, scope,
+                            IcebergCompactionAdmission.stageResultUri(scope.tableRoot(),
+                                    receipt.identity().attemptId()),
+                            IcebergCompactionAdmission::isDeleteAwareReference);
+                }));
+    }
+
+    @Override
+    public IcebergCompactionAdmission.FinalMetadataSource openIcebergCompactionFinalMetadata(
+            IcebergCompactionAdmission.PublicationInput input, CompactionMaintenance.SettlementSource settlements) {
+        if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
+            throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+        }
+        Objects.requireNonNull(input);
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var expected = currentOwner.apply(plan.run().runId().toString());
+        var ready = transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request,
+                    expected);
+            requireIssuedIcebergPlan(c, plan);
+            return new IcebergFinalInput(parent.declaration(),
+                    JdbcIcebergCatalogPublication.compactionInput(c, input, parent, settlements, false));
+        });
+        return icebergFinalSource(input, expected, ready);
+    }
+
+    private IcebergCompactionAdmission.FinalMetadataSource icebergFinalSource(
+            IcebergCompactionAdmission.PublicationInput input, ExecutionAnchor expected, IcebergFinalInput ready) {
+        var original = input.original();
+        var request = input.request();
+        var plan = input.plan();
+        var settled = icebergSettledSource(input, expected,
+                new IcebergSettledReference(ready.declaration(), ready.input().settlementSha256()));
+        var transactions = new JdbcMaintenanceObjectSlots.Transactions() {
+            @Override
+            public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                return transaction(c -> {
+                    AuthorizationTransactionGate.lockPublication(c);
+                    requireExecutionOwner(c, expected);
+                    JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, original, request, expected);
+                    requireIssuedIcebergPlan(c, plan);
+                    return operation.run(c);
+                });
+            }
+        };
+        return new IcebergCompactionAdmission.FinalMetadataSource(settled, ready.input().parent(),
+                ready.input().receipts(), new JdbcIcebergCompactionMetadataAuthority(
+                        original.admission().plan(), transactions));
+    }
+
+    private record IcebergFinalInput(SourceCatalogDeclaration declaration,
+            JdbcIcebergCatalogPublication.CompactionInput input) {}
+
+    @Override
+    public IcebergCompactionTerminalEvidence publishIcebergCompaction(IcebergCompactionAdmission.PublicationInput input,
+            CompactionMaintenance.SettlementSource settlements, IcebergCatalogPublication.Request request)
+            throws java.io.IOException {
+        if (icebergFinalVerifier == NO_ICEBERG_FINAL_PUBLICATION) {
+            throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
+        }
+        var expected = currentOwner.apply(input.plan().run().runId().toString());
+        var initial = transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            requireIcebergFinalOriginal(c, input);
+            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, settlements, request);
+            if (replay != null) return new IcebergFinalDecision(null, replay);
+            return new IcebergFinalDecision(icebergFinalInput(c, input, settlements, expected), null);
+        });
+        if (initial.replay() != null) return initial.replay();
+        var verified = icebergFinalVerifier.verify(icebergFinalSource(input, expected, initial.before()), settlements,
+                request);
+        if (!request.equals(verified.request())) {
+            throw new IllegalStateException("Iceberg final publication differs from its exact verified SDK candidate");
+        }
+        return transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            requireIcebergFinalOriginal(c, input);
+            // Serialize final decisions of this same already-issued run before acquiring shared planning locks.
+            try (var lock = c.prepareStatement("SELECT run_id FROM table_control_maintenance_run WHERE run_id=? "
+                    + "FOR UPDATE")) {
+                lock.setObject(1, input.plan().run().runId());
+                try (var row = lock.executeQuery()) {
+                    if (!row.next()) throw new IllegalStateException("Original Iceberg maintenance run is absent");
+                }
+            }
+            var replay = JdbcIcebergCatalogPublication.replayCompaction(c, input, settlements, request);
+            if (replay != null) return replay;
+            var current = icebergFinalInput(c, input, settlements, expected);
+            if (!current.equals(initial.before())) {
+                throw new IllegalStateException("Iceberg verified final metadata or original settlement changed");
+            }
+            String schema = JdbcIcebergCatalogPublication.sameCatalog(c, current.declaration());
+            return JdbcIcebergCatalogPublication.publishCompaction(c, input, current.input(), schema, verified);
+        });
+    }
+
+    private record IcebergFinalDecision(IcebergFinalInput before, IcebergCompactionTerminalEvidence replay) {}
+
+    private void requireIcebergFinalOriginal(Connection c, IcebergCompactionAdmission.PublicationInput input)
+            throws SQLException {
+        guard.requireCatalog(c, input.request().tenant());
+        if (!input.request().matchesDeployment(guard.currentDeclaration(c))) {
+            throw new IllegalStateException("Iceberg final publication differs from the original catalog");
+        }
+        JdbcIcebergCompactionAdmissions.requireRecorded(c, input.original());
+    }
+
+    private IcebergFinalInput icebergFinalInput(Connection c, IcebergCompactionAdmission.PublicationInput input,
+            CompactionMaintenance.SettlementSource settlements, ExecutionAnchor expected) throws SQLException {
+        var parent = JdbcIcebergRetainedSnapshots.requirePlanningCurrent(c, deployment, input.original(),
+                input.request(), expected);
+        requireIssuedIcebergPlan(c, input.plan());
+        return new IcebergFinalInput(parent.declaration(),
+                JdbcIcebergCatalogPublication.compactionInput(c, input, parent, settlements, true));
+    }
+
+    private record IcebergSettledReference(SourceCatalogDeclaration declaration, String seal) {}
+
+    private static void requireIssuedIcebergPlan(Connection c, CompactionPlan plan) throws SQLException {
+        try (var query = c.prepareStatement("""
+                SELECT NOT EXISTS (SELECT 1 FROM compaction_prepared_plan_pages WHERE run_id=?)
+                """)) {
+            query.setObject(1, plan.run().runId());
+            try (var row = query.executeQuery()) {
+                if (!row.next() || !row.getBoolean(1)) {
+                    throw new IllegalStateException("Original Iceberg preparation contains unissued pages");
+                }
+            }
+        }
+    }
+
+    private record PreparedIcebergCompaction(IcebergCompactionAdmission.Reference reference,
+            JdbcIcebergRetainedSnapshots.ReferenceSelection selected) {
+        IcebergCompactionAdmission materialize(Connection c) throws SQLException {
+            return reference.materialize(JdbcIcebergRetainedSnapshots.materialize(c, selected));
+        }
+    }
+
+    private Optional<PreparedIcebergCompaction> prepareCompaction(Connection c, SourceTableKey key,
             String principal, ConnectorMaintenanceRun run) throws SQLException {
         Objects.requireNonNull(key);
         Objects.requireNonNull(principal);
         Objects.requireNonNull(run);
         c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
         if (!JdbcIcebergRetainedSnapshots.lockForRewrite(c, deployment, key)) return Optional.empty();
-        var selected = JdbcIcebergRetainedSnapshots.selectRetained(c, deployment, key, OptionalLong.empty())
+        var selected = JdbcIcebergRetainedSnapshots.selectReference(c, deployment, key)
                 .orElseThrow(() -> new IllegalStateException("Missing enrolled Iceberg head"));
         JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
-        return Optional.of(new IcebergCompactionAdmission(principal, run, selected.retained()));
+        var reference = new IcebergCompactionAdmission.Reference(principal, run, selected.parent());
+        return Optional.of(new PreparedIcebergCompaction(reference, selected));
     }
 
     @Override
@@ -194,6 +901,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 if (run != null) JdbcCatalogMaintenanceFence.requireCurrent(c, deployment, key, principal, run, true);
                 return result;
             }
+            if (run != null) {
+                throw new IllegalStateException(
+                        "Controlled Iceberg compaction requires an enrolled retained head for " + key);
+            }
             return rewrite.get();
         });
     }
@@ -201,24 +912,55 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public SourceCatalogDeployment deployment() { return deployment; }
 
     @Override public void createSchema(String tenant, String schema) {
+        createSchemaIfAbsent(tenant, schema);
+    }
+
+    @Override public boolean createSchemaIfAbsent(String tenant, String schema) {
         text(schema);
-        transaction(connection -> {
+        return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
             try (var statement = connection.prepareStatement("INSERT INTO managed_source_schemas VALUES(?,?,?,?) "
                 + "ON CONFLICT DO NOTHING")) {
                 bindNamespace(statement, tenant, schema);
-                statement.executeUpdate();
+                return statement.executeUpdate() == 1;
+            }
+        });
+    }
+
+    @Override public void dropSchema(String tenant, String schema) {
+        text(schema);
+        transaction(connection -> {
+            guard.requireCatalog(connection, tenant);
+            // The database's immediate RESTRICT/NO ACTION foreign keys arbitrate concurrent
+            // managed CREATE and external registration against deletion of this namespace.
+            // Do not list heads first, cascade, or touch immutable publication records.
+            try (var statement = connection.prepareStatement("DELETE FROM managed_source_schemas "
+                    + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=?")) {
+                bindNamespace(statement, tenant, schema);
+                if (statement.executeUpdate() == 0) {
+                    throw new SchemaNotFoundException(schema);
+                }
+            } catch (SQLException failure) {
+                if ("23503".equals(failure.getSQLState())) {
+                    throw new SchemaNotEmptyException(schema, failure);
+                }
+                throw failure;
             }
             return null;
         });
     }
 
-    @Override public List<String> listSchemas(String tenant) {
+    @Override public List<String> listSchemas(String tenant, String afterSchema, int limit) {
+        int bound = ManagedSourceCatalog.requireListingPage(limit);
+        String cursor = afterSchema == null ? "" : afterSchema;
         return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
             try (var statement = connection.prepareStatement("SELECT schema_name FROM managed_source_schemas "
-                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? ORDER BY schema_name")) {
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name>? "
+                + "ORDER BY schema_name LIMIT ?")) {
                 bindCatalog(statement, tenant);
+                statement.setString(4, cursor);
+                statement.setInt(5, bound);
                 try (var result = statement.executeQuery()) {
                     List<String> values = new ArrayList<>();
                     while (result.next()) values.add(result.getString(1));
@@ -228,21 +970,153 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
     }
 
-    @Override public List<SchemaTableName> listTables(String tenant) {
+    @Override public boolean schemaExists(String tenant, String schema) {
+        text(schema);
         return transaction(connection -> {
             guard.requireCatalog(connection, tenant);
-            try (var statement = connection.prepareStatement(
-                "SELECT schema_name,table_name FROM managed_source_heads "
-                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? ORDER BY "
-                + "schema_name,table_name")) {
-                bindCatalog(statement, tenant);
+            try (var statement = connection.prepareStatement("SELECT 1 FROM managed_source_schemas "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=? LIMIT 1")) {
+                bindNamespace(statement, tenant, schema);
                 try (var result = statement.executeQuery()) {
-                    List<SchemaTableName> values = new ArrayList<>();
-                    while (result.next()) values.add(new SchemaTableName(result.getString(1), result.getString(2)));
-                    return List.copyOf(values);
+                    return result.next();
                 }
             }
         });
+    }
+
+    @Override public List<SchemaTableName> listTables(String tenant, Optional<String> schema,
+            SchemaTableName after, int limit) {
+        int bound = ManagedSourceCatalog.requireListingPage(limit);
+        SchemaTableName cursor = after == null ? new SchemaTableName("", "") : after;
+        return transaction(connection -> {
+            guard.requireCatalog(connection, tenant);
+            if (schema.isPresent()) {
+                try (var statement = connection.prepareStatement(
+                    "SELECT schema_name,table_name FROM managed_source_heads "
+                    + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND schema_name=? "
+                    + "AND table_name>? ORDER BY schema_name,table_name LIMIT ?")) {
+                    bindNamespace(statement, tenant, schema.get());
+                    statement.setString(5, cursor.table());
+                    statement.setInt(6, bound);
+                    return readHeads(statement);
+                }
+            }
+            try (var statement = connection.prepareStatement(
+                "SELECT schema_name,table_name FROM managed_source_heads "
+                + "WHERE catalog_name=? AND catalog_incarnation=? AND tenant_id=? "
+                + "AND (schema_name,table_name)>(?,?) ORDER BY schema_name,table_name LIMIT ?")) {
+                bindCatalog(statement, tenant);
+                statement.setString(4, cursor.schema());
+                statement.setString(5, cursor.table());
+                statement.setInt(6, bound);
+                return readHeads(statement);
+            }
+        });
+    }
+
+    private static List<SchemaTableName> readHeads(PreparedStatement statement) throws SQLException {
+        try (var result = statement.executeQuery()) {
+            List<SchemaTableName> values = new ArrayList<>();
+            while (result.next()) values.add(new SchemaTableName(result.getString(1), result.getString(2)));
+            return List.copyOf(values);
+        }
+    }
+
+    @Override public void createInitialOssBlobDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceTableState table,
+            org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation original) {
+        LanceInitialOssBlobDefinition.requireInitialOssDefinition(table, original);
+        var key = initialOssDefinitionKey(scope);
+        if (!key.equals(table.key())) throw new IllegalArgumentException("Original Blob definition target differs");
+        var expected = currentOwner.apply(scope.executionId());
+        transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            JdbcSourceNamespace.projectManagedOssWriteLocation(
+                    connection, deployment, key.tenant(), table.datasetUri());
+            try (var statement = connection.prepareStatement("INSERT INTO managed_source_heads VALUES "
+                    + "(?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+                bindHead(statement, table);
+                statement.executeUpdate();
+            }
+            requireExecutionOwner(connection, expected);
+            return null;
+        });
+    }
+
+    @Override public Optional<SourceTableState> loadInitialOssBlobDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var table = head(connection, key, false);
+            if (table == null) return Optional.empty();
+            if (!table.datasetUri().startsWith("oss://") || table.version() != 0 || table.rows() != 0) {
+                throw new IllegalArgumentException("Private OSS Blob lookup requires the exact empty definition");
+            }
+            JdbcSourceNamespace.projectManagedOssWriteLocation(
+                    connection, deployment, key.tenant(), table.datasetUri());
+            requireExecutionOwner(connection, expected);
+            return Optional.of(table);
+        });
+    }
+
+    @Override public Optional<SourceSnapshot> loadOriginalOssBlobAppendDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var table = head(connection, key, false);
+            if (table == null || table.version() == 0) return Optional.empty();
+            if (!table.datasetUri().startsWith("oss://") || table.rows() <= 0) {
+                throw new IllegalArgumentException("Original OSS Blob APPEND requires its current accepted definition");
+            }
+            var snapshot = exactOriginalOssBlobSnapshot(connection, table);
+            requireExecutionOwner(connection, expected);
+            return Optional.of(snapshot);
+        });
+    }
+
+    @Override public SourceSnapshot pinOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
+        return originalOssBlobMedia(scope, identity, RetainedSourceSnapshotOperation.PIN);
+    }
+
+    @Override public SourceSnapshot validateOriginalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity) {
+        return originalOssBlobMedia(scope, identity, RetainedSourceSnapshotOperation.VALIDATE);
+    }
+
+    private SourceSnapshot originalOssBlobMedia(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope, SourceRetentionIdentity identity,
+            RetainedSourceSnapshotOperation operation) {
+        var key = initialOssDefinitionKey(scope);
+        var expected = currentOwner.apply(scope.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, key.tenant());
+            var owner = SnapshotPinOwner.forOriginalRetainedMedia(scope.executionId());
+            var reads = new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
+                    (c, selected) -> head(c, selected, false), this::mapSnapshot,
+                    (c, selected) -> requireOriginalOssBlobSeal(c, selected.reference(), true));
+            var held = JdbcRetainedSourceSnapshotAuthority.byCurrentOriginalOssBlob(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), identity, reads);
+            requireExecutionOwner(connection, expected);
+            return held;
+        });
+    }
+
+    private SourceTableKey initialOssDefinitionKey(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        if (!deployment.catalog().equals(scope.table().catalog())) {
+            throw new IllegalArgumentException("Original private definition belongs to another catalog");
+        }
+        return new SourceTableKey(scope.tenant(), new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                scope.table().schema(), scope.table().table()));
     }
 
     @Override public void create(SourceTableState table) {
@@ -313,36 +1187,1753 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override public void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
-        var base = intent.base().table();
-        if (!deployment.equals(intent.base().reference().deployment())) {
-            throw new IllegalArgumentException("Schema evolution intent belongs to another catalog deployment");
-        }
-        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
-        if (!expected.executionId().equals(intent.executionId())) {
-            throw new IllegalStateException("Schema evolution intent execution owner differs");
-        }
+        var expected = schemaIntentOwner(intent.executionId(), intent.base());
         transaction(connection -> {
             AuthorizationTransactionGate.lockPublication(connection);
             requireExecutionOwner(connection, expected);
-            guard.requireCatalog(connection, base.key().tenant());
-            var current = head(connection, base.key(), true);
-            requireBase(current, base);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
-            var accepted = exactSnapshot(connection, base);
-            if (!sameReference(accepted.reference(), intent.base().reference())
-                    || accepted.table().revision() != base.revision() || accepted.table().rows() != base.rows()
-                    || current.rows() != base.rows() || !Arrays.equals(accepted.table().payload(), base.payload())) {
-                throw new IllegalStateException("Schema evolution intent differs from the exact accepted base");
-            }
-            JdbcSourceSchemaEvolutionIntents.record(connection, intent, expected);
+            requireSchemaIntentBase(connection, intent.base());
+            JdbcSourceMutationIntents.record(connection, intent, expected);
             requireExecutionOwner(connection, expected);
             return null;
         });
     }
 
+    @Override public Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId,
+            SourceSnapshot base) {
+        var expected = schemaIntentOwner(executionId, base);
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            var accepted = requireSchemaIntentBase(connection, base);
+            var intent = JdbcSourceMutationIntents.reopenSchema(connection, executionId, accepted, expected);
+            requireExecutionOwner(connection, expected);
+            return intent;
+        });
+    }
+
+    private ExecutionAnchor schemaIntentOwner(String executionId, SourceSnapshot base) {
+        if (!deployment.equals(base.reference().deployment())) {
+            throw new IllegalArgumentException("Schema evolution intent belongs to another catalog deployment");
+        }
+        var expected = currentOwner.apply(executionId);
+        if (!expected.executionId().equals(executionId)) {
+            throw new IllegalStateException("Schema evolution intent execution owner differs");
+        }
+        return expected;
+    }
+
+    private SourceSnapshot requireSchemaIntentBase(Connection connection, SourceSnapshot selected) throws SQLException {
+        var base = selected.table();
+        guard.requireCatalog(connection, base.key().tenant());
+        var current = head(connection, base.key(), true);
+        requireBase(current, base);
+        JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+        var accepted = exactSnapshot(connection, base);
+        if (!sameReference(accepted.reference(), selected.reference())
+                || accepted.table().revision() != base.revision() || accepted.table().rows() != base.rows()
+                || current.rows() != base.rows() || !Arrays.equals(accepted.table().payload(), base.payload())) {
+            throw new IllegalStateException("Schema evolution intent differs from the exact accepted base");
+        }
+        return accepted;
+    }
+
+    @Override public Issuance issueSchema(SourceSchemaEvolutionIntent intent,
+            Request request, String workerEndpoint, byte[] authorizationScope) {
+        request.requireSchema(intent);
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var previous = reopenMutation(connection, intent, expected);
+            if (previous.isPresent()) {
+                var stored = previous.orElseThrow();
+                if (!stored.issued().request().same(request)
+                        || !Arrays.equals(stored.authorizationScope(), authorizationScope)) {
+                    throw new IllegalArgumentException("Schema mutation differs from original durable request");
+                }
+                return stored.issued();
+            }
+            requireMutationLease(request, expected);
+            guard.requireSchemaMutationAuthority(connection, request.principal(),
+                    intent.base().table().key(), authorizationScope);
+            requireCurrentSchemaMutationBase(connection, intent);
+            requireOriginalMutationSource(connection, intent.base(), request);
+            JdbcSourceMutationIntents.record(connection, intent, expected);
+            var reservation = schemaMutationReservation(intent,
+                    request.fingerprint());
+            insertMutationReservation(connection, reservation, expected);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 0, "",
+                    workerEndpoint, request.digest());
+            JdbcSourceMutationPreparations.insert(connection, reservation, invocation, request,
+                    authorizationScope);
+            return new Issuance(reservation, invocation, request, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<Issuance> reopenSchema(SourceSchemaEvolutionIntent intent) {
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection ->
+                reopenMutation(connection, intent, expected).map(JdbcSourceMutationPreparations.Stored::issued));
+    }
+
+    @Override public Issuance joinSchema(SourceSchemaEvolutionIntent intent, Issuance issued,
+            Response result) {
+        issued.request().requireResponse(result);
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var original = requireOriginalMutation(connection, intent, expected, issued);
+            if (original.joined().isPresent()) {
+                if (!original.joined().orElseThrow().same(result)) {
+                    throw new IllegalArgumentException("Schema mutation differs from original joined result");
+                }
+                return original;
+            }
+            requireCurrentSchemaMutationBase(connection, intent);
+            JdbcSourceMutationPreparations.join(connection, original, result);
+            return original.joined(result);
+        });
+    }
+
+    @Override public Issuance issueRow(SourceRowDeletionIntent intent,
+            Request request, String workerEndpoint, byte[] authorizationScope) {
+        request.requireRow(intent);
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var previous = reopenRowDeletion(connection, intent, expected);
+            if (previous.isPresent()) {
+                var stored = previous.orElseThrow();
+                if (!stored.issued().request().same(request)
+                        || !Arrays.equals(stored.authorizationScope(), authorizationScope)) {
+                    throw new IllegalArgumentException("Row deletion differs from original durable request");
+                }
+                return stored.issued();
+            }
+            requireMutationLease(request, expected);
+            guard.requireRowDeletionAuthority(connection, request.principal(),
+                    intent.base().table().key(), authorizationScope);
+            requireCurrentMutationBase(connection, intent.base());
+            requireOriginalMutationSource(connection, intent.base(), request);
+            JdbcSourceMutationIntents.record(connection, intent, expected);
+            var reservation = mutationReservation(intent.executionId(), intent.base(),
+                    request.fingerprint());
+            insertMutationReservation(connection, reservation, expected);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 0, "",
+                    workerEndpoint, request.digest());
+            JdbcSourceMutationPreparations.insert(connection, reservation, invocation, request, authorizationScope);
+            return new Issuance(reservation, invocation, request, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<Issuance> reopenRow(SourceRowDeletionIntent intent) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection ->
+                reopenRowDeletion(connection, intent, expected)
+                        .map(JdbcSourceMutationPreparations.RowDeletionStored::issued));
+    }
+
+    /** Read the originally admitted selection under the same durable owner and authorization scope. */
+    @Override public Optional<SourceRowDeletionIntent> reopenRowDeletionIntent(String executionId, SourceSnapshot base,
+            String principal, byte[] originalAuthorizationScope) {
+        var expected = currentOwner.apply(executionId);
+        return sourceMutationTransaction(executionId, base, expected, connection -> {
+            guard.requireRowDeletionAuthority(connection, principal, base.table().key(), originalAuthorizationScope);
+            var intent = JdbcSourceMutationIntents.reopenRows(connection, executionId, base, expected);
+            if (intent.isEmpty()) return Optional.empty();
+            var recovered = intent.orElseThrow();
+            var stored = reopenRowDeletion(connection, recovered, expected).orElseThrow();
+            if (!stored.principal().equals(principal)
+                    || !java.security.MessageDigest.isEqual(stored.authorizationScope(), originalAuthorizationScope)) {
+                throw new IllegalArgumentException("Row recovery differs from its original durable authorization");
+            }
+            requireOriginalMutationSource(connection, base, stored.issued().request());
+            return intent;
+        });
+    }
+
+    @Override public Issuance joinRow(SourceRowDeletionIntent intent,
+            Issuance issued, Response result) {
+        issued.request().requireResponse(result);
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRowDeletion(connection, intent, expected, issued);
+            if (original.joined().isPresent()) {
+                if (!original.joined().orElseThrow().same(result)) {
+                    throw new IllegalArgumentException("Row deletion differs from original joined result");
+                }
+                return original;
+            }
+            requireCurrentMutationBase(connection, intent.base());
+            JdbcSourceMutationPreparations.join(connection, original, result);
+            return original.joined(result);
+        });
+    }
+
+    private Optional<JdbcSourceMutationPreparations.RowDeletionStored> reopenRowDeletion(Connection connection,
+            SourceRowDeletionIntent intent, ExecutionAnchor expected) throws SQLException {
+        var fingerprint = JdbcSourceMutationPreparations.fingerprint(connection, intent.executionId());
+        if (fingerprint.isEmpty()) return Optional.empty();
+        JdbcSourceMutationIntents.requireRecorded(connection, intent, expected);
+        var reservation = mutationReservation(intent.executionId(), intent.base(), fingerprint.orElseThrow());
+        var stored = JdbcSourceMutationPreparations.readRowDeletion(connection, reservation, intent).orElseThrow();
+        stored.issued().request().requireRow(intent);
+        guard.requireRowDeletionAuthority(connection, stored.principal(), intent.base().table().key(),
+                stored.authorizationScope());
+        return Optional.of(stored);
+    }
+
+    private Issuance requireOriginalRowDeletion(Connection connection,
+            SourceRowDeletionIntent intent, ExecutionAnchor owner, Issuance issued)
+            throws SQLException {
+        var original = reopenRowDeletion(connection, intent, owner).orElseThrow().issued();
+        if (!original.request().same(issued.request())
+                || !sameMutationInvocation(original.invocation(), issued.invocation())) {
+            throw new IllegalArgumentException("Row deletion belongs to another durable invocation");
+        }
+        return original;
+    }
+
+    private static void requireMutationLease(Request request, ExecutionAnchor expected) {
+        if (request.fencingToken() != expected.fencingToken()
+                || !request.ownerId().equals(expected.ownerId())
+                || !request.ownerIncarnation().equals(expected.ownerIncarnation())
+                || request.deadlineEpochMs() <= System.currentTimeMillis()
+                || request.deadlineEpochMs() > expected.expiresAt().toEpochMilli()) {
+            throw new IllegalStateException("Source mutation request lacks the current execution lease");
+        }
+    }
+
+    private static boolean sameMutationInvocation(SourcePrepareInvocation original, SourcePrepareInvocation proposed) {
+        return original.invocationId().equals(proposed.invocationId())
+                && original.workerEndpoint().equals(proposed.workerEndpoint())
+                && Arrays.equals(original.requestSha256(), proposed.requestSha256());
+    }
+
+    @Override public Optional<SourceMutationOutput.Recorded> inspectSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return schemaOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.read(c, output));
+    }
+
+    @Override public SourceMutationOutput.Recorded reserveSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return schemaOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.reserve(c, output));
+    }
+
+    @Override public void startSchemaOutput(SourceSchemaEvolutionIntent intent, Issuance issued,
+            SourceMutationOutput output) {
+        schemaOutputTransaction(intent, issued, output, c -> {
+            requireCurrentSchemaMutationBase(c, intent);
+            JdbcSourceMutationOutputs.start(c, output);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeSchemaOutput(SourceSchemaEvolutionIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision) {
+        schemaOutputTransaction(intent, issued, output, c -> {
+            JdbcSourceMutationOutputs.acknowledge(c, output, revision);
+            return null;
+        });
+    }
+
+    @Override public ExactObjectRevision acknowledgedSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return schemaOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.acknowledged(c, output));
+    }
+
+    @Override public CatalogObjectMembership.ExactReceipt confirmSchemaOutput(SourceSchemaEvolutionIntent intent,
+            Issuance issued, SourceMutationOutput output,
+            ExactObjectRevision revision, String observedSha256) {
+        return schemaOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.confirm(c, output, revision, observedSha256));
+    }
+
+    private <T> T schemaOutputTransaction(SourceSchemaEvolutionIntent intent,
+            Issuance issued,
+            SourceMutationOutput output, SqlOperation<T> operation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var original = requireOriginalMutation(connection, intent, expected, issued);
+            if (!original.expectedSchemaOutput(output.kind()).equals(output)) {
+                throw new IllegalArgumentException("Mutation output differs from the durable original candidate");
+            }
+            return operation.execute(connection);
+        });
+    }
+
+    @Override public Optional<SourceMutationOutput.Recorded> inspectRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return rowOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.read(c, output));
+    }
+
+    @Override public SourceMutationOutput.Recorded reserveRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return rowOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.reserve(c, output));
+    }
+
+    @Override public void startRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output) {
+        rowOutputTransaction(intent, issued, output, c -> {
+            requireCurrentMutationBase(c, intent.base());
+            JdbcSourceMutationOutputs.start(c, output);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeRowOutput(SourceRowDeletionIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision) {
+        rowOutputTransaction(intent, issued, output, c -> {
+            JdbcSourceMutationOutputs.acknowledge(c, output, revision);
+            return null;
+        });
+    }
+
+    @Override public ExactObjectRevision acknowledgedRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return rowOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.acknowledged(c, output));
+    }
+
+    @Override public CatalogObjectMembership.ExactReceipt confirmRowOutput(SourceRowDeletionIntent intent,
+            Issuance issued, SourceMutationOutput output,
+            ExactObjectRevision revision, String observedSha256) {
+        return rowOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.confirm(c, output, revision, observedSha256));
+    }
+
+    private <T> T rowOutputTransaction(SourceRowDeletionIntent intent,
+            Issuance issued,
+            SourceMutationOutput output, SqlOperation<T> operation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRowDeletion(connection, intent, expected, issued);
+            if (!original.expectedRowOutput(output.kind()).equals(output)) {
+                throw new IllegalArgumentException("Mutation output differs from the durable original candidate");
+            }
+            return operation.execute(connection);
+        });
+    }
+
+    @Override public SourceSnapshot adoptSchemaMutation(SourceSchemaEvolutionIntent intent, Issuance issued,
+            LanceSchemaEvolutionCandidateProof proof) {
+        ExecutionAnchor expected = currentOwner.apply(intent.executionId());
+        return schemaMutationTransaction(intent, expected, connection -> {
+            var original = requireOriginalMutation(connection, intent, expected, issued);
+            var reservation = original.reservation();
+            JdbcSourceMutationIntents.requireRecorded(connection, proof.intent(), expected);
+            LanceSchemaEvolutionCandidateProof.requireExactScope(intent, reservation);
+            if (!reservation.fingerprint().equals(proof.candidateFingerprint())) {
+                throw new IllegalArgumentException("Schema observation differs from original candidate reservation");
+            }
+            var result = original.joined().orElseThrow(() ->
+                    new IllegalStateException("Mutation requires its actual joined producer response"));
+            original.request().requireResponse(result);
+            result.requireSchemaOutputProof(proof);
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    original.expectedSchemaOutput(SourceMutationOutputKind.MANIFEST),
+                    proof.targetManifest());
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    original.expectedSchemaOutput(SourceMutationOutputKind.TRANSACTION),
+                    proof.targetTransaction());
+            var next = intent.target();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    result.manifestDigest(), next.schemaSha256(),
+                    proof.targetManifest().revision().sizeBytes(), intent.base().reference().namingScheme(),
+                    reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())) {
+                    throw new IllegalStateException("Schema mutation differs from durable accepted publication");
+                }
+                JdbcSourceMutationPreparations.retainTransaction(connection, original,
+                        result.transactionRelativePath(), proof.targetTransaction());
+                return accepted.orElseThrow();
+            }
+            requireCurrentSchemaMutationBase(connection, intent);
+            var prepared = registerMutationOutputs(connection, reservation, reference, next.rows(),
+                    proof.targetManifest(), proof.targetTransaction(), result.transactionRelativePath());
+            var responseDigest = result.digest();
+            JdbcSourceExactClosures.adoptUnchangedSchemaClosure(connection, reservation, prepared,
+                    original.invocation(), responseDigest, proof);
+            JdbcSourceMutationPreparations.retainTransaction(connection, original,
+                    result.transactionRelativePath(), proof.targetTransaction());
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, intent.base().table(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    @Override public SourceSnapshot adoptRowDeletion(SourceRowDeletionIntent intent, Issuance issued,
+            QualifiedObservation observation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRowDeletion(connection, intent, expected, issued);
+            var reservation = original.reservation();
+            observation.requireOriginal(original);
+            var proof = observation.proof();
+            var next = intent.target();
+            if (proof.rows() != next.rows()) {
+                throw new IllegalArgumentException("Observed row count differs from original selected target");
+            }
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    original.expectedRowOutput(SourceMutationOutputKind.MANIFEST), proof.manifest());
+            JdbcSourceMutationOutputs.requireVerified(connection,
+                    original.expectedRowOutput(SourceMutationOutputKind.TRANSACTION), proof.transaction());
+            var result = original.joined().orElseThrow();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    result.manifestDigest(), next.schemaSha256(), proof.manifest().revision().sizeBytes(),
+                    intent.base().reference().namingScheme(), reservation.fingerprint(), deployment.revision(),
+                    reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || accepted.orElseThrow().table().rows() != next.rows()
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())) {
+                    throw new IllegalStateException("Row mutation differs from durable accepted publication");
+                }
+                JdbcSourceMutationPreparations.requireRowObservation(connection, original, observation);
+                return accepted.orElseThrow();
+            }
+            requireCurrentMutationBase(connection, intent.base());
+            requireCurrentObservationOwner(observation, expected);
+            JdbcSourceMutationPreparations.retainRowObservation(connection, original, observation);
+            var prepared = registerMutationOutputs(connection, reservation, reference, next.rows(), proof.manifest(),
+                    proof.transaction(), result.transactionRelativePath());
+            JdbcSourceExactClosures.adoptInlineRowClosure(connection, reservation, prepared, original.invocation(),
+                    result.digest(), observation);
+            JdbcSourceMutationPreparations.retainTransaction(connection, original,
+                    result.transactionRelativePath(), proof.transaction());
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, intent.base().table(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private static void requireCurrentObservationOwner(QualifiedObservation observation, ExecutionAnchor expected) {
+        if (observation.fencingToken() != expected.fencingToken()
+                || !observation.ownerId().equals(expected.ownerId())
+                || !observation.ownerIncarnation().equals(expected.ownerIncarnation())
+                || observation.deadlineEpochMs() > expected.expiresAt().toEpochMilli()) {
+            throw new IllegalStateException("Row observation requires the current catalog mutation owner");
+        }
+    }
+
+    private PreparedSourcePublication registerMutationOutputs(Connection connection,
+            SourcePublicationReservation reservation, AcceptedSourceSnapshot reference, long rows,
+            ExactReceipt manifest, ExactReceipt transaction, String transactionPath) throws SQLException {
+        var objects = List.of(new SourceObjectPage.ObjectReference(reservation.manifestRelativePath(),
+                        manifest.revision().sizeBytes(), SourceObjectPurpose.SOURCE),
+                new SourceObjectPage.ObjectReference(transactionPath,
+                        transaction.revision().sizeBytes(), SourceObjectPurpose.SOURCE))
+                .stream().sorted(java.util.Comparator.comparing(SourceObjectPage.ObjectReference::relativePath))
+                .toList();
+        byte[] inventory = SourceObjectPage.digest(objects);
+        var prepared = new PreparedSourcePublication(reference, rows, objects.size(), inventory,
+                reservation.baseSnapshot().orElseThrow().membershipId());
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
+                new SourceObjectPage(0, "", objects, inventory, true));
+        return prepared;
+    }
+
+    @Override public void requireIndexCommandProof(LanceScalarIndexCommandProof proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) {
+            throw new SecurityException("Scalar index command belongs to another deployment");
+        }
+        var owner = currentOwner.apply(proof.executionId());
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            requireIndexLease(proof.lease(), owner);
+            guard.requireCatalog(connection, reference.tenant());
+            var intent = JdbcSourceMutationIntents.indexTarget(connection, proof.executionId(), proof.fingerprint(),
+                    reference);
+            var target = intent.target();
+            requireStableIncarnation(head(connection, target.key(), true), target);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (!sameReference(source.reference(), reference)) {
+                throw new IllegalStateException("Scalar index command differs from its original accepted source");
+            }
+            var inventory = completeCompactionInventory(connection, source.reference());
+            var proposal = new LanceScalarIndexProposal(proof.executionId(), proof.principal(), source,
+                    target, inventory.closure(), inventory.data(), intent.fieldId(), intent.fieldName(),
+                    intent.indexName(), proof.kind(), proof.budget());
+            var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
+            proof.requireOriginal(original);
+            if (proof.operation() != LanceIndexCommandOperation.RETIRE) {
+                requireCurrentMutationBase(connection, source);
+            }
+            requireIndexStageProof(connection, owner, original, proof);
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    /** The original V194 and V192 owners independently retain the only eligible command states. */
+    private void requireIndexStageProof(Connection connection, ExecutionAnchor owner,
+            LanceScalarIndexAuthority.Issued original, LanceScalarIndexCommandProof proof) throws SQLException {
+        var reservation = original.request().reservation();
+        var state = requireReservation(connection, reservation, false);
+        requireScopedReservation(connection, reservation);
+        if (!(proof.operation() == LanceIndexCommandOperation.RETIRE
+                ? "ACCEPTED".equals(state) : "PREPARING".equals(state))) {
+            throw new IllegalStateException("Scalar index command is outside its original publication state");
+        }
+        switch (proof.operation()) {
+            case PREPARE -> {
+                if (original.joined().isPresent()) {
+                    throw new IllegalStateException("Original scalar index preparation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, original.invocation(), owner);
+            }
+            case MEMBER -> {
+                var prepared = original.joined().orElseThrow();
+                var retained = JdbcSourceIndexOutputs.memberForProof(connection, prepared, proof.slot(),
+                        proof.ordinal());
+                var required = proof.reopensAcknowledgement()
+                        ? org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.ACKNOWLEDGED
+                        : org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.STARTED;
+                if (retained.state() != required) {
+                    throw new IllegalStateException("Scalar index member lacks its original transfer state");
+                }
+                proof.requireMember(prepared, retained.revision());
+            }
+            case OBSERVE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                if (observation.joined().isPresent()) {
+                    throw new IllegalStateException("Original scalar index observation has already joined");
+                }
+                proof.requireObservation(observation);
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, observation.invocation(), owner);
+            }
+            case RETIRE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                proof.requireRetirement(observation);
+                var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
+                        .orElseThrow();
+                if (accepted.reference().version() != original.request().proposal().target().version()) {
+                    throw new IllegalStateException("Original scalar index retirement lacks accepted publication");
+                }
+                JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+            }
+            default -> throw new IllegalArgumentException("Missing original scalar index command phase");
+        }
+    }
+
+    @Override public LanceScalarIndexAuthority.Issued issueIndex(LanceScalarIndexEvidence.Request request,
+            String endpoint, byte[] authorizationScope) {
+        var proposal = request.proposal();
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
+            var prior = reopenIndex(connection, proposal, owner);
+            if (prior.isPresent()) {
+                var original = prior.orElseThrow();
+                if (!java.security.MessageDigest.isEqual(original.issued().request().digest(), request.digest())
+                        || !Arrays.equals(original.authorizationScope(), authorizationScope)
+                        || !original.issued().invocation().workerEndpoint().equals(endpoint)) {
+                    throw new IllegalArgumentException("Scalar index differs from its original preparation");
+                }
+                return original.issued();
+            }
+            requireIndexLease(request.lease(), owner);
+            guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
+                    authorizationScope);
+            requireCurrentMutationBase(connection, proposal.source());
+            requireIndexSource(connection, proposal);
+            JdbcSourceMutationIntents.record(connection, proposal, owner);
+            var reservation = request.reservation();
+            insertMutationReservation(connection, reservation, owner);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 0, "",
+                    endpoint, request.digest());
+            JdbcSourceMutationPreparations.insertIndex(connection, request, invocation, authorizationScope);
+            return new LanceScalarIndexAuthority.Issued(request, invocation, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<LanceScalarIndexAuthority.Issued> reopenIndex(LanceScalarIndexProposal proposal) {
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+                reopenIndex(connection, proposal, owner).map(JdbcSourceMutationPreparations.IndexStored::issued));
+    }
+
+    private Optional<JdbcSourceMutationPreparations.IndexStored> reopenIndex(Connection connection,
+            LanceScalarIndexProposal proposal, ExecutionAnchor owner) throws SQLException {
+        if (JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId()).isEmpty()) {
+            return Optional.empty();
+        }
+        JdbcSourceMutationIntents.requireRecorded(connection, proposal, owner);
+        var stored = JdbcSourceMutationPreparations.readIndex(connection, proposal).orElseThrow();
+        guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
+                stored.authorizationScope());
+        requireIndexSource(connection, proposal);
+        return Optional.of(stored);
+    }
+
+    private static void requireIndexSource(Connection connection, LanceScalarIndexProposal proposal)
+            throws SQLException {
+        var selected = proposal.sourceData().stream()
+                .map(receipt -> new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes()))
+                .toList();
+        var durable = JdbcSourceExactClosures.selectAcceptedMembers(connection, proposal.source().reference(),
+                selected);
+        if (!durable.closure().equals(proposal.closure()) || !durable.receipts().equals(proposal.sourceData())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(durable.selectedMembershipSha256(),
+                        proposal.closure().dataMembershipSha256())) {
+            throw new IllegalStateException("Index preparation differs from the original complete accepted source");
+        }
+    }
+
+    private static void requireIndexLease(LanceScalarIndexEvidence.Lease lease, ExecutionAnchor owner) {
+        if (!lease.ownerId().equals(owner.ownerId()) || !lease.ownerIncarnation().equals(owner.ownerIncarnation())
+                || lease.ownerToken() != owner.fencingToken() || lease.deadlineMs() <= System.currentTimeMillis()
+                || lease.deadlineMs() > owner.expiresAt().toEpochMilli()) {
+            throw new IllegalStateException("Scalar index requires the current original source execution owner");
+        }
+    }
+
+    private LanceScalarIndexAuthority.Issued requireOriginalIndex(Connection connection,
+            LanceScalarIndexAuthority.Issued proposed, ExecutionAnchor owner) throws SQLException {
+        var original = reopenIndex(connection, proposed.request().proposal(), owner).orElseThrow().issued();
+        if (!java.security.MessageDigest.isEqual(original.request().digest(), proposed.request().digest())
+                || !sameMutationInvocation(original.invocation(), proposed.invocation())) {
+            throw new IllegalArgumentException("Scalar index differs from its original durable invocation");
+        }
+        return original;
+    }
+
+    private <T> T indexTransaction(LanceScalarIndexAuthority.Issued issued,
+            IndexOperation<T> operation) {
+        var proposal = issued.request().proposal();
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+                operation.execute(connection, requireOriginalIndex(connection, issued, owner), owner));
+    }
+
+    @FunctionalInterface
+    private interface IndexOperation<T> {
+        T execute(Connection connection, LanceScalarIndexAuthority.Issued issued, ExecutionAnchor owner)
+                throws SQLException;
+    }
+
+    @Override public LanceScalarIndexAuthority.Issued joinIndex(LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexEvidence.Prepared actual) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var result = LanceScalarIndexEvidence.reopenPrepared(original.request(), actual.bytes());
+            if (original.joined().isPresent()) {
+                if (!java.security.MessageDigest.isEqual(original.joined().orElseThrow().digest(), result.digest())) {
+                    throw new IllegalArgumentException("Scalar index differs from its original joined SDK output");
+                }
+                return original;
+            }
+            requireIndexLease(original.request().lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            JdbcSourceMutationPreparations.joinIndex(connection, original, result);
+            return new LanceScalarIndexAuthority.Issued(original.request(), original.invocation(),
+                    Optional.of(result), false);
+        });
+    }
+
+    @Override public List<LanceScalarIndexAuthority.Recorded> reserveIndexOutputs(
+            LanceScalarIndexAuthority.Issued issued) {
+        return indexOutputs(issued, JdbcSourceIndexOutputs::reserve);
+    }
+
+    @Override public void startIndexOutput(LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.Slot slot) {
+        indexOutputs(issued, (connection, prepared) -> {
+            JdbcSourceIndexOutputs.start(connection, prepared, slot);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeIndexOutput(LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.Slot slot, ExactObjectRevision exact) {
+        indexOutputs(issued, (connection, prepared) -> {
+            JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
+            return null;
+        });
+    }
+
+    @Override public ExactReceipt confirmIndexOutput(LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.Slot slot, ExactObjectRevision exact, String observedSha256) {
+        return indexOutputs(issued, (connection, prepared) ->
+                JdbcSourceIndexOutputs.confirm(connection, prepared, slot, exact, observedSha256));
+    }
+
+    @Override public List<ExactReceipt> verifiedIndexOutputs(LanceScalarIndexAuthority.Issued issued) {
+        return indexTransaction(issued, (connection, original, owner) ->
+                JdbcSourceIndexOutputs.verified(connection, original.joined().orElseThrow()));
+    }
+
+    private <T> T indexOutputs(LanceScalarIndexAuthority.Issued issued, IndexOutputOperation<T> operation) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            return operation.execute(connection, original.joined().orElseThrow());
+        });
+    }
+
+    @FunctionalInterface
+    private interface IndexOutputOperation<T> {
+        T execute(Connection connection, LanceScalarIndexEvidence.Prepared prepared) throws SQLException;
+    }
+
+    private static LanceScalarIndexEvidence.Verified verifiedIndex(Connection connection,
+            LanceScalarIndexAuthority.Issued issued) throws SQLException {
+        var prepared = issued.joined().orElseThrow();
+        return LanceScalarIndexEvidence.requireVerified(prepared,
+                JdbcSourceIndexOutputs.verified(connection, prepared));
+    }
+
+    @Override public LanceScalarIndexAuthority.ObservationIssued issueIndexObservation(
+            LanceScalarIndexAuthority.Issued issued, LanceScalarIndexEvidence.Observe proposed, String endpoint) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var verified = verifiedIndex(connection, original);
+            var prior = JdbcSourceMutationPreparations.readIndexObservation(connection, original, verified);
+            var request = LanceScalarIndexEvidence.reopenObserve(original.joined().orElseThrow(), verified,
+                    proposed.bytes());
+            if (prior.isPresent()) {
+                var observed = prior.orElseThrow();
+                if (!java.security.MessageDigest.isEqual(observed.request().digest(), request.digest())
+                        || !observed.invocation().workerEndpoint().equals(endpoint)) {
+                    throw new IllegalArgumentException("Index observation differs from its original durable issuance");
+                }
+                return observed;
+            }
+            requireIndexLease(request.lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            var reservation = original.request().reservation();
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 1,
+                    reservation.manifestRelativePath(), endpoint, request.digest());
+            var observation = new LanceScalarIndexAuthority.ObservationIssued(request, invocation, Optional.empty(),
+                    true);
+            JdbcSourceMutationPreparations.issueIndexObservation(connection, original, observation);
+            return observation;
+        });
+    }
+
+    @Override public Optional<LanceScalarIndexAuthority.ObservationIssued> reopenIndexObservation(
+            LanceScalarIndexAuthority.Issued issued) {
+        return indexTransaction(issued, (connection, original, owner) ->
+                JdbcSourceMutationPreparations.hasIndexObservation(connection, original)
+                        ? JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                                verifiedIndex(connection, original)) : Optional.empty());
+    }
+
+    private static LanceScalarIndexAuthority.ObservationIssued requireIndexObservation(Connection connection,
+            LanceScalarIndexAuthority.Issued issued, LanceScalarIndexAuthority.ObservationIssued proposed)
+            throws SQLException {
+        var original = JdbcSourceMutationPreparations.readIndexObservation(connection, issued,
+                verifiedIndex(connection, issued)).orElseThrow();
+        if (!java.security.MessageDigest.isEqual(original.request().digest(), proposed.request().digest())
+                || !sameMutationInvocation(original.invocation(), proposed.invocation())) {
+            throw new IllegalArgumentException("Scalar index observation differs from its original invocation");
+        }
+        return original;
+    }
+
+    @Override public LanceScalarIndexAuthority.ObservationIssued joinIndexObservation(
+            LanceScalarIndexAuthority.Issued issued, LanceScalarIndexAuthority.ObservationIssued proposed,
+            LanceScalarIndexEvidence.Observed actual) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var observation = requireIndexObservation(connection, original, proposed);
+            var result = LanceScalarIndexEvidence.reopenObserved(observation.request(), actual.bytes());
+            if (observation.joined().isPresent()) {
+                if (!java.security.MessageDigest.isEqual(observation.joined().orElseThrow().digest(),
+                        result.digest())) {
+                    throw new IllegalArgumentException("Scalar index observation differs from original joined result");
+                }
+                return observation;
+            }
+            requireIndexLease(observation.request().lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            JdbcSourceMutationPreparations.joinIndexObservation(connection, original, observation, result);
+            return new LanceScalarIndexAuthority.ObservationIssued(observation.request(), observation.invocation(),
+                    Optional.of(result), false);
+        });
+    }
+
+    @Override public SourceSnapshot adoptIndex(LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.ObservationIssued proposed) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var observation = requireIndexObservation(connection, original, proposed);
+            observation.joined().orElseThrow();
+            var reservation = original.request().reservation();
+            var proposal = original.request().proposal();
+            var next = proposal.target();
+            var verified = observation.request().verified();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    java.util.HexFormat.of().parseHex(verified.manifest().sha256()), next.schemaSha256(),
+                    verified.manifest().revision().sizeBytes(), proposal.source().reference().namingScheme(),
+                    reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())
+                        || accepted.orElseThrow().table().rows() != next.rows()) {
+                    throw new IllegalStateException("Scalar index differs from its original accepted publication");
+                }
+                return accepted.orElseThrow();
+            }
+            requireCurrentMutationBase(connection, proposal.source());
+            var prepared = registerIndexOutputs(connection, reservation, reference, original.joined().orElseThrow(),
+                    next.rows());
+            JdbcSourceMutationPreparations.retainIndexTransaction(connection, original, verified.transaction());
+            JdbcSourceExactClosures.adoptIndexClosure(connection, original, observation, prepared);
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, reservation.base(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private PreparedSourcePublication registerIndexOutputs(Connection connection,
+            SourcePublicationReservation reservation, AcceptedSourceSnapshot reference,
+            LanceScalarIndexEvidence.Prepared candidate, long rows) throws SQLException {
+        var objects = candidate.candidate().outputs().stream().map(output ->
+                new SourceObjectPage.ObjectReference(output.relativePath(), output.target().sizeBytes(),
+                        SourceObjectPurpose.SOURCE)).sorted(java.util.Comparator.comparing(
+                                SourceObjectPage.ObjectReference::relativePath)).toList();
+        byte[] inventory = SourceObjectPage.digest(objects);
+        var prepared = new PreparedSourcePublication(reference, rows, objects.size(), inventory,
+                reservation.baseSnapshot().orElseThrow().membershipId());
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
+                new SourceObjectPage(0, "", objects, inventory, true));
+        return prepared;
+    }
+
+    @Override public void requireIndexCommandProof(LanceOfficialIndexCommandProof proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) {
+            throw new SecurityException("Official index command belongs to another deployment");
+        }
+        var owner = currentOwner.apply(proof.executionId());
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            requireIndexLease(proof.lease(), owner);
+            guard.requireCatalog(connection, reference.tenant());
+            var intent = JdbcSourceMutationIntents.officialIndexTarget(connection, proof.executionId(),
+                    proof.fingerprint(), reference);
+            var target = intent.target();
+            requireStableIncarnation(head(connection, target.key(), true), target);
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+            var source = byFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (!sameReference(source.reference(), reference)) {
+                throw new IllegalStateException("Official index command differs from its original accepted source");
+            }
+            var inventory = completeCompactionInventory(connection, source.reference());
+            var proposal = new LanceOfficialIndexProposal(proof.executionId(), proof.principal(), source,
+                    target, inventory.closure(), inventory.data(), intent.fieldId(), intent.fieldName(),
+                    intent.indexName(), proof.spec(), proof.budget());
+            var original = reopenIndex(connection, proposal, owner).orElseThrow().issued();
+            proof.requireOriginal(original);
+            if (proof.operation() != LanceIndexCommandOperation.RETIRE) {
+                requireCurrentMutationBase(connection, source);
+            }
+            requireIndexStageProof(connection, owner, original, proof);
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    /** The original V194 and V192 owners independently retain the only eligible command states. */
+    private void requireIndexStageProof(Connection connection, ExecutionAnchor owner,
+            LanceOfficialIndexAuthority.Issued original, LanceOfficialIndexCommandProof proof) throws SQLException {
+        var reservation = original.request().reservation();
+        var state = requireReservation(connection, reservation, false);
+        requireScopedReservation(connection, reservation);
+        if (!(proof.operation() == LanceIndexCommandOperation.RETIRE
+                ? "ACCEPTED".equals(state) : "PREPARING".equals(state))) {
+            throw new IllegalStateException("Official index command is outside its original publication state");
+        }
+        switch (proof.operation()) {
+            case PREPARE -> {
+                if (original.joined().isPresent()) {
+                    throw new IllegalStateException("Original official index preparation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, original.invocation(), owner);
+            }
+            case MEMBER -> {
+                var prepared = original.joined().orElseThrow();
+                var retained = JdbcSourceIndexOutputs.memberForProof(connection, prepared, proof.slot(),
+                        proof.ordinal());
+                var required = proof.reopensAcknowledgement()
+                        ? org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.ACKNOWLEDGED
+                        : org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.STARTED;
+                if (retained.state() != required) {
+                    throw new IllegalStateException("Official index member lacks its original transfer state");
+                }
+                proof.requireMember(prepared, retained.revision());
+            }
+            case OBSERVE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                if (observation.joined().isPresent()) {
+                    throw new IllegalStateException("Original official index observation has already joined");
+                }
+                proof.requireObservation(observation);
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, observation.invocation(), owner);
+            }
+            case RETIRE -> {
+                var observation = JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                        verifiedIndex(connection, original)).orElseThrow();
+                proof.requireRetirement(observation);
+                var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
+                        .orElseThrow();
+                if (accepted.reference().version() != original.request().proposal().target().version()) {
+                    throw new IllegalStateException("Original official index retirement lacks accepted publication");
+                }
+                JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+            }
+            default -> throw new IllegalArgumentException("Missing original official index command phase");
+        }
+    }
+
+    @Override public LanceOfficialIndexAuthority.Issued issueIndex(LanceOfficialIndexEvidence.Request request,
+            String endpoint, byte[] authorizationScope) {
+        var proposal = request.proposal();
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
+            var prior = reopenIndex(connection, proposal, owner);
+            if (prior.isPresent()) {
+                var original = prior.orElseThrow();
+                if (!java.security.MessageDigest.isEqual(original.issued().request().digest(), request.digest())
+                        || !Arrays.equals(original.authorizationScope(), authorizationScope)
+                        || !original.issued().invocation().workerEndpoint().equals(endpoint)) {
+                    throw new IllegalArgumentException("Official index differs from its original preparation");
+                }
+                return original.issued();
+            }
+            requireIndexLease(request.lease(), owner);
+            guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
+                    authorizationScope);
+            requireCurrentMutationBase(connection, proposal.source());
+            requireIndexSource(connection, proposal);
+            JdbcSourceMutationIntents.record(connection, proposal, owner);
+            var reservation = request.reservation();
+            insertMutationReservation(connection, reservation, owner);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 0, "",
+                    endpoint, request.digest());
+            JdbcSourceMutationPreparations.insertIndex(connection, request, invocation, authorizationScope);
+            return new LanceOfficialIndexAuthority.Issued(request, invocation, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<LanceOfficialIndexAuthority.Issued> reopenIndex(LanceOfficialIndexProposal proposal) {
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+                reopenIndex(connection, proposal, owner)
+                        .map(JdbcSourceMutationPreparations.OfficialIndexStored::issued));
+    }
+
+    private Optional<JdbcSourceMutationPreparations.OfficialIndexStored> reopenIndex(Connection connection,
+            LanceOfficialIndexProposal proposal, ExecutionAnchor owner) throws SQLException {
+        if (JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId()).isEmpty()) {
+            return Optional.empty();
+        }
+        JdbcSourceMutationIntents.requireRecorded(connection, proposal, owner);
+        var stored = JdbcSourceMutationPreparations.readIndex(connection, proposal).orElseThrow();
+        guard.requireScalarIndexAuthority(connection, proposal.principal(), proposal.source().table().key(),
+                stored.authorizationScope());
+        requireIndexSource(connection, proposal);
+        return Optional.of(stored);
+    }
+
+    private static void requireIndexSource(Connection connection, LanceOfficialIndexProposal proposal)
+            throws SQLException {
+        var selected = proposal.sourceData().stream()
+                .map(receipt -> new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes()))
+                .toList();
+        var durable = JdbcSourceExactClosures.selectAcceptedMembers(connection, proposal.source().reference(),
+                selected);
+        if (!durable.closure().equals(proposal.closure()) || !durable.receipts().equals(proposal.sourceData())
+                || !org.pangrova.common.crypto.Sha256Digests.equalSha256(durable.selectedMembershipSha256(),
+                        proposal.closure().dataMembershipSha256())) {
+            throw new IllegalStateException("Index preparation differs from the original complete accepted source");
+        }
+    }
+
+    private static void requireIndexLease(LanceOfficialIndexEvidence.Lease lease, ExecutionAnchor owner) {
+        if (!lease.ownerId().equals(owner.ownerId()) || !lease.ownerIncarnation().equals(owner.ownerIncarnation())
+                || lease.ownerToken() != owner.fencingToken() || lease.deadlineMs() <= System.currentTimeMillis()
+                || lease.deadlineMs() > owner.expiresAt().toEpochMilli()) {
+            throw new IllegalStateException("Official index requires the current original source execution owner");
+        }
+    }
+
+    private LanceOfficialIndexAuthority.Issued requireOriginalIndex(Connection connection,
+            LanceOfficialIndexAuthority.Issued proposed, ExecutionAnchor owner) throws SQLException {
+        var original = reopenIndex(connection, proposed.request().proposal(), owner).orElseThrow().issued();
+        if (!java.security.MessageDigest.isEqual(original.request().digest(), proposed.request().digest())
+                || !sameMutationInvocation(original.invocation(), proposed.invocation())) {
+            throw new IllegalArgumentException("Official index differs from its original durable invocation");
+        }
+        return original;
+    }
+
+    private <T> T indexTransaction(LanceOfficialIndexAuthority.Issued issued,
+            OfficialIndexOperation<T> operation) {
+        var proposal = issued.request().proposal();
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection ->
+                operation.execute(connection, requireOriginalIndex(connection, issued, owner), owner));
+    }
+
+    @FunctionalInterface
+    private interface OfficialIndexOperation<T> {
+        T execute(Connection connection, LanceOfficialIndexAuthority.Issued issued, ExecutionAnchor owner)
+                throws SQLException;
+    }
+
+    @Override public LanceOfficialIndexAuthority.Issued joinIndex(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexEvidence.Prepared actual) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var result = LanceOfficialIndexEvidence.reopenPrepared(original.request(), actual.bytes());
+            if (original.joined().isPresent()) {
+                if (!java.security.MessageDigest.isEqual(original.joined().orElseThrow().digest(), result.digest())) {
+                    throw new IllegalArgumentException("Official index differs from its original joined SDK output");
+                }
+                return original;
+            }
+            requireIndexLease(original.request().lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            JdbcSourceMutationPreparations.joinIndex(connection, original, result);
+            return new LanceOfficialIndexAuthority.Issued(original.request(), original.invocation(),
+                    Optional.of(result), false);
+        });
+    }
+
+    @Override public List<LanceOfficialIndexAuthority.Recorded> reserveIndexOutputs(
+            LanceOfficialIndexAuthority.Issued issued) {
+        return indexOutputs(issued, JdbcSourceIndexOutputs::reserve);
+    }
+
+    @Override public void startIndexOutput(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.Slot slot) {
+        indexOutputs(issued, (connection, prepared) -> {
+            JdbcSourceIndexOutputs.start(connection, prepared, slot);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeIndexOutput(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.Slot slot, ExactObjectRevision exact) {
+        indexOutputs(issued, (connection, prepared) -> {
+            JdbcSourceIndexOutputs.acknowledge(connection, prepared, slot, exact);
+            return null;
+        });
+    }
+
+    @Override public ExactReceipt confirmIndexOutput(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.Slot slot, ExactObjectRevision exact, String observedSha256) {
+        return indexOutputs(issued, (connection, prepared) ->
+                JdbcSourceIndexOutputs.confirm(connection, prepared, slot, exact, observedSha256));
+    }
+
+    @Override public List<ExactReceipt> verifiedIndexOutputs(LanceOfficialIndexAuthority.Issued issued) {
+        return indexTransaction(issued, (connection, original, owner) ->
+                JdbcSourceIndexOutputs.verified(connection, original.joined().orElseThrow()));
+    }
+
+    private <T> T indexOutputs(LanceOfficialIndexAuthority.Issued issued, OfficialIndexOutputOperation<T> operation) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            return operation.execute(connection, original.joined().orElseThrow());
+        });
+    }
+
+    @FunctionalInterface
+    private interface OfficialIndexOutputOperation<T> {
+        T execute(Connection connection, LanceOfficialIndexEvidence.Prepared prepared) throws SQLException;
+    }
+
+    private static LanceOfficialIndexEvidence.Verified verifiedIndex(Connection connection,
+            LanceOfficialIndexAuthority.Issued issued) throws SQLException {
+        var prepared = issued.joined().orElseThrow();
+        return LanceOfficialIndexEvidence.requireVerified(prepared,
+                JdbcSourceIndexOutputs.verified(connection, prepared));
+    }
+
+    @Override public LanceOfficialIndexAuthority.ObservationIssued issueIndexObservation(
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexEvidence.Observe proposed, String endpoint) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var verified = verifiedIndex(connection, original);
+            var prior = JdbcSourceMutationPreparations.readIndexObservation(connection, original, verified);
+            var request = LanceOfficialIndexEvidence.reopenObserve(original.joined().orElseThrow(), verified,
+                    proposed.bytes());
+            if (prior.isPresent()) {
+                var observed = prior.orElseThrow();
+                if (!java.security.MessageDigest.isEqual(observed.request().digest(), request.digest())
+                        || !observed.invocation().workerEndpoint().equals(endpoint)) {
+                    throw new IllegalArgumentException("Index observation differs from its original durable issuance");
+                }
+                return observed;
+            }
+            requireIndexLease(request.lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            var reservation = original.request().reservation();
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, owner, 1,
+                    reservation.manifestRelativePath(), endpoint, request.digest());
+            var observation = new LanceOfficialIndexAuthority.ObservationIssued(request, invocation, Optional.empty(),
+                    true);
+            JdbcSourceMutationPreparations.issueIndexObservation(connection, original, observation);
+            return observation;
+        });
+    }
+
+    @Override public Optional<LanceOfficialIndexAuthority.ObservationIssued> reopenIndexObservation(
+            LanceOfficialIndexAuthority.Issued issued) {
+        return indexTransaction(issued, (connection, original, owner) ->
+                JdbcSourceMutationPreparations.hasIndexObservation(connection, original)
+                        ? JdbcSourceMutationPreparations.readIndexObservation(connection, original,
+                                verifiedIndex(connection, original)) : Optional.empty());
+    }
+
+    private static LanceOfficialIndexAuthority.ObservationIssued requireIndexObservation(Connection connection,
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexAuthority.ObservationIssued proposed)
+            throws SQLException {
+        var original = JdbcSourceMutationPreparations.readIndexObservation(connection, issued,
+                verifiedIndex(connection, issued)).orElseThrow();
+        if (!java.security.MessageDigest.isEqual(original.request().digest(), proposed.request().digest())
+                || !sameMutationInvocation(original.invocation(), proposed.invocation())) {
+            throw new IllegalArgumentException("Official index observation differs from its original invocation");
+        }
+        return original;
+    }
+
+    @Override public LanceOfficialIndexAuthority.ObservationIssued joinIndexObservation(
+            LanceOfficialIndexAuthority.Issued issued, LanceOfficialIndexAuthority.ObservationIssued proposed,
+            LanceOfficialIndexEvidence.Observed actual) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var observation = requireIndexObservation(connection, original, proposed);
+            var result = LanceOfficialIndexEvidence.reopenObserved(observation.request(), actual.bytes());
+            if (observation.joined().isPresent()) {
+                if (!java.security.MessageDigest.isEqual(observation.joined().orElseThrow().digest(),
+                        result.digest())) {
+                    throw new IllegalArgumentException(
+                            "Official index observation differs from original joined result");
+                }
+                return observation;
+            }
+            requireIndexLease(observation.request().lease(), owner);
+            requireCurrentMutationBase(connection, original.request().proposal().source());
+            JdbcSourceMutationPreparations.joinIndexObservation(connection, original, observation, result);
+            return new LanceOfficialIndexAuthority.ObservationIssued(observation.request(), observation.invocation(),
+                    Optional.of(result), false);
+        });
+    }
+
+    @Override public SourceSnapshot adoptIndex(LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.ObservationIssued proposed) {
+        return indexTransaction(issued, (connection, original, owner) -> {
+            var observation = requireIndexObservation(connection, original, proposed);
+            observation.joined().orElseThrow();
+            var reservation = original.request().reservation();
+            var proposal = original.request().proposal();
+            var next = proposal.target();
+            var verified = observation.request().verified();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    java.util.HexFormat.of().parseHex(verified.manifest().sha256()), next.schemaSha256(),
+                    verified.manifest().revision().sizeBytes(), proposal.source().reference().namingScheme(),
+                    reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())
+                        || accepted.orElseThrow().table().rows() != next.rows()) {
+                    throw new IllegalStateException("Official index differs from its original accepted publication");
+                }
+                return accepted.orElseThrow();
+            }
+            requireCurrentMutationBase(connection, proposal.source());
+            var prepared = registerIndexOutputs(connection, reservation, reference, original.joined().orElseThrow(),
+                    next.rows());
+            JdbcSourceMutationPreparations.retainIndexTransaction(connection, original, verified.transaction());
+            JdbcSourceExactClosures.adoptIndexClosure(connection, original, observation, prepared);
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, reservation.base(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private PreparedSourcePublication registerIndexOutputs(Connection connection,
+            SourcePublicationReservation reservation, AcceptedSourceSnapshot reference,
+            LanceOfficialIndexEvidence.Prepared candidate, long rows) throws SQLException {
+        var objects = candidate.candidate().outputs().stream().map(output ->
+                new SourceObjectPage.ObjectReference(output.relativePath(), output.target().sizeBytes(),
+                        SourceObjectPurpose.SOURCE)).sorted(java.util.Comparator.comparing(
+                                SourceObjectPage.ObjectReference::relativePath)).toList();
+        byte[] inventory = SourceObjectPage.digest(objects);
+        var prepared = new PreparedSourcePublication(reference, rows, objects.size(), inventory,
+                reservation.baseSnapshot().orElseThrow().membershipId());
+        JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared,
+                new SourceObjectPage(0, "", objects, inventory, true));
+        return prepared;
+    }
+
+    @Override public void requireRealtimeInitializationProof(RealtimeEventInitializationEvidence.CommandProof proof) {
+        var reference = proof.source();
+        if (!deployment.equals(reference.deployment())) {
+            throw new IllegalArgumentException("Realtime initialization belongs to another original deployment");
+        }
+        var owner = currentOwner.apply(proof.executionId());
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            if (proof.fencingToken() != owner.fencingToken() || !proof.ownerId().equals(owner.ownerId())
+                    || !proof.ownerIncarnation().equals(owner.ownerIncarnation())
+                    || proof.deadlineEpochMs() <= System.currentTimeMillis()
+                    || proof.deadlineEpochMs() > owner.expiresAt().toEpochMilli()) {
+                throw new IllegalStateException("Realtime command requires its current original mutation owner");
+            }
+            guard.requireCatalog(connection, reference.tenant());
+            var target = JdbcSourceMutationIntents.eventTarget(
+                    connection, proof.executionId(), proof.fingerprint(), reference);
+            requireStableIncarnation(head(connection, target.key(), true), target);
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, reference);
+            var source = byRealtimeFingerprint(connection, target, reference.membershipId()).orElseThrow();
+            if (!sameReference(source.reference(), reference)) {
+                throw new IllegalStateException("Realtime command differs from original accepted source");
+            }
+            var intent = new SourceRealtimeEventInitializationIntent(proof.executionId(), source, target);
+            var original = reopenRealtimeInitialization(connection, intent, owner).orElseThrow().issued();
+            proof.requirePreparation(original);
+            requireCurrentRealtimeBase(connection, source);
+            var reservation = original.reservation();
+            requireScopedReservation(connection, reservation);
+            if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
+                throw new IllegalStateException("Realtime command is outside its original publication state");
+            }
+            if (proof.operation() == RealtimeInitializationOperation.PREPARE) {
+                if (original.joined().isPresent()) {
+                    throw new IllegalStateException("Original realtime preparation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, original.invocation(), owner);
+            } else {
+                var outputs = proof.outputs();
+                requireRealtimeOutputs(connection, original, outputs);
+                var observation = JdbcSourceMutationPreparations.readEventObservation(
+                        connection, original, outputs).orElseThrow();
+                proof.requireObservation(observation.request());
+                if (observation.joined().isPresent()) {
+                    throw new IllegalStateException("Original realtime observation has already joined");
+                }
+                JdbcSourcePreparationInvocations.requirePendingIndex(connection, observation.invocation(), owner);
+            }
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    @Override public SourceSnapshot reopenRealtimeInitializationSource(SourceTableState selector, String executionId,
+            String principal, byte[] authorizationScope) {
+        var owner = currentOwner.apply(executionId);
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            guard.requireSchemaMutationAuthority(connection, principal, selector.key(), authorizationScope);
+            guard.requireCatalog(connection, selector.key().tenant());
+            var current = head(connection, selector.key(), true);
+            requireStableIncarnation(current, selector);
+            if (selector.version() > current.version()) {
+                throw new IllegalStateException("Original realtime source version is not visible");
+            }
+            var retained = retainedSnapshot(connection, selector);
+            requireStableIncarnation(retained.table(), selector);
+            if (retained.table().revision() != selector.revision()
+                    || !Arrays.equals(retained.table().payload(), selector.payload())) {
+                throw new IllegalStateException("Original realtime source differs from its selected definition");
+            }
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, retained.reference());
+            requireExecutionOwner(connection, owner);
+            return retained;
+        });
+    }
+
+    @Override public void requireAcceptedRealtimeInitialization(AcceptedSourceSnapshot reference, String executionId,
+            String principal, byte[] authorizationScope) {
+        if (!deployment.equals(reference.deployment()) || reference.version() != 2) {
+            throw new IllegalArgumentException("Realtime verification requires the original initialized v2");
+        }
+        var owner = currentOwner.apply(executionId);
+        transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, owner);
+            guard.requireCatalog(connection, reference.tenant());
+            var key = JdbcRealtimeEventAcceptedSource.requireInitialized(connection, deployment, reference);
+            guard.requireSchemaMutationAuthority(connection, principal, key, authorizationScope);
+            var current = head(connection, key, true);
+            if (!sameReference(retainedSnapshot(connection, current).reference(), reference)) {
+                throw new IllegalStateException("Realtime verification differs from original initialized v2");
+            }
+            requireExecutionOwner(connection, owner);
+            return null;
+        });
+    }
+
+    @Override public ExactReceipt realtimeOriginalTransaction(SourceRealtimeEventInitializationIntent intent) {
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            requireCurrentRealtimeBase(connection, intent.base());
+            return JdbcLanceOrdinaryFinalSlots.sealedTransaction(connection, intent.base().reference());
+        });
+    }
+
+    @Override public Issuance issueRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
+            Request request, String endpoint, byte[] authorizationScope) {
+        request.requireEvent(intent);
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var previous = reopenRealtimeInitialization(connection, intent, expected);
+            if (previous.isPresent()) {
+                var stored = previous.orElseThrow();
+                if (!stored.issued().request().same(request)
+                        || !Arrays.equals(stored.authorizationScope(), authorizationScope)) {
+                    throw new IllegalArgumentException("Realtime initialization differs from original durable request");
+                }
+                return stored.issued();
+            }
+            requireMutationLease(request, expected);
+            guard.requireSchemaMutationAuthority(connection, request.principal(),
+                    intent.base().table().key(), authorizationScope);
+            requireCurrentRealtimeBase(connection, intent.base());
+            requireOriginalMutationSource(connection, intent.base(), request);
+            request.requireOriginalEventTransaction(JdbcLanceOrdinaryFinalSlots.sealedTransaction(
+                    connection, intent.base().reference()), intent);
+            JdbcSourceMutationIntents.record(connection, intent, expected);
+            var reservation = mutationReservation(intent.executionId(), intent.base(), request.fingerprint());
+            insertMutationReservation(connection, reservation, expected);
+            JdbcSourceExactClosures.enroll(connection, deployment, reservation);
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 0, "",
+                    endpoint, request.digest());
+            JdbcSourceMutationPreparations.insert(connection, reservation, invocation, request, authorizationScope);
+            return new Issuance(reservation, invocation, request, Optional.empty(), true);
+        });
+    }
+
+    @Override public Optional<Issuance> reopenRealtimeInitialization(SourceRealtimeEventInitializationIntent intent) {
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection ->
+                reopenRealtimeInitialization(connection, intent, expected)
+                        .map(JdbcSourceMutationPreparations.Stored::issued));
+    }
+
+    private Optional<JdbcSourceMutationPreparations.Stored> reopenRealtimeInitialization(Connection connection,
+            SourceRealtimeEventInitializationIntent intent, ExecutionAnchor owner) throws SQLException {
+        var fingerprint = JdbcSourceMutationPreparations.fingerprint(connection, intent.executionId());
+        if (fingerprint.isEmpty()) return Optional.empty();
+        JdbcSourceMutationIntents.requireRecorded(connection, intent, owner);
+        var reservation = mutationReservation(intent.executionId(), intent.base(), fingerprint.orElseThrow());
+        var stored = JdbcSourceMutationPreparations.readEvent(connection, reservation, intent).orElseThrow();
+        guard.requireSchemaMutationAuthority(connection, stored.principal(), intent.base().table().key(),
+                stored.authorizationScope());
+        stored.issued().request().requireOriginalEventTransaction(JdbcLanceOrdinaryFinalSlots.sealedTransaction(
+                connection, intent.base().reference()), intent);
+        return Optional.of(stored);
+    }
+
+    private Issuance requireOriginalRealtimeInitialization(Connection connection,
+            SourceRealtimeEventInitializationIntent intent, ExecutionAnchor owner, Issuance issued)
+            throws SQLException {
+        var original = reopenRealtimeInitialization(connection, intent, owner).orElseThrow().issued();
+        if (!original.request().same(issued.request())
+                || !sameMutationInvocation(original.invocation(), issued.invocation())) {
+            throw new IllegalArgumentException("Realtime initialization belongs to another original invocation");
+        }
+        return original;
+    }
+
+    @Override public Issuance joinRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, Response result) {
+        issued.request().requireResponse(result);
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            if (original.joined().isPresent()) {
+                if (!original.joined().orElseThrow().same(result)) {
+                    throw new IllegalArgumentException("Realtime initialization differs from original joined result");
+                }
+                return original;
+            }
+            requireCurrentRealtimeBase(connection, intent.base());
+            JdbcSourceMutationPreparations.join(connection, original, result);
+            return original.joined(result);
+        });
+    }
+
+    @Override public Optional<SourceMutationOutput.Recorded> inspectRealtimeOutput(
+            SourceRealtimeEventInitializationIntent intent, Issuance issued, SourceMutationOutput output) {
+        return realtimeOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.read(c, output));
+    }
+
+    @Override public SourceMutationOutput.Recorded reserveRealtimeOutput(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return realtimeOutputTransaction(intent, issued, output, c -> JdbcSourceMutationOutputs.reserve(c, output));
+    }
+
+    @Override public void startRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceMutationOutput output) {
+        realtimeOutputTransaction(intent, issued, output, c -> {
+            requireCurrentMutationBase(c, intent.base());
+            JdbcSourceMutationOutputs.start(c, output);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision) {
+        realtimeOutputTransaction(intent, issued, output, c -> {
+            JdbcSourceMutationOutputs.acknowledge(c, output, revision);
+            return null;
+        });
+    }
+
+    @Override public ExactObjectRevision acknowledgedRealtimeOutput(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceMutationOutput output) {
+        return realtimeOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.acknowledged(c, output));
+    }
+
+    @Override public ExactReceipt confirmRealtimeOutput(SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceMutationOutput output, ExactObjectRevision revision, String observedSha256) {
+        return realtimeOutputTransaction(intent, issued, output,
+                c -> JdbcSourceMutationOutputs.confirm(c, output, revision, observedSha256));
+    }
+
+    private <T> T realtimeOutputTransaction(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceMutationOutput output, SqlOperation<T> operation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            if (!original.frozenEventOutput(output.kind()).output().equals(output)) {
+                throw new IllegalArgumentException("Realtime output differs from the durable original candidate");
+            }
+            return operation.execute(connection);
+        });
+    }
+
+    @Override public SourceRealtimeEventInitializationAuthority.ObservationIssued issueRealtimeObservation(
+            SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            RealtimeEventInitializationEvidence.Verified outputs,
+            RealtimeEventInitializationEvidence.Observation observation, String endpoint) {
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            observation.requireOriginal(original);
+            if (!observation.outputs().equals(outputs)) {
+                throw new IllegalArgumentException(
+                        "Realtime observation differs from the verified output receipt pair");
+            }
+            requireRealtimeOutputs(connection, original, outputs);
+            var previous = JdbcSourceMutationPreparations.readEventObservation(connection, original, outputs);
+            if (previous.isPresent()) return previous.orElseThrow();
+            requireCurrentRealtimeBase(connection, intent.base());
+            if (observation.fencingToken() != expected.fencingToken()
+                    || !observation.ownerId().equals(expected.ownerId())
+                    || !observation.ownerIncarnation().equals(expected.ownerIncarnation())
+                    || observation.deadlineEpochMs() <= System.currentTimeMillis()
+                    || observation.deadlineEpochMs() > expected.expiresAt().toEpochMilli()
+                    || endpoint.equals(original.invocation().workerEndpoint())) {
+                throw new IllegalStateException(
+                        "Realtime observation requires an independent current original invocation");
+            }
+            var reservation = original.reservation();
+            var invocation = JdbcSourcePreparationInvocations.issue(connection, reservation, expected, 1,
+                    reservation.manifestRelativePath(), endpoint, observation.digest());
+            var proposed = new SourceRealtimeEventInitializationAuthority.ObservationIssued(observation,
+                    invocation, Optional.empty(), true);
+            JdbcSourceMutationPreparations.issueEventObservation(connection, original, proposed);
+            return proposed;
+        });
+    }
+
+    private static void requireRealtimeOutputs(Connection connection, Issuance original,
+            RealtimeEventInitializationEvidence.Verified outputs) throws SQLException {
+        outputs.requireOriginal(original);
+        JdbcSourceMutationOutputs.requireVerified(connection,
+                original.frozenEventOutput(SourceMutationOutputKind.MANIFEST).output(), outputs.manifest());
+        JdbcSourceMutationOutputs.requireVerified(connection,
+                original.frozenEventOutput(SourceMutationOutputKind.TRANSACTION).output(), outputs.transaction());
+    }
+
+    @Override public SourceRealtimeEventInitializationAuthority.ObservationIssued joinRealtimeObservation(
+            SourceRealtimeEventInitializationIntent intent, Issuance issued,
+            SourceRealtimeEventInitializationAuthority.ObservationIssued observation,
+            RealtimeEventInitializationEvidence.Observed response) {
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            var retained = requireRealtimeObservation(connection, original, observation);
+            response.requireOriginal(retained.request());
+            if (retained.joined().isPresent()) {
+                if (!retained.joined().orElseThrow().same(response)) {
+                    throw new IllegalArgumentException("Realtime observation differs from its original joined result");
+                }
+                return retained;
+            }
+            requireCurrentRealtimeBase(connection, intent.base());
+            JdbcSourceMutationPreparations.joinEventObservation(connection, original, retained, response);
+            return retained.joined(response);
+        });
+    }
+
+    private static SourceRealtimeEventInitializationAuthority.ObservationIssued requireRealtimeObservation(
+            Connection connection, Issuance original,
+            SourceRealtimeEventInitializationAuthority.ObservationIssued observation) throws SQLException {
+        var verified = observation.request().outputs();
+        requireRealtimeOutputs(connection, original, verified);
+        var retained = JdbcSourceMutationPreparations.readEventObservation(connection, original, verified)
+                .orElseThrow();
+        if (!retained.request().same(observation.request())
+                || !sameMutationInvocation(retained.invocation(), observation.invocation())) {
+            throw new IllegalArgumentException("Realtime observation differs from its durable original issuance");
+        }
+        return retained;
+    }
+
+    @Override public SourceSnapshot adoptRealtimeInitialization(SourceRealtimeEventInitializationIntent intent,
+            Issuance issued, SourceRealtimeEventInitializationAuthority.ObservationIssued observation) {
+        var expected = currentOwner.apply(intent.executionId());
+        return realtimeMutationTransaction(intent.executionId(), intent.base(), expected, connection -> {
+            var original = requireOriginalRealtimeInitialization(connection, intent, expected, issued);
+            var retained = requireRealtimeObservation(connection, original, observation);
+            retained.joined().orElseThrow().requireOriginal(retained.request());
+            var outputs = retained.request().outputs();
+            var reservation = original.reservation();
+            var next = intent.target();
+            var result = original.joined().orElseThrow();
+            var reference = new AcceptedSourceSnapshot(deployment, next.key().tenant(), next.tableId(),
+                    next.generation(), next.datasetUri(), next.version(), reservation.manifestRelativePath(),
+                    result.manifestDigest(), next.schemaSha256(), outputs.manifest().revision().sizeBytes(),
+                    intent.base().reference().namingScheme(), reservation.fingerprint(), deployment.revision(),
+                    reservation.exactRevisionScopeSha256());
+            var accepted = byRealtimeFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                if (!sameReference(accepted.orElseThrow().reference(), reference)
+                        || accepted.orElseThrow().table().rows() != 0
+                        || !Arrays.equals(accepted.orElseThrow().table().payload(), next.payload())) {
+                    throw new IllegalStateException(
+                            "Realtime initialization differs from original accepted publication");
+                }
+                return accepted.orElseThrow();
+            }
+            requireCurrentRealtimeBase(connection, intent.base());
+            var prepared = registerMutationOutputs(connection, reservation, reference, 0, outputs.manifest(),
+                    outputs.transaction(), result.transactionRelativePath());
+            JdbcSourceMutationPreparations.retainTransaction(connection, original,
+                    result.transactionRelativePath(), outputs.transaction());
+            JdbcSourceExactClosures.adoptRealtimeEventClosure(connection, original, prepared, retained);
+            acceptCandidate(connection, reservation, prepared, next);
+            updateMutationHead(connection, intent.base().table(), next);
+            return new SourceSnapshot(next, reference);
+        });
+    }
+
+    private void requireCurrentRealtimeBase(Connection connection, SourceSnapshot selected) throws SQLException {
+        var base = selected.table();
+        requireBase(head(connection, base.key(), true), base);
+        var original = retainedSnapshot(connection, base);
+        if (!sameReference(original.reference(), selected.reference()) || base.version() != 1) {
+            throw new IllegalStateException("Realtime mutation requires its original accepted empty v1");
+        }
+        JdbcRealtimeEventAcceptedSource.require(connection, deployment, original.reference());
+    }
+
+    private Optional<SourceSnapshot> byRealtimeFingerprint(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
+        var snapshot = retainedFingerprint(connection, base, fingerprint);
+        if (snapshot.isPresent()) {
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, snapshot.orElseThrow().reference());
+        }
+        return snapshot;
+    }
+
+    private <T> T realtimeMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
+            SqlOperation<T> operation) {
+        return sourceMutationTransaction(executionId, selected, expected, operation, connection -> {
+            if (selected.reference().version() != 1) {
+                throw new IllegalStateException("Realtime initialization requires its original empty CREATE");
+            }
+            JdbcRealtimeEventAcceptedSource.require(connection, deployment, selected.reference());
+            return null;
+        });
+    }
+
+    private <T> T schemaMutationTransaction(SourceSchemaEvolutionIntent intent, ExecutionAnchor expected,
+            SqlOperation<T> operation) {
+        return sourceMutationTransaction(intent.executionId(), intent.base(), expected, operation);
+    }
+
+    private <T> T sourceMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
+            SqlOperation<T> operation) {
+        return sourceMutationTransaction(executionId, selected, expected, operation, connection -> {
+            var base = selected.table();
+            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, base.datasetUri(),
+                    selected.reference().exactRevisionScopeSha256());
+            return null;
+        });
+    }
+
+    private <T> T sourceMutationTransaction(String executionId, SourceSnapshot selected, ExecutionAnchor expected,
+            SqlOperation<T> operation, SqlOperation<Void> requireSource) {
+        if (!executionId.equals(expected.executionId())
+                || !deployment.equals(selected.reference().deployment())) {
+            throw new IllegalArgumentException("Source mutation belongs to another owner or deployment");
+        }
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            var base = selected.table();
+            guard.requireCatalog(connection, base.key().tenant());
+            requireStableIncarnation(head(connection, base.key(), true), base);
+            requireSource.execute(connection);
+            T result = operation.execute(connection);
+            requireExecutionOwner(connection, expected);
+            return result;
+        });
+    }
+
+    private Optional<JdbcSourceMutationPreparations.Stored> reopenMutation(Connection connection,
+            SourceSchemaEvolutionIntent intent, ExecutionAnchor expected) throws SQLException {
+        var fingerprint = JdbcSourceMutationPreparations.fingerprint(connection, intent.executionId());
+        if (fingerprint.isEmpty()) {
+            return Optional.empty();
+        }
+        JdbcSourceMutationIntents.requireRecorded(connection, intent, expected);
+        var reservation = schemaMutationReservation(intent, fingerprint.orElseThrow());
+        var stored = JdbcSourceMutationPreparations.read(connection, reservation, intent).orElseThrow();
+        stored.issued().request().requireSchema(intent);
+        guard.requireSchemaMutationAuthority(connection, stored.principal(), intent.base().table().key(),
+                stored.authorizationScope());
+        return Optional.of(stored);
+    }
+
+    private Issuance requireOriginalMutation(Connection connection,
+            SourceSchemaEvolutionIntent intent,
+            ExecutionAnchor owner, Issuance issued) throws SQLException {
+        var original = reopenMutation(connection, intent, owner).orElseThrow().issued();
+        if (!original.request().same(issued.request())
+                || !sameMutationInvocation(original.invocation(), issued.invocation())) {
+            throw new IllegalArgumentException("Schema mutation belongs to another durable invocation");
+        }
+        return original;
+    }
+
+    private void requireCurrentSchemaMutationBase(Connection connection, SourceSchemaEvolutionIntent intent)
+            throws SQLException {
+        requireCurrentMutationBase(connection, intent.base());
+    }
+
+    private void requireCurrentMutationBase(Connection connection, SourceSnapshot selected) throws SQLException {
+        var base = selected.table();
+        requireBase(head(connection, base.key(), true), base);
+        var accepted = exactSnapshot(connection, base);
+        if (!sameReference(accepted.reference(), selected.reference())
+                || JdbcSourceExactClosures.accepted(connection, accepted.reference()).isEmpty()) {
+            throw new IllegalStateException("Source mutation requires its original accepted exact source");
+        }
+    }
+
+    private static void requireOriginalMutationSource(Connection connection, SourceSnapshot selected, Request request)
+            throws SQLException {
+        request.requireOriginalClosure(
+                JdbcSourceExactClosures.accepted(connection, selected.reference()).orElseThrow());
+    }
+
+    private static SourcePublicationReservation schemaMutationReservation(SourceSchemaEvolutionIntent intent,
+            String fingerprint) {
+        return mutationReservation(intent.executionId(), intent.base(), fingerprint);
+    }
+
+    private static SourcePublicationReservation mutationReservation(String executionId, SourceSnapshot selected,
+            String fingerprint) {
+        return new SourcePublicationReservation(selected.table(), executionId, fingerprint,
+                "_pangrova/prepared/" + fingerprint + ".manifest", Optional.of(selected.reference()),
+                selected.reference().exactRevisionScopeSha256(), SourcePublicationReservation.WINNER_CHECKSUM_V3);
+    }
+
+    private void insertMutationReservation(Connection connection, SourcePublicationReservation reservation,
+            ExecutionAnchor owner) throws SQLException {
+        var base = reservation.base();
+        try (var statement = connection.prepareStatement("""
+                INSERT INTO managed_source_publications(fingerprint,execution_id,catalog_name,catalog_incarnation,
+                    catalog_revision,tenant_id,schema_name,table_name,table_id,dataset_uri,generation,base_revision,
+                    base_version,state,manifest_relative_path,published_version,schema_sha256,intent_owner_id,
+                    intent_owner_incarnation,intent_owner_token,inherited_membership,
+                    exact_revision_scope_sha256,exact_receipt_protocol)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'PREPARING',?,?,?,?,?,?,?,?,?)
+                """)) {
+            int p = 1;
+            statement.setString(p++, reservation.fingerprint());
+            statement.setString(p++, reservation.executionId());
+            statement.setString(p++, deployment.catalog());
+            statement.setString(p++, deployment.incarnation());
+            statement.setLong(p++, deployment.revision());
+            statement.setString(p++, base.key().tenant());
+            statement.setString(p++, base.key().table().schema());
+            statement.setString(p++, base.key().table().table());
+            statement.setString(p++, base.tableId());
+            statement.setString(p++, base.datasetUri());
+            statement.setLong(p++, base.generation());
+            statement.setLong(p++, base.revision());
+            statement.setLong(p++, base.version());
+            statement.setString(p++, reservation.manifestRelativePath());
+            statement.setLong(p++, Math.addExact(base.version(), 1));
+            statement.setBytes(p++, base.schemaSha256());
+            statement.setString(p++, owner.ownerId());
+            statement.setString(p++, owner.ownerIncarnation());
+            statement.setLong(p++, owner.fencingToken());
+            statement.setString(p++, reservation.baseSnapshot().orElseThrow().membershipId());
+            statement.setString(p++, reservation.exactRevisionScopeSha256());
+            statement.setInt(p, reservation.receiptProtocol());
+            statement.executeUpdate();
+        }
+    }
+
+    private void updateMutationHead(Connection connection, SourceTableState previous, SourceTableState next)
+            throws SQLException {
+        try (var statement = connection.prepareStatement("UPDATE managed_source_heads SET revision=?,visible_version=?,"
+                + "row_count=?,schema_sha256=?,payload=? WHERE " + HEAD_KEY
+                + " AND revision=? AND visible_version=?")) {
+            int p = 1;
+            statement.setLong(p++, next.revision());
+            statement.setLong(p++, next.version());
+            statement.setLong(p++, next.rows());
+            statement.setBytes(p++, next.schemaSha256());
+            statement.setBytes(p++, next.payload());
+            statement.setString(p++, deployment.catalog());
+            statement.setString(p++, deployment.incarnation());
+            statement.setString(p++, next.key().tenant());
+            statement.setString(p++, next.key().table().schema());
+            statement.setString(p++, next.key().table().table());
+            statement.setLong(p++, previous.revision());
+            statement.setLong(p, previous.version());
+            if (statement.executeUpdate() != 1) {
+                throw new IllegalStateException("Source mutation lost its original head CAS");
+            }
+        }
+    }
+
     /** Private read-only evidence authority bound to this catalog deployment's external registrations. */
     public JdbcExternalLanceEvidence externalLanceEvidence() {
-        return new JdbcExternalLanceEvidence(dataSource, deployment);
+        return new JdbcExternalLanceEvidence(dataSource, deployment, executionFence);
+    }
+
+    /** Independent metadata-only original format registration; no managed publication or Lance evidence. */
+    public JdbcExternalTableMetadata externalTableMetadata() {
+        return new JdbcExternalTableMetadata(dataSource, deployment, executionFence);
     }
 
     @Override public void registerExternal(ExternalSourceRegistration registration) {
@@ -365,6 +2956,33 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, expected.key().tenant());
             externalSources.unregister(connection, expected);
             return null;
+        });
+    }
+
+    /** Original DDL retirement releases only the exact reference under its own transaction fence. */
+    public void unregisterExternal(ExternalSourceRegistration expected, ExecutionAnchor owner, Runnable requireLocal) {
+        Objects.requireNonNull(requireLocal);
+        transaction(connection -> {
+            requireExecutionOwner(connection, owner);
+            requireLocal.run();
+            guard.requireCatalog(connection, expected.key().tenant());
+            externalSources.unregister(connection, expected);
+            requireExecutionOwner(connection, owner);
+            requireLocal.run();
+            return null;
+        });
+    }
+
+    @Override
+    public Optional<SourceSnapshot> retainedGenerationOutput(SourceTableKey key,
+            org.pangrova.connector.api.metadata.RetainedGenerationOutput.Receipt receipt) {
+        if (!key.table().equals(receipt.table())) {
+            throw new IllegalArgumentException("Generation retention lookup differs from its original table");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, key.tenant());
+            return JdbcRetainedSourceSnapshotAuthority.generationOutput(
+                    connection, deployment, key, receipt, retainedReads());
         });
     }
 
@@ -412,6 +3030,37 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override public void unpinRetainedSnapshot(SourceTableKey key, SourceRetentionIdentity identity,
             SnapshotPinOwner owner) {
         retainedPublication(key, identity, owner, RetainedSourceSnapshotOperation.RELEASE);
+    }
+
+    @Override
+    public RealtimeEventHistoryAuthority.Page readRetainedEventStagePage(
+            RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256, int limit) {
+        var base = selection.base();
+        if (!base.deployment().equals(deployment)) {
+            throw new IllegalArgumentException("Realtime event history differs from its original catalog deployment");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, selection.key().tenant());
+            var expected = SourceRetentionIdentity.from(base);
+            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(selection.key(), selection.owner(),
+                            RetainedSourceSnapshotOperation.VALIDATE), expected, retainedReads());
+            var selected = new JdbcRetainedRealtimeEventStages.Selection(selection.key(), base, selection.owner(),
+                    selection.commitFingerprint(), selection.stream(), selection.checkpoint(), selection.source());
+            var page = JdbcRetainedRealtimeEventStages.read(connection, selected, afterStageSha256, limit);
+            return new RealtimeEventHistoryAuthority.Page(selection.commitFingerprint(), expected, selection.source(),
+                    selection.stream(), selection.checkpoint(), page.stages().stream()
+                        .map(JdbcManagedSourceCatalog::retainedEventStage).toList(), page.nextStageSha256());
+        });
+    }
+
+    private static RealtimeEventHistoryAuthority.Stage retainedEventStage(JdbcRetainedRealtimeEventStages.Stage stage) {
+        var terminal = stage.terminal();
+        var extent = stage.extent();
+        return new RealtimeEventHistoryAuthority.Stage(terminal.stageSha256(), terminal.fragmentSha256(),
+                terminal.eventStoreIncarnation(), terminal.shardId(), terminal.shardVersion(), terminal.writerEpoch(),
+                extent.topic(), extent.partition(), extent.firstOffset(), extent.lastOffsetExclusive(), extent.rows(),
+                stage.original(), stage.originalObjectReadBytes());
     }
 
     private SourceSnapshot retainedPublication(SourceTableKey key, SourceRetentionIdentity expected,
@@ -495,27 +3144,341 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireWriteAuthority(connection, intent);
             guard.requireCatalog(connection, base.key().tenant());
             requireBase(head(connection, base.key(), true), base);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            boolean originalBlob = originalOssBlob(intent);
+            if (JdbcLanceOrdinaryWinners.ordinary(intent)) {
+                JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                        base.key().tenant(), base.datasetUri());
+            } else if (originalBlob) {
+                JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                        base.key().tenant(), base.datasetUri());
+            } else {
+                JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            }
             var baseSnapshot = base.version() == 0 ? Optional.<AcceptedSourceSnapshot>empty()
-                : Optional.of(exactSnapshot(connection, base).reference());
+                : Optional.of((originalBlob ? exactOriginalOssBlobSnapshot(connection, base)
+                        : exactSnapshot(connection, base, JdbcLanceOrdinaryWinners.ordinary(intent))).reference());
             var authority = JdbcSourceRevisionReceipts.findAuthority(connection, context.commitFingerprint());
             var originalAuthority = authority.orElse(null);
             if (originalAuthority == null) {
-                String scope = JdbcSourceNamespace.exactRevisionScope(connection, deployment, base.datasetUri());
+                String scope = JdbcLanceOrdinaryWinners.ordinary(intent)
+                        ? JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                                base.key().tenant(), base.datasetUri()).revisionScopeSha256()
+                        : originalBlob ? JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                                base.key().tenant(), base.datasetUri()).revisionScopeSha256()
+                                : JdbcSourceNamespace.exactRevisionScope(connection, deployment, base.datasetUri());
                 originalAuthority = JdbcSourceRevisionReceipts.Authority.newReservation(scope);
             }
             var reservation = new SourcePublicationReservation(base, context.executionId(),
                 context.commitFingerprint(),
                 "_pangrova/prepared/" + context.commitFingerprint() + ".manifest", baseSnapshot,
                 originalAuthority.scope(), originalAuthority.protocol());
+            var ordinary = JdbcLanceOrdinaryWinners.ordinary(intent)
+                    ? JdbcLanceOrdinaryWinners.require(connection, intent, reservation) : null;
             insertReservation(connection, reservation, intent);
             // Historical V1/V2 reservations retain their original proof protocol on recovery.
             var stored = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
             var original = reservation.withRevisionAuthority(stored.scope(), stored.protocol());
             requireReservation(connection, original, false);
             requireScopedReservation(connection, original);
+            if (ordinary != null) {
+                JdbcSourceExactClosures.enroll(connection, deployment, original);
+                JdbcWriteCommitJournal.markOrdinarySourcePublication(connection, intent, expected.fencingToken());
+                JdbcLanceOrdinaryWinners.enrollPublication(connection, ordinary);
+            }
             requireExecutionOwner(connection, expected);
             return original;
+        });
+    }
+
+    @Override
+    public LanceSourceDefinitions.AppendBase reopenOrdinaryAppendBase(SourceTableState original) {
+        if (org.pangrova.common.file.StorageObjectScope.remoteProvider(original.datasetUri()).isEmpty()
+                || original.version() <= 0) {
+            throw new IllegalArgumentException("Ordinary APPEND requires its original accepted remote head");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, original.key().tenant());
+            requireBase(head(connection, original.key(), false), original);
+            var accepted = exactSnapshot(connection, original, true);
+            var closure = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+            return new LanceSourceDefinitions.AppendBase(accepted, closure.manifest());
+        });
+    }
+
+    @Override
+    public LanceOrdinaryPublication reopenOrdinaryPublication(SourcePublicationReservation reservation) {
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, connection -> {
+            String state = requireReservation(connection, reservation, false);
+            if (!("PREPARING".equals(state) || "PREPARED".equals(state))) {
+                throw new IllegalStateException("Ordinary publication requires its exact unpublished reservation");
+            }
+            requireScopedReservation(connection, reservation);
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            return JdbcLanceOrdinaryWinners.require(connection, intent, reservation);
+        });
+    }
+
+    @Override
+    public SourcePrepareInvocation issueOrdinaryPreparation(SourcePublicationReservation reservation,
+            LanceOrdinaryPreparationRequest original, String endpoint) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            requireReservation(c, reservation, false);
+            requireScopedReservation(c, reservation);
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+            JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
+            JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
+            if (!original.invocationId().isEmpty()
+                    || !endpoint.equals(JdbcLanceOrdinaryPreparation.registeredEndpoint(c, original))) {
+                throw new IllegalArgumentException("Ordinary preparation target differs from its registration");
+            }
+            JdbcLanceOrdinaryPreparation.requireFirstInvocation(c, reservation);
+            return JdbcSourcePreparationInvocations.issue(c, reservation, expected, 0, "", endpoint,
+                    original.digest());
+        });
+    }
+
+    @Override
+    public LanceOrdinaryPublicationInvocation reopenOrdinaryPreparation(
+            LanceOrdinaryPreparationRequest.Authenticated authenticated) {
+        var original = authenticated.original();
+        var expected = currentOwner.apply(original.executionId());
+        return transaction(c -> requireIssuedOrdinaryPreparation(c, original, expected));
+    }
+
+    private LanceOrdinaryPublicationInvocation requireIssuedOrdinaryPreparation(Connection c,
+            LanceOrdinaryPreparationRequest original, ExecutionAnchor expected) throws SQLException {
+        return requireOrdinaryPreparation(c, original, expected, null);
+    }
+
+    private LanceOrdinaryPublicationInvocation requireOrdinaryPreparation(Connection c,
+            LanceOrdinaryPreparationRequest original, ExecutionAnchor expected, byte[] joinedCandidate)
+            throws SQLException {
+        AuthorizationTransactionGate.lockPublication(c);
+        requireExecutionOwner(c, expected);
+        var intent = JdbcWriteCommitJournal.lockIntent(c, original.executionId());
+        var key = JdbcLanceOrdinaryPreparation.publicationKey(c, original);
+        var base = head(c, key, true);
+        var authority = JdbcSourceRevisionReceipts.requireAuthority(c, original.fingerprint());
+        var reservation = new SourcePublicationReservation(base, original.executionId(),
+                original.fingerprint(), "_pangrova/prepared/" + original.fingerprint()
+                    + ".manifest", base.version() == 0 ? Optional.empty()
+                            : Optional.of(exactSnapshot(c, base, true).reference()),
+                authority.scope(), authority.protocol());
+        requireReservationIntent(reservation, intent);
+        requireProvenanceOwner(intent, expected);
+        guard.requireWriteAuthority(c, intent);
+        guard.requireCatalog(c, key.tenant());
+        requireReservation(c, reservation, false);
+        requireScopedReservation(c, reservation);
+        var publication = JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+        JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
+        JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
+        var issuance = JdbcSourcePreparationInvocations.requireOrdinaryCandidate(c, reservation, expected,
+                original.invocationId(), JdbcLanceOrdinaryPreparation.registeredEndpoint(c, original),
+                original.digest(), joinedCandidate);
+        requireExecutionOwner(c, expected);
+        return new LanceOrdinaryPublicationInvocation(issuance, publication);
+    }
+
+    @Override
+    public LanceOrdinaryFinalObjects.Session openOrdinaryFinalObjects(
+            LanceOrdinaryPreparationRequest.Authenticated authenticated,
+            LanceOrdinaryFinalObjects.Candidate candidate) {
+        var original = authenticated.original();
+        var expected = currentOwner.apply(original.executionId());
+        byte[] joined = candidate.joinedSha256();
+        return transaction(c -> {
+            var confirmed = requireOrdinaryPreparation(c, original, expected, joined);
+            // Receipt arrives after the actual SDK and all its reads join, before final provider I/O.
+            // Its immutable digest remains real even if the subsequent physical publication is interrupted.
+            candidate.outputs(confirmed.publication());
+            JdbcSourcePreparationInvocations.acknowledge(c, confirmed.publication().reservation(),
+                    confirmed.issuance(), joined);
+            var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, confirmed.publication());
+            return new JdbcLanceOrdinaryFinalSlots(confirmed, candidate, deployment, table,
+                    new JdbcLanceOrdinaryFileSlots.Transactions() {
+                        @Override
+                        public <T> T run(JdbcLanceOrdinaryFileSlots.Operation<T> operation) {
+                            return transaction(connection -> {
+                                var current = requireOrdinaryPreparation(connection, original, expected, joined);
+                                JdbcSourcePreparationInvocations.requireJoinedResponse(connection,
+                                        current.issuance(), joined);
+                                T result = operation.run(connection);
+                                requireExecutionOwner(connection, expected);
+                                return result;
+                            });
+                        }
+                    }, new JdbcLanceOrdinaryFileSlots.Transactions() {
+                        @Override
+                        public <T> T run(JdbcLanceOrdinaryFileSlots.Operation<T> operation) {
+                            return transaction(connection -> {
+                                requireRetainedFinalAcknowledgement(connection, confirmed, expected, joined);
+                                return operation.run(connection);
+                            });
+                        }
+                    });
+        });
+    }
+
+    /** Preserve an actual already-started original provider receipt; never re-open execution authority here. */
+    private void requireRetainedFinalAcknowledgement(Connection c, LanceOrdinaryPublicationInvocation confirmed,
+            ExecutionAnchor issuedOwner, byte[] joined) throws SQLException {
+        var reservation = confirmed.publication().reservation();
+        var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+        requireReservation(c, reservation, true);
+        requireReservationIntent(reservation, intent);
+        requireProvenanceOwner(intent, issuedOwner);
+        if (!JdbcLanceOrdinaryWinners.ordinary(intent)) {
+            throw new IllegalStateException("Original final acknowledgement lacks its ordinary retained intent");
+        }
+        var authority = JdbcSourceRevisionReceipts.requireAuthority(c, reservation.fingerprint());
+        if (!authority.scope().equals(reservation.exactRevisionScopeSha256())
+                || authority.protocol() != reservation.receiptProtocol()) {
+            throw new IllegalStateException("Original final acknowledgement differs from its retained scope");
+        }
+        var invocation = confirmed.issuance();
+        JdbcSourcePreparationInvocations.requireOrdinaryCandidate(c, reservation, issuedOwner,
+                invocation.invocationId(), invocation.workerEndpoint(), invocation.requestSha256(), joined);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(c, invocation, joined);
+    }
+
+    @Override
+    public LanceOrdinaryFinalObjects.RecoveryDecision recoverOrdinaryFinalObjects(
+            SourcePublicationReservation reservation) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            var publication = requireOrdinaryRecoveryOwner(c, reservation);
+            var original = JdbcSourcePreparationInvocations.originalOrdinary(c, reservation);
+            if (original.isEmpty()) return new LanceOrdinaryFinalObjects.RecoveryDecision(false, Optional.empty());
+            var retained = original.orElseThrow();
+            if (retained.joined().isEmpty()) {
+                return new LanceOrdinaryFinalObjects.RecoveryDecision(true, Optional.empty());
+            }
+            var invocation = new LanceOrdinaryPublicationInvocation(retained.issuance(), publication);
+            var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, publication);
+            var plan = JdbcLanceOrdinaryFinalSlots.recovery(c, invocation, deployment, table,
+                    retained.joined().orElseThrow());
+            return new LanceOrdinaryFinalObjects.RecoveryDecision(true,
+                    plan.map(value -> recoverySession(reservation, expected, value)));
+        });
+    }
+
+    private LanceOrdinaryPublication requireOrdinaryRecoveryOwner(Connection c,
+            SourcePublicationReservation reservation) throws SQLException {
+        requireScopedReservation(c, reservation);
+        requireBase(head(c, reservation.base().key(), true), reservation.base());
+        if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+            throw new IllegalStateException("Ordinary recovery requires its original unpublished candidate");
+        }
+        var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+        var publication = JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+        JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
+        return publication;
+    }
+
+    private LanceOrdinaryFinalObjects.RecoverySession recoverySession(SourcePublicationReservation reservation,
+            ExecutionAnchor expected, LanceOrdinaryFinalObjects.RecoveryPlan plan) {
+        var transactions = new JdbcLanceOrdinaryFileSlots.Transactions() {
+            @Override public <T> T run(JdbcLanceOrdinaryFileSlots.Operation<T> operation) {
+                return preparationTransaction(reservation, expected, c -> {
+                    requireSameOrdinaryRecovery(c, reservation, plan);
+                    return operation.run(c);
+                });
+            }
+        };
+        return new LanceOrdinaryFinalObjects.RecoverySession() {
+            @Override public LanceOrdinaryFinalObjects.RecoveryPlan plan() { return plan; }
+            @Override public void requireCurrent() { transactions.run(c -> null); }
+            @Override public PreparedSourcePublication finish(LanceOrdinaryFinalObjects.Candidate candidate,
+                    List<CatalogObjectMembership.ExactReceipt> observed) {
+                plan.requireCandidate(candidate);
+                var verified = List.copyOf(observed);
+                if (verified.size() != plan.objects().size()) {
+                    throw new IllegalArgumentException("Original recovery lacks both independent observations");
+                }
+                var table = transactions.run(c -> JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment,
+                        plan.original().publication()));
+                var slots = new JdbcLanceOrdinaryFinalSlots(plan.original(), candidate, deployment, table,
+                        transactions, transactions);
+                for (int index = 0; index < verified.size(); index++) {
+                    var row = plan.objects().get(index);
+                    var revision = row.revision().orElseThrow();
+                    var receipt = verified.get(index);
+                    if (!receipt.revision().equals(revision)
+                            || !Sha256Digests.equalSha256(receipt.sha256(), row.slot().output().sha256())
+                            || !receipt.uri().equals(reservation.base().datasetUri() + "/"
+                                    + row.slot().output().relativePath())) {
+                        throw new IllegalArgumentException("Recovery observation differs from retained version");
+                    }
+                    slots.confirm(row.slot(), receipt.revision(), receipt.sha256());
+                }
+                // No reserve/start/acknowledge or new producer invocation is available on this path.
+                return slots.seal();
+            }
+        };
+    }
+
+    private void requireSameOrdinaryRecovery(Connection c, SourcePublicationReservation reservation,
+            LanceOrdinaryFinalObjects.RecoveryPlan plan) throws SQLException {
+        var publication = requireOrdinaryRecoveryOwner(c, reservation);
+        var retained = JdbcSourcePreparationInvocations.originalOrdinary(c, reservation).orElseThrow();
+        var previous = plan.original().issuance();
+        if (!retained.issuance().invocationId().equals(previous.invocationId())
+                || !retained.issuance().workerEndpoint().equals(previous.workerEndpoint())
+                || !Arrays.equals(retained.issuance().requestSha256(), previous.requestSha256())
+                || !Arrays.equals(retained.joined().orElseThrow(), plan.joinedSha256())
+                || !publication.winners().equals(plan.original().publication().winners())
+                || !publication.baseManifest().equals(plan.original().publication().baseManifest())) {
+            throw new IllegalStateException("Original ordinary recovery differs from its retained joined cohort");
+        }
+        var table = JdbcLanceOrdinaryFinalSlots.requireTable(c, deployment, publication);
+        var current = JdbcLanceOrdinaryFinalSlots.recovery(c, plan.original(), deployment, table,
+                plan.joinedSha256()).orElseThrow();
+        for (int index = 0; index < current.objects().size(); index++) {
+            var actual = current.objects().get(index);
+            var original = plan.objects().get(index);
+            if (!actual.slot().equals(original.slot()) || !actual.revision().equals(original.revision())) {
+                throw new IllegalStateException("Original recovery slot changed after its observation");
+            }
+        }
+    }
+
+    @Override
+    public Optional<PreparedSourcePublication> preparedOrdinaryPublication(SourcePublicationReservation reservation) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            requireScopedReservation(c, reservation);
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            JdbcLanceOrdinaryWinners.require(c, intent, reservation);
+            String state = requireReservation(c, reservation, false);
+            if ("PREPARING".equals(state)) return Optional.empty();
+            if (!"PREPARED".equals(state)) {
+                throw new IllegalStateException("Expected original sealed unpublished ordinary publication");
+            }
+            try (var read = c.prepareStatement("SELECT * FROM managed_source_publications WHERE fingerprint=?")) {
+                read.setString(1, reservation.fingerprint());
+                try (var row = read.executeQuery()) {
+                    if (!row.next()) throw new IllegalStateException("Original ordinary preparation is absent");
+                    var base = reservation.base();
+                    var reference = new AcceptedSourceSnapshot(deployment, base.key().tenant(), base.tableId(),
+                            base.generation(), base.datasetUri(), row.getLong("published_version"),
+                            row.getString("manifest_relative_path"), row.getBytes("manifest_sha256"),
+                            row.getBytes("schema_sha256"), row.getLong("manifest_size"), row.getString("naming_scheme"),
+                            reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
+                    JdbcLanceOrdinaryFinalSlots.requireSealed(c, reference);
+                    var prepared = new PreparedSourcePublication(reference, row.getLong("row_count"),
+                            row.getLong("object_count"), row.getBytes("objects_sha256"),
+                            java.util.Objects.toString(row.getString("inherited_membership"), ""));
+                    JdbcSourceObjectRegistrar.requireHeader(c, reservation, prepared, true);
+                    return Optional.of(prepared);
+                }
+            }
         });
     }
 
@@ -543,6 +3506,224 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireScopedReservation(connection, reservation);
             JdbcSourcePreparationInvocations.acknowledge(connection, reservation, invocation, responseSha256);
             return null;
+        });
+    }
+
+    @Override public org.pangrova.protocol.catalog.LanceOriginalInputCohort.InputRequest originalBlobInputRequest(
+            SourcePublicationReservation reservation, LanceBlobStageEvidence.Expected grant) {
+        return blobStageTransaction(reservation, connection -> {
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            return JdbcLanceOriginalInputs.reopen(connection, intent, reservation, grant);
+        });
+    }
+
+    @Override public LanceBlobStageAuthority.StageGrant issueBlobStage(SourcePublicationReservation reservation,
+            LanceBlobStageEvidence.Expected grant, String workerEndpoint, byte[] requestSha256) {
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, connection -> {
+            requireScopedReservation(connection, reservation);
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, grant);
+            if (!java.security.MessageDigest.isEqual(requestSha256,
+                    original.sha256())) {
+                throw new IllegalArgumentException("Blob stage dispatch differs from the durable original input");
+            }
+            if (!original.datasetUri().equals(reservation.base().datasetUri())) {
+                throw new IllegalArgumentException("Blob write differs from the original source allocation");
+            }
+            if (!"PREPARING".equals(requireReservation(connection, reservation, false))) {
+                throw new IllegalStateException("Blob stage issuance requires PREPARING");
+            }
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            return JdbcLanceBlobStages.issue(connection, deployment, reservation, expected, grant,
+                    workerEndpoint, requestSha256);
+        });
+    }
+
+    @Override public Optional<LanceBlobStageAuthority.StageGrant> reopenBlobStage(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.reopen(c, reservation));
+    }
+
+    @Override public LanceBlobStageEvidence observeBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalResponse) {
+        return blobStageTransaction(reservation, connection -> {
+            var issued = JdbcLanceBlobStages.reopen(connection, reservation).orElseThrow();
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            var original = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, issued.expected());
+            if (!java.security.MessageDigest.isEqual(issued.invocation().requestSha256(),
+                    original.sha256())) {
+                throw new IllegalStateException("Retained Blob stage differs from the original elected input");
+            }
+            var evidence = JdbcLanceBlobStages.observe(connection, reservation, invocation, originalResponse);
+            original.appendParent().ifPresent(evidence::requireAppendParent);
+            if (evidence.rows() != Math.addExact(reservation.base().rows(), original.rows())) {
+                throw new IllegalArgumentException("Blob stage rows differ from the original elected input");
+            }
+            return evidence;
+        });
+    }
+
+    @Override public Optional<LanceBlobStageEvidence> reopenBlobInventory(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.inventory(c, reservation));
+    }
+
+    @Override public LanceBlobStageAuthority.Progress reopenBlobMember(
+            SourcePublicationReservation reservation, int ordinal) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.progress(c, reservation, ordinal));
+    }
+
+    @Override public void startBlobMember(SourcePublicationReservation reservation, int ordinal) {
+        blobStageTransaction(reservation, c -> {
+            if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+                throw new IllegalStateException("Blob member START requires PREPARING");
+            }
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            JdbcLanceBlobStages.start(c, reservation, ordinal);
+            return null;
+        });
+    }
+
+    @Override public void acknowledgeBlobMember(SourcePublicationReservation reservation, int ordinal,
+            ExactObjectRevision revision) {
+        blobStageTransaction(reservation, c -> {
+            JdbcLanceBlobStages.acknowledge(c, reservation, ordinal, revision);
+            return null;
+        });
+    }
+
+    @Override public Optional<ExactObjectRevision> acknowledgedBlobMember(
+            SourcePublicationReservation reservation, int ordinal) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.acknowledged(c, reservation, ordinal));
+    }
+
+    @Override public LanceBlobStageAuthority.Member confirmBlobMember(SourcePublicationReservation reservation,
+            int ordinal, ExactObjectRevision revision, String observedSha256) {
+        return blobStageTransaction(reservation, c -> new LanceBlobStageAuthority.Member(ordinal,
+                JdbcLanceBlobStages.confirm(c, reservation, ordinal, revision, observedSha256)));
+    }
+
+    @Override public LanceBlobStageEvidence.StageReceipts verifiedBlobStage(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.verified(c, reservation));
+    }
+
+    @Override public byte[] retireBlobStage(SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] originalRetirement) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.retire(c, reservation,
+                invocation, originalRetirement));
+    }
+
+    @Override public Optional<byte[]> reopenBlobRetirement(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.retirement(c, reservation));
+    }
+
+    @Override
+    public LanceBlobStageAuthority.ObserverGrant issueBlobCandidateObserver(
+            SourcePublicationReservation reservation,
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original,
+            String workerEndpoint) {
+        var expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, c -> {
+            if (!"PREPARING".equals(requireReservation(c, reservation, true))) {
+                throw new IllegalStateException("Blob observer issuance requires PREPARING");
+            }
+            requireScopedReservation(c, reservation);
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(c, reservation.executionId());
+            if (!original.ownedBy(expected.ownerId(), expected.ownerIncarnation(), expected.fencingToken(),
+                    intent.tenantId(), intent.principal(), deployment)) {
+                throw new IllegalArgumentException("Blob observer requires its actual current original owner");
+            }
+            return JdbcLanceBlobStages.issueObserver(c, reservation, expected, original, workerEndpoint);
+        });
+    }
+
+    @Override
+    public Optional<LanceBlobStageAuthority.ObserverGrant> reopenBlobCandidateObserver(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.observer(c, reservation));
+    }
+
+    @Override public LanceBlobStageAuthority.ObservedCandidate observeBlobCandidate(
+            SourcePublicationReservation reservation, SourcePrepareInvocation invocation,
+            org.pangrova.protocol.catalog.LanceBlobCandidateCodec.OriginalObserverCall original,
+            byte[] originalObservation) {
+        return blobStageTransaction(reservation, c -> {
+            if (!"PREPARING".equals(requireReservation(c, reservation, false))) {
+                throw new IllegalStateException("Blob candidate observation requires PREPARING");
+            }
+            requireBase(head(c, reservation.base().key(), true), reservation.base());
+            return JdbcLanceBlobStages.observeCandidate(c, reservation, invocation,
+                    original, originalObservation);
+        });
+    }
+
+    @Override public Optional<LanceBlobStageAuthority.ObservedCandidate> reopenBlobCandidate(
+            SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, c -> JdbcLanceBlobStages.candidate(c, reservation));
+    }
+
+    @Override public PreparedSourcePublication prepareBlobPublication(SourcePublicationReservation reservation) {
+        return blobStageTransaction(reservation, connection -> {
+            String state = requireReservation(connection, reservation, false);
+            if (!("PREPARING".equals(state) || "PREPARED".equals(state))) {
+                throw new IllegalStateException("Blob publication requires its original unpublished candidate");
+            }
+            requireBase(head(connection, reservation.base().key(), true), reservation.base());
+            var intent = JdbcWriteCommitJournal.lockIntent(connection, reservation.executionId());
+            if (intent.state() != WriteCommitState.PENDING || intent.publication() != null) {
+                throw new IllegalStateException("Blob publication requires its original pending write");
+            }
+            var stage = JdbcLanceBlobStages.reopen(connection, reservation).orElseThrow();
+            var input = JdbcLanceOriginalInputs.reopen(connection, intent, reservation, stage.expected());
+            if (!java.security.MessageDigest.isEqual(stage.invocation().requestSha256(),
+                    input.sha256())) {
+                throw new IllegalStateException("Blob publication differs from its original elected producer");
+            }
+            var prepared = JdbcLanceBlobPublication.prepare(connection, deployment, reservation, stage);
+            requireCandidateReference(reservation, prepared);
+            if (prepared.rows() != Math.addExact(reservation.base().rows(), input.rows())) {
+                throw new IllegalStateException("Blob publication differs from its original elected row count");
+            }
+            return prepared;
+        });
+    }
+
+    private <T> T blobStageTransaction(SourcePublicationReservation reservation, SqlOperation<T> operation) {
+        ExecutionAnchor expected = currentOwner.apply(reservation.executionId());
+        return preparationTransaction(reservation, expected, connection -> {
+            requireReservation(connection, reservation, true);
+            requireScopedReservation(connection, reservation);
+            return operation.execute(connection);
+        });
+    }
+
+    @Override
+    public boolean releaseOriginalMediaBeforeWrite(SourceTableKey key,
+            SourceRetentionIdentity identity, String executionId) {
+        var pin = SnapshotPinOwner.forOriginalRetainedMedia(executionId);
+        ExecutionAnchor expected = currentOwner.apply(executionId);
+        if (expected == null) return false;
+        return transaction(c -> {
+            org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock.lock(c, executionId);
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            guard.requireCatalog(c, key.tenant());
+            if (!JdbcWriteCommitJournal.originalWriteNeverIssued(c, expected)) return false;
+            // An original source reservation is itself durable work; do not
+            // treat its missing or compacted stage row as never dispatched.
+            try (var statement = c.prepareStatement(
+                    "SELECT 1 FROM managed_source_publications WHERE execution_id=? LIMIT 1")) {
+                statement.setString(1, executionId);
+                try (var row = statement.executeQuery()) {
+                    if (row.next()) return false;
+                }
+            }
+            JdbcRetainedSourceSnapshotAuthority.byPublication(c, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, pin, RetainedSourceSnapshotOperation.RELEASE),
+                    identity, retainedReads());
+            requireExecutionOwner(c, expected);
+            return true;
         });
     }
 
@@ -574,6 +3755,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override public Optional<AcceptedSourceClosure> acceptedExactClosure(AcceptedSourceSnapshot reference) {
         return transaction(connection -> {
+            // A sealed private Blob candidate is still invisible until original CAS. The query
+            // below returns no accepted receipt while it remains PREPARED.
+            if (deployment.equals(reference.deployment()) && reference.datasetUri().startsWith("oss://")) {
+                guard.requireCatalog(connection, reference.tenant());
+                if (JdbcLanceBlobStages.hasOriginalOssSeal(connection, reference, false)) {
+                    requireOriginalOssBlobRoute(connection, reference);
+                    return JdbcSourceExactClosures.accepted(connection, reference);
+                }
+            }
             requireExactClosureRead(connection, reference);
             return JdbcSourceExactClosures.accepted(connection, reference);
         });
@@ -599,9 +3789,58 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             throw new SecurityException("Exact closure belongs to another catalog deployment");
         }
         guard.requireCatalog(connection, reference.tenant());
-        JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
-        JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
-                reference.exactRevisionScopeSha256());
+        if (reference.datasetUri().startsWith("oss://") && reference.version() > 0
+                && !reference.exactRevisionScopeSha256().isEmpty()) {
+            // Independently closed initial Blob and ordinary files retain separate original owners.
+            if (JdbcLanceBlobStages.hasOriginalOssSeal(connection, reference, true)) {
+                requireOriginalOssBlobRoute(connection, reference);
+            } else {
+                requireOriginalOrdinaryClosureRead(connection, reference);
+            }
+        } else {
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+        }
+    }
+
+    private static boolean originalOssBlob(WriteCommitEntry intent) {
+        return LanceInitialOssBlobDefinition.isInitialOssCreate(intent.writeOutputBinding())
+                || org.pangrova.protocol.catalog.LanceBlobAppendParent.isOriginalOssAppend(intent.writeOutputBinding());
+    }
+
+    private void requireOriginalOssBlobRoute(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
+        var route = JdbcSourceNamespace.projectManagedOssWriteLocation(c, deployment,
+                reference.tenant(), reference.datasetUri());
+        if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                reference.exactRevisionScopeSha256(), route.revisionScopeSha256())) {
+            throw new SecurityException("Original OSS Blob closure differs from its authoritative route");
+        }
+    }
+
+    private void requireOriginalOssBlobSeal(Connection c, AcceptedSourceSnapshot reference, boolean accepted)
+            throws SQLException {
+        if (!JdbcLanceBlobStages.hasOriginalOssSeal(c, reference, accepted)) {
+            throw new IllegalStateException("Original OSS Blob closure has no actual enrolled stage");
+        }
+        requireOriginalOssBlobRoute(c, reference);
+    }
+
+    private void requireOriginalOrdinaryClosureRead(Connection connection, AcceptedSourceSnapshot reference)
+            throws SQLException {
+        if (reference.datasetUri().startsWith("oss://")) {
+            JdbcLanceOrdinaryFinalSlots.requireSealed(connection, reference);
+            var route = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                    reference.tenant(), reference.datasetUri());
+            if (!org.pangrova.common.crypto.Sha256Digests.equalSha256(
+                    reference.exactRevisionScopeSha256(), route.revisionScopeSha256())) {
+                throw new SecurityException("Original accepted ordinary closure route differs");
+            }
+        } else {
+            JdbcSourceNamespace.requireCurrent(connection, deployment, reference.datasetUri());
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reference.datasetUri(),
+                    reference.exactRevisionScopeSha256());
+        }
     }
 
     private <T> T preparationTransaction(SourcePublicationReservation reservation, ExecutionAnchor expected,
@@ -615,7 +3854,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireWriteAuthority(connection, intent);
             guard.requireCatalog(connection, reservation.base().key().tenant());
             head(connection, reservation.base().key(), true);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, reservation.base().datasetUri());
+            if (JdbcLanceOrdinaryWinners.ordinary(intent)) {
+                JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                        reservation.base().key().tenant(), reservation.base().datasetUri());
+            } else if (originalOssBlob(intent)) {
+                JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment,
+                        reservation.base().key().tenant(), reservation.base().datasetUri());
+            } else {
+                JdbcSourceNamespace.requireCurrent(connection, deployment, reservation.base().datasetUri());
+            }
             T value = work.execute(connection);
             requireExecutionOwner(connection, expected);
             return value;
@@ -692,14 +3939,26 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, next.key().tenant());
             SourceTableState current = head(connection, next.key(), true);
             requireIncarnation(current, reservation.base());
-            JdbcSourceNamespace.requireCurrent(connection, deployment, current.datasetUri());
+            boolean ordinary = JdbcLanceOrdinaryWinners.ordinary(intent);
+            boolean originalBlob = originalOssBlob(intent);
+            if (ordinary) {
+                JdbcLanceOrdinaryFinalSlots.requireSealed(connection, publication.candidate());
+            } else if (originalBlob) {
+                requireOriginalOssBlobSeal(connection, publication.candidate(), false);
+            } else {
+                JdbcSourceNamespace.requireCurrent(connection, deployment, current.datasetUri());
+            }
             String state = requireReservation(connection, reservation, true);
             requireScopedReservation(connection, reservation);
             if (state.equals("ACCEPTED")) {
-                SourceSnapshot accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint())
-                    .orElseThrow();
+                SourceSnapshot accepted = (originalBlob
+                        ? acceptedOriginalOssBlob(connection, reservation.base(), reservation.fingerprint())
+                        : byFingerprint(connection, reservation.base(), reservation.fingerprint(), ordinary))
+                        .orElseThrow();
                 requireSameSnapshot(accepted, publication, next);
                 JdbcWriteCommitJournal.commitPublication(connection, intent, finalization(accepted));
+                JdbcLanceOriginalInputs.retainedMedia(
+                        connection, intent, reservation, RetainedSourceSnapshotOperation.RELEASE);
                 requireExecutionOwner(connection, expected);
                 return accepted;
             }
@@ -712,6 +3971,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             updateHead(connection, next);
             SourceSnapshot accepted = new SourceSnapshot(next, publication.candidate());
             JdbcWriteCommitJournal.commitPublication(connection, intent, finalization(accepted));
+            JdbcLanceOriginalInputs.retainedMedia(
+                    connection, intent, reservation, RetainedSourceSnapshotOperation.RELEASE);
             // All possibly waiting catalog, candidate, object and journal writes have completed.
             // The exact anchor remains locked; this final independent wall-clock sample is followed by COMMIT only.
             requireExecutionOwner(connection, expected);
@@ -731,8 +3992,19 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireWriteAuthority(connection, intent);
             guard.requireCatalog(connection, base.key().tenant());
             requireIncarnation(head(connection, base.key(), false), base);
-            JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
-            var accepted = byFingerprint(connection, base, context.commitFingerprint());
+            boolean ordinary = JdbcLanceOrdinaryWinners.ordinary(intent);
+            boolean originalBlob = originalOssBlob(intent);
+            if (ordinary) {
+                JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment, base.key().tenant(),
+                        base.datasetUri());
+            } else if (originalBlob) {
+                JdbcSourceNamespace.projectManagedOssWriteLocation(connection, deployment, base.key().tenant(),
+                        base.datasetUri());
+            } else {
+                JdbcSourceNamespace.requireCurrent(connection, deployment, base.datasetUri());
+            }
+            var accepted = originalBlob ? acceptedOriginalOssBlob(connection, base, context.commitFingerprint())
+                    : byFingerprint(connection, base, context.commitFingerprint(), ordinary);
             if (accepted.isPresent()) {
                 var reference = accepted.orElseThrow().reference();
                 // Read reauthorization can use a later revision; original write replay cannot.
@@ -757,6 +4029,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return preparationTransaction(reservation, expected, connection -> {
             String state = requireReservation(connection, reservation, true);
             if (!(state.equals("ACCEPTED") || state.equals("ABORTED"))) return Optional.empty();
+            // Local Blob retirement is not a published/abort cleanup inventory.
+            if (JdbcLanceBlobStages.reopen(connection, reservation).isPresent()) return Optional.empty();
             var authority = JdbcSourceRevisionReceipts.requireAuthority(connection, reservation.fingerprint());
             JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
                     authority.scope());
@@ -808,7 +4082,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 throw new IllegalStateException("Published source intent cannot be aborted");
             }
             if (reservation.base().version() > 0) {
-                var acceptedBase = exactSnapshot(connection, reservation.base()).reference();
+                var acceptedBase = exactSnapshot(connection, reservation.base(),
+                        JdbcLanceOrdinaryWinners.ordinary(intent)).reference();
                 if (!sameReference(acceptedBase, reservation.baseSnapshot().orElseThrow())) {
                     throw new IllegalArgumentException("Abort accepted base differs from historical membership");
                 }
@@ -825,6 +4100,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 }
             }
             JdbcWriteCommitJournal.abortIntent(connection, intent);
+            JdbcLanceOriginalInputs.releaseAfterUnissuedAbort(connection, intent, reservation);
             requireExecutionOwner(connection, expected);
             return new org.pangrova.connector.api.metadata.DistributedWriteAbortReceipt(
                 reservation.executionId(), reservation.fingerprint());
@@ -850,6 +4126,30 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private SourceSnapshot exactSnapshot(Connection connection, SourceTableState selector) throws SQLException {
+        return exactSnapshot(connection, selector, false);
+    }
+
+    private SourceSnapshot exactSnapshot(Connection connection, SourceTableState selector, boolean originalOrdinary)
+            throws SQLException {
+        var snapshot = retainedSnapshot(connection, selector);
+        if (originalOrdinary) {
+            guard.requireCatalog(connection, snapshot.reference().tenant());
+            requireOriginalOrdinaryClosureRead(connection, snapshot.reference());
+        } else {
+            requireSnapshotScope(connection, snapshot);
+        }
+        return snapshot;
+    }
+
+    private SourceSnapshot exactOriginalOssBlobSnapshot(Connection connection, SourceTableState selector)
+            throws SQLException {
+        var snapshot = retainedSnapshot(connection, selector);
+        requireOriginalOssBlobSeal(connection, snapshot.reference(), true);
+        requireBase(snapshot.table(), selector);
+        return snapshot;
+    }
+
+    private SourceSnapshot retainedSnapshot(Connection connection, SourceTableState selector) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
             + "AND published_version=? AND state='ACCEPTED'")) {
@@ -858,15 +4158,44 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setLong(5, selector.version());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) throw new IllegalStateException("Exact accepted source membership is absent");
-                var snapshot = mapSnapshot(result);
-                requireSnapshotScope(connection, snapshot);
-                return snapshot;
+                return mapSnapshot(result);
             }
         }
     }
 
     private Optional<SourceSnapshot> byFingerprint(Connection connection, SourceTableState base, String fingerprint)
         throws SQLException {
+        return byFingerprint(connection, base, fingerprint, false);
+    }
+
+    private Optional<SourceSnapshot> byFingerprint(Connection connection, SourceTableState base, String fingerprint,
+            boolean originalOrdinaryWrite) throws SQLException {
+        var snapshot = retainedFingerprint(connection, base, fingerprint);
+        if (snapshot.isPresent()) {
+            if (originalOrdinaryWrite) {
+                JdbcLanceOrdinaryFinalSlots.requireSealed(connection, snapshot.orElseThrow().reference());
+                var current = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                        base.key().tenant(), base.datasetUri());
+                if (!snapshot.orElseThrow().reference().exactRevisionScopeSha256()
+                        .equals(current.revisionScopeSha256())) {
+                    throw new IllegalStateException("Original accepted ordinary source route differs");
+                }
+            } else {
+                requireSnapshotScope(connection, snapshot.orElseThrow());
+            }
+        }
+        return snapshot;
+    }
+
+    private Optional<SourceSnapshot> acceptedOriginalOssBlob(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
+        var snapshot = retainedFingerprint(connection, base, fingerprint);
+        if (snapshot.isPresent()) requireOriginalOssBlobSeal(connection, snapshot.orElseThrow().reference(), true);
+        return snapshot;
+    }
+
+    private Optional<SourceSnapshot> retainedFingerprint(Connection connection, SourceTableState base,
+            String fingerprint) throws SQLException {
         try (var statement = connection.prepareStatement("SELECT * FROM managed_source_publications WHERE "
             + "fingerprint=? AND catalog_name=? AND catalog_incarnation=? AND tenant_id=? AND table_id=? "
             + "AND state='ACCEPTED'")) {
@@ -877,9 +4206,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             statement.setString(5, base.tableId());
             try (var result = statement.executeQuery()) {
                 if (!result.next()) return Optional.empty();
-                var snapshot = mapSnapshot(result);
-                requireSnapshotScope(connection, snapshot);
-                return Optional.of(snapshot);
+                return Optional.of(mapSnapshot(result));
             }
         }
     }
@@ -947,8 +4274,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 || original.protocol() != reservation.receiptProtocol()) {
             throw new SecurityException("Managed source reservation differs from its original receipt authority");
         }
-        JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
-                original.scope());
+        if (reservation.base().datasetUri().startsWith("oss://") && !original.scope().isEmpty()) {
+            var location = JdbcSourceNamespace.projectOrdinaryWriteLocation(connection, deployment,
+                    reservation.base().key().tenant(), reservation.base().datasetUri());
+            if (!original.scope().equals(location.revisionScopeSha256())) {
+                throw new SecurityException("Ordinary source reservation differs from its original write route");
+            }
+        } else {
+            JdbcSourceNamespace.requireCurrentScope(connection, deployment, reservation.base().datasetUri(),
+                    original.scope());
+        }
     }
 
     private void requireSnapshotScope(Connection connection, SourceSnapshot snapshot) throws SQLException {

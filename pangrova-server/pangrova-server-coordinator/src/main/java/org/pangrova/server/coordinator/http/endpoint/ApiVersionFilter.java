@@ -4,13 +4,12 @@ import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
 import jakarta.ws.rs.container.ContainerResponseContext;
 import jakarta.ws.rs.container.ContainerResponseFilter;
-import jakarta.ws.rs.core.MediaType;
-import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.ext.Provider;
-import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.constants.ApiVersion;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * JAX-RS filter that enforces REST API version negotiation.
@@ -20,8 +19,9 @@ import org.slf4j.LoggerFactory;
  *   <li>If the client sends {@code X-Pangrova-Api-Version} with a version outside the
  *       supported range [{@link ApiVersion#MIN_SUPPORTED}, {@link ApiVersion#CURRENT}],
  *       the filter aborts with HTTP 422 (Unprocessable Entity).</li>
- *   <li>If the header is absent (legacy client or probes), the request is allowed through
- *       with a WARN log to support graceful migration.</li>
+ *   <li>If the header is absent, the request is served at {@link ApiVersion#CURRENT} and the
+ *       condition is reported once per process. Worker control traffic and older probes reach
+ *       this path on every request, so a per-request record would displace useful logging.</li>
  *   <li>Health-check and server-info endpoints are exempt so that load balancers and
  *       version-discovery calls always succeed.</li>
  * </ul>
@@ -42,6 +42,9 @@ public final class ApiVersionFilter implements ContainerRequestFilter, Container
 
     private static final int HTTP_STATUS_UNPROCESSABLE_ENTITY = 422;
 
+    /** Header absence is a per-request condition on every control call, so only the first is warned. */
+    private static final AtomicBoolean MISSING_HEADER_REPORTED = new AtomicBoolean();
+
     @Override
     public void filter(ContainerRequestContext requestContext) {
         if (isExempt(requestContext)) {
@@ -50,8 +53,14 @@ public final class ApiVersionFilter implements ContainerRequestFilter, Container
 
         String versionHeader = requestContext.getHeaderString(ApiVersion.HEADER_NAME);
         if (versionHeader == null || versionHeader.isBlank()) {
-            LOG.warn("event=missing_api_version_header path={} remoteIp={}",
-                    requestContext.getUriInfo().getPath(), resolveClientIp(requestContext));
+            if (MISSING_HEADER_REPORTED.compareAndSet(false, true)) {
+                LOG.warn("event=missing_api_version_header path={} peerIp={}",
+                        requestContext.getUriInfo().getPath(),
+                        RequestPeerAddressFilter.resolve(requestContext));
+            } else if (LOG.isDebugEnabled()) {
+                LOG.debug("event=missing_api_version_header path={}",
+                        requestContext.getUriInfo().getPath());
+            }
             return;
         }
 
@@ -92,12 +101,8 @@ public final class ApiVersionFilter implements ContainerRequestFilter, Container
         String message = String.format(
                 "Client API version %d is not supported. Server supports versions %d through %d.",
                 clientVersion, ApiVersion.MIN_SUPPORTED, ApiVersion.CURRENT);
-        ErrorDetail error = new ErrorDetail(
-                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message);
-        ctx.abortWith(Response.status(HTTP_STATUS_UNPROCESSABLE_ENTITY)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_UNPROCESSABLE_ENTITY,
+                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message));
     }
 
     private static void rejectInvalidVersion(ContainerRequestContext ctx, String headerValue) {
@@ -105,19 +110,7 @@ public final class ApiVersionFilter implements ContainerRequestFilter, Container
                 headerValue, ctx.getUriInfo().getPath());
         String message = String.format(
                 "Invalid API version header value: '%s'. Expected an integer.", headerValue);
-        ErrorDetail error = new ErrorDetail(
-                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message);
-        ctx.abortWith(Response.status(HTTP_STATUS_UNPROCESSABLE_ENTITY)
-                .type(MediaType.APPLICATION_JSON_TYPE)
-                .entity(error)
-                .build());
-    }
-
-    private static String resolveClientIp(ContainerRequestContext ctx) {
-        String forwarded = ctx.getHeaderString("X-Forwarded-For");
-        if (forwarded != null && !forwarded.isBlank()) {
-            return forwarded.split(",")[0].trim();
-        }
-        return "unknown";
+        ctx.abortWith(RequestFailureResponses.of(ctx, HTTP_STATUS_UNPROCESSABLE_ENTITY,
+                ApiVersion.ERROR_CODE_UNSUPPORTED, "API_VERSION_ERROR", message));
     }
 }

@@ -57,6 +57,7 @@ class CoordinatorIndexStorageConfigurationTest {
     void lifecycleSettingsComeFromImmutableDeploymentConfiguration() {
         var deploymentConfig = PangrovaConfiguration.fromYaml(Map.of(
                 "indexing.build.parallelism", "7",
+                "indexing.build.max-pending", "5",
                 "indexing.gc.interval-minutes", "11",
                 "indexing.consistency.check-interval-minutes", "13",
                 "indexing.consistency.auto-rebuild-enabled", "true",
@@ -68,6 +69,7 @@ class CoordinatorIndexStorageConfigurationTest {
         var bootstrap = PangrovaCoordinatorMain.buildBootstrapConfig(deploymentConfig);
 
         assertThat(indexing.buildParallelism()).isEqualTo(7);
+        assertThat(indexing.runtime().build().maxPendingBuilds()).isEqualTo(5);
         assertThat(indexing.gcIntervalMinutes()).isEqualTo(11);
         assertThat(indexing.lifecycle().consistency().checkIntervalMinutes()).isEqualTo(13);
         assertThat(indexing.lifecycle().consistency().autoRebuildEnabled()).isTrue();

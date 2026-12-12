@@ -21,19 +21,19 @@ Bm25SegmentCache& Bm25SegmentCache::instance() {
 
 std::shared_ptr<Bm25Segment> Bm25SegmentCache::getOrLoad(
     const std::string& path) {
-  return artifact::ParsedArtifactCache::instance().getOrLoad<Bm25Segment>(
+  return resource::ParsedArtifactCache::instance().getOrLoad<Bm25Segment>(
       cacheKey(path),
       [path] { return Bm25Segment::residentBytesFromDisk(path); },
       [path](uint64_t reservation) {
         auto value = std::make_shared<Bm25Segment>(
             Bm25Segment::load(path, reservation));
-        return artifact::ParsedArtifactCache::LoadedArtifact<Bm25Segment>{
+        return resource::ParsedArtifactCache::LoadedArtifact<Bm25Segment>{
             value, value->residentBytes()};
       });
 }
 
 void Bm25SegmentCache::evict(const std::string& path) {
-  artifact::ParsedArtifactCache::instance().evict(cacheKey(path));
+  resource::ParsedArtifactCache::instance().evict(cacheKey(path));
 }
 
 }  // namespace pangrova::text::bm25

@@ -1,6 +1,7 @@
 package org.pangrova.connector.iceberg;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.net.URI;
 import java.nio.file.Files;
@@ -37,7 +38,7 @@ class IcebergOrphanFileRemoverTest {
     Path warehouse;
 
     /** HadoopFileIO exposes prefix operations without declaring the interface. */
-    private static final class PrefixFileIO implements SupportsPrefixOperations {
+    private static class PrefixFileIO implements SupportsPrefixOperations {
         private final HadoopFileIO delegate;
 
         PrefixFileIO(HadoopFileIO delegate) {
@@ -110,6 +111,80 @@ class IcebergOrphanFileRemoverTest {
         assertThat(Files.exists(tableRoot.resolve("metadata"))).isTrue();
         try (var stream = Files.list(tableRoot.resolve("metadata"))) {
             assertThat(stream.count()).isPositive();
+        }
+    }
+
+    @Test
+    void midSweepFailurePreservesAcknowledgedHintPagesAndStopsFurtherDeletes() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+                var hadoopIO = new HadoopFileIO(new Configuration())) {
+            Table table = createTable(catalog, "partial_orphan_files");
+            Path dataDir = Files.createDirectories(localPath(table.location()).resolve("data"));
+            List<String> candidates = new ArrayList<>();
+            for (int i = 0; i < 133; i++) {
+                candidates.add(Files.writeString(dataDir.resolve(i + ".parquet"), "fixture").toString());
+            }
+            var io = new PrefixFileIO(hadoopIO) {
+                @Override public Iterable<FileInfo> listPrefix(String prefix) {
+                    return candidates.stream().map(path -> new FileInfo(path, 7, 0)).toList();
+                }
+
+                @Override public void deleteFile(String path) {
+                    if (candidates.get(131).equals(path)) {
+                        throw new IllegalStateException("provider did not acknowledge");
+                    }
+                    super.deleteFile(path);
+                }
+            };
+
+            List<List<String>> hints = new ArrayList<>();
+            assertThatThrownBy(() -> IcebergOrphanFileRemover.sweep(table, io, 1, table.name(), false,
+                    (paths, reason) -> hints.add(List.copyOf(paths))))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("131 acknowledged deletes and 132 scanned entries")
+                    .hasRootCauseMessage("provider did not acknowledge");
+            assertThat(hints).hasSize(2);
+            assertThat(hints.get(0)).hasSize(128);
+            assertThat(hints.get(1)).containsExactlyElementsOf(candidates.subList(128, 131));
+            assertThat(hints.stream().flatMap(List::stream).toList())
+                    .containsExactlyElementsOf(candidates.subList(0, 131));
+            assertThat(candidates.subList(0, 131)).allMatch(path -> !Files.exists(Path.of(path)));
+            assertThat(candidates.subList(131, 133)).allMatch(path -> Files.exists(Path.of(path)));
+        }
+    }
+
+    @Test
+    void dryRunMatchesALargeOfficialManifestAgainstAnUnsortedListing() throws Exception {
+        HadoopTestGuard.assumeHadoopCompatible();
+        try (var catalog = new HadoopCatalog(new Configuration(), warehouse.toString());
+                var hadoopIO = new HadoopFileIO(new Configuration())) {
+            Table table = catalog.createTable(TableIdentifier.of("db", "large_manifest"),
+                    new Schema(Types.NestedField.required(1, "id", Types.LongType.get())),
+                    org.apache.iceberg.PartitionSpec.unpartitioned(), Map.of("format-version", "2"));
+            String prefix = table.location() + "/data/synthetic/long-manifest-file-name-";
+            var builder = org.apache.iceberg.DataFiles.builder(table.spec()).withFormat(FileFormat.PARQUET)
+                    .withRecordCount(1).withFileSizeInBytes(8);
+            var writer = org.apache.iceberg.ManifestFiles.write(2, table.spec(),
+                    table.io().newOutputFile(table.location() + "/metadata/fixture.avro"), null);
+            try (writer) {
+                for (int i = 0; i < 40_000; i++) {
+                    writer.add(builder.withPath(prefix + i + ".parquet").build());
+                }
+            }
+            table.newFastAppend().appendManifest(writer.toManifestFile()).commit();
+            var io = new PrefixFileIO(hadoopIO) {
+                @Override public Iterable<FileInfo> listPrefix(String path) {
+                    return List.of(new FileInfo(prefix + "39999.parquet", 8, 1),
+                            new FileInfo(prefix + "missing.parquet", 8, 1),
+                            new FileInfo(prefix + "0.parquet", 8, 1));
+                }
+                @Override public void deleteFile(String location) {
+                    throw new AssertionError("Dry run must not mutate");
+                }
+            };
+            assertThat(IcebergOrphanFileRemover.sweep(table, io, 10, table.name(), true))
+                    .isEqualTo(new IcebergOrphanFileRemover.SweepResult(3, 1, 0, 0));
         }
     }
 

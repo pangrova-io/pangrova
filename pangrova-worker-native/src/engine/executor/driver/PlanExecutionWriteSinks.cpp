@@ -1,14 +1,21 @@
 #include "engine/executor/driver/PlanExecutionWriteSinks.h"
 
+#include "engine/resource/ExactObjectRoute.h"
+#include "engine/resource/FileContentIdentity.h"
+
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <unordered_set>
+#include <openssl/evp.h>
 #include <arrow/c/bridge.h>
 #include <folly/ScopeGuard.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
 #include <velox/vector/LazyVector.h>
-#include <velox/vector/arrow/Bridge.h>
 
 #include "engine/columnar/CanonicalBatchStream.h"
 #include "engine/executor/driver/PlanExecutionDriver.h"
@@ -18,6 +25,17 @@
 #include "jni/JniEntryPoints.h"
 #include "jni/RuntimeInitializer.h"
 #include "lance/LanceBatchWriter.h"
+#include "lance/LanceDatasetPublication.h"
+#include "lance/LanceOrdinaryFileStage.h"
+#include "lance/LanceOrdinaryVectorProjection.h"
+#include "engine/memory/ColumnarMemoryPool.h"
+#include "lance/LanceOrdinaryAcceptedManifest.h"
+#include "lance/LanceOrdinaryFileDelivery.h"
+#include "engine/resource/TaskObjectReadBudget.h"
+#include "lance/LanceBlobInputWriter.h"
+#include "lance/LanceBlobInputLimits.h"
+#include "lance/LanceBlobInputRetention.h"
+#include "lance/LanceBlobStageTransfer.h"
 #include "lance/LancePhysicalBatchWriter.h"
 #include "engine/observability/PangrovaLog.h"
 #include "engine/shuffle/ShuffleEgressExecutor.h"
@@ -30,10 +48,11 @@ namespace pangrova::executor {
 namespace {
 
 // Maps write_mode string from WriteConfig to WriteDescriptor int32_t.
-// 0=INSERT, 1=OVERWRITE (used for UPDATE/MERGE), 2=DELETE.
+// 0=INSERT, 1=OVERWRITE (copy-on-write), 2=DELETE, 3=MERGE typed actions.
 int32_t mapWriteMode(const std::string& mode) {
   if (mode == "DELETE") return 2;
-  if (mode == "UPDATE" || mode == "MERGE" || mode == "OVERWRITE") return 1;
+  if (mode == "MERGE") return 3;
+  if (mode == "UPDATE" || mode == "OVERWRITE") return 1;
   if (mode == "INSERT" || mode == "APPEND") return 0;
   throw std::invalid_argument("Unsupported write mode: " + mode);
 }
@@ -168,19 +187,9 @@ std::shared_ptr<arrow::RecordBatch> exportWriteBatch(
     facebook::velox::memory::MemoryPool* pool) {
   facebook::velox::LazyVector::ensureLoadedRows(
       batch, facebook::velox::SelectivityVector(batch->size()));
-  auto normalized = write::prepareWriteArrowExport(batch);
-  ArrowArray array{};
-  ArrowSchema schema{};
-  auto release = folly::makeGuard([&] {
-    if (array.release) array.release(&array);
-    if (schema.release) schema.release(&schema);
-  });
-  ArrowOptions options;
-  options.flattenDictionary = true;
-  options.flattenConstant = true;
-  facebook::velox::exportToArrow(normalized, array, pool, options);
-  facebook::velox::exportToArrow(normalized, schema, options);
-  auto imported = arrow::ImportRecordBatch(&array, &schema);
+  columnar::ArrowCData data;
+  write::exportWriteArrowCData(batch, pool, data);
+  auto imported = arrow::ImportRecordBatch(&data.array, &data.schema);
   if (!imported.ok()) {
     throw std::runtime_error("Write Arrow import failed: " + imported.status().ToString());
   }
@@ -228,10 +237,24 @@ class JavaWriteSession {
                      << " total_bytes=" << bytes_;
     if (handle_ < 0) begin(*output_type_);
     PANGROVA_LOG_INFO << "drain_output_commit task_id=" << task_id_;
-    executor_.commitWrite(handle_);
+    auto result = executor_.commitWrite(handle_);
     committed_ = true;
+    // The exact SDK output manifest bytes returned by the closed sink are also
+    // retained by the Java task's existing result channel. Observe them in the
+    // Native producer before its successful terminal report, never regenerate them.
+    if (!result.commitMetadata.empty()) {
+      std::array<unsigned char, 32> digest{};
+      unsigned int length = 0;
+      if (EVP_Digest(result.commitMetadata.data(), result.commitMetadata.size(), digest.data(),
+                     &length, EVP_sha256(), nullptr) != 1 || length != digest.size()) {
+        throw std::runtime_error("Closed Native write metadata digest failed");
+      }
+      metadata_digest_.emplace(reinterpret_cast<const char*>(digest.data()), digest.size());
+    }
     PANGROVA_LOG_INFO << "drain_output_commit_done task_id=" << task_id_;
   }
+
+  const std::optional<std::string>& metadataDigest() const { return metadata_digest_; }
 
   void abort() {
     if (handle_ < 0 || committed_) return;
@@ -293,11 +316,12 @@ class JavaWriteSession {
   int64_t rows_{0}, bytes_{0};
   int batches_{0};
   bool committed_{false};
+  std::optional<std::string> metadata_digest_;
 };
 
 }  // namespace
 
-void drainOutputToWriter(
+std::optional<std::string> drainOutputToWriter(
     OutputQueue* output_queue,
     const WriteConfigInfo& write_config,
     const std::string& task_id,
@@ -337,6 +361,152 @@ void drainOutputToWriter(
     }
   }
   if (operationFailure) std::rethrow_exception(operationFailure);
+  return finalized ? session.metadataDigest() : std::nullopt;
+}
+
+void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& task,
+    const facebook::velox::RowTypePtr& outputType,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    const WorkerLocalSpillPolicy& spillPolicy,
+    const std::shared_ptr<resource::TaskObjectReadBudget>& readBudget,
+    const WriteProducerOutcomeRef& outcome, std::shared_ptr<lance::LanceOrdinaryFileStage>& stageOwner) {
+  namespace pb = protocol::v2;
+  if (!queue || !outcome || !task.write_config.lance_output || !task.ordinary_file_custody
+      || !pool || !outputType || !readBudget || !spillPolicy.enabled || spillPolicy.max_bytes <= 0
+      || task.deadline_epoch_ms <= 0 || task.resource_limit.max_memory_bytes <= 0
+      || task.resource_limit.max_object_store_read_bytes <= 0
+      || task.resource_limit.max_object_store_write_bytes <= 0) {
+    throw std::invalid_argument("Ordinary writer requires its original task-local custody and resource grant");
+  }
+  const auto& output = *task.write_config.lance_output;
+  pb::ObjectStoreExecutionBinding storage;
+  if (!output.ordinary_file || !storage.ParseFromString(output.storage_binding)
+      || output.write_column_names.size() != outputType->size() || stageOwner) {
+    throw std::invalid_argument("Original ordinary allocated writer is unavailable");
+  }
+  // Same task metadata result channel as the established writer; the
+  // irreversible object operations below use only the exact task callback.
+  auto writer = jni::GlobalWriterRegistry::instance().writerForTask(task.task_id);
+  if (!writer) throw std::runtime_error("Original ordinary writer has no task metadata channel");
+  auto [env, detach] = acquireJniEnv();
+  JniDetachGuard guard{jni::globalJavaVM(), detach};
+  write::NativeWriteExecutor channel(env, writer.get());
+  auto type = facebook::velox::ROW(output.write_column_names, outputType->children());
+  auto empty = std::dynamic_pointer_cast<facebook::velox::RowVector>(
+      facebook::velox::BaseVector::create(type, 0, pool.get()));
+  columnar::ArrowCData schema;
+  write::exportWriteArrowCData(empty, pool.get(), schema);
+  const auto& binding = *output.ordinary_file;
+  LanceCOrdinaryFileOptions options{};
+  options.binding = reinterpret_cast<const uint8_t*>(binding.data());
+  options.binding_len = binding.size();
+  options.task_attempt = output.task_attempt.data();
+  options.task_attempt_len = output.task_attempt.size();
+  options.spill_directory = spillPolicy.directory.c_str();
+  options.spill_bytes = static_cast<uint64_t>(spillPolicy.max_bytes);
+  options.native_memory_bytes = static_cast<uint64_t>(task.resource_limit.max_memory_bytes);
+  options.object_read_bytes = static_cast<uint64_t>(task.resource_limit.max_object_store_read_bytes);
+  options.object_write_bytes = static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes);
+  options.deadline_epoch_ms = static_cast<uint64_t>(task.deadline_epoch_ms);
+  pb::LanceWriteBinding original;
+  if (!original.ParseFromString(binding)) throw std::invalid_argument("Malformed original ordinary binding");
+  std::string baseManifest;
+  if (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND) {
+    if (!original.has_base_snapshot() || !original.ordinary_file().has_base_manifest()) {
+      throw std::invalid_argument("Ordinary APPEND requires original accepted manifest");
+    }
+    baseManifest = lance::readOrdinaryAcceptedManifest(original.base_snapshot(),
+        original.ordinary_file().base_manifest(), storage, task.tenant_id, readBudget, options.deadline_epoch_ms);
+    options.base_manifest = reinterpret_cast<const uint8_t*>(baseManifest.data());
+    options.base_manifest_len = baseManifest.size();
+  }
+  columnar::ArrowCData exact;
+  ArrowSchema* selected = &schema.schema;
+  std::unique_ptr<lance::LanceOrdinaryVectorProjection> vectorProjection;
+  std::shared_ptr<memory::ColumnarMemoryPool> vectorPool;
+  if (original.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR) {
+    auto physical = arrow::ImportSchema(&schema.schema);
+    if (!physical.ok()) throw std::invalid_argument(physical.status().ToString());
+    vectorProjection = std::make_unique<lance::LanceOrdinaryVectorProjection>(*physical,
+        lance::LanceOrdinaryVectorProjection::Declarations(original.ordinary_file_vectors().begin(),
+            original.ordinary_file_vectors().end()));
+    auto exported = arrow::ExportSchema(*vectorProjection->schema(), &exact.schema);
+    if (!exported.ok() || lance::LanceDatasetPublication::schemaFingerprint(exact.schema)
+            != output.schema_fence_sha256) {
+      throw std::invalid_argument("Original ordinary VECTOR physical schema differs from its exact fence");
+    }
+    vectorPool = std::make_shared<memory::ColumnarMemoryPool>(pool);
+    selected = &exact.schema;
+  } else if (output.realtime_event_schema) {
+    if (original.operation() != pb::LANCE_WRITE_OPERATION_CREATE ||
+        lance::LanceDatasetPublication::realtimeEventTableSchema(schema.schema, exact.schema)
+            != output.schema_fence_sha256) {
+      throw std::invalid_argument("Original realtime CREATE physical schema differs");
+    }
+    selected = &exact.schema;
+  }
+  stageOwner = std::make_shared<lance::LanceOrdinaryFileStage>(options, *selected);
+
+  const auto checkpoint = [&] {
+    if (outcome->load(std::memory_order_acquire) != WriteProducerOutcome::FINALIZING
+        || readBudget->stopped()) {
+      throw std::runtime_error("Original ordinary writer no longer owns its finalization");
+    }
+  };
+  uint64_t rows = 0, inputBytes = 0;
+  std::exception_ptr failure;
+  try {
+    drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
+        [&](const facebook::velox::RowVectorPtr& batch) {
+          if (!batch || batch->size() == 0) return;
+          if (output.realtime_event_schema) throw std::invalid_argument("Realtime event CREATE must be empty");
+          if (!batch->type()->equivalent(*outputType)) {
+            throw std::runtime_error("Ordinary writer batch differs from original output schema");
+          }
+          auto renamed = std::make_shared<facebook::velox::RowVector>(
+              pool.get(), type, batch->nulls(), batch->size(), batch->children());
+          facebook::velox::LazyVector::ensureLoadedRows(renamed,
+              facebook::velox::SelectivityVector(renamed->size()));
+          columnar::ArrowCData data;
+          write::exportWriteArrowCData(renamed, pool.get(), data);
+          const auto bytes = static_cast<uint64_t>(renamed->estimateFlatSize());
+          if (rows > std::numeric_limits<uint64_t>::max() - static_cast<uint64_t>(renamed->size())
+              || inputBytes > std::numeric_limits<uint64_t>::max() - bytes) {
+            throw std::overflow_error("Ordinary writer observations exceed their bounds");
+          }
+          if (vectorProjection) {
+            auto raw = arrow::ImportRecordBatch(&data.array, &data.schema);
+            if (!raw.ok()) throw std::invalid_argument(raw.status().ToString());
+            auto bound = vectorProjection->bind(*raw, vectorPool.get(), options.native_memory_bytes);
+            if (!bound.ok()) throw std::invalid_argument(bound.status().ToString());
+            // The SDK can retain the exported Arrow buffers after this callback.
+            // Retain the actual task allocator until the last buffer is released.
+            auto retained = memory::retainColumnarBatch(*bound, vectorPool);
+            columnar::ArrowCData transformed;
+            auto exported = arrow::ExportRecordBatch(*retained, &transformed.array, &transformed.schema);
+            if (!exported.ok()) throw std::invalid_argument(exported.ToString());
+            stageOwner->write(transformed.array, transformed.schema);
+          } else {
+            stageOwner->write(data.array, data.schema);
+          }
+          rows += renamed->size();
+          inputBytes += bytes;
+        }, [&] {
+          const auto fragment = lance::deliverOriginalOrdinaryWrite(*stageOwner, binding, storage, task.tenant_id,
+              *task.ordinary_file_custody, pool, readBudget, inputBytes, options.object_write_bytes,
+              options.deadline_epoch_ms, checkpoint);
+          if (fragment.rows_written() != rows) throw std::runtime_error("Ordinary writer row observation differs");
+          // Only complete local retirement plus two verified immutable
+          // receipts may leave a normal uncommitted producer result.
+          stageOwner->close();
+          const auto metadata = fragment.SerializeAsString();
+          channel.publishCommitMetadataForTask(task.task_id,
+              std::vector<uint8_t>(metadata.begin(), metadata.end()));
+        });
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  closeSinkAfterOperation(*stageOwner, failure, "Original ordinary Dataset sink");
 }
 
 void drainOutputToLance(
@@ -385,6 +555,7 @@ void drainOutputToLance(
       throw std::invalid_argument("Unsupported Lance write operation");
   }
   config.expectedReadVersion = binding.expected_read_version;
+  config.realtimeEventSchema = binding.realtime_event_schema;
   config.acceptedBaseSnapshot = binding.accepted_base_snapshot;
   config.storageBinding = binding.storage_binding;
   config.schemaFenceSha256 = binding.schema_fence_sha256;
@@ -433,6 +604,136 @@ void drainOutputToLance(
     operation_failure = std::current_exception();
   }
   closeSinkAfterOperation(*writer, operation_failure, "Dataset sink");
+}
+
+std::optional<std::vector<resource::TabularRangeFile>> drainOutputToOriginalLanceInput(
+    OutputQueue* queue, const WriteProducerOutcomeRef& outcome,
+    lance::LanceBlobInputWriter& writer) {
+  if (!queue || !outcome) throw std::invalid_argument("Original input requires its actual producer");
+  std::optional<std::vector<resource::TabularRangeFile>> result;
+  const auto finished = drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
+      [&](const facebook::velox::RowVectorPtr& batch) { writer.writeBatch(batch); },
+      [&] { result.emplace(writer.finish()); });
+  if (!finished) return std::nullopt;
+  return result;
+}
+
+void drainOutputToRetainedLanceInput(
+    OutputQueue* queue, const TaskExecutorConfig& task,
+    const facebook::velox::RowTypePtr& outputType,
+    std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
+    const WorkerLocalSpillPolicy& spillPolicy,
+    const WriteProducerOutcomeRef& outcome) {
+  if (!queue || !outcome || !task.write_config.lance_output ||
+      !task.write_config.lance_output->original_input || !pool || !outputType) {
+    throw std::invalid_argument("Original Arrow producer requires its actual private task host");
+  }
+  const auto& admission = *task.write_config.lance_output;
+  const auto& original = *admission.original_input;
+  const auto& input = original.original_input_allocation();
+  const auto& issued = original.original_input_task();
+  if (!spillPolicy.enabled || spillPolicy.directory.empty() ||
+      !std::filesystem::path(spillPolicy.directory).is_absolute() || spillPolicy.max_bytes <= 0 ||
+      task.resource_limit.max_object_store_write_bytes <= 0 ||
+      input.maximum_total_bytes() > static_cast<uint64_t>(spillPolicy.max_bytes) ||
+      input.maximum_total_bytes() > static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes) ||
+      issued.task_attempt().task_id() != task.task_id || admission.storage_binding.empty()) {
+    throw std::invalid_argument("Original Arrow producer exceeds its actual Worker grant");
+  }
+  auto lease = jni::GlobalWriterRegistry::instance().writerForTask(task.task_id);
+  if (!lease) throw std::runtime_error("Original Arrow producer requires its task commit metadata channel");
+  auto [env, detach] = acquireJniEnv();
+  JniDetachGuard guard{jni::globalJavaVM(), detach};
+  write::NativeWriteExecutor channel(env, lease.get());
+  const auto attempt = std::filesystem::path(original.transaction_staging_prefix()).filename().string();
+  if (!attempt.starts_with("attempt-")) throw std::invalid_argument("Original Arrow task has no attempt scope");
+  const auto directory = std::filesystem::path(spillPolicy.directory) / ("lance-original-" + attempt);
+  std::filesystem::create_directories(directory.parent_path());
+  if (!std::filesystem::create_directory(directory)) {
+    throw std::runtime_error("Original Arrow attempt already owns private scratch");
+  }
+  auto cleanup = folly::makeGuard([&] {
+    std::error_code error;
+    std::filesystem::remove_all(directory, error);
+    if (error) PANGROVA_LOG_WARN << "original_arrow_scratch_cleanup_failed task_id=" << task.task_id;
+  });
+  const auto stopped = [&] {
+    const auto state = outcome->load(std::memory_order_acquire);
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return state == WriteProducerOutcome::CANCELLED || state == WriteProducerOutcome::FAILED ||
+        (task.deadline_epoch_ms > 0 && now >= task.deadline_epoch_ms);
+  };
+  auto writer = lance::LanceBlobInputWriter::fromAllocation(pool, outputType, input, original,
+      {directory, lance::blob_input::kMaxRows, 64ULL * 1024 * 1024 - 64 * 1024,
+       std::min(static_cast<uint64_t>(spillPolicy.max_bytes),
+                static_cast<uint64_t>(task.resource_limit.max_object_store_write_bytes)),
+       lance::blob_input::kMaxInputs, stopped});
+
+  // Whole cohort issuance is already durable before this task runs. The
+  // original attempt-local owner retains each actual provider ACK before
+  // opening another slot, and never retries a START with an unknown result.
+  // An unsuccessful task publishes no partial winner; its original journal
+  // allocation continues to hold all potentially written object slots.
+  std::vector<std::optional<lance::RetainedBlobInputMember>> acknowledgements;
+  std::vector<bool> started;
+  drainWriteOutput(queue, outcome, std::chrono::milliseconds(100),
+      [&](const facebook::velox::RowVectorPtr& batch) { writer->writeBatch(batch); },
+      [&] {
+        const auto files = writer->finish();
+        if (files.size() > static_cast<size_t>(issued.object_uris_size())) {
+          throw std::runtime_error("Original Arrow output exceeds its actual issued slots");
+        }
+        std::vector<lance::OriginalBlobInputTarget> targets;
+        targets.reserve(files.size());
+        for (size_t ordinal = 0; ordinal < files.size(); ++ordinal) {
+          targets.push_back({task.task_id + "-original-arrow-" + std::to_string(ordinal),
+              issued.object_uris(static_cast<int>(ordinal))});
+        }
+        acknowledgements.resize(targets.size());
+        started.resize(targets.size(), false);
+        auto openOriginalStorage = [&] {
+          if (!resource::isQualifiedOssArtifact(issued.storage_authority())) {
+            return resource::openScopedArtifactStorage(resource::ArtifactObjectProvider::S3, admission.storage_binding);
+          }
+          if (targets.empty()) throw std::invalid_argument("Original OSS Blob input has no completed bounded segment");
+          resource::FileContentDigest digest;
+          digest.append(issued.SerializeAsString());
+          const resource::OriginalOssBlobRoute source{original.dataset_uri(), digest.finish().sha256,
+              protocol::v2::QualifiedLanceOssBlobWrite::ORIGINAL_INPUT, issued.storage_authority()};
+          return resource::openScopedOriginalOssBlobStorage(admission.storage_binding, source, targets.front().uri);
+        };
+        auto storage = openOriginalStorage();
+        std::array<char, 64 * 1024> scratch{};
+        const auto requireCurrent = [&] {
+          if (stopped() || outcome->load(std::memory_order_acquire) != WriteProducerOutcome::FINALIZING) {
+            throw std::runtime_error("Original Arrow producer no longer owns its finalization");
+          }
+        };
+        auto retained = lance::retainOriginalBlobInput(files, targets, *storage, pool.get(),
+            input.maximum_rows(), input.maximum_total_bytes(), scratch, requireCurrent,
+            [&](uint32_t ordinal) {
+              if (ordinal >= started.size() || started[ordinal]) {
+                throw std::logic_error("Original Arrow producer slot was already started");
+              }
+              started[ordinal] = true;
+            }, [&](const lance::RetainedBlobInputMember& originalReceipt) {
+              const auto ordinal = originalReceipt.ordinal;
+              if (ordinal >= started.size() || !started[ordinal] || acknowledgements[ordinal]) {
+                throw std::logic_error("Original Arrow producer ACK differs from its issued slot");
+              }
+              acknowledgements[ordinal].emplace(originalReceipt);
+            });
+        if (retained.size() != acknowledgements.size() ||
+            std::any_of(acknowledgements.begin(), acknowledgements.end(), [](const auto& ack) { return !ack; })) {
+          throw std::runtime_error("Original Arrow producer has an incomplete receipt cohort");
+        }
+        const auto fragment = lance::retainedBlobInputFragment(retained, issued);
+        const auto metadata = fragment.SerializeAsString();
+        channel.publishCommitMetadataForTask(task.task_id, std::vector<uint8_t>(metadata.begin(), metadata.end()));
+        PANGROVA_LOG_INFO << "lance_original_arrow_input_complete task_id=" << task.task_id
+                          << " rows=" << fragment.rows_written() << " bytes=" << fragment.input_bytes();
+      });
 }
 
 void drainOutputToPhysicalWriter(

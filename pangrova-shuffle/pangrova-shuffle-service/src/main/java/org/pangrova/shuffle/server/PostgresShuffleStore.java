@@ -114,6 +114,7 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
         pool.setAutoCommit(true);
         HikariDataSource dataSource = new HikariDataSource(pool);
         try {
+            requireControlPlaneIdentities(dataSource);
             Flyway.configure()
                     .dataSource(dataSource)
                     .schemas(SHUFFLE_SCHEMA)
@@ -121,13 +122,6 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
                     .locations("classpath:org/pangrova/shuffle/migration")
                     .load()
                     .migrate();
-            read(dataSource, connection -> {
-                try (PreparedStatement statement = connection.prepareStatement(
-                        "SELECT 1 FROM public.execution_anchor CROSS JOIN public.execution_read_window WHERE FALSE")) {
-                    statement.executeQuery().close();
-                }
-                return null;
-            });
             return new PostgresShuffleStore(dataSource);
         } catch (RuntimeException | Error failure) {
             try {
@@ -138,6 +132,44 @@ final class PostgresShuffleStore implements ShuffleLifecycleStore {
             throw failure;
         }
     }
+
+    /**
+     * Declares the only coupling the independently owned shuffle chain has to the control plane: its
+     * migrations and lifecycle statements address {@code public.execution_anchor} and
+     * {@code public.execution_read_window} under their production names. Checking before the first
+     * migration reports metadata that was migrated into another schema as the deployment mistake it
+     * is, rather than failing partway through the chain.
+     */
+    private static void requireControlPlaneIdentities(HikariDataSource dataSource) {
+        List<String> absent = read(dataSource, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT to_regclass('public.execution_anchor'), to_regclass('public.execution_read_window')");
+                    ResultSet results = statement.executeQuery()) {
+                if (!results.next()) {
+                    throw new IllegalStateException("identity probe returned no row");
+                }
+                return Arrays.asList(
+                                results.getObject(1) == null ? "execution_anchor" : "",
+                                results.getObject(2) == null ? "execution_read_window" : "")
+                        .stream().filter(name -> !name.isEmpty()).toList();
+            }
+        });
+        if (!absent.isEmpty()) {
+            throw new IllegalStateException("shuffle service requires the metadata control plane in the public schema "
+                    + "of the configured database; missing " + absent
+                    + ". Apply the metadata migrations to this database before starting the shuffle service.");
+        }
+        // Existence identifies deployment topology; the configured account must also retain
+        // the original normal shared-table read readiness before any shuffle migration.
+        read(dataSource, connection -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "SELECT 1 FROM public.execution_anchor CROSS JOIN public.execution_read_window WHERE FALSE")) {
+                statement.executeQuery().close();
+            }
+            return null;
+        });
+    }
+
     PostgresShuffleBatchStore batchStore() {
         return batchStore;
     }

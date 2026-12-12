@@ -29,12 +29,12 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <p>The sibling {@link ProtoEnumGoldenPropertyTest} pins enum (name, number) pairs. That guard alone
  * leaves message field numbers unprotected: a field-number or wire-type drift on a
  * cross-boundary message (TaskRequest, WriteConfig, ResourceLimit, ShuffleConfig, SplitInfo) would
- * silently corrupt deserialization without any test failing (F-PROTO-01).
+ * silently corrupt deserialization without any test failing (F-PROTO-01).</p>
  *
  * <p>Each canonical cross-runtime message's (field-number → wire-type) map is
  * pinned. Maven and CMake consume this same file; the descriptor handshake and
  * Native capability tests prove that the generated runtimes use the same
- * dependency-complete descriptor set.
+ * dependency-complete descriptor set.</p>
  *
  * <p><b>Validates: Requirements R45.3 (T13.3) · Finding F-PROTO-01</b></p>
  */
@@ -50,6 +50,7 @@ class ProtoMessageFieldGoldenPropertyTest {
     // ── Golden (field-number → wire-type) snapshots of the canonical source ──
 
     private static final Map<Integer, String> TASK_REQUEST_GOLDEN = new LinkedHashMap<>();
+
     static {
         TASK_REQUEST_GOLDEN.put(1, "ProtocolVersion");
         TASK_REQUEST_GOLDEN.put(2, "TaskAttemptId");
@@ -67,6 +68,7 @@ class ProtoMessageFieldGoldenPropertyTest {
     }
 
     private static final Map<Integer, String> WRITE_CONFIG_GOLDEN = new LinkedHashMap<>();
+
     static {
         WRITE_CONFIG_GOLDEN.put(1, "string");
         WRITE_CONFIG_GOLDEN.put(2, "string");
@@ -76,6 +78,7 @@ class ProtoMessageFieldGoldenPropertyTest {
     }
 
     private static final Map<Integer, String> RESOURCE_LIMIT_GOLDEN = new LinkedHashMap<>();
+
     static {
         RESOURCE_LIMIT_GOLDEN.put(1, "string");
         RESOURCE_LIMIT_GOLDEN.put(2, "uint32");
@@ -96,9 +99,11 @@ class ProtoMessageFieldGoldenPropertyTest {
         RESOURCE_LIMIT_GOLDEN.put(20, "uint64");
         RESOURCE_LIMIT_GOLDEN.put(21, "uint64");
         RESOURCE_LIMIT_GOLDEN.put(22, "uint64");
+        RESOURCE_LIMIT_GOLDEN.put(23, "CompactionNativeSortReservation");
     }
 
     private static final Map<Integer, String> SHUFFLE_CONFIG_GOLDEN = new LinkedHashMap<>();
+
     static {
         SHUFFLE_CONFIG_GOLDEN.put(1, "BatchSerde");
         SHUFFLE_CONFIG_GOLDEN.put(2, "string");
@@ -109,6 +114,7 @@ class ProtoMessageFieldGoldenPropertyTest {
     }
 
     private static final Map<Integer, String> DATA_SPLIT_GOLDEN = new LinkedHashMap<>();
+
     static {
         DATA_SPLIT_GOLDEN.put(1, "string");
         DATA_SPLIT_GOLDEN.put(2, "string");
@@ -124,6 +130,7 @@ class ProtoMessageFieldGoldenPropertyTest {
         DATA_SPLIT_GOLDEN.put(13, "ExactObjectRevisionRef");
         DATA_SPLIT_GOLDEN.put(14, "optional string");
         DATA_SPLIT_GOLDEN.put(15, "optional string");
+        DATA_SPLIT_GOLDEN.put(16, "optional string");
     }
 
     // ── Canonical golden snapshot checks ──
@@ -201,6 +208,11 @@ class ProtoMessageFieldGoldenPropertyTest {
         assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 15)
                 .singleElement().satisfies(field -> {
                     assertThat(field.getName()).isEqualTo("paimon_exact_table_root");
+                    assertThat(field.getProto3Optional()).isTrue();
+                });
+        assertThat(descriptor.getFieldList()).filteredOn(field -> field.getNumber() == 16)
+                .singleElement().satisfies(field -> {
+                    assertThat(field.getName()).isEqualTo("lance_exact_table_root");
                     assertThat(field.getProto3Optional()).isTrue();
                 });
     }

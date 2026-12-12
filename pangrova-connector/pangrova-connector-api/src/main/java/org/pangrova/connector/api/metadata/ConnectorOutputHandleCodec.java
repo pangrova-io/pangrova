@@ -14,6 +14,14 @@ public interface ConnectorOutputHandleCodec {
 
     int codecVersion();
 
+    /**
+     * The exact supported durable read cohort. A connector may reopen an already-issued older
+     * encoding without changing the version emitted for new output or its original journal bytes.
+     */
+    default boolean supportsDecodeVersion(int version) {
+        return version == codecVersion();
+    }
+
     byte[] serialize(ConnectorOutputTableHandle handle);
 
     ConnectorOutputTableHandle deserialize(int version, byte[] payload);

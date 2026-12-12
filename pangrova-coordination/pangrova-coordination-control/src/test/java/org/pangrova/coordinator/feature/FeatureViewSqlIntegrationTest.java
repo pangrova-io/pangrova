@@ -39,7 +39,7 @@ import org.pangrova.scheduler.strategies.placement.LoadBalancedStrategy;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
 import org.pangrova.coordinator.worker.WorkerManager;
-import org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores;
+import org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores;
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
@@ -101,7 +101,7 @@ class FeatureViewSqlIntegrationTest {
     private QueryManager queryManager;
     private CoordinatorTaskTracker taskTracker;
     private int statementNumber;
-    private AiInfrastructureStores infrastructure;
+    private DataCatalogStores infrastructure;
     private org.pangrova.persistence.security.api.rowfilter.RowPolicyStore policies;
     private org.pangrova.persistence.security.api.mask.EnrichedColumnMaskStore masks;
     private final AtomicReference<StatementResult> completed = new AtomicReference<>();
@@ -111,7 +111,7 @@ class FeatureViewSqlIntegrationTest {
     @BeforeEach
     void setUp() throws Exception {
         dataSource = SharedPostgresContainer.migratedDataSource("feature_secure_sql");
-        infrastructure = AiInfrastructureStores.jdbc(dataSource,
+        infrastructure = DataCatalogStores.jdbc(dataSource,
                 ModelAuthorityFixtures.artifacts().builds(dataSource));
         var store = new PostgresCatalogDeploymentRepository(dataSource);
         initializeSourceCatalog(store);
@@ -173,7 +173,7 @@ class FeatureViewSqlIntegrationTest {
         metadata = TestMetadataBootstrap.initialize(memoryTableStores(), store, new PostgresTableProjectionRepository(dataSource), new PostgresMetadataProjectionTransactions(dataSource), new PostgresMetadataSyncRepository(dataSource), connectorFactory);
         var sourceSession = SessionContextConverter.toConnectorSession(session(), "lake", "raw");
         var connectorMetadata = metadata.catalogRegistry().getCatalog("lake").getMetadata(sourceSession);
-        connectorMetadata.createSchema(sourceSession, "raw");
+        connectorMetadata.createSchema(sourceSession, "raw", Map.of());
         connectorMetadata.createTable(sourceSession, new ConnectorTableMetadata(
                 new SchemaTableName("raw", "customers"), List.of("customer_id", "event_ts", "secret"),
                 List.of(new ConnectorTableMetadata.Column("customer_id", PangrovaType.BIGINT),

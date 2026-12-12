@@ -2,7 +2,8 @@
 //! No numeric coercion, dropped struct fields, or invalid-dimension-to-NULL cast is permitted.
 use std::sync::Arc;
 
-use arrow_array::{new_null_array, Array, ArrayRef, FixedSizeListArray, ListArray, MapArray, StructArray};
+use arrow_array::{make_array, new_null_array, Array, ArrayRef, FixedSizeListArray, ListArray, MapArray, StructArray};
+use arrow_data::transform::MutableArrayData;
 use arrow_select::concat::concat;
 use arrow_schema::ArrowError;
 use arrow_array::RecordBatch;
@@ -126,6 +127,36 @@ fn fixed_vector(list: &ListArray, field: &FieldRef, dimension: i32, copied_buffe
             return Err(invalid("Physical VECTOR dimension differs from a non-NULL input row"));
         }
     }
+    // The qualified FLOAT/DOUBLE vector path may contain a very large
+    // number of alternating valid and NULL rows. Materializing each run as
+    // an ArrayRef (especially a separately allocated NULL array) before
+    // concatenation retains intermediate payloads and owners. Use Arrow's
+    // preallocated mutable array and append exact source windows or NULL
+    // slots, preserving the same final copied-byte accounting.
+    if matches!(field.data_type(), DataType::Float32 | DataType::Float64) {
+        let length = list.len().checked_mul(dimension as usize)
+            .ok_or_else(|| invalid("Physical VECTOR element count overflow"))?;
+        let source = list.values().to_data();
+        let mut values = MutableArrayData::new(vec![&source], true, length);
+        let mut start = 0;
+        while start < list.len() {
+            let null = list.is_null(start);
+            let mut end = start + 1;
+            while end < list.len() && list.is_null(end) == null { end += 1; }
+            if null {
+                values.try_extend_nulls((end - start) * dimension as usize)?;
+            } else {
+                values.try_extend(0, offsets[start] as usize, offsets[end] as usize)?;
+            }
+            start = end;
+        }
+        let values = make_array(values.freeze());
+        *copied_buffer_bytes = copied_buffer_bytes.checked_add(buffer_bytes(&values.to_data())?)
+            .ok_or_else(|| invalid("Physical adaptation copy-byte count overflow"))?;
+        return Ok(Arc::new(FixedSizeListArray::try_new(field.clone(), dimension, values,
+            list.nulls().cloned())?));
+    }
+    // Other fixed-list element types keep their original adaptation path.
     let mut slices = Vec::new();
     let mut start = 0;
     while start < list.len() {
@@ -178,7 +209,7 @@ fn invalid(message: &str) -> ArrowError {
 mod tests {
     use super::*;
     use arrow_array::types::{Float32Type, Float64Type};
-    use arrow_array::{Float64Array, Int64Array};
+    use arrow_array::{Float32Array, Float64Array, Int64Array};
     use arrow_schema::{Field, Schema};
 
     #[test]
@@ -251,6 +282,74 @@ mod tests {
         assert_eq!(copied, 0);
         assert!(fixed_vector(&vectors, &Arc::new(Field::new("element", DataType::Float64, false)),
             3, &mut 0).is_err());
+    }
+
+    #[test]
+    fn sparse_float_vector_runs_preserve_sliced_values_and_null_slots() {
+        const ROWS: usize = 8192;
+        const DIM: i32 = 128;
+        let input = ListArray::from_iter_primitive::<Float32Type, _, _>((0..ROWS + 2).map(|row| {
+            (row % 2 == 0).then(|| (0..DIM).map(|element| match element % 7 {
+                0 => None,
+                1 => Some(-0.0f32),
+                _ => Some(row as f32 + element as f32 / 1000.0),
+            }).collect::<Vec<_>>())
+        })).slice(1, ROWS);
+        let target = Arc::new(Field::new("element", DataType::Float32, true));
+        let mut copied = 0;
+        let actual = fixed_vector(&input, &target, DIM, &mut copied).unwrap();
+        let actual = actual.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(actual.values().len(), ROWS * DIM as usize);
+        assert_eq!(actual.nulls(), input.nulls());
+        for row in 0..ROWS {
+            let value = actual.value(row);
+            let value = value.as_any().downcast_ref::<Float32Array>().unwrap();
+            if input.is_null(row) {
+                assert_eq!(value.null_count(), DIM as usize);
+                continue;
+            }
+            let expected = input.value(row);
+            let expected = expected.as_any().downcast_ref::<Float32Array>().unwrap();
+            assert_eq!(value.nulls(), expected.nulls());
+            for element in 0..DIM as usize {
+                if expected.is_valid(element) {
+                    assert_eq!(value.value(element).to_bits(), expected.value(element).to_bits());
+                }
+            }
+        }
+        assert_eq!(copied, buffer_bytes(&actual.values().to_data()).unwrap());
+    }
+
+    #[test]
+    fn sparse_double_vectors_keep_full_precision_and_required_visible_elements() {
+        const ROWS: usize = 8192;
+        const DIM: i32 = 128;
+        let input = ListArray::from_iter_primitive::<Float64Type, _, _>((0..ROWS + 2).map(|row| {
+            (row % 2 == 0).then(|| (0..DIM).map(|element| {
+                Some(if element == 0 { -0.0 } else { row as f64 + element as f64 / 1e11 })
+            }).collect::<Vec<_>>())
+        })).slice(1, ROWS);
+        let target = Arc::new(Field::new("element", DataType::Float64, false));
+        let mut copied = 0;
+        let actual = fixed_vector(&input, &target, DIM, &mut copied).unwrap();
+        let actual = actual.as_any().downcast_ref::<FixedSizeListArray>().unwrap();
+        assert_eq!(actual.values().len(), ROWS * DIM as usize);
+        assert_eq!(actual.nulls(), input.nulls());
+        for row in 0..ROWS {
+            let value = actual.value(row);
+            let value = value.as_any().downcast_ref::<Float64Array>().unwrap();
+            if input.is_null(row) {
+                assert_eq!(value.null_count(), DIM as usize);
+                continue;
+            }
+            let expected = input.value(row);
+            let expected = expected.as_any().downcast_ref::<Float64Array>().unwrap();
+            assert_eq!(value.null_count(), 0);
+            for element in 0..DIM as usize {
+                assert_eq!(value.value(element).to_bits(), expected.value(element).to_bits());
+            }
+        }
+        assert_eq!(copied, buffer_bytes(&actual.values().to_data()).unwrap());
     }
 
     #[test]

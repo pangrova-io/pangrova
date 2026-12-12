@@ -5,13 +5,17 @@ import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
 import org.pangrova.parser.api.enums.BaseType;
+import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.pangrova.parser.api.ast.type.FieldSpec;
+import org.pangrova.parser.build.type.RawSqlTypeParser;
+import org.pangrova.parser.format.AstPrinter;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Verifies MAP and STRUCT complex type syntax in column definitions,
@@ -20,6 +24,27 @@ import static org.assertj.core.api.Assertions.assertThat;
 class ComplexTypeSyntaxTest {
 
     private final AntlrSqlParser parser = new AntlrSqlParser();
+
+    @Test
+    void nestedQuotedFieldsSurviveSqlAndStorageDeclarationRoundTrips() {
+        var original = (CreateTableStatement) parser.parse(
+                "CREATE TABLE t (payload ARRAY(STRUCT(\"a, b)\"\"雪\" INT, \"NULL\" NUMERIC(8,2))))");
+        var formatted = (CreateTableStatement) parser.parse(new AstPrinter().print(original));
+        var type = original.columns().get(0).type();
+        assertThat(formatted.columns().get(0).type()).isEqualTo(type);
+        assertThat(RawSqlTypeParser.parse(type.toCanonicalString())).isEqualTo(type);
+    }
+
+    @Test
+    void typeParserConsumesEveryParameterAndTheWholeDeclaration() {
+        for (String invalid : List.of("DECIMAL(5,2,1)", "DECIMAL(5,)", "VARCHAR(2)tail",
+                "STRUCT(a INT,)", "STRUCT(\"unterminated INT)", "MAP(INT, BIGINT)tail")) {
+            assertThatThrownBy(() -> RawSqlTypeParser.parse(invalid))
+                    .as(invalid).isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThat(RawSqlTypeParser.parse("array( numeric ( 12 ) )"))
+                .isEqualTo(new DataTypeSpec.ArrayType(new DataTypeSpec.DecimalType(12, 0)));
+    }
 
     @Test
     void createTableWithMapColumn() {
@@ -31,8 +56,8 @@ class ComplexTypeSyntaxTest {
         assertThat(create.columns().get(1).name()).isEqualTo("metadata");
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.MapType(
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
-                        new DataTypeSpec.PrimitiveType(BaseType.INTEGER)));
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
+                        DataTypeSpec.PrimitiveType.of(BaseType.INTEGER)));
     }
 
     @Test
@@ -45,9 +70,9 @@ class ComplexTypeSyntaxTest {
         assertThat(create.columns().get(1).name()).isEqualTo("address");
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.StructType(List.of(
-                        new FieldSpec("street", new DataTypeSpec.PrimitiveType(BaseType.VARCHAR)),
-                        new FieldSpec("city", new DataTypeSpec.PrimitiveType(BaseType.VARCHAR)),
-                        new FieldSpec("zip", new DataTypeSpec.PrimitiveType(BaseType.INTEGER)))));
+                        new FieldSpec("street", DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR)),
+                        new FieldSpec("city", DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR)),
+                        new FieldSpec("zip", DataTypeSpec.PrimitiveType.of(BaseType.INTEGER)))));
     }
 
     @Test
@@ -59,8 +84,8 @@ class ComplexTypeSyntaxTest {
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.ArrayType(
                         new DataTypeSpec.MapType(
-                                new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
-                                new DataTypeSpec.PrimitiveType(BaseType.VARCHAR))));
+                                DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
+                                DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR))));
     }
 
     @Test
@@ -71,9 +96,9 @@ class ComplexTypeSyntaxTest {
         assertThat(create.columns().get(1).name()).isEqualTo("profile");
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.StructType(List.of(
-                        new FieldSpec("name", new DataTypeSpec.PrimitiveType(BaseType.VARCHAR)),
+                        new FieldSpec("name", DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR)),
                         new FieldSpec("scores", new DataTypeSpec.ArrayType(
-                                new DataTypeSpec.PrimitiveType(BaseType.DOUBLE))))));
+                                DataTypeSpec.PrimitiveType.of(BaseType.DOUBLE))))));
     }
 
     @Test
@@ -84,9 +109,9 @@ class ComplexTypeSyntaxTest {
         assertThat(create.columns().get(1).name()).isEqualTo("data");
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.MapType(
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
                         new DataTypeSpec.ArrayType(
-                                new DataTypeSpec.PrimitiveType(BaseType.INTEGER))));
+                                DataTypeSpec.PrimitiveType.of(BaseType.INTEGER))));
     }
 
     @Test
@@ -97,11 +122,11 @@ class ComplexTypeSyntaxTest {
         assertThat(create.columns().get(1).name()).isEqualTo("nested");
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.MapType(
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
                         new DataTypeSpec.StructType(List.of(
                                 new FieldSpec("items", new DataTypeSpec.ArrayType(
-                                        new DataTypeSpec.PrimitiveType(BaseType.INTEGER))),
-                                new FieldSpec("label", new DataTypeSpec.PrimitiveType(BaseType.VARCHAR))))));
+                                        DataTypeSpec.PrimitiveType.of(BaseType.INTEGER))),
+                                new FieldSpec("label", DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR))))));
     }
 
     @Test
@@ -112,8 +137,8 @@ class ComplexTypeSyntaxTest {
         AlterTableStatement.AddColumn add = (AlterTableStatement.AddColumn) stmt;
         assertThat(add.columnType()).isEqualTo(
                 new DataTypeSpec.MapType(
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR)));
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR)));
     }
 
     @Test
@@ -124,8 +149,8 @@ class ComplexTypeSyntaxTest {
         AlterTableStatement.AddColumn add = (AlterTableStatement.AddColumn) stmt;
         assertThat(add.columnType()).isEqualTo(
                 new DataTypeSpec.StructType(List.of(
-                        new FieldSpec("city", new DataTypeSpec.PrimitiveType(BaseType.VARCHAR)),
-                        new FieldSpec("zip", new DataTypeSpec.PrimitiveType(BaseType.INTEGER)))));
+                        new FieldSpec("city", DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR)),
+                        new FieldSpec("zip", DataTypeSpec.PrimitiveType.of(BaseType.INTEGER)))));
     }
 
     @Test
@@ -136,8 +161,8 @@ class ComplexTypeSyntaxTest {
         AlterTableStatement.ChangeColumnType change = (AlterTableStatement.ChangeColumnType) stmt;
         assertThat(change.newType()).isEqualTo(
                 new DataTypeSpec.MapType(
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
-                        new DataTypeSpec.PrimitiveType(BaseType.BIGINT)));
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
+                        DataTypeSpec.PrimitiveType.of(BaseType.BIGINT)));
     }
 
     @Test
@@ -153,15 +178,41 @@ class ComplexTypeSyntaxTest {
     }
 
     @Test
-    void castToMapType() {
-        Statement stmt = parser.parse("SELECT CAST(x AS MAP(VARCHAR, INT)) FROM t");
-        assertThat(stmt).isNotNull();
+    void containerAndStorageDeclarationsCannotBeCastTargets() {
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS MAP(VARCHAR, INT)) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("CAST to MAP(VARCHAR, INTEGER) is not supported");
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS STRUCT(name VARCHAR, age INT)) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("CAST to STRUCT(\"name\" VARCHAR, \"age\" INTEGER) is not supported");
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS VECTOR(8)) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("CAST to VECTOR(8) is not supported");
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS FILE) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("CAST to FILE is not supported");
     }
 
     @Test
-    void castToStructType() {
-        Statement stmt = parser.parse("SELECT CAST(x AS STRUCT(name VARCHAR, age INT)) FROM t");
-        assertThat(stmt).isNotNull();
+    void aCastSiteKeepsTheDeclaredLengthAndItsRejectionsArePositioned() {
+        var cast = castTypeOf("SELECT CAST(x AS VARCHAR(8)) FROM t");
+        assertThat(cast).isEqualTo(DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR, 8));
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS VARCHAR(0)) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("Invalid VARCHAR length");
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS VARCHAR(99999999999)) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("Invalid VARCHAR length");
+        assertThatThrownBy(() -> parser.parse("SELECT CAST(x AS DECIMAL(2, 5)) FROM t"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("Invalid DECIMAL declaration")
+                .hasMessageContaining("Scale must be between 0 and precision (2), got: 5");
+    }
+
+    private DataTypeSpec castTypeOf(String sql) {
+        var query = (org.pangrova.parser.api.ast.Query) parser.parse(sql);
+        var expression = ((org.pangrova.parser.api.ast.ExpressionItem) query.selectItems().get(0)).expression();
+        return ((org.pangrova.parser.api.ast.expression.CastExpression) expression).targetType();
     }
 
     @Test
@@ -171,8 +222,8 @@ class ComplexTypeSyntaxTest {
         CreateTableStatement create = (CreateTableStatement) stmt;
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.MapType(
-                        new DataTypeSpec.PrimitiveType(BaseType.VARCHAR),
-                        new DataTypeSpec.PrimitiveType(BaseType.INTEGER)));
+                        DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR),
+                        DataTypeSpec.PrimitiveType.of(BaseType.INTEGER)));
     }
 
     @Test
@@ -182,7 +233,7 @@ class ComplexTypeSyntaxTest {
         CreateTableStatement create = (CreateTableStatement) stmt;
         assertThat(create.columns().get(1).type()).isEqualTo(
                 new DataTypeSpec.StructType(List.of(
-                        new FieldSpec("name", new DataTypeSpec.PrimitiveType(BaseType.VARCHAR)),
-                        new FieldSpec("age", new DataTypeSpec.PrimitiveType(BaseType.INTEGER)))));
+                        new FieldSpec("name", DataTypeSpec.PrimitiveType.of(BaseType.VARCHAR)),
+                        new FieldSpec("age", DataTypeSpec.PrimitiveType.of(BaseType.INTEGER)))));
     }
 }

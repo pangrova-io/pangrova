@@ -1,5 +1,7 @@
 package org.pangrova.filesystem.local.object;
 
+// behaviour: storage.canonical-object-key
+
 import java.io.*;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;

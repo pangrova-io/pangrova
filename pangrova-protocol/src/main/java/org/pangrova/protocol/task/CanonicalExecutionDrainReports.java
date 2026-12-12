@@ -1,7 +1,6 @@
 package org.pangrova.protocol.task;
 
 import com.google.protobuf.InvalidProtocolBufferException;
-import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReport;
@@ -10,11 +9,14 @@ import org.pangrova.protocol.v2.TaskState;
 
 /** Validation shared by ordinary canonical reports and the exact admission-seal control response. */
 public final class CanonicalExecutionDrainReports {
+    /** Maximum serialized task status accepted on the control channel. */
+    public static final int MAX_CANONICAL_BYTES = 4 * 1024 * 1024;
+
     private CanonicalExecutionDrainReports() {}
 
     /** Decodes one bounded HTTP control response and validates its exact issued authority. */
     public static TaskReport decode(byte[] encoded, TaskAttemptId expected) {
-        if (encoded == null || encoded.length == 0 || encoded.length > TaskStatusReport.MAX_CANONICAL_BYTES) {
+        if (encoded == null || encoded.length == 0 || encoded.length > MAX_CANONICAL_BYTES) {
             throw invalid("Execution drain receipt exceeds the canonical control envelope");
         }
         try {
@@ -107,7 +109,7 @@ public final class CanonicalExecutionDrainReports {
     private static boolean hasExecutionPayload(TaskReport status) {
         return status.hasCoverage() || status.hasUsage() || status.hasApproximation() || status.hasArtifactWork()
                 || status.hasNativeTaskStats() || status.hasNativeObjectReads() || status.hasNativeResultDelivery()
-                || status.hasCdcEventTime() || status.hasOutputManifestChecksum()
+                || status.hasCdcEventTime() || status.hasCompactionStageReceipt() || status.hasOutputManifestChecksum()
                 || !status.getWinningAttemptId().isEmpty()
                 || status.getError().getFailedPartitionIdsCount() != 0;
     }

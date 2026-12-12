@@ -2,7 +2,7 @@ package org.pangrova.worker.execution;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.TaskAttemptId;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -19,7 +19,7 @@ class CompositeTaskExecutorTest {
     void routesCdcTasksToTheWorkerBackendAndNativeTasksToNative() {
         RecordingNative nativeExecutor = new RecordingNative();
         RecordingBackend backend = new RecordingBackend();
-        CompositeTaskExecutor executor = new CompositeTaskExecutor(nativeExecutor, backend);
+        CompositeTaskExecutor executor = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(backend));
 
         long workerHandle = executor.createTask(cdcRequest());
         assertThat(executor.isWorkerExecuted(workerHandle)).isTrue();
@@ -42,11 +42,54 @@ class CompositeTaskExecutorTest {
     }
 
     @Test
+    void distinctWorkerBackendsRouteToTheirOwnHandlesAndCloseExactlyOnce() {
+        var nativeExecutor = new RecordingNative();
+        var cdc = new RecordingBackend();
+        var validation = new RecordingBackend(TaskKind.TASK_KIND_BACKGROUND_VALIDATE);
+        var executor = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(cdc, validation));
+
+        long cdcHandle = executor.createTask(cdcRequest());
+        long validationHandle = executor.createTask(TaskRequest.newBuilder()
+                .setAttempt(attempt())
+                .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_VALIDATE)
+                .build());
+
+        assertThat(validationHandle).isNotEqualTo(cdcHandle);
+        assertThat(cdc.created).isEqualTo(1);
+        assertThat(validation.created).isEqualTo(1);
+        assertThat(nativeExecutor.created).isZero();
+        executor.startTask(cdcHandle);
+        executor.startTask(validationHandle);
+        assertThat(cdc.started).isEqualTo(1);
+        assertThat(validation.started).isEqualTo(1);
+        assertThat(executor.releaseTask(cdcHandle)).contains(new byte[]{7});
+        assertThat(executor.releaseTask(validationHandle)).contains(new byte[]{7});
+
+        cdc.failClose = true;
+        assertThatThrownBy(executor::close).hasMessageContaining("backend has not drained");
+        assertThat(cdc.closeCalls).isEqualTo(1);
+        assertThat(validation.closeCalls).isEqualTo(1);
+        cdc.failClose = false;
+        executor.close();
+        executor.close();
+        assertThat(cdc.closeCalls).isEqualTo(2);
+        assertThat(validation.closeCalls).isEqualTo(1);
+    }
+
+    @Test
+    void duplicateKindRegistrationIsRejectedAtConstruction() {
+        assertThatThrownBy(() -> new CompositeTaskExecutor(new RecordingNative(),
+                java.util.List.of(new RecordingBackend(), new RecordingBackend())))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Multiple Worker backends claim task kind");
+    }
+
+    @Test
     void forwardsTheSameAdmissionToTheNativeOwner() {
         var nativeExecutor = new RecordingNative();
         var admission = new ValidatedTaskSubmission(
                 SubmitTaskRequest.from(ActualNativeTaskFixture.valuesTaskRequest(false)));
-        try (var executor = new CompositeTaskExecutor(nativeExecutor, new RecordingBackend())) {
+        try (var executor = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(new RecordingBackend()))) {
             assertThat(executor.createAdmittedTask(admission)).isEqualTo(11);
             assertThat(nativeExecutor.admission).isSameAs(admission);
             assertThat(nativeExecutor.created).isZero();
@@ -56,7 +99,7 @@ class CompositeTaskExecutorTest {
     @Test
     void copyUsesTheSameNativeOwnerWithOrWithoutCdc() {
         try (var nativeExecutor = new NativeTaskExecutor();
-                var composite = new CompositeTaskExecutor(nativeExecutor, new RecordingBackend())) {
+                var composite = new CompositeTaskExecutor(nativeExecutor, java.util.List.of(new RecordingBackend()))) {
             assertThat(NativeTaskExecutor.ownerOf(nativeExecutor)).containsSame(nativeExecutor);
             assertThat(NativeTaskExecutor.ownerOf(composite)).containsSame(nativeExecutor);
             assertThat(NativeTaskExecutor.ownerOf(new RecordingNative())).isEmpty();
@@ -86,10 +129,21 @@ class CompositeTaskExecutorTest {
         private int created;
         private int started;
         private boolean closed;
+        private boolean failClose;
+        private int closeCalls;
+        private final TaskKind kind;
+
+        private RecordingBackend() {
+            this(TaskKind.TASK_KIND_CDC_INGEST);
+        }
+
+        private RecordingBackend(TaskKind kind) {
+            this.kind = kind;
+        }
 
         @Override
         public boolean supports(TaskKind taskKind) {
-            return taskKind == TaskKind.TASK_KIND_CDC_INGEST;
+            return taskKind == kind;
         }
 
         @Override
@@ -134,6 +188,10 @@ class CompositeTaskExecutorTest {
 
         @Override
         public void close() {
+            closeCalls++;
+            if (failClose) {
+                throw new IllegalStateException("backend has not drained");
+            }
             closed = true;
         }
     }

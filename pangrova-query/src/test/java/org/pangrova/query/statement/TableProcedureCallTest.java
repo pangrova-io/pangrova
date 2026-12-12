@@ -36,6 +36,30 @@ class TableProcedureCallTest {
                 .containsEntry("arg3", "true");
     }
 
+    @Test
+    void compactionStatusUsesTheExactTableAndOptionalOriginalRun() {
+        var latest = bind("CALL lake.system.compaction_status('db.rows')");
+        assertThat(latest.isCompactionStatus()).isTrue();
+        assertThat(latest.target()).isEqualTo(new QualifiedTableName("lake", "db", "rows"));
+        assertThat(latest.compactionRunId()).isEmpty();
+        var id = java.util.UUID.randomUUID();
+        assertThat(bind("CALL lake.compaction_status('db.rows','" + id + "')").compactionRunId())
+                .contains(id);
+        assertThatThrownBy(() -> bind("CALL lake.compaction_status('db.rows','not-a-run')").compactionRunId())
+                .isInstanceOf(PangrovaException.class);
+    }
+
+    @Test
+    void compactionStatusWithMissingNamedRunArgumentPreservesValidationError() {
+        var latest = bind("CALL lake.system.compaction_status('db.rows')");
+        var missingRun = new TableProcedureCall(latest.procedureName(), latest.target(),
+                java.util.Map.of("arg0", "db.rows", "unrelated", "unused"));
+        assertThatThrownBy(missingRun::compactionRunId).isInstanceOf(PangrovaException.class)
+                .hasMessageContaining("compaction_status requires an exact run UUID")
+                .satisfies(failure -> assertThat(((PangrovaException) failure).getErrorCode())
+                        .isEqualTo(org.pangrova.common.enums.PangrovaErrorCode.PLANNER_VALIDATION_FAILURE));
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
             "CALL lake.warmup_table()", "CALL lake.warmup_table('db.rows', 'other', 'ignored')",

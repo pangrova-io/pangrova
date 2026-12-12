@@ -16,6 +16,15 @@ final class GeneratedSqlPublicationAssertions {
     private GeneratedSqlPublicationAssertions() {}
 
     static void requirePublished(DataSource dataSource, String table) throws SQLException {
+        requireColumnPublished(dataSource, table, "embedding");
+    }
+
+    record PublicationReceipt(String snapshot, String commitFingerprint) {}
+
+    /** Each generated target must have its own actual publication while retaining the original commit identity. */
+    static PublicationReceipt requireColumnPublished(DataSource dataSource, String table, String target)
+            throws SQLException {
+        PublicationReceipt receipt;
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT g.active_generation, g.active_source_snapshot, m.manifest_sha256,
                        m.object_count, m.row_count, m.total_bytes, j.state, j.expected_pages,
@@ -32,9 +41,10 @@ final class GeneratedSqlPublicationAssertions {
                  AND e.schema_name=g.schema_name AND e.table_name=g.table_name
                  AND e.snapshot_id=m.source_snapshot
                 WHERE g.catalog_name='default' AND g.schema_name='default'
-                  AND g.table_name=? AND g.target_column='embedding' AND m.state='ACTIVE'
+                  AND g.table_name=? AND g.target_column=? AND m.state='ACTIVE'
                 """)) {
             statement.setString(1, table);
+            statement.setString(2, target);
             try (var rows = statement.executeQuery()) {
                 assertThat(rows.next()).as("Native generation must be published from the authentic commit event").isTrue();
                 assertThat(rows.getString(1)).isNotBlank();
@@ -48,13 +58,15 @@ final class GeneratedSqlPublicationAssertions {
                 assertThat(rows.getInt(9)).isEqualTo(rows.getInt(8));
                 assertThat(rows.getString(10)).matches("[0-9a-f]{64}");
                 assertThat(rows.getBoolean(11)).isTrue();
-                assertThat(rows.next()).as("Exactly one generation/event identity for this write").isFalse();
+                receipt = new PublicationReceipt(rows.getString(2), rows.getString(10));
+                assertThat(rows.next()).as("Exactly one generation/event identity for this target and write").isFalse();
             }
         }
-        requireNativeOutputs(dataSource, table);
+        requireNativeOutputs(dataSource, table, target);
+        return receipt;
     }
 
-    private static void requireNativeOutputs(DataSource dataSource, String table) throws SQLException {
+    private static void requireNativeOutputs(DataSource dataSource, String table, String target) throws SQLException {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT o.object_role,o.size_bytes,o.row_count,o.checksum_sha256,
                        p.report_bytes,p.report_sha256,p.execution_owner_token,
@@ -69,9 +81,10 @@ final class GeneratedSqlPublicationAssertions {
                   AND p.state='SUCCEEDED' AND p.page_kind='SOURCE_MAP'
                 JOIN artifact_build_outputs o ON o.tenant_id=p.tenant_id AND o.job_id=p.job_id AND o.page_id=p.page_id
                 JOIN artifact_execution_routes r ON r.tenant_id=j.tenant_id AND r.job_id=j.job_id
-                WHERE g.catalog_name='default' AND g.schema_name='default' AND g.table_name=?
+                WHERE g.catalog_name='default' AND g.schema_name='default' AND g.table_name=? AND g.target_column=?
                 """)) {
             statement.setString(1, table);
+            statement.setString(2, target);
             var roles = new java.util.ArrayList<String>();
             try (var rows = statement.executeQuery()) {
                 while (rows.next()) {

@@ -13,8 +13,11 @@
  */
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.jdbc.value.JdbcScalarValues;
+import org.pangrova.client.jdbc.value.JdbcTemporalValues;
+
 import org.pangrova.client.jdbc.value.VectorSqlArray;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.exception.TransportException;
 
@@ -473,7 +476,14 @@ public final class PangrovaResultSet implements ResultSet {
     @Override public Blob getBlob(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Clob getClob(int columnIndex) throws SQLException { throw unsupported(); }
     @Override public Array getArray(int columnIndex) throws SQLException {
-        return VectorSqlArray.fromValue(getObjectInternal(columnIndex));
+        Object value = getObjectInternal(columnIndex);
+        if (value == null) return null;
+        ColumnDescriptor column = columns.get(columnIndex - 1);
+        if (column.vector().isPresent()) return VectorSqlArray.fromValue(value);
+        if (column.arrayElement().isPresent() && value instanceof List<?> values) {
+            return new ListSqlArray(column.arrayElement().orElseThrow(), values);
+        }
+        throw new SQLFeatureNotSupportedException("JDBC getArray requires an ARRAY or VECTOR column");
     }
     @Override public Object getObject(String columnLabel, Map<String, Class<?>> map) throws SQLException { throw unsupported(); }
     @Override public Ref getRef(String columnLabel) throws SQLException { throw unsupported(); }

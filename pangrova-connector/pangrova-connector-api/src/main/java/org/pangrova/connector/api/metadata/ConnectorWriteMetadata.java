@@ -1,6 +1,10 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.DeletionMode;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+
+import java.util.Optional;
 
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
@@ -26,9 +30,32 @@ public interface ConnectorWriteMetadata {
         throw new UnsupportedOperationException("createTable not supported");
     }
 
+    /** Connector-owned atomic generated-row write contract; absence is not a capability. */
+    @org.pangrova.common.api.annotation.Experimental
+    default Optional<ConnectorFormat> synchronousGeneratedWriteFormat(
+            ConnectorSession session, Optional<ConnectorTableHandle> existingTable) {
+        return Optional.empty();
+    }
+
     /** Begins an insert operation on an existing table. */
     default ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         throw new UnsupportedOperationException("beginInsert not supported");
+    }
+
+    /** Internal metadata definition for an explicitly qualified original-input producer.
+     * Public DDL and capability discovery never select this entry. */
+    @org.pangrova.common.api.annotation.Experimental
+    default ConnectorOutputTableHandle createOriginalInputTable(ConnectorSession session,
+            ConnectorTableMetadata metadata, NativeOriginalInputLimits limits) {
+        throw new UnsupportedOperationException("Original input table definition is unavailable");
+    }
+
+    /** Internal first-write allocation for the connector's original durable declaration.
+     * Only the server-authored admitted write path supplies this bounded envelope. */
+    @org.pangrova.common.api.annotation.Experimental
+    default ConnectorOutputTableHandle beginOriginalInputInsert(ConnectorSession session,
+            ConnectorTableHandle table, NativeOriginalInputLimits limits) {
+        throw new UnsupportedOperationException("Original input INSERT is unavailable");
     }
 
     /** Begins a delete operation on an existing table. */
@@ -140,8 +167,9 @@ public interface ConnectorWriteMetadata {
      * @param session       the current session context
      * @param outputHandle  handle from beginInsert/beginOverwrite/beginDelete
      * @param fragments     commit metadata from each worker's finishWithMetadata()
+     * @return the rows the published files carry, with an affected count only when the publication shape proves one
      */
-    default void finishDistributedWrite(ConnectorSession session,
+    default CommittedWrite finishDistributedWrite(ConnectorSession session,
                                         ConnectorOutputTableHandle outputHandle,
                                         java.util.List<byte[]> fragments) {
         throw new UnsupportedOperationException("finishDistributedWrite not supported");
@@ -151,8 +179,13 @@ public interface ConnectorWriteMetadata {
      * Commits a journaled distributed write with a stable identity shared by the first attempt and
      * crash recovery. A connector must explicitly implement the replay-safe commit contract;
      * falling back to the context-free overload could publish the same write twice after a crash.
+     *
+     * <p>The returned evidence counts the files this commit published. A replay of an already-committed
+     * intent counts the same files again, so the number is the write's own, not a per-attempt total.</p>
+     *
+     * @return the rows the published files carry, with an affected count only when the publication shape proves one
      */
-    default void finishDistributedWrite(ConnectorSession session,
+    default CommittedWrite finishDistributedWrite(ConnectorSession session,
                                         ConnectorOutputTableHandle outputHandle,
                                         java.util.List<byte[]> fragments,
                                         DistributedWriteCommitContext context) {

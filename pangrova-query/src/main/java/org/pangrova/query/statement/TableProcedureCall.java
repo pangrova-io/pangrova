@@ -13,6 +13,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.UUID;
 
 /**
  * Exact target and literal arguments shared by CALL admission and execution.
@@ -22,6 +24,7 @@ import java.util.Objects;
 @Internal
 public record TableProcedureCall(String procedureName, QualifiedTableName target, Map<String, String> arguments) {
     public static final String WARMUP_PROCEDURE_NAME = "warmup_table";
+    public static final String COMPACTION_STATUS_PROCEDURE_NAME = "compaction_status";
 
     public TableProcedureCall {
         Objects.requireNonNull(procedureName, "procedureName");
@@ -32,6 +35,28 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
     /** The built-in warmup reads rows; all connector procedures retain the maintenance mutation policy. */
     public boolean isWarmup() {
         return WARMUP_PROCEDURE_NAME.equalsIgnoreCase(procedureName);
+    }
+
+    /** Reads the durable Worker compaction receipt without executing a connector procedure. */
+    public boolean isCompactionStatus() {
+        return COMPACTION_STATUS_PROCEDURE_NAME.equalsIgnoreCase(procedureName);
+    }
+
+    /** Returns the explicitly selected compaction run, or empty for the table's latest durable run. */
+    public Optional<UUID> compactionRunId() {
+        if (!isCompactionStatus() || arguments.size() < 1 || arguments.size() > 2) {
+            throw invalid("compaction_status requires 'schema.table' and optionally an exact run UUID");
+        }
+        if (arguments.size() == 1) return Optional.empty();
+        String id = arguments.get("arg1");
+        if (id == null) throw invalid("compaction_status requires an exact run UUID");
+        try {
+            UUID uuid = UUID.fromString(id);
+            if (!uuid.toString().equalsIgnoreCase(id)) throw new IllegalArgumentException("Noncanonical UUID");
+            return Optional.of(uuid);
+        } catch (IllegalArgumentException failure) {
+            throw invalid("compaction_status requires an exact run UUID");
+        }
     }
 
     /** Binds catalog[.namespace].procedure; the target table always belongs to that exact catalog. */

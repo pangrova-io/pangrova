@@ -4,12 +4,24 @@ on:
   pull_request:
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-worker-native/filesystem-transport/**'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputReader.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputProjection.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputSpool.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputLimits.h'
+      - 'pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h'
+      - 'pangrova-worker-native/src/engine/resource/VerifiedTabularRangeReader.*'
+      - 'pangrova-worker-native/src/engine/resource/OrderedTabularChunkWriter.*'
+      - 'pangrova-worker-native/src/engine/resource/BoundedTabularOutputStream.*'
+      - 'pangrova-worker-native/src/engine/resource/FileContentIdentity.*'
+      - 'pangrova-worker-native/bin/build-lance-ffi.sh'
       - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
       - 'pangrova-protocol/src/main/proto-imports/**'
       - '.pangrova/scripts/proto-descriptors/**'
       - '.pangrova/scripts/proto-descriptor-diff.sh'
       - '.pangrova/scripts/ProtoDescriptorManifest.java'
+      - '.github/actions/prepare-proto-toolchain/**'
       - 'pom.xml'
       - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
       - '.github/workflows/lance-sdk-compatibility.yml'
@@ -17,12 +29,24 @@ on:
     branches: [main, develop]
     paths:
       - 'pangrova-worker-native/lance-ffi/**'
+      - 'pangrova-worker-native/filesystem-transport/**'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputReader.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputProjection.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputSpool.*'
+      - 'pangrova-worker-native/src/lance/LanceBlobInputLimits.h'
+      - 'pangrova-worker-native/src/engine/memory/ArrowBufferOwnership.h'
+      - 'pangrova-worker-native/src/engine/resource/VerifiedTabularRangeReader.*'
+      - 'pangrova-worker-native/src/engine/resource/OrderedTabularChunkWriter.*'
+      - 'pangrova-worker-native/src/engine/resource/BoundedTabularOutputStream.*'
+      - 'pangrova-worker-native/src/engine/resource/FileContentIdentity.*'
+      - 'pangrova-worker-native/bin/build-lance-ffi.sh'
       - 'pangrova-worker-native/bin/lance-ffi-provenance.py'
       - 'pangrova-protocol/src/main/proto/**'
       - 'pangrova-protocol/src/main/proto-imports/**'
       - '.pangrova/scripts/proto-descriptors/**'
       - '.pangrova/scripts/proto-descriptor-diff.sh'
       - '.pangrova/scripts/ProtoDescriptorManifest.java'
+      - '.github/actions/prepare-proto-toolchain/**'
       - 'pom.xml'
       - '.github/actions/setup-native-build/install-pinned-rust-toolchain.py'
       - '.github/workflows/lance-sdk-compatibility.yml'
@@ -50,48 +74,26 @@ jobs:
           java-version: '17'
           distribution: temurin
           cache: maven
+      - name: Restore pinned descriptor toolchain independently of reactor dependencies
+        id: proto-tools
+        uses: ./.github/actions/prepare-proto-toolchain
       - name: Verify both descriptors at this exact checkout
         id: protocol
         working-directory: ${{ runner.temp }}
         run: |
-          # The descriptor generator owns its absolute source paths. Resolve
-          # its standalone Maven tools outside the unrelated project reactor.
           bash "$GITHUB_WORKSPACE/.pangrova/scripts/proto-descriptor-diff.sh"
           echo "sha=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Save the verified pinned descriptor toolchain
+        if: success() && steps.proto-tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.proto-tools.outputs.cache-paths }}
+          key: ${{ steps.proto-tools.outputs.cache-key }}
 
-  official-sdk:
+  official-archive:
     needs: protocol-contract
     if: ${{ !cancelled() }}
-    name: Official SDK compatibility and historical fixtures
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Require canonical descriptors verified for this checkout
-        env:
-          VERIFIED_SHA: ${{ needs.protocol-contract.outputs.sha }}
-          CONTRACT_RESULT: ${{ needs.protocol-contract.result }}
-        run: |
-          test "$CONTRACT_RESULT" = success
-          test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-      - name: Verify repository-pinned Rust toolchain
-        working-directory: pangrova-worker-native/lance-ffi
-        run: |
-          export PATH="$HOME/.cargo/bin:$PATH"
-          python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
-          echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
-      - name: Run genuine released SDK compatibility corpus
-        run: bash pangrova-worker-native/lance-ffi/sdk-tests/run-modern-compatibility.sh "$RUNNER_TEMP/lance-sdk-compatibility"
-
-  ordinary-full-dataset:
-    needs: protocol-contract
-    if: ${{ !cancelled() }}
-    name: Official full Dataset SDK and ordinary C Data reader
+    name: Production archive, canonical ABI probes and ordinary Dataset reads
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -108,17 +110,58 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+      - name: Qualify ordinary sequence and managed media with official Lance 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          work="$RUNNER_TEMP/lance-ordinary-dataset"
+          mkdir -p -- "$work"
+          python3 -m venv "$work/pinned-python"
+          pinned="$work/pinned-python/bin/python"
+          "$pinned" -m pip install --only-binary=:all: pylance==15.0.0 pyarrow==20.0.0 numpy==2.3.5 lance-namespace==0.13.0
+          "$pinned" -m pip check
+          "$pinned" "$fixture/ordinary_sequence_sdk.py" "$work/official-sequence" | tee "$work/official-sequence.log"
+          "$pinned" "$fixture/ordinary_managed_blob_sdk.py" "$work/official-media" | tee "$work/official-media.log"
+          "$pinned" "$fixture/scalar_index_fixtures.py" "$work/official-scalar-index" | tee "$work/official-scalar-index.log"
+          "$pinned" "$fixture/official_search_fixtures.py" "$work/official-search" | tee "$work/official-search.log"
+          "$pinned" "$fixture/official_row_mutation_fixtures.py" "$work/official-row-mutation" | tee "$work/official-row-mutation.log"
+          src=pangrova-worker-native/src
+          arrow_include="$("$pinned" -c 'import pyarrow; print(pyarrow.get_include())')"
+          arrow_lib="$("$pinned" -c 'import pyarrow; print(pyarrow.get_library_dirs()[0])')"
+          test -f "$arrow_lib/libarrow.so.2000"
+          "${CXX:-c++}" -std=c++20 -O2 -fPIC -shared -Wall -Wextra -Werror \
+            -Wno-unused-parameter -isystem "$arrow_include" -I "$src" \
+            "$fixture/native_managed_blob_stream.cc" "$src/lance/LanceBlobInputReader.cpp" \
+            "$src/lance/LanceBlobInputProjection.cpp" "$src/lance/LanceBlobInputSpool.cpp" \
+            "$src/engine/resource/OrderedTabularChunkWriter.cpp" \
+            "$src/engine/resource/BoundedTabularOutputStream.cpp" \
+            "$src/engine/resource/VerifiedTabularRangeReader.cpp" \
+            "$src/engine/resource/FileContentIdentity.cpp" "$arrow_lib/libarrow.so.2000" \
+            -lcrypto -Wl,-rpath,"$arrow_lib" -o "$work/native-managed-blob-stream.so"
+          "$pinned" "$fixture/native_managed_blob_stream.py" "$work/native-managed-media" \
+            "$work/native-managed-blob-stream.so" | tee "$work/native-managed-media.log"
       - name: Verify repository-pinned Rust toolchain
         working-directory: pangrova-worker-native/lance-ffi
         run: |
           export PATH="$HOME/.cargo/bin:$PATH"
           python3 "$GITHUB_WORKSPACE/.github/actions/setup-native-build/install-pinned-rust-toolchain.py"
           echo "RUSTUP_AUTO_INSTALL=0" >> "$GITHUB_ENV"
-      - name: Build one official qualification archive and read real historical Datasets through its canonical ABI
+      - name: Build, seal and verify the production archive
+        run: |
+          set -euo pipefail
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          bash pangrova-worker-native/bin/build-lance-ffi.sh --target "$host"
+          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          test -f "$archive"
+          test -f "$archive.provenance.json"
+      - name: Read real historical Datasets through the canonical ABI
         shell: bash
         run: |
           set -euo pipefail
           fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          crate=pangrova-worker-native/lance-ffi/Cargo.toml
           work="$RUNNER_TEMP/lance-ordinary-dataset"
           mkdir -p -- "$work"
           python3 -m venv "$work/legacy-python"
@@ -127,24 +170,11 @@ jobs:
           "$legacy" -m pip check
           export PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT="$work/physical"
           "$legacy" "$fixture/physical_fixtures.py" legacy "$PANGROVA_LANCE_PHYSICAL_FIXTURE_ROOT"
-          export CARGO_TARGET_DIR="$work/target"
           host="$(rustc -vV | sed -n 's/^host: //p')"
-          test -n "$host"
-          provenance=pangrova-worker-native/bin/lance-ffi-provenance.py
-          header=pangrova-worker-native/lance-ffi/include/lance_c_ffi.h
-          cargo metadata --locked --format-version 1 --filter-platform "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate \
-            > "$work/official-candidate-graph.json"
-          python3 "$provenance" verify-official-resolution --root . < "$work/official-candidate-graph.json"
-          python3 "$provenance" capture-official-candidate --root . --capture "$work/official-candidate-inputs.json"
+          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
           CARGO_TERM_COLOR=never cargo rustc --locked --jobs 1 --target "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate \
-            --lib --crate-type staticlib -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
-          archive="$CARGO_TARGET_DIR/$host/debug/libpangrova_lance_modern_catalog_proof.a"
-          test -f "$archive"
-          python3 "$provenance" record-official-candidate --root . --capture "$work/official-candidate-inputs.json" \
-            --archive "$archive" --header "$header" --target "$host" < "$work/official-candidate-graph.json"
-          cp -- "$archive.candidate.json" "$work/official-candidate-receipt.json"
+            --manifest-path "$crate" --lib --crate-type staticlib \
+            -- --print native-static-libs 2>&1 | tee "$work/native-static-libs.log"
           link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
           test -n "$link_flags"
           read -r -a native_libs <<< "$link_flags"
@@ -155,41 +185,224 @@ jobs:
             -o "$work/modern-managed-abi-probe"
           "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror \
             -I pangrova-worker-native/lance-ffi/include -I "$arrow_include" \
-            "$fixture/modern_write_abi_probe.cc" "$archive" "${native_libs[@]}" \
+            -I pangrova-worker-native/src "$fixture/modern_write_abi_probe.cc" \
+            pangrova-worker-native/src/engine/resource/FileContentIdentity.cpp \
+            "$archive" -lcrypto "${native_libs[@]}" \
             -o "$work/modern-write-abi-probe"
-          # Generate the real bounded request and exact fixture after linking,
-          # so its original admission deadline remains valid for the C++ read.
           export PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT="$work/managed-abi"
           mkdir -- "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT"
-          cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
-            --no-default-features --features official-candidate,physical-fixtures \
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
             modern_managed_read::tests::ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses \
             -- --exact --test-threads=1 2>&1 | tee "$work/ordinary-dataset-test.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/ordinary-dataset-test.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            realtime_event_memwal::tests::official_memwal_reopens_the_same_events_and_replay_does_not_rewrite \
+            -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-durable-reopen.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-durable-reopen.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            modern_read::realtime_event_initialization::tests::official_empty_v1_initialization_freezes_and_independently_reopens_v2 \
+            -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-initialization.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-initialization.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            realtime_event_initialization_ffi::tests::official_empty_v1_initialization_uses_joined_original_metadata_owners \
+            -- --exact --test-threads=1 2>&1 | tee "$work/realtime-memwal-joined-owners.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/realtime-memwal-joined-owners.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            exact_version_range::tests::released_modern_sdk_reads_actual_original_stat_and_large_bounded_range \
+            -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-range.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-range.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            exact_version_range::tests::shared_filesystem_c_abi_reads_actual_original_from_retained_runtime \
+            -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-abi.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-abi.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            exact_version_range::tests::ordinary_and_retained_publication_sources_use_one_neutral_filesystem_open \
+            -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-source.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-source.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
+            modern_artifact_storage_ffi::tests::shared_filesystem_abi_put_and_read_preserve_actual_provider_receipt \
+            -- --exact --test-threads=1 2>&1 | tee "$work/shared-filesystem-artifact.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/shared-filesystem-artifact.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::exact_selected_sdk_scalar_count_consumes_real_index_receipts \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-index-query.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-index-query.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::exact_selected_sdk_stable_scalar_preserves_original_identity \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-stable-scalar-index.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::official_scalar_stage_builds_uncommitted_and_reopens_exact_candidate \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-scalar-stage.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-scalar-stage.log"
+          PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT="$work/official-search" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::tests::official_search_stages_reopen_original_vector_and_text_candidates \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-search-stage.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-search-stage.log"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_read::index_query::coverage_tests::reports_original_fragment_rows_for_disjoint_and_uncovered_segments \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-index-coverage-facts.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-index-coverage-facts.log"
+          PANGROVA_LANCE_OFFICIAL_SEARCH_FIXTURE_ROOT="$work/official-search" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_selected_read_ffi::tests::actual_host_official_index_c_abi_returns_original_ranked_values \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-search-selected-abi.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-search-selected-abi.log"
+          PANGROVA_LANCE_PARTITION_FIXTURE_ROOT="$work/official-scalar-index" \
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification modern_selected_read_ffi::tests::actual_host_scalar_index_c_abi_projects_original_stable_rows \
+              -- --exact --test-threads=1 2>&1 | tee "$work/official-stable-scalar-index-abi.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/official-stable-scalar-index-abi.log"
+          for test in \
+            managed_blob_write::tests::actual_sdk_managed_blob_create_closes_candidate_and_reads_only_original_members \
+            managed_blob_lease_ffi::tests::original_mixed_media_arrow_stream_is_moved_into_one_readable_sealed_stage; do
+            log="$work/${test%%::*}.log"
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+          for test in \
+            managed_blob_write::tests::original_blob_append_preserves_exact_parent_members_and_row_facts \
+            managed_blob_write::tests::official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history \
+            managed_blob_write::tests::official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches; do
+            log="$work/${test##*::}.log"
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
+          for test in \
+            modern_preparation::tests::prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar \
+            modern_preparation::tests::ordinary_create_row_delete_reopens_survivors_and_unchanged_parent \
+            modern_preparation::tests::ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite \
+            modern_preparation::tests::empty_ordinary_create_preserves_stable_allocation_for_first_append \
+            modern_dataset_stage::tests::creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution \
+            modern_snapshot_change::initial_ordinary_tests::official_v20_initial_candidate_reopens_original_two_file_transaction_cohort \
+            ordinary_file_skew_tests::official_skewed_variable_native_ordinals_preserve_values_and_history \
+            joined_owner::tests::ordinary_completed_command_joins_runtime_before_returning \
+            modern_dataset_stage::tests::ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values; do
+            log="$work/${test##*::}.log"
+            cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+              --features qualification "$test" -- --exact --test-threads=1 2>&1 | tee "$log"
+            grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$log"
+          done
           "$work/modern-managed-abi-probe" "$PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT" \
             | tee "$work/ordinary-dataset-cpp.log"
-          # Prove the already implemented bounded physical stage on this same
-          # full SDK archive, not a second reduced dependency graph.
           export PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT="$work/physical-abi"
-          cargo test --locked --jobs 1 --target "$host" --manifest-path "$fixture/Cargo.toml" \
-            --no-default-features --features official-candidate,physical-fixtures \
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" \
+            --features qualification \
             modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-fixture.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-fixture.log"
           "$work/modern-write-abi-probe" "$PANGROVA_LANCE_MODERN_WRITE_ABI_FIXTURE_ROOT" \
             | tee "$work/full-graph-writer-cpp.log"
           PANGROVA_LANCE_MODERN_WRITE_ABI_VERIFY=1 cargo test --locked --jobs 1 --target "$host" \
-            --manifest-path "$fixture/Cargo.toml" --no-default-features --features official-candidate,physical-fixtures \
+            --manifest-path "$crate" --features qualification \
             modern_staged_writer::tests::canonical_physical_plan_stages_with_the_official_sdk \
             -- --exact --test-threads=1 2>&1 | tee "$work/full-graph-writer-reopen.log"
           grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/full-graph-writer-reopen.log"
-      - name: Retain qualification-only SDK receipt (no production binary)
+      - name: Qualify exact schema evolution ABI against isolated versioned storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/lance-ordinary-dataset"
+          crate=pangrova-worker-native/lance-ffi/Cargo.toml
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          test -n "$host"
+          fixture=pangrova-worker-native/lance-ffi/sdk-tests/modern-catalog
+          archive="pangrova-worker-native/lance-ffi/target/$host/release/liblance_c_ffi.a"
+          test -f "$archive"
+          link_flags="$(sed -n 's/^note: native-static-libs: //p' "$work/native-static-libs.log" | tail -n 1)"
+          test -n "$link_flags"
+          read -r -a native_libs <<< "$link_flags"
+          "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror -I pangrova-worker-native/lance-ffi/include \
+            "$fixture/modern_schema_evolution_abi_probe.cc" "$archive" "${native_libs[@]}" \
+            -o "$work/modern-schema-evolution-abi-probe"
+          # Same versioned MinIO image and normalized entrypoint as the Java testkit.
+          # Only localhost is exposed; this is never an external provider account.
+          container="$(docker run -d --rm --user root --entrypoint /opt/bitnami/minio/bin/minio \
+            -p 127.0.0.1::9000 -e MINIO_ROOT_USER=fixture-access -e MINIO_ROOT_PASSWORD=fixture-secret \
+            bitnamilegacy/minio:2024.12.18 server /data)"
+          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
+          address="$(docker port "$container" 9000/tcp)"
+          case "$address" in 127.0.0.1:*) ;; *) exit 1 ;; esac
+          export PANGROVA_LANCE_SCHEMA_S3_ENDPOINT="http://$address"
+          for attempt in $(seq 1 60); do
+            if curl --silent --fail "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT/minio/health/ready" >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl --silent --fail "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT/minio/health/ready" >/dev/null
+          command -v aws >/dev/null
+          export AWS_ACCESS_KEY_ID=fixture-access AWS_SECRET_ACCESS_KEY=fixture-secret
+          export AWS_DEFAULT_REGION=us-east-1 AWS_EC2_METADATA_DISABLED=true AWS_PAGER=
+          bucket=pangrova-schema-evolution-fixture
+          aws --endpoint-url "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT" s3api create-bucket --bucket "$bucket"
+          aws --endpoint-url "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT" s3api put-bucket-versioning \
+            --bucket "$bucket" --versioning-configuration Status=Enabled
+          test "$(aws --endpoint-url "$PANGROVA_LANCE_SCHEMA_S3_ENDPOINT" s3api get-bucket-versioning \
+            --bucket "$bucket" --query Status --output text)" = Enabled
+          export PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT="$work/schema-abi"
+          cargo test --locked --jobs 1 --target "$host" --manifest-path "$crate" --features qualification \
+            modern_schema_evolution_ffi::tests::official_schema_rename_drop_and_historical_reads_via_c_abi \
+            -- --exact --ignored --test-threads=1 2>&1 | tee "$work/schema-evolution-abi.log"
+          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$work/schema-evolution-abi.log"
+          "$work/modern-schema-evolution-abi-probe" "$PANGROVA_LANCE_SCHEMA_ABI_FIXTURE_ROOT" \
+            | tee "$work/schema-evolution-cpp.log"
+      - name: Retain the sealed production provenance receipt
         uses: actions/upload-artifact@v7
         with:
-          name: lance-official-candidate-receipt
+          name: lance-production-archive-receipt
           path: |
-            ${{ runner.temp }}/lance-ordinary-dataset/official-candidate-receipt.json
+            pangrova-worker-native/lance-ffi/target/*/release/liblance_c_ffi.a.provenance.json
+            ${{ runner.temp }}/lance-ordinary-dataset/official-sequence.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-media.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-search.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-row-mutation.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-index-query.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-scalar-stage.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-search-stage.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-index-coverage-facts.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-search-selected-abi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official-stable-scalar-index-abi.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-test.log
+            ${{ runner.temp }}/lance-ordinary-dataset/realtime-memwal-durable-reopen.log
+            ${{ runner.temp }}/lance-ordinary-dataset/realtime-memwal-initialization.log
+            ${{ runner.temp }}/lance-ordinary-dataset/realtime-memwal-joined-owners.log
+            ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-range.log
+            ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-abi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-source.log
+            ${{ runner.temp }}/lance-ordinary-dataset/shared-filesystem-artifact.log
+            ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_write.log
+            ${{ runner.temp }}/lance-ordinary-dataset/managed_blob_lease_ffi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/original_blob_append_preserves_exact_parent_members_and_row_facts.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official_sdk_exact_held_range_copies_large_blob_with_bounded_arrow_and_preserves_history.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official_sdk_uploaded_blob_part_preserves_exact_append_history_with_bounded_batches.log
+            ${{ runner.temp }}/lance-ordinary-dataset/prepared_write_publishes_the_reserved_candidate_from_a_real_winner_sidecar.log
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary_create_row_delete_reopens_survivors_and_unchanged_parent.log
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary_private_compaction_stages_exact_data_and_reopens_one_rewrite.log
+            ${{ runner.temp }}/lance-ordinary-dataset/empty_ordinary_create_preserves_stable_allocation_for_first_append.log
+            ${{ runner.temp }}/lance-ordinary-dataset/creates_real_v22_candidates_with_stable_ids_empty_schema_and_nullable_evolution.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official_v20_initial_candidate_reopens_original_two_file_transaction_cohort.log
+            ${{ runner.temp }}/lance-ordinary-dataset/official_skewed_variable_native_ordinals_preserve_values_and_history.log
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary_completed_command_joins_runtime_before_returning.log
+            ${{ runner.temp }}/lance-ordinary-dataset/ordinary_large_list_and_narrow_dictionary_stage_reopens_exact_values.log
+            ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-abi.log
+            ${{ runner.temp }}/lance-ordinary-dataset/schema-evolution-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/ordinary-dataset-cpp.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-fixture.log
             ${{ runner.temp }}/lance-ordinary-dataset/full-graph-writer-cpp.log

@@ -1,0 +1,87 @@
+package org.pangrova.worker.catalog;
+
+import com.google.protobuf.ByteString;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
+import org.pangrova.protocol.v2.QualifiedPaimonOssLogicalRead;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.worker.jni.NativeCapabilityLoader;
+import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
+
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.Optional;
+
+/** Enriches an original registered Paimon READ only after its independent same-version role checks. */
+@Internal
+public final class NativePaimonOssLogicalReadQualification {
+    private final CurrentOwner taskChecks;
+    private final PaimonOssLogicalReadQualification qualification;
+
+    /** Installs only the exact signed release matching the registered Native process. */
+    public NativePaimonOssLogicalReadQualification(CurrentOwner currentOwner,
+            PaimonOssLogicalReadQualification qualification, CapabilityInventory registered) {
+        this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
+        this.qualification = Objects.requireNonNull(qualification);
+        var installed = NativeCapabilityLoader.loadInventory().inventory();
+        if (!installed.equals(registered)) {
+            throw new IllegalStateException("Paimon OSS logical role requires its actual registered Native inventory");
+        }
+        qualification.requireInventory(installed);
+    }
+
+    /** Lends the existing local read route to the same admitted and still active original task. */
+    public TaskRequest prepare(TaskRequest original, WorkerCatalogRuntime catalogs) {
+        CanonicalTaskRequests.validateForAdmission(original);
+        var source = PaimonOssLogicalReadContract.requireTask(original);
+        requireCurrent(original);
+        if (catalogs == null || !qualification.supports(source, taskChecks.workerExecutionIdentity())) {
+            throw new IllegalStateException("The Worker is not independently qualified for this Paimon OSS root");
+        }
+        try (var lease = catalogs.leaseControl(source.catalog(), original.getSecurity(), Optional.empty())) {
+            var storage = lease.storageBinding();
+            requireReadOnly(storage);
+            lease.requireDatasetLocation(source.tableRoot());
+            for (var split : original.getSplitsList()) {
+                var route = WorkerStorageRevisionScope.sourceFileLocation(split, storage);
+                var locations = ExactSourceReadContract.memberLocations(split);
+                var members = ExactSourceReadContract.memberRevisions(split);
+                for (int index = 0; index < members.size(); index++) {
+                    lease.requireDatasetLocation(locations.get(index));
+                    route.requireRevisionPath(StorageType.OSS, members.get(index));
+                }
+            }
+            requireCurrent(original);
+            var role = QualifiedPaimonOssLogicalRead.newBuilder()
+                    .setTaskSha256(ByteString.copyFrom(CanonicalTaskAdmissionSeals.digest(original)))
+                    .setScopeSha256(ByteString.copyFrom(HexFormat.of().parseHex(source.scopeSha256())));
+            return original.toBuilder().addWorkerLocalStorageBindings(
+                    storage.toBuilder().setQualifiedPaimonOssLogicalRead(role)).build();
+        }
+    }
+
+    private static void requireReadOnly(ObjectStoreExecutionBinding storage) {
+        if (!storage.hasOss() || storage.hasS3() || storage.hasOrdinaryOssWritePolicy()
+                || storage.hasQualifiedLanceScalarRead() || storage.hasQualifiedLanceOfficialIndexRead()
+                || storage.hasQualifiedLanceOssBlobRead() || storage.hasQualifiedLanceOssBlobWrite()
+                || storage.hasQualifiedLanceRealtimeHistoryRead() || storage.hasQualifiedPaimonOssLogicalRead()) {
+            throw new IllegalArgumentException("Original Paimon OSS logical read requires its own readonly scope");
+        }
+    }
+
+    private void requireCurrent(TaskRequest original) {
+        var attempt = original.getAttempt();
+        if (!taskChecks.workerExecutionIdentity().toProto().equals(attempt.getWorkerExecutionIdentity())
+                || original.getDeadlineEpochMs() <= System.currentTimeMillis()) {
+            throw new IllegalStateException("Original Paimon OSS logical read no longer belongs to this Worker");
+        }
+        taskChecks.verifyCurrentOwner(attempt);
+    }
+}

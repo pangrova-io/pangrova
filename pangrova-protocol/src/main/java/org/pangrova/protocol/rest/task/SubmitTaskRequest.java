@@ -167,6 +167,7 @@ public final class SubmitTaskRequest {
             case TASK_KIND_BACKGROUND_VALIDATE -> "BACKGROUND_VALIDATE";
             case TASK_KIND_BACKGROUND_EXPORT -> "BACKGROUND_EXPORT";
             case TASK_KIND_CDC_INGEST -> "CDC_INGEST";
+            case TASK_KIND_COMPACT_STAGE -> "COMPACT_STAGE";
             default -> throw new IllegalArgumentException(
                     "Unsupported canonical task kind: " + taskRequest.getTaskKind());
         };

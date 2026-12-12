@@ -63,6 +63,7 @@ import org.pangrova.metadata.catalog.CatalogMetadata;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits;
 import org.pangrova.persistence.security.postgresql.mask.JdbcColumnMaskStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
@@ -100,9 +101,9 @@ import org.pangrova.materialization.api.domain.ExecutionFence;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.domain.MaterializationPlanAdmission;
 import org.pangrova.materialization.api.domain.MaterializationWriteCapability;
-import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.RefreshAttempt;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
@@ -113,12 +114,10 @@ import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.identity.StrategyId;
 import org.pangrova.materialization.api.port.MaterializationEvent;
-import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.strategy.FullRefreshStrategyFactory;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
-import org.pangrova.persistence.materialization.api.lifecycle.MaterializationPlanAdmissionStore;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationPlanAdmissions;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.query.api.commit.WriteCommitEntry;
@@ -126,11 +125,11 @@ import org.pangrova.persistence.query.api.commit.WriteCommitFingerprint;
 import org.pangrova.persistence.query.api.enums.WriteCommitState;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.persistence.security.postgresql.tenant.PostgresDeferredTenantAuthority;
 import org.pangrova.persistence.security.postgresql.transaction.AuthorizationTransactionGate;
 import org.pangrova.query.api.write.WriteAuthorityRequest;
+import org.pangrova.query.api.write.WriteAuthorityResolver;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.enums.AuthorizedReadMode;
 import org.pangrova.security.api.enums.TenantRole;
@@ -351,19 +350,36 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var publisher = (DistributedWritePublicationMetadata) fixture.registry().metadataForQuery(LAKE, connectorSession);
         var nativePublication = publisher.finishDistributedWriteWithPublication(connectorSession, allocated.output().handle(),
                         intent.fragments(), intent.commitContext());
-        journal.recordPublication(intent.queryId(), intent.commitFingerprint(), nativePublication);
+        journal.recordPublication(intent.queryId(), intent.commitFingerprint(), nativePublication.finalization());
         assertThat(journal.recordTerminalOutcome(intent, full.anchor().fencingToken(), WriteCommitState.COMMITTED)).isTrue();
         journal.acknowledgeNoDeferredWork(intent.commitFingerprint());
         journal.purge(intent.queryId());
         assertThat(journal.findByFingerprint(intent.commitFingerprint())).isEmpty();
         var evidence = new CommitEvidence("iceberg", intent.commitFingerprint(),
-                HexFormat.of().formatHex(nativePublication.manifestSha256()), "iceberg-v2", Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
+                HexFormat.of().formatHex(nativePublication.finalization().manifestSha256()), "iceberg-v2", Instant.now().truncatedTo(java.time.temporal.ChronoUnit.MICROS));
         repository.recordCommitEvidence(full.attempt().id(), evidence, Instant.now());
         var published = repository.publish(new PublishCommand(object, full.generation(), full.attempt(), evidence,
                 full.attempt().fence()), event(MaterializationEventType.GENERATION_PUBLISHED, object));
         assertThat(published.newlyPublished()).isTrue();
         baseTable.refresh();
-        assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.publishedVersion());
+        assertThat(baseTable.currentSnapshot().snapshotId()).isEqualTo(nativePublication.finalization().publishedVersion());
+        if (runtime == MaterializationRuntimeQualification.ORIGINAL_BASE_REOPEN) {
+            long originalSnapshot = nativePublication.finalization().publishedVersion();
+            baseTable.newAppend().appendFile(aggregateFile(baseTable, "second", 1, 8)).commit();
+            assertThat(baseTable.currentSnapshot().snapshotId()).isNotEqualTo(originalSnapshot);
+            // The transacted schema belongs to the published snapshot, not the later live table.
+            baseTable.updateSchema().addColumn("later_note", org.apache.iceberg.types.Types.StringType.get()).commit();
+            assertThat(baseTable.schema().findField("later_note")).isNotNull();
+            assertThat(baseTable.schemas().get(baseTable.snapshot(originalSnapshot).schemaId()).findField("later_note"))
+                    .isNull();
+            var original = MaterializationAdmissionEvidence.reopenPublishedBase(
+                    new JdbcNativeMaterializationCommits(fixture.db()), fixture.registry(), fixture.actor(), published.generation());
+            assertThat(original.publishedSnapshot()).isEqualTo(originalSnapshot);
+            assertThat(original.identity()).isEqualTo(allocated.admission().output().identity());
+            PinnedPublishedOutputFixture.verify(fixture, repository, published.generation(), original);
+            provider.unpin(initial);
+            return;
+        }
         if (enrolled) {
             assertThat(store.admit(allocated.admission())).isEqualTo(PlanAdmissionOutcome.REPLAYED);
             var changed = allocated.admission();
@@ -396,8 +412,14 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             return;
         }
         if (runtime.scheduledClaim()) {
-            ScheduleClaimFixture.verify(fixture, repository, provider, definition, published.generation(),
-                    destination, epoch, access, runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
+            if (runtime == MaterializationRuntimeQualification.SCHEDULE_CALLBACK_FAILURE) {
+                ScheduleClaimFixture.verifyPublishedCallbackFailure(fixture, repository, provider, definition,
+                        published.generation(), destination, epoch, access);
+            } else {
+                ScheduleClaimFixture.verify(fixture, repository, provider, definition, published.generation(),
+                        destination, epoch, access,
+                        runtime == MaterializationRuntimeQualification.SCHEDULE_CLAIM_RECOVERY);
+            }
             return;
         }
         if (runtime.pausedReplacement()) {
@@ -446,7 +468,8 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null,
                 List.of(), List.of(), null, Map.of(), Instant.EPOCH, USER));
         tenants.addUserToTenant(TENANT, USER, TenantRole.MEMBER);
-        var access = fixture.authority(base);
+        var access = runtime.appendRetained() || runtime.partitionRetained()
+                ? fixture.sourceAuthority() : fixture.authority(base);
         var parser = new CoordinatorMaterializationPlanner(fixture.compiler(fixture.actor()), fixture.actor(),
                 fixture.registry(), new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(fixture.db()),
                 new TenantId(TENANT), access);
@@ -685,7 +708,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
 
     static WriteAuthorityResolver authorityResolver(Fixture fixture) {
         return GeneratedValueMaterializationCoordinator.writeAuthoritySupplier(fixture.registry(), fixture.db(), null,
-                new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()), new PostgresDeferredTenantAuthority(),
+                new JdbcCurrentModelAuthority(), new PostgresDeferredTenantAuthority(),
                 AuthorizationTransactionGate::lockPublication, (connection, principal, scope) -> {
                     throw new AssertionError("Reserved internal generation never uses the ordinary external-table gate");
                 });
@@ -833,7 +856,12 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             Map<String, DeferredAuthorizationScope.PolicySnapshot> policies) {}
 
     record Fixture(DataSource db, BaseMetastoreCatalog sdk, CatalogRegistry registry,
-            CatalogMetadata metadata, QuerySession actor) {
+            CatalogMetadata metadata, QuerySession actor,
+            Optional<org.pangrova.materialization.usecase.ReaderPinLeases> reading) {
+        Fixture(DataSource db, BaseMetastoreCatalog sdk, CatalogRegistry registry, CatalogMetadata metadata, QuerySession actor) {
+            this(db, sdk, registry, metadata, actor, Optional.empty());
+        }
+
         ConnectorSession connectorSession(String schema) {
             return SessionContextConverter.toConnectorSession(actor, LAKE, schema);
         }
@@ -889,7 +917,17 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         SqlCompiler compiler(QuerySession session) {
             var connectorSession = SessionContextConverter.toConnectorSession(session);
             var root = new MetadataSchemaBuilder(metadata, registry).buildRootSchema(connectorSession);
-            return new SqlCompiler(new PangrovaPlanner(root, List.of(LAKE, "raw")),
+            var planner = new PangrovaPlanner(root, List.of(LAKE, "raw"));
+            if (reading.isPresent()) {
+                var catalog = new org.pangrova.persistence.materialization.postgresql.JdbcMaterializationCatalog(db);
+                var publications = new PlanningMaterializations(catalog, session.tenantId(), session.publicationRevision());
+                var resolver = new org.pangrova.coordinator.dynamictable.DurableDynamicTableResolver(publications,
+                        LAKE, "raw", new MaterializationReadPin(reading, connectorSession));
+                planner = new PangrovaPlanner(root, List.of(LAKE, "raw"), new org.pangrova.planner.analysis.PlannerContext(
+                        null, null, new org.pangrova.planner.mv.DynamicTableRewriter(resolver,
+                                session.internalMaterializationExecution()), null));
+            }
+            return new SqlCompiler(planner,
                     new SubstraitConverter(), new SubstraitPlanSerializer()).forSession(connectorSession);
         }
 
@@ -905,14 +943,23 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             return new Compiled(observed.plan(), compiler, observed.policies());
         }
 
+        DynamicRbacAccessControl sourceAuthority() {
+            return authority(Optional.empty());
+        }
+
         DynamicRbacAccessControl authority(PhysicalTableRef base) {
+            return authority(Optional.of(base));
+        }
+
+        private DynamicRbacAccessControl authority(Optional<PhysicalTableRef> base) {
             var roles = new JdbcRoleStore(db);
             var grants = new JdbcGrantStore(db);
             String role = "fence-role-" + UUID.randomUUID().toString().substring(0, 8);
             roles.createRole(Role.of(role));
             roles.grantRoleToUser(UserRoleAssignment.of(USER, role));
             grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", LAKE, "raw", "events", null));
-            grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", LAKE, base.schema(), base.table(), null));
+            base.ifPresent(table -> grants.addGrant(PrivilegeGrant.of(role, Privilege.SELECT, "TABLE", LAKE,
+                    table.schema(), table.table(), null)));
             return new DynamicRbacAccessControl(grants, roles, new RowLevelSecurityFilter(new JdbcRowPolicyStore(db)),
                     new ColumnMaskingProcessor(new JdbcColumnMaskStore(db)));
         }

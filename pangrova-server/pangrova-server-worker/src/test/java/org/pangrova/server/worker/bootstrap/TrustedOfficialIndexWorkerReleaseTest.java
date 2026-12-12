@@ -1,0 +1,94 @@
+package org.pangrova.server.worker.bootstrap;
+
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
+import org.pangrova.security.audit.LoggingAuditEventWriter;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
+import org.pangrova.worker.bootstrap.WorkerBootstrap;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
+import java.security.Signature;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/** Normal separate signed role composition; no Native runtime or real release signer is claimed. */
+class TrustedOfficialIndexWorkerReleaseTest {
+    private static final String VECTOR = "LANCE15:S3:STABLE_ID:IVF_FLAT_L2:F32:4";
+    private static final String TEXT = "LANCE15:S3:STABLE_ID:UTF8_BM25:SIMPLE_ENGLISH_15";
+
+    @Test
+    void separatelyAcceptedProfilesFollowOriginalWorkerComposition(@TempDir Path root) throws Exception {
+        var build = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_BUILD, Set.of(VECTOR));
+        var observe = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_INDEPENDENT_OBSERVE, Set.of(TEXT));
+        var read = signed(root, TrustedReleaseRole.OFFICIAL_INDEX_SELECTED_READ, Set.of(VECTOR, TEXT));
+        var roles = new TrustedOfficialIndexWorkerRelease(Optional.of(build), Optional.of(observe), Optional.of(read));
+        assertThat(roles.qualifications()).extracting(LanceOfficialIndexQualification::role).containsExactly(
+                LanceIndexQualificationRole.BUILD,
+                LanceIndexQualificationRole.INDEPENDENT_OBSERVE,
+                LanceIndexQualificationRole.SELECTED_READ);
+        assertThat(roles.qualifications()).extracting(role -> role.profiles().size()).containsExactly(1, 1, 2);
+        assertThat(TrustedOfficialIndexWorkerRelease.unavailable().qualifications()).isEmpty();
+        Path plugins = Files.createDirectory(root.resolve("plugins"));
+        try (var ca = new TestTlsAuthority(root)) {
+            var identity = ca.issue("worker", "worker.example.test", false);
+            var config = PangrovaConfiguration.fromYaml(Map.of(
+                    "worker.coordinator-url", "https://coordinator.example.test",
+                    "worker.internal-auth-secret", "fixture-internal-secret-for-catalog-control",
+                    "connector.plugin-directory", plugins.toString(),
+                    "worker.transport.tls.enabled", "true",
+                    "worker.transport.tls.certificate-chain-path", identity.certificateChain().toString(),
+                    "worker.transport.tls.private-key-path", identity.privateKey().toString(),
+                    "worker.transport.tls.root-ca-path", ca.root().toString(),
+                    "worker.transport.tls.identity", "worker.example.test",
+                    "worker.task.file-custody.coordinator-tls-port", "18443"));
+            var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(config),
+                    new LoggingAuditEventWriter());
+            try {
+                PangrovaWorkerMain.installConfiguredRoles(config, bootstrap, Optional.empty(), Optional.empty(),
+                        Optional.empty(), Optional.empty(), roles);
+                assertThat(bootstrap.catalogResourceResolver()).isInstanceOf(WorkerCatalogRuntime.class);
+            } finally {
+                bootstrap.shutdown();
+            }
+            assertThat(bootstrap.catalogResourceResolver()).isNull();
+        }
+    }
+
+    private static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,
+            Set<String> cohorts) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("a".repeat(40), "index-fixture",
+                "linux-x86_64", "7", "1");
+        Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator");
+        Path worker = Files.writeString(root.resolve("worker"), "fixture worker");
+        Path nativeArtifact = Files.writeString(root.resolve("native"), "fixture native");
+        Path inventory = Files.writeString(root.resolve("inventory"), "fixture inventory");
+        Path report = Files.writeString(root.resolve(role.name()), "fixture independent " + role);
+        var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
+                digest(nativeArtifact), digest(inventory));
+        var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, artifacts, "fixture-" + role,
+                digest(report), cohorts);
+        var keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var signature = Signature.getInstance("Ed25519");
+        signature.initSign(keys.getPrivate());
+        signature.update(acceptance.canonicalPayload());
+        return TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signature.sign(),
+                new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact,
+                        inventory, report));
+    }
+
+    private static String digest(Path path) throws Exception {
+        return java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(path)));
+    }
+}

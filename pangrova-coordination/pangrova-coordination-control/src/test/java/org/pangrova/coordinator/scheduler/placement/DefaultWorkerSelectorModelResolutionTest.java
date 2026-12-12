@@ -8,6 +8,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.ai.control.embedding.ConcurrentMapEmbeddingModelRegistry;
 import org.pangrova.ai.control.embedding.EmbeddingModelRegistry;
 import org.pangrova.ai.control.embedding.ModelUpdateRequest;
+import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.scheduler.api.exception.NoAvailableWorkerException;
 import org.pangrova.scheduler.placement.TaskScheduler;
 import org.pangrova.scheduler.api.enums.HealthState;
@@ -33,6 +34,8 @@ import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
 import org.pangrova.ai.api.embedding.EmbeddingModelBindingIdentity;
 import org.pangrova.persistence.coordination.memory.membership.InMemoryWorkerRegistry;
+import org.pangrova.security.api.authorization.ModelAccessControl;
+import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 
 import java.time.Instant;
@@ -44,12 +47,43 @@ import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 
 class DefaultWorkerSelectorModelResolutionTest {
 
     private static final long ONE_GIB = 1024L * 1024 * 1024;
     private static final UserIdentity USER = new UserIdentity(
             "ai-user", Set.of("embedding_user"), null, Instant.EPOCH);
+
+    @Test
+    void exactModelPlacementRequiresTheInvokingPrincipalToHoldModelUsage() {
+        CapabilityRef advertised = BuiltInCapabilityCatalog.aiTextGenerationPlanRef().toBuilder()
+                .setImplementationBuildId("native-build-a").build();
+        WorkerManager workers = workerManager();
+        workers.registerWorker(worker("worker-a",
+                model("catalog.chat", "v7", signature(1), advertised, validLimits())));
+        var denied = new DefaultWorkerSelector(workers,
+                new TaskScheduler(new LoadBalancedStrategy(), ignored -> Optional.of("default")),
+                null, new SpillBudget(0), null, modelAuthority(false));
+
+        assertThatThrownBy(() -> denied.resolveExactModel("catalog.chat", advertised, USER))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("catalog.chat");
+    }
+
+    @Test
+    void selectorWithoutAModelAuthorityCannotPlaceGovernedModels() {
+        CapabilityRef advertised = BuiltInCapabilityCatalog.aiTextGenerationPlanRef().toBuilder()
+                .setImplementationBuildId("native-build-a").build();
+        WorkerManager workers = workerManager();
+        workers.registerWorker(worker("worker-a",
+                model("catalog.chat", "v7", signature(1), advertised, validLimits())));
+        var unconfigured = new DefaultWorkerSelector(workers,
+                new TaskScheduler(new LoadBalancedStrategy(), ignored -> Optional.of("default")),
+                null, new SpillBudget(0), null);
+
+        assertThatThrownBy(() -> unconfigured.resolveExactModel("catalog.chat", advertised, USER))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("denied");
+    }
 
     @Test
     void resolvesReplicatedExactModelAndPinsAdvertisedNativeBuild() {
@@ -131,23 +165,40 @@ class DefaultWorkerSelectorModelResolutionTest {
         WorkerManager workers = workerManager();
         workers.registerWorker(worker("worker-a", availability));
 
-        assertThatThrownBy(() -> selector(workers).resolveExactModel(
-                "catalog.embed", required, USER))
-                .isInstanceOf(NoAvailableWorkerException.class)
-                .hasMessageContaining("catalog is unavailable");
-
-        ConcurrentMapEmbeddingModelRegistry registry = new ConcurrentMapEmbeddingModelRegistry(
-                "embedding_admin", "embedding_user");
         UserIdentity admin = new UserIdentity(
                 "admin", Set.of("embedding_admin"), null, Instant.now());
+        UserIdentity unauthorized = new UserIdentity(
+                "other", Set.of("other"), null, Instant.EPOCH);
+        ConcurrentMapEmbeddingModelRegistry empty =
+                ModelAuthorityFixtures.modelGrantRegistry("admin");
+
+        // Both catalog failures are permanent: dispatch retry cannot fix them, so they must not be
+        // reported as the transient worker-absence condition that callers reschedule on.
+        assertThatThrownBy(() -> selector(workers).resolveExactModel(
+                "catalog.embed", required, USER))
+                .isInstanceOf(PangrovaException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class)
+                .hasMessageContaining("catalog is not configured");
+        assertThatThrownBy(() -> selector(workers, empty).resolveExactModel(
+                "catalog.embed", required, admin))
+                .isInstanceOf(ModelNotFoundException.class)
+                .isNotInstanceOf(NoAvailableWorkerException.class);
+
+        // Placement decides catalog authority before presence, so it cannot enumerate registered names.
+        assertThatThrownBy(() -> selector(workers, empty).resolveExactModel(
+                "catalog.embed", required, unauthorized))
+                .isInstanceOf(PangrovaException.class)
+                .isNotInstanceOf(ModelNotFoundException.class)
+                .hasMessageContaining("lacks privilege");
+
+        ConcurrentMapEmbeddingModelRegistry registry =
+                ModelAuthorityFixtures.modelGrantRegistry("admin");
         registry.create(embeddingDescriptor(availability), admin);
 
         assertThat(selector(workers, registry).resolveExactModel(
                 "catalog.embed", required, admin))
                 .isEqualTo(availability);
 
-        UserIdentity unauthorized = new UserIdentity(
-                "other", Set.of("other"), null, Instant.EPOCH);
         assertThatThrownBy(() -> selector(workers, registry).resolveExactModel(
                 "catalog.embed", required, unauthorized))
                 .isInstanceOf(PangrovaException.class)
@@ -202,7 +253,21 @@ class DefaultWorkerSelectorModelResolutionTest {
                 new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.of("default")),
                 null,
                 new SpillBudget(0),
-                registry);
+                registry,
+                modelAuthority(true));
+    }
+
+    /** Placement without the model authority fails closed; with it the exact deployment resolves. */
+    private static ModelAccessControl modelAuthority(boolean allowed) {
+        return new ModelAccessControl() {
+            @Override
+            public void checkCanUseModel(org.pangrova.security.api.identity.UserIdentity user, String model) {
+                if (!allowed) {
+                    throw new org.pangrova.security.api.exception.AccessDeniedException(
+                            "USAGE MODEL is required on model '" + model + "'");
+                }
+            }
+        };
     }
 
     private static WorkerManager workerManager() {
@@ -246,7 +311,7 @@ class DefaultWorkerSelectorModelResolutionTest {
                 .addCapabilityContracts(ModelCapabilityContract.newBuilder()
                         .setCapability(capability)
                         .setOutputType(varcharOutput())
-                        .setBindingContractSha256(ByteString.copyFrom(new byte[32])))
+                        .setBindingContractSha256(ByteString.copyFromUtf8("b".repeat(32))))
                 .setLimits(limits)
                 .build();
     }

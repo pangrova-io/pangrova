@@ -93,6 +93,169 @@ class CdcStreamExecutionTest {
     }
 
     @Test
+    void independentAppendPartitionsStageInABoundedWindowAndPublishInPlanOrder() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var append = appendPlan();
+        var stream = appendStream();
+        var source = new CdcSourceInventory("kafka", "fixture-physical-source", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 2),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 2),
+                new CdcSourceInventory.PartitionExtent("orders", 2, 0, 2)));
+        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(source), append,
+                Map.of(new TopicPartitionOffset("orders", 0), 0L, new TopicPartitionOffset("orders", 1), 0L,
+                        new TopicPartitionOffset("orders", 2), 0L), 10, 10, 1, attempt(), security(), grant(),
+                TEST_DEADLINE, "uuid", 42L);
+        assertThat(plan.tasks()).hasSize(3);
+        var widths = new java.util.ArrayList<Integer>();
+        var published = new java.util.ArrayList<WriteCommitEntry>();
+        var acked = new java.util.ArrayList<CdcSourceCommitIdentity>();
+        var execution = new CdcStreamExecution(task -> {
+            widths.add(completions.activeWaiterCount());
+            if (widths.size() == 2) {
+                // The second terminal must release its slot while the first is still running.
+                completeAppend(tracker, completions, task);
+            } else if (widths.size() == 3) {
+                completeAppend(tracker, completions, task);
+                completeAppend(tracker, completions, plan.tasks().get(0));
+            }
+        }, completions, journal, published::add, (actual, hash) -> acked.add(actual),
+                Duration.ofSeconds(2), Optional.empty());
+        var entry = execution.execute(plan, append, stream, new Session(), 42, 1_000,
+                "coordinator", "process", 7, () -> source);
+        assertThat(widths).containsExactly(1, 2, 2);
+        assertThat(entry.fragments()).extracting(bytes -> (int) bytes[0]).containsExactly(0, 1, 2);
+        assertThat(published).containsExactly(entry);
+        assertThat(acked).containsExactly(entry.cdcSource());
+        assertThat(completions.activeWaiterCount()).isZero();
+    }
+
+    @Test
+    void blockedPartitionDoesNotStopIndependentRangesAndPublicationKeepsOriginalOrder() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var append = appendPlan();
+        var stream = appendStream();
+        var source = new CdcSourceInventory("kafka", "fixture-physical-source", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 4),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 2),
+                new CdcSourceInventory.PartitionExtent("orders", 2, 0, 2)));
+        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(source), append,
+                Map.of(new TopicPartitionOffset("orders", 0), 0L, new TopicPartitionOffset("orders", 1), 0L,
+                        new TopicPartitionOffset("orders", 2), 0L), 2, 10, 1, attempt(), security(), grant(),
+                TEST_DEADLINE, "uuid", 42L);
+        assertThat(plan.tasks()).hasSize(4);
+        var dispatched = new java.util.ArrayList<Integer>();
+        var widths = new java.util.ArrayList<Integer>();
+        var published = new java.util.ArrayList<WriteCommitEntry>();
+        var acked = new java.util.ArrayList<CdcSourceCommitIdentity>();
+        var execution = new CdcStreamExecution(task -> {
+            int ordinal = task.getAttempt().getPartitionId();
+            dispatched.add(ordinal);
+            widths.add(completions.activeWaiterCount());
+            if (ordinal == 2 || ordinal == 1) {
+                completeAppend(tracker, completions, task);
+            } else if (ordinal == 3) {
+                completeAppend(tracker, completions, task);
+                completeAppend(tracker, completions, plan.tasks().get(0));
+            }
+        }, completions, journal, published::add, (actual, hash) -> acked.add(actual),
+                Duration.ofSeconds(2), Optional.empty());
+        var entry = execution.execute(plan, append, stream, new Session(), 42, 1_000,
+                "coordinator", "process", 7, () -> source);
+        assertThat(dispatched).containsExactly(0, 2, 3, 1);
+        assertThat(widths).containsExactly(1, 2, 2, 2);
+        assertThat(entry.fragments()).extracting(bytes -> (int) bytes[0]).containsExactly(0, 1, 2, 3);
+        assertThat(published).containsExactly(entry);
+        assertThat(acked).containsExactly(entry.cdcSource());
+        assertThat(completions.activeWaiterCount()).isZero();
+    }
+
+    @Test
+    void adjacentRangesOnOnePartitionRemainSerialEvenForAppend() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var source = inventory();
+        var stream = appendStream();
+        var append = appendPlan();
+        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(source), append,
+                Map.of(new TopicPartitionOffset("orders", 0), 0L), 5L, 10L, 1,
+                attempt(), security(), grant(), TEST_DEADLINE, "uuid", 42L);
+        var widths = new java.util.ArrayList<Integer>();
+        var execution = new CdcStreamExecution(task -> {
+            widths.add(completions.activeWaiterCount());
+            completeAppend(tracker, completions, task);
+        }, completions, new InMemoryWriteCommitJournal(), intent -> {}, (actual, hash) -> {},
+                Duration.ofSeconds(2), Optional.empty());
+        execution.execute(plan, append, stream, new Session(), 42, 1_000,
+                "coordinator", "process", 7, () -> source);
+        assertThat(widths).containsExactly(1, 1);
+    }
+
+    @Test
+    void siblingDispatchFailureDetachesWaitersWithoutPublishingOrRetiringIssuedWork() {
+        var tracker = new CoordinatorTaskTracker();
+        var completions = new CdcTaskCompletionRegistry(tracker);
+        var journal = new InMemoryWriteCommitJournal();
+        var stream = appendStream();
+        var append = appendPlan();
+        var source = new CdcSourceInventory("kafka", "fixture-physical-source", List.of(
+                new CdcSourceInventory.PartitionExtent("orders", 0, 0, 1),
+                new CdcSourceInventory.PartitionExtent("orders", 1, 0, 1)));
+        var plan = CdcTaskPlanner.plan(stream, new CdcTaskPlanner.SourceOffsets(source), append,
+                Map.of(new TopicPartitionOffset("orders", 0), 0L, new TopicPartitionOffset("orders", 1), 0L),
+                10, 10, 1, attempt(), security(), grant(), TEST_DEADLINE, "uuid", 42L);
+        var issued = plan.tasks().get(0);
+        var receipt = SubmitTaskRequest.from(issued);
+        var id = issued.getAttempt().getTaskId();
+        var execution = new CdcStreamExecution(task -> {
+            if (!task.equals(issued)) {
+                throw new IllegalStateException("second Worker dispatch failed");
+            }
+            tracker.registerTask("query", id);
+            tracker.markScheduled("query", id);
+            tracker.registerTaskRequest(id, receipt);
+        }, completions, journal, intent -> { throw new AssertionError("partial publication"); },
+                (actual, hash) -> { throw new AssertionError("partial checkpoint"); },
+                Duration.ofSeconds(2), Optional.empty());
+        assertThatThrownBy(() -> execution.execute(plan, append, stream, new Session(), 42, 1_000,
+                "coordinator", "process", 7, () -> source)).hasMessage("second Worker dispatch failed");
+        assertThat(completions.activeWaiterCount()).isZero();
+        assertThat(tracker.getTaskRequest(id)).isEqualTo(receipt);
+        assertThat(tracker.executionDrainReceipt(id)).isEmpty();
+        assertThat(completions.accept(receipt, report(issued), canonical(issued))).isTrue();
+        assertThat(tracker.executionDrainReceipt(id)).contains(canonical(issued));
+        assertThat(journal.getEntry("query")).isEmpty();
+    }
+
+    private static StreamState appendStream() {
+        return stream().toBuilder().streamProperties(Map.of(CdcWriteAuthority.PRIVILEGES_PROPERTY, "INSERT")).build();
+    }
+
+    private static CdcWriteAuthority.CdcWritePlan appendPlan() {
+        var ordinary = writePlan();
+        return new CdcWriteAuthority.CdcWritePlan(new ConnectorOutputTableHandle() {
+            @Override public String writeMode() { return "INSERT"; }
+        }, ordinary.writeBinding(), ordinary.authorizationReceipt(),
+                new org.pangrova.coordinator.query.task.write.WriteAllocationIntent("INSERT", Map.of()));
+    }
+
+    private static void completeAppend(CoordinatorTaskTracker tracker, CdcTaskCompletionRegistry completions,
+            org.pangrova.protocol.v2.TaskRequest task) {
+        var attempt = task.getAttempt();
+        String id = attempt.getTaskId();
+        tracker.registerTask(attempt.getQueryOrJobId(), id);
+        tracker.markScheduled(attempt.getQueryOrJobId(), id);
+        var submitted = SubmitTaskRequest.from(task);
+        tracker.registerTaskRequest(id, submitted);
+        var descriptor = new WriteResultDescriptor(new byte[0],
+                List.of(new byte[]{(byte) attempt.getPartitionId()}));
+        assertThat(completions.accept(submitted, report(task, descriptor), canonical(task))).isTrue();
+    }
+
+    @Test
     void remainingWaitUsesTheEarlierOfTheOriginalDeadlineAndLocalTaskTimeout() {
         var taskTimeout = Duration.ofSeconds(2);
         assertThat(CdcStreamExecution.remainingWait(TEST_DEADLINE - 3_000L, TEST_DEADLINE, taskTimeout))
@@ -218,8 +381,7 @@ class CdcStreamExecutionTest {
             var submitted = SubmitTaskRequest.from(task);
             tracker.registerTaskRequest(taskId, submitted);
             var report = task.getAttempt().getPartitionId() == 0 ? report(task)
-                    : report(task, missingResult ? null : new WriteResultDescriptor(
-                            List.of(), 0, 0, new byte[0], List.of()));
+                    : report(task, missingResult ? null : new WriteResultDescriptor(new byte[0], List.of()));
             assertThat(completions.accept(submitted, report, canonical(task))).isTrue();
         };
         var execution = new CdcStreamExecution(dispatcher, completions, journal,
@@ -314,7 +476,7 @@ class CdcStreamExecutionTest {
     }
 
     private static TaskStatusReport report(org.pangrova.protocol.v2.TaskRequest task) {
-        return report(task, new WriteResultDescriptor(List.of(), 1, 10, new byte[0],
+        return report(task, new WriteResultDescriptor(new byte[0],
                 List.of(new byte[]{3}, new byte[]{4})));
     }
 

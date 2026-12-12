@@ -1,10 +1,13 @@
 package org.pangrova.connector.runtime.lifecycle;
 
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.ConfigurationException;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.runtime.classloader.DefaultConnectorClassLoaderFactory;
@@ -14,7 +17,6 @@ import org.pangrova.connector.runtime.discovery.ConnectorFactoryRegistry;
 import org.pangrova.connector.runtime.enums.SharedPackagePolicy;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,14 +28,19 @@ import java.util.Optional;
 import java.util.ServiceLoader;
 import java.util.Set;
 
-/** Immutable role inventory. The process closes it after all catalog connectors have drained. */
-public final class ConnectorPluginInventory implements AutoCloseable {
-    private final List<PluginClassLoader> loaders;
+/** Role inventory; closing admission retains undrained plugin installations for a sequential retry. */
+public final class ConnectorPluginInventory implements ConnectorServiceAccess, AutoCloseable {
+    private final List<ConnectorPluginInstallation> installations;
     private ConnectorFactoryRegistry registry;
+    // Bundled providers borrow the host loader, but their executable service
+    // lifetimes still belong to this role's inventory.
+    @GuardedBy("this")
+    private int bundledServices;
 
-    private ConnectorPluginInventory(ConnectorFactoryRegistry registry, List<PluginClassLoader> loaders) {
+    private ConnectorPluginInventory(ConnectorFactoryRegistry registry,
+            List<ConnectorPluginInstallation> installations) {
         this.registry = registry;
-        this.loaders = loaders;
+        this.installations = installations;
     }
 
     /** Discovers bundled factories and every configured plugin before publishing any factories. */
@@ -47,7 +54,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         Objects.requireNonNull(parent, "parent");
         var factories = new ArrayList<ConnectorFactory>();
         ServiceLoader.load(ConnectorFactory.class, parent).forEach(factories::add);
-        List<PluginClassLoader> loaders = new ArrayList<>();
+        List<ConnectorPluginInstallation> installations = new ArrayList<>();
         try {
             if (root.isPresent()) {
                 try (var entries = Files.list(root.get())) {
@@ -58,19 +65,20 @@ public final class ConnectorPluginInventory implements AutoCloseable {
                         }
                         PluginClassLoader loader = isolation.createClassLoader(
                                 pluginName.toString(), jarUrls(directory), parent);
-                        loaders.add(loader);
-                        loadFactories(directory, loader, factories);
+                        var installation = new ConnectorPluginInstallation(loader);
+                        installations.add(installation);
+                        loadFactories(directory, installation, factories);
                     }
                 }
             }
-            return new ConnectorPluginInventory(ConnectorFactoryRegistry.of(factories, role), loaders);
+            return new ConnectorPluginInventory(ConnectorFactoryRegistry.of(factories, role), installations);
         } catch (IOException failure) {
             var invalid = new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
                     "Cannot scan connector plugin directory " + root, failure);
-            release(loaders, invalid);
+            release(installations, invalid);
             throw invalid;
         } catch (RuntimeException | Error failure) {
-            release(loaders, failure);
+            release(installations, failure);
             throw failure;
         }
     }
@@ -86,7 +94,9 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         return urls.toArray(URL[]::new);
     }
 
-    private static void loadFactories(Path directory, PluginClassLoader loader, List<ConnectorFactory> factories) {
+    private static void loadFactories(Path directory, ConnectorPluginInstallation installation,
+            List<ConnectorFactory> factories) {
+        var loader = installation.loader();
         int previous = factories.size();
         for (var provider : ServiceLoader.load(ConnectorFactory.class, loader).stream().toList()) {
             if (provider.type().getClassLoader() != loader) {
@@ -94,7 +104,7 @@ public final class ConnectorPluginInventory implements AutoCloseable {
                         "Plugin " + directory + " does not contain its declared factory " + provider.type().getName());
             }
             var factory = loader.withContext(provider::get);
-            factories.add(new IsolatedFactory(loader, factory));
+            factories.add(new IsolatedFactory(installation, factory));
         }
         if (previous == factories.size()) {
             throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
@@ -103,14 +113,18 @@ public final class ConnectorPluginInventory implements AutoCloseable {
     }
 
     /** Each entry point into a plugin factory sees its own SDK services and resources. */
-    private record IsolatedFactory(PluginClassLoader loader, ConnectorFactory delegate) implements ConnectorFactory {
-        @Override public String getName() { return loader.withContext(delegate::getName); }
-        @Override public int apiVersion() { return loader.withContext(delegate::apiVersion); }
-        @Override public Set<ConnectorRole> roles() { return loader.withContext(delegate::roles); }
+    private record IsolatedFactory(ConnectorPluginInstallation installation, ConnectorFactory delegate)
+            implements ConnectorFactory {
+        @Override public String getName() { return installation.invoke(delegate::getName); }
+        @Override public int apiVersion() { return installation.invoke(delegate::apiVersion); }
+        @Override public Set<ConnectorRole> roles() { return installation.invoke(delegate::roles); }
+        @Override public ConnectorStorageContract storageContract() {
+            return installation.invoke(delegate::storageContract);
+        }
 
         @Override
         public void validateConfiguration(Map<String, String> config) {
-            loader.withContext(() -> {
+            installation.invoke(() -> {
                 delegate.validateConfiguration(config);
                 return null;
             });
@@ -118,7 +132,14 @@ public final class ConnectorPluginInventory implements AutoCloseable {
 
         @Override
         public Connector create(String catalogName, Map<String, String> config, ConnectorContext context) {
-            return loader.withContext(() -> delegate.create(catalogName, config, context));
+            var hostContext = ConnectorHostContext.capture(context, installation.loader());
+            return installation.invoke(() -> {
+                Connector connector = delegate.create(catalogName, config, hostContext);
+                var scope = new ConnectorInvocationScope(installation.loader(), installation::releaseCatalog);
+                Connector scoped = scope.connector(connector);
+                installation.retainCatalog();
+                return scoped;
+            });
         }
     }
 
@@ -128,24 +149,124 @@ public final class ConnectorPluginInventory implements AutoCloseable {
         return registry;
     }
 
+    /**
+     * Resolve a private service from the admitted bundled factory's own artifact.
+     * Isolated installations deliberately cannot borrow an unqualified private service.
+     */
+    @Internal
+    public synchronized <T> Optional<T> bundledService(String provider, Class<T> service) {
+        return resolveBundledService(provider, service);
+    }
+
+    /** The same strict bundled discovery as the private legacy entry point, with a counted owner. */
+    @Internal
+    public synchronized <T> Optional<ConnectorServiceLease<T>> acquireBundledService(
+            String provider, Class<T> service) {
+        Objects.requireNonNull(service, "service");
+        if (ConnectorFactory.class.isAssignableFrom(service)) {
+            throw new IllegalArgumentException("Connector factories must use the scoped factory registry");
+        }
+        var installed = registry().find(provider);
+        if (installed.isEmpty() || installed.get() instanceof IsolatedFactory) return Optional.empty();
+        var owner = installed.orElseThrow().getClass().getClassLoader();
+        return ConnectorServiceLease.withContext(owner, () -> resolveBundledService(provider, service)
+                .map(instance -> retainBundledService(service, instance, owner)));
+    }
+
+    private <T> Optional<T> resolveBundledService(String provider, Class<T> service) {
+        Objects.requireNonNull(service, "service");
+        var installed = registry().find(provider);
+        if (installed.isEmpty() || installed.get() instanceof IsolatedFactory) {
+            return Optional.empty();
+        }
+        var factory = installed.get().getClass();
+        var providers = ServiceLoader.load(service, factory.getClassLoader()).stream().toList();
+        if (providers.size() != 1 || !sameArtifact(factory, providers.get(0).type())) {
+            throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
+                    "Expected one bundled " + service.getName() + " from connector '" + provider + "'");
+        }
+        return Optional.of(providers.get(0).get());
+    }
+
+    /**
+     * Opens a service only from the exact factory artifact admitted for this role. Dependencies
+     * and unrelated bundled providers cannot supply it. Every active service lease pins its role
+     * inventory; isolated leases additionally pin the owning installation's loader.
+     */
+    @Internal
+    @Override
+    public synchronized <T> Optional<ConnectorServiceLease<T>> acquireService(String provider, Class<T> service) {
+        Objects.requireNonNull(service);
+        if (ConnectorFactory.class.isAssignableFrom(service)) {
+            throw new IllegalArgumentException("Connector factories must use the scoped factory registry");
+        }
+        var selected = registry().find(provider);
+        if (selected.isEmpty()) return Optional.empty();
+        var factory = selected.orElseThrow();
+        if (factory instanceof IsolatedFactory isolated) {
+            var installation = isolated.installation();
+            return installation.invoke(() -> findService(isolated.delegate().getClass(), service).map(instance -> {
+                var lease = new ConnectorServiceLease<>(service, instance, installation.loader(),
+                        installation::releaseService);
+                installation.retainService();
+                return lease;
+            }));
+        }
+        var owner = factory.getClass();
+        return ConnectorServiceLease.withContext(owner.getClassLoader(), () -> findService(owner, service)
+                .map(instance -> retainBundledService(service, instance, owner.getClassLoader())));
+    }
+
+    // Both admission paths hold this monitor; keep ownership accounting explicit at the mutator.
+    private synchronized <T> ConnectorServiceLease<T> retainBundledService(
+            Class<T> service, T instance, ClassLoader loader) {
+        var lease = new ConnectorServiceLease<>(service, instance, loader, this::releaseBundledService);
+        bundledServices = Math.incrementExact(bundledServices);
+        return lease;
+    }
+
+    private synchronized void releaseBundledService() {
+        bundledServices--;
+    }
+
+    private static <T> Optional<T> findService(Class<?> factory, Class<T> service) {
+        var matching = ServiceLoader.load(service, factory.getClassLoader()).stream()
+                .filter(provider -> sameArtifact(factory, provider.type())).limit(2).toList();
+        if (matching.size() > 1) {
+            throw new ConfigurationException(PangrovaErrorCode.CONFIG_INVALID_VALUE,
+                    "Multiple artifact-owned services for " + service.getName());
+        }
+        return matching.isEmpty() ? Optional.empty() : Optional.of(matching.get(0).get());
+    }
+
+    private static boolean sameArtifact(Class<?> factory, Class<?> service) {
+        var owner = factory.getProtectionDomain().getCodeSource();
+        var candidate = service.getProtectionDomain().getCodeSource();
+        return factory.getClassLoader() == service.getClassLoader()
+                && owner != null && candidate != null
+                && owner.getLocation() != null && candidate.getLocation() != null
+                && owner.getLocation().toExternalForm().equals(candidate.getLocation().toExternalForm());
+    }
+
     @Override
     public synchronized void close() {
         registry = null;
-        release(loaders, null);
+        // Closing admission does not establish that a joined host service has drained.
+        // Keep its lease owner until a subsequent successful physical release, just as
+        // for an isolated installation. Other drainable installations may still close.
+        var pending = bundledServices == 0 ? null : new IllegalStateException(
+                "Connector plugin inventory has undrained bundled services: " + bundledServices);
+        release(installations, pending);
+        if (pending != null) throw pending;
     }
 
-    private static void release(List<PluginClassLoader> loaders, Throwable primary) {
-        var releases = new ArrayList<Runnable>(loaders.size());
-        for (int index = loaders.size() - 1; index >= 0; index--) {
-            PluginClassLoader loader = loaders.get(index);
+    private static void release(List<ConnectorPluginInstallation> installations, Throwable primary) {
+        var releases = new ArrayList<Runnable>(installations.size());
+        for (int index = installations.size() - 1; index >= 0; index--) {
+            ConnectorPluginInstallation installation = installations.get(index);
             releases.add(() -> {
-                try {
-                    loader.close();
-                    loaders.remove(loader);
-                } catch (IOException failure) {
-                    throw new UncheckedIOException("Failed closing connector plugin " + loader.getPluginName(),
-                            failure);
-                }
+                installation.close();
+                installations.remove(installation);
             });
         }
         ResourceCloser.closeAll(primary, releases.toArray(Runnable[]::new));

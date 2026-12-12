@@ -60,6 +60,11 @@ public final class IndexQueryBootstrap implements AutoCloseable {
         return splitFilter;
     }
 
+    /** Read-side index metadata for planner statistics on a query-only deployment. */
+    public IndexMetadataStore getMetadataStore() {
+        return metadataStore;
+    }
+
     /** Revalidates Native source pins on active-active query coordinators. */
     public void validateSnapshotPin(GenerationJob job) {
         snapshotValidator.accept(job);
@@ -67,9 +72,10 @@ public final class IndexQueryBootstrap implements AutoCloseable {
 
     /** Creates the query-side reader while this bootstrap retains filter ownership. */
     org.pangrova.coordinator.indexing.IndexAwareSplitFetcher createSplitFetcher(
-            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs) {
+            org.pangrova.metadata.catalog.registry.CatalogRegistry catalogs,
+            org.pangrova.coordinator.indexing.IndexSkipRatioRecorder skipRatioRecorder) {
         return new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                catalogs, splitFilter, metadataStore);
+                catalogs, splitFilter, metadataStore, skipRatioRecorder);
     }
 
     @Override

@@ -1,6 +1,6 @@
 package org.pangrova.planner.incrementalquery;
 
-import org.pangrova.planner.enums.MergeOperator;
+import org.pangrova.planner.incrementalquery.enums.MergeOperator;
 
 import java.util.Objects;
 

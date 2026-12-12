@@ -46,7 +46,7 @@ class FileColumnMimeValidatorTest {
         return List.of(
                 Literal.ofInteger(id),
                 new FunctionCall(Identifier.of("FILE_FROM_URL"),
-                        List.<Expression>of(Literal.ofString(url))));
+                        List.<Expression>of(Literal.ofString(url)), false, java.util.Optional.empty()));
     }
 
     @Test
@@ -103,7 +103,7 @@ class FileColumnMimeValidatorTest {
                 Literal.ofInteger(1),
                 new FunctionCall(Identifier.of("FILE_FROM_BYTES"),
                         List.<Expression>of(Literal.ofBinaryHex("255044462D"),
-                                Literal.ofString("application/pdf"))));
+                                Literal.ofString("application/pdf")), false, java.util.Optional.empty()));
         assertThatCode(() -> FileColumnMimeValidator.validate(meta, COLUMNS, List.of(row)))
                 .doesNotThrowAnyException();
 

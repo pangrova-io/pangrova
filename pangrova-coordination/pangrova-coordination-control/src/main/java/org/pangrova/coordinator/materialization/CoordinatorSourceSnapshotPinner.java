@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.materialization.api.domain.ReaderPin;
+import org.pangrova.materialization.api.domain.Generation;
 import org.pangrova.materialization.api.enums.SourceRetentionMode;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
@@ -17,29 +19,42 @@ import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 
+import java.util.List;
+import java.util.Set;
 import java.util.Objects;
+import org.pangrova.connector.api.materialization.AffectedKeyMembership;
+import org.pangrova.materialization.api.domain.PartitionAlignment;
+import org.pangrova.materialization.api.enums.PartitionAlignmentShape;
 import java.util.Optional;
 import java.util.function.Function;
+import java.util.function.BiFunction;
 
 /** Resolves the owning connector of each source and delegates exact snapshot holds. */
 final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
 
     private final CatalogRegistry catalogs;
-    private final Optional<OriginalFullAuthority> originalFull;
-    private final java.util.Set<String> validatedCapabilities =
-            java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final Optional<OriginalRetentionAuthority> originalRetention;
+
+    private final Optional<BiFunction<RefreshAttempt, Generation,
+            PublishedMaterializationBaseRead>> intervalBase;
 
     CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs) {
         this(catalogs, Optional.empty());
     }
 
-    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalFullAuthority> originalFull) {
-        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
-        this.originalFull = Objects.requireNonNull(originalFull, "originalFull");
+    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalRetentionAuthority> originalRetention) {
+        this(catalogs, originalRetention, Optional.empty());
     }
 
-    record OriginalFullAuthority(CoordinatorRetainedReadHolds holds, Function<String, ExecutionAnchor> owner) {
-        OriginalFullAuthority {
+    CoordinatorSourceSnapshotPinner(CatalogRegistry catalogs, Optional<OriginalRetentionAuthority> originalRetention,
+            Optional<BiFunction<RefreshAttempt, Generation, PublishedMaterializationBaseRead>> base) {
+        this.intervalBase = Objects.requireNonNull(base, "base");
+        this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
+        this.originalRetention = Objects.requireNonNull(originalRetention, "originalRetention");
+    }
+
+    record OriginalRetentionAuthority(CoordinatorRetainedReadHolds holds, Function<String, ExecutionAnchor> owner) {
+        OriginalRetentionAuthority {
             Objects.requireNonNull(holds, "holds");
             Objects.requireNonNull(owner, "owner");
         }
@@ -51,13 +66,24 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         boolean exact = members.entrySet().stream().anyMatch(member ->
                 provider(member.getKey()).recognizesExactReadToken(member.getValue()));
         if (!exact) return SourceRetentionMode.ATTEMPT_SOURCE_PINS;
-        if (originalFull.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
+        if (originalRetention.isPresent() && intervalBase.isPresent() && members.size() == 1
+                && attempt.requesting().equals(attempt.definer()) && attempt.baseGeneration().isPresent()
+                && (attempt.refreshKind() == RefreshKind.INCREMENTAL_APPEND_ONLY
+                        || attempt.refreshKind() == RefreshKind.INCREMENTAL_PARTITION_REPLACE)) {
+            var selected = members.entrySet().iterator().next();
+            MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                    selected.getKey(), selected.getValue(), provider(selected.getKey()));
+            return SourceRetentionMode.ORIGINAL_INTERVAL_ROLES;
+        }
+        if (originalRetention.isEmpty() || attempt.refreshKind() != RefreshKind.FULL
                 || attempt.baseGeneration().isPresent() || members.size() != 1
-                || !attempt.requesting().equals(attempt.definer())
-                || !"iceberg".equals(members.keySet().iterator().next().connectorId())) {
+                || !attempt.requesting().equals(attempt.definer())) {
             throw MaterializationException.capabilityUnavailable(
                     "Exact source requires a qualified original retained FULL");
         }
+        var selected = members.entrySet().iterator().next();
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                selected.getKey(), selected.getValue(), provider(selected.getKey()));
         return SourceRetentionMode.ORIGINAL_FULL_TARGET;
     }
 
@@ -66,21 +92,37 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         if (selectRetention(attempt) != SourceRetentionMode.ORIGINAL_FULL_TARGET) {
             throw MaterializationException.capabilityUnavailable("Original retained FULL was not selected");
         }
-        var authority = originalFull.orElseThrow();
+        var authority = originalRetention.orElseThrow();
         return authority.holds().acquireOriginalFull(attempt,
                 authority.owner().apply(attempt.fence().executionAnchor()));
+    }
+
+    @Override
+    public MaterializationRetainedReadHolds.Acquired acquireOriginalInterval(
+            RefreshAttempt attempt, Generation base, ReaderPin reader) {
+        if (selectRetention(attempt) != SourceRetentionMode.ORIGINAL_INTERVAL_ROLES) {
+            throw MaterializationException.capabilityUnavailable("Original retained interval was not selected");
+        }
+        var authority = originalRetention.orElseThrow();
+        var published = intervalBase.orElseThrow().apply(attempt, base);
+        return authority.holds().acquireOriginalInterval(attempt, authority.owner().apply(
+                attempt.fence().executionAnchor()), base, published, reader);
     }
 
     @Override
     public PinnedSource pin(String tenant, SourceRef source, SourceSnapshotRef expected,
             String pinOwner) {
         SourceProvider provider = provider(source);
-        requireCompatibleCapabilities(provider, source);
+        if (!capabilities(provider, source).snapshotPin()) {
+            throw MaterializationException.capabilityUnavailable(
+                    "connector " + provider.connectorId() + " cannot retain " + source.canonicalName());
+        }
         return provider.pin(source, tenant, expected, pinOwner);
     }
 
     @Override
-    public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
+    public ChangeSetPlan changeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+            PartitionAlignment alignment) {
         if (!from.source().equals(to.source()) || !from.tenant().equals(to.tenant())) {
             throw MaterializationException.requestRejected(
                     "a change set requires two pinned snapshots of the same source and tenant");
@@ -92,7 +134,34 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
                     "connector " + provider.connectorId() + " cannot serve " + mode
                             + " change sets for " + from.source().canonicalName());
         }
-        return provider.changeSet(from, to, mode);
+        return switch (mode) {
+            case APPEND_ONLY, PARTITION_REPLACE -> provider.changeSet(from, to, mode);
+            case AFFECTED_KEY, CDC -> groupedChangeSet(provider, from, to, mode, alignment);
+        };
+    }
+
+    private static ChangeSetPlan groupedChangeSet(SourceProvider provider, PinnedSource from, PinnedSource to,
+            ChangeSetMode mode, PartitionAlignment alignment) {
+        List<String> grouping = alignment.columns().stream().filter(PartitionAlignment.Column::groupingKey)
+                .map(PartitionAlignment.Column::sourceColumn).toList();
+        if (alignment.shape() != PartitionAlignmentShape.AGGREGATE || grouping.isEmpty()) {
+            throw MaterializationException.incrementalUnsupported(
+                    "Grouped change proof requires directly exposed source grouping columns");
+        }
+        var plan = mode == ChangeSetMode.CDC ? provider.snapshotCdcChangeSet(from, to, grouping)
+                : provider.affectedKeyChangeSet(from, to, grouping);
+        if (plan == null || plan.mode() != mode || plan.affectedKeys().isEmpty()) {
+            throw MaterializationException.requestRejected("Connector returned no matching typed grouping proof");
+        }
+        plan.requirePinnedEndpoints(from, to);
+        // A connector may order fields by stable field ID, not the order of the projection.
+        var fields = plan.affectedKeys().orElseThrow().fields().stream()
+                .map(AffectedKeyMembership.Field::name).toList();
+        if (!Set.copyOf(grouping).equals(Set.copyOf(fields))) {
+            throw MaterializationException.requestRejected(
+                    "Connector grouping proof differs from the planned source columns");
+        }
+        return plan;
     }
 
     @Override
@@ -120,29 +189,10 @@ final class CoordinatorSourceSnapshotPinner implements SourceSnapshotPinner {
         return provider;
     }
 
-    /**
-     * Rejects a provider whose capability format this kernel does not understand.
-     *
-     * <p>Validation runs on the first pin of a catalog/connector pair instead of
-     * on unpin, where the source table may already be gone.</p>
-     */
-    private void requireCompatibleCapabilities(SourceProvider provider, SourceRef source) {
-        String key = source.catalog() + '\u0000' + provider.connectorId();
-        if (!validatedCapabilities.add(key)) {
-            return;
-        }
-        try {
-            provider.capabilities(source).requireCompatibleVersion();
-        } catch (RuntimeException failure) {
-            validatedCapabilities.remove(key);
-            throw failure;
-        }
-    }
-
-    private MaterializationCapabilities capabilities(SourceProvider provider, SourceRef source) {
+    // The SPI declares capabilities per source, not per catalog or connector ID.
+    private static MaterializationCapabilities capabilities(SourceProvider provider, SourceRef source) {
         MaterializationCapabilities capabilities = provider.capabilities(source);
         capabilities.requireCompatibleVersion();
-        validatedCapabilities.add(source.catalog() + '\u0000' + provider.connectorId());
         return capabilities;
     }
 }

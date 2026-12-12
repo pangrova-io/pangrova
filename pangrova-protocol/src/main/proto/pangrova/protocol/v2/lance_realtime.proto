@@ -1,0 +1,44 @@
+syntax = "proto3";
+package pangrova.protocol.v2;
+
+option java_package = "org.pangrova.protocol.v2";
+option java_multiple_files = true;
+
+import "pangrova/protocol/v2/common.proto";
+import "pangrova/protocol/v2/connector.proto";
+
+// Explicit Native schema semantics, never inferred from ordinary column names.
+enum LanceDatasetSchemaProfile {
+  LANCE_DATASET_SCHEMA_PROFILE_STANDARD = 0;
+  LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT = 1;
+  LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR = 2;
+}
+
+// Original connector-owned event allocation projected into the existing CDC task before its seal.
+message RealtimeEventOutputAllocation {
+  AcceptedSourceSnapshotRef accepted_base = 1;
+  string event_store_incarnation = 2;
+  string allocation_id = 3;
+  string qualified_target = 4;
+  string checkpoint_id = 5;
+  bytes authorization_scope_sha256 = 6;
+}
+
+// Small immutable Worker staging fact. The actual Arrow bytes never enter the task journal.
+message RealtimeEventStageReceipt {
+  TaskAttemptId attempt = 1;
+  bytes canonical_request_sha256 = 2;
+  string allocation_id = 3;
+  string source_provider = 4;
+  string source_incarnation = 5;
+  bool empty = 6;
+  string topic = 7;
+  int32 partition = 8;
+  int64 first_offset = 9;
+  int64 last_offset_exclusive = 10;
+  bytes shard_id = 11;
+  uint32 rows = 12;
+  string relative_path = 13;
+  ExactObjectRevisionRef original_revision = 14;
+  bytes content_sha256 = 15;
+}

@@ -5,13 +5,14 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
+import time
 import ssl
 from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError
+from pangrova import Client, ConnectionError, PangrovaError, ProtocolError, RequestError, SqlArray
 
 
 class CoordinatorFixture:
@@ -108,6 +109,58 @@ def coordinator(fixture, tls: tuple[str, str] | None = None):
 
 
 class ClientTest(unittest.TestCase):
+    def test_typed_training_array_parameters_reach_the_ordinary_http_submit(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        original_status = fixture.status
+        fixture.status = lambda: original_status() | {"stats": {"affected_rows": 1}}
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            count = client.execute_update("INSERT INTO training VALUES (?, ?, ?)", [
+                SqlArray("VARCHAR", ["lake", None, "river "]),
+                SqlArray("ARRAY(BIGINT)", [[10, 20], None, []]),
+                SqlArray("VARBINARY", [b"\x00\xff", b"", None]),
+            ])
+        self.assertEqual(count, 1)
+        submissions = [request[3]["query"] for request in fixture.requests
+                       if urlsplit(request[1]).path == "/v1/query/submit"]
+        self.assertEqual(submissions, [
+            "INSERT INTO training VALUES ( ARRAY[CAST('lake' AS VARCHAR),CAST(NULL AS VARCHAR),"
+            "CAST('river ' AS VARCHAR)] ,  ARRAY[ARRAY[CAST(10 AS BIGINT),CAST(20 AS BIGINT)],"
+            "CAST(NULL AS ARRAY(BIGINT)),CAST(ARRAY[] AS ARRAY(BIGINT))] , "
+            " ARRAY[CAST(X'00ff' AS VARBINARY),CAST(X'' AS VARBINARY),CAST(NULL AS VARBINARY)] )",
+        ])
+
+    def test_slow_response_body_cannot_exceed_the_absolute_deadline(self):
+        payload = json.dumps({"ready": True}).encode("utf-8")
+
+        class SlowHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                for byte in payload:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(0.02)
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with Client(f"http://127.0.0.1:{server.server_port}",
+                        allow_insecure=True, timeout=0.05) as client:
+                with self.assertRaises(ConnectionError):
+                    client.health()
+        finally:
+            server.shutdown()
+            thread.join()
+            server.server_close()
+
     def test_next_version_observation_uses_real_owner_window_and_distinguishes_drain(self):
         fixture = CoordinatorFixture()
         observations = []
@@ -317,12 +370,47 @@ class ClientTest(unittest.TestCase):
         fixture.drained = True
         fixture.override = lambda method, path, body: (
             (200, fixture.receipt(body)) if path == "/v1/query/submit"
-            else (200, fixture.status() | {"stats": {"rows_returned": 7}}))
+            else (200, fixture.status() | {"stats": {"affected_rows": 7}}))
         with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
             self.assertEqual(client.execute_update("DELETE FROM table WHERE id = ?", [1]), 7)
             fixture.override = None
             self.assertIsNone(client.execute_update("CREATE TABLE example"))
         self.assertEqual(sum(path.endswith("/cancel") for _, path, _, _ in fixture.requests), 0)
+
+    def test_update_count_never_borrows_a_written_or_delivered_count(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"rows_returned": 9, "rows_written": 64,
+                                                     "affected_rows": None}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            # A rewrite-shaped commit publishes survivors and rebuilt rows, which says nothing about how many
+            # rows left the table. Reporting 64 (or 9) would let a caller act on a number the engine never proved.
+            self.assertIsNone(client.execute_update("DELETE FROM table WHERE id = ?", [1]))
+
+    def test_update_count_reports_a_proven_empty_write_as_zero(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"rows_written": 0, "affected_rows": 0}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            # Zero is a measurement, not the absence of one.
+            self.assertEqual(client.execute_update("INSERT INTO table VALUES (?)", [1]), 0)
+
+    def test_update_count_rejects_a_non_integer_affected_count(self):
+        fixture = CoordinatorFixture()
+        fixture.state = "FINISHED"
+        fixture.drained = True
+        fixture.override = lambda method, path, body: (
+            (200, fixture.receipt(body)) if path == "/v1/query/submit"
+            else (200, fixture.status() | {"stats": {"affected_rows": "7"}}))
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaisesRegex(ProtocolError, "affected row count"):
+                client.execute_update("INSERT INTO table VALUES (?)", [1])
 
     def test_execute_update_invalid_timeout_never_submits(self):
         with Client("http://127.0.0.1:1", allow_insecure=True) as client:
@@ -345,7 +433,7 @@ class ClientTest(unittest.TestCase):
                 fixture_time[0] += 6.0
                 return 200, fixture.receipt(body)
             self.assertTrue(urlsplit(path).path.endswith("/state"))
-            return 200, fixture.status() | {"stats": {"rows_returned": 7}}
+            return 200, fixture.status() | {"stats": {"affected_rows": 7}}
 
         with Client("http://127.0.0.1:1", allow_insecure=True, timeout=30, query_timeout=10) as client:
             with patch("pangrova.client.monotonic", side_effect=lambda: fixture_time[0]), \
@@ -565,6 +653,24 @@ class ClientTest(unittest.TestCase):
                 query.wait(timeout=1)
         self.assertEqual(sum(p.endswith("/receipt-recovery") for _, p, _, _ in fixture.requests), 1)
 
+    def test_stateless_server_info_retries_transient_response(self):
+        fixture = CoordinatorFixture()
+        replies = iter([(503, {"message": "busy"}), (200, {"api_version": 2, "min_api_version": 2})])
+        fixture.override = lambda *_: next(replies)
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with patch("pangrova._http._backoff", return_value=0):
+                self.assertEqual(client.server_info()["api_version"], 2)
+        self.assertEqual([method for method, _, _, _ in fixture.requests], ["GET", "GET"])
+
+    def test_stateless_retry_does_not_exceed_deadline_budget(self):
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (503, {"message": "busy"})
+        with coordinator(fixture) as url, Client(url, allow_insecure=True, timeout=0.5) as client:
+            with patch("pangrova._http._backoff", return_value=2):
+                with self.assertRaises(RequestError):
+                    client.server_info()
+        self.assertEqual([method for method, _, _, _ in fixture.requests], ["GET"])
+
     def test_basic_auth_requires_explicit_insecure_transport_consent(self):
         fixture = CoordinatorFixture()
         with coordinator(fixture) as url:
@@ -601,6 +707,18 @@ class ClientTest(unittest.TestCase):
                 client.submit("SELECT 1")
             self.assertEqual(ctx.exception.code, "ACCESS_DENIED")
             self.assertEqual(ctx.exception.status, 403)
+
+    def test_iceberg_catalog_error_type_is_preserved(self):
+        fixture = CoordinatorFixture()
+        fixture.override = lambda *_: (
+            404,
+            {"error": {"message": "table missing", "type": "NoSuchTableException", "code": 404}},
+        )
+        with coordinator(fixture) as url, Client(url, allow_insecure=True) as client:
+            with self.assertRaises(RequestError) as ctx:
+                client.submit("SELECT 1")
+            self.assertEqual(ctx.exception.code, "NoSuchTableException")
+            self.assertEqual(ctx.exception.status, 404)
 
     def test_missing_version_is_protocol_error(self):
         fixture = CoordinatorFixture()

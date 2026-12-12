@@ -1,0 +1,117 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.metadata.ExternalTableMetadataFormat;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
+
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Stream;
+
+/** Independent fixed-format storage roles from the existing trusted deployment owner. */
+@Internal
+public record TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, Optional<Enrollment> paimon,
+        Optional<Enrollment> icebergOss, Optional<Enrollment> paimonOss) {
+    public TrustedExternalTableMetadataRelease(Optional<Enrollment> iceberg, Optional<Enrollment> paimon) {
+        this(iceberg, paimon, Optional.empty(), Optional.empty());
+    }
+    public TrustedExternalTableMetadataRelease {
+        Objects.requireNonNull(iceberg);
+        Objects.requireNonNull(paimon);
+        Objects.requireNonNull(icebergOss);
+        Objects.requireNonNull(paimonOss);
+        iceberg.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.ICEBERG_S3, value.verified()));
+        paimon.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.PAIMON_S3, value.verified()));
+        icebergOss.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.ICEBERG_OSS, value.verified()));
+        paimonOss.ifPresent(value -> requireRole(ExternalMetadataReleaseCohort.PAIMON_OSS, value.verified()));
+    }
+
+    public static TrustedExternalTableMetadataRelease unavailable() {
+        return new TrustedExternalTableMetadataRelease(Optional.empty(), Optional.empty());
+    }
+
+    /** Explicit host observation budget supplied by the trusted role owner, not inferred from JVM heap. */
+    public record Enrollment(TrustedReleaseEvidence.VerifiedRole verified, long totalObservationBytes) {
+        public Enrollment {
+            Objects.requireNonNull(verified);
+            if (totalObservationBytes < 2
+                    || totalObservationBytes > 2 * ExternalTableMetadataFormat.MAX_OBSERVATION_BYTES) {
+                throw new IllegalArgumentException("External metadata requires an explicit positive observation limit");
+            }
+        }
+    }
+
+    Roles resolve(Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
+        var selected = new EnumMap<ExternalMetadataReleaseCohort, Enrollment>(ExternalMetadataReleaseCohort.class);
+        iceberg.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.ICEBERG_S3, value));
+        paimon.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.PAIMON_S3, value));
+        icebergOss.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.ICEBERG_OSS, value));
+        paimonOss.ifPresent(value -> selected.put(ExternalMetadataReleaseCohort.PAIMON_OSS, value));
+        if (selected.isEmpty()) return new Roles("", Map.of());
+        var original = selected.values().iterator().next().verified();
+        var qualifications = new HashMap<ExternalTableMetadataControl.Cohort,
+                ExternalTableMetadataControl.Qualification>();
+        selected.forEach((format, enrollment) -> {
+            var verified = enrollment.verified();
+            requireSameCoordinator(original, verified);
+            var artifact = verified.externalMetadataArtifact().orElseThrow();
+            var cohort = new ExternalTableMetadataControl.Cohort(
+                    format.provider(), StorageType.valueOf(format.storage()));
+            qualifications.put(cohort, new ExternalTableMetadataControl.Qualification(cohort,
+                    verified.observedArtifacts().coordinatorSha256(), artifact.qualificationEvidenceSha256(),
+                    artifact.serviceArtifactSha256(), artifact.loaderClosureSha256(),
+                    enrollment.totalObservationBytes()));
+        });
+        otherRoles.forEach(proof -> requireSameCoordinator(original, proof));
+        return new Roles(original.observedArtifacts().coordinatorSha256(), Map.copyOf(qualifications));
+    }
+
+    private static void requireSameCoordinator(TrustedReleaseEvidence.VerifiedRole original,
+            TrustedReleaseEvidence.VerifiedRole other) {
+        if (!original.acceptance().release().equals(other.acceptance().release())
+                || !Sha256Digests.equalSha256(original.observedArtifacts().coordinatorSha256(),
+                        other.observedArtifacts().coordinatorSha256())) {
+            throw new IllegalArgumentException("External metadata requires its same observed Coordinator release");
+        }
+    }
+
+    private static void requireRole(ExternalMetadataReleaseCohort cohort,
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        if (verified.acceptance().role() != cohort.role()
+                || !verified.acceptance().cohorts().equals(Set.of(cohort.name()))
+                || !verified.externalMetadataArtifact().orElseThrow().cohort().equals(cohort.name())) {
+            throw new IllegalArgumentException("Expected independently signed exact external metadata role");
+        }
+    }
+
+    record Roles(String coordinatorArtifactSha256,
+            Map<ExternalTableMetadataControl.Cohort, ExternalTableMetadataControl.Qualification> formats) {
+        boolean present() { return !formats.isEmpty(); }
+
+        void requireDeployment(CoordinatorBootstrapConfig config) {
+            if (present() && (!config.role().isQuery() || !config.metadataEnabled() || !config.securityEnabled()
+                    || config.securityConfig() == null || !config.securityConfig().authenticatesClients()
+                    || config.core().pluginDirectory().isEmpty())) {
+                throw new IllegalStateException(
+                        "Qualified external metadata requires the existing authenticated durable query owner");
+            }
+        }
+
+        void requireDurableOwner(boolean durableOwner) {
+            if (present() && !durableOwner) {
+                throw new IllegalStateException("Qualified external metadata requires its original durable owner");
+            }
+        }
+
+        ExternalTableMetadataControl control(ExternalTableMetadataControl.Dependencies dependencies) {
+            return new ExternalTableMetadataControl(coordinatorArtifactSha256, formats, dependencies);
+        }
+    }
+}

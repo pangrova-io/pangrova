@@ -1,16 +1,24 @@
 package org.pangrova.connector.iceberg.write;
 
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.iceberg.HadoopTestGuard;
 import org.pangrova.connector.iceberg.IcebergMetadata;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
@@ -36,6 +44,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -45,7 +58,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * Validates that compaction materializes deletion vectors (DVs) into
  * new clean data files, removing all DV files from the table.
  *
- * <p>Uses real HadoopCatalog on local filesystem (no mocks per pangrova-rules §12).
+ * <p>Uses real HadoopCatalog on local filesystem (no mocks per pangrova-rules §12).</p>
  */
 class IcebergCompactionExecutorTest {
 
@@ -66,6 +79,90 @@ class IcebergCompactionExecutorTest {
         HadoopTestGuard.assumeHadoopCompatible();
         catalog = buildHadoopCatalog();
         createNamespace();
+    }
+
+    @Test
+    void compactionPlanPreservesSeparateLogicalAndPhysicalTableIdentities() {
+        Table table = createTable("identity_plan", "2");
+        writeDataFile(table, 3);
+        writeDataFile(table, 3);
+        table.refresh();
+        var metadata = ((HasTableOperations) table).operations().current();
+        var physical = IcebergTableIdentity.of(metadata);
+        var source = IcebergTableIdentity.currentVersion(metadata);
+        var logical = UUID.randomUUID();
+        assertThat(logical.toString()).isNotEqualTo(physical.formatTableUuid());
+        var run = new ConnectorMaintenanceRun(logical, UUID.randomUUID(), "leader", 1, source.token());
+        var limits = new IcebergCompactionDataStage.Limits(16, 16_000_000, 8, 16_000_000, 1_000_000);
+        var window = new IcebergCompactionGroupPlanner.Window(4, 16, 1_000_000);
+        var budget = new CompactionPlan.Budget(4, 1_000_000, 16, 16_000_000, 16_000_000, 8, 16_000_000);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+        var plan = maintenance.plan(run, physical, budget, () -> {});
+
+        assertThat(plan.run().tableId()).isEqualTo(logical);
+        assertThat(plan.identity().tableId()).isEqualTo(logical);
+        assertThat(plan.table()).isEqualTo(physical);
+        assertThat(plan.source()).isEqualTo(source);
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(metadata.currentSnapshot().snapshotId());
+    }
+
+    @Test
+    void publishesMultipleStagedPagesThroughTheSettlementSource() throws Exception {
+        var id = TableIdentifier.of(NAMESPACE, "paged_compaction_publication");
+        var table = catalog.createTable(id, TEST_SCHEMA,
+                PartitionSpec.builderFor(TEST_SCHEMA).identity("name").build(), Map.of("format-version", "2"));
+        writePartitionFile(table, "blue", 1);
+        writePartitionFile(table, "blue", 2);
+        writePartitionFile(table, "red", 3);
+        writePartitionFile(table, "red", 4);
+        var before = table.currentSnapshot();
+        var metadata = ((HasTableOperations) table).operations().current();
+        var physical = IcebergTableIdentity.of(metadata);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1,
+                IcebergTableIdentity.currentVersion(metadata).token());
+        long bytes = 4L * 1024 * 1024;
+        var limits = new IcebergCompactionDataStage.Limits(2, bytes, 1, bytes, bytes / 2);
+        var window = new IcebergCompactionGroupPlanner.Window(4, 8, 1_000_000);
+        var maintenance = new IcebergCompactionMaintenance(() -> table, limits, window, () -> {});
+        var plan = maintenance.plan(run, physical,
+                new CompactionPlan.Budget(1, 1_000_000, 2, bytes, bytes, 1, bytes), () -> {});
+        var first = maintenance.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
+        var second = maintenance.nextPage(first.next().orElseThrow(), () -> {});
+        assertThat(first.groups()).hasSize(1);
+        assertThat(second.groups()).hasSize(1);
+        assertThat(second.next()).isEmpty();
+
+        var settlements = new ArrayList<CompactionMaintenance.Settlement>();
+        for (var page : List.of(first, second)) {
+            var attempt = new CompactionStage.Attempt(plan, page.groups().get(0), UUID.randomUUID());
+            var receipt = maintenance.stage(attempt, () -> {});
+            assertThat(receipt.outputFiles()).isEqualTo(1);
+            settlements.add(new CompactionMaintenance.Settlement(page,
+                    page.verifyStaged(List.of(attempt), List.of(receipt))));
+        }
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(before.snapshotId());
+
+        // This direct local-SDK test qualifies publication, not independent Worker drainage.
+        var result = maintenance.publish(plan, settlements::forEach, () -> {});
+        table.refresh();
+        assertThat(result).isEqualTo(new CompactionMaintenance.Publication(4, 2, false));
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(before.snapshotId());
+        assertThat(table.currentSnapshot().summary().get(IcebergCompactionExecutor.COMPACTION_RUN))
+                .isEqualTo(run.runId().toString());
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id"))
+                .containsExactlyInAnyOrder(1L, 2L, 3L, 4L);
+        try (var files = table.newScan().useSnapshot(before.snapshotId()).planFiles()) {
+            assertThat(files).hasSize(4);
+        }
+        try (var files = table.newScan().planFiles()) {
+            assertThat(files).hasSize(2);
+        }
+        long published = table.currentSnapshot().snapshotId();
+        assertThat(maintenance.publish(plan, settlements::forEach, () -> {}))
+                .isEqualTo(new CompactionMaintenance.Publication(4, 2, true));
+        table.refresh();
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(published);
     }
 
     @Test
@@ -178,9 +275,29 @@ class IcebergCompactionExecutorTest {
         assertThat(second.sha256()).isEqualTo(encoded.sha256());
         assertThat(second.bytes()).isEqualTo(encoded.bytes());
         IcebergCompactionDataStage.Result result;
+        var workers = Executors.newFixedThreadPool(2);
+        var started = new CountDownLatch(1);
+        var requestedClose = new CountDownLatch(1);
         try (var stage = new IcebergCompactionDataStage(table, snapshot, decoded, attempt, limits,
                 () -> unusedDiscard.set(true))) {
-            result = stage.execute(attempts::incrementAndGet);
+            var work = workers.submit(() -> stage.execute(() -> {
+                if (attempts.incrementAndGet() == 1) {
+                    started.countDown();
+                    awaitOwner(requestedClose);
+                }
+            }));
+            assertThat(started.await(30, TimeUnit.SECONDS)).isTrue();
+            var close = workers.submit(() -> {
+                requestedClose.countDown();
+                stage.close();
+                return null;
+            });
+            result = work.get(30, TimeUnit.SECONDS);
+            close.get(30, TimeUnit.SECONDS);
+        } finally {
+            requestedClose.countDown();
+            workers.shutdownNow();
+            assertThat(workers.awaitTermination(30, TimeUnit.SECONDS)).isTrue();
         }
         assertThat(attempts.get()).isGreaterThan(3);
         assertThat(unusedDiscard).isFalse();
@@ -204,6 +321,17 @@ class IcebergCompactionExecutorTest {
         }
         try (var files = table.newScan().planFiles()) {
             assertThat(files).hasSize(2);
+        }
+    }
+
+    private static void awaitOwner(CountDownLatch requested) {
+        try {
+            if (!requested.await(30, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Ordinary SDK joined owner did not request close");
+            }
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Ordinary SDK owner interrupted", interrupted);
         }
     }
 
@@ -308,6 +436,53 @@ class IcebergCompactionExecutorTest {
                 .sorted()
                 .toList();
         assertThat(ids).containsExactly(0L, 1L, 3L, 5L, 7L, 8L, 9L);
+    }
+
+    @Test
+    void sparsePositionDeletesTransferChecksPhysicalBlocksAndExactSurvivingRows() throws IOException {
+        Table table = createTable("sparse_position_delete_transfer", "2");
+        int physicalRows = 8_193;
+        writeDataFile(table, physicalRows);
+        String originalFile = findDataFilePath(table);
+        var positions = LongStream.range(0, physicalRows).filter(position -> position != 1 && position != 8_191)
+                .boxed().toList();
+        commitDeletes(table, List.of(IcebergDeleteWriter.buildPositionDeleteFile(table, originalFile, positions)));
+        table.refresh();
+        long originalSnapshot = table.currentSnapshot().snapshotId();
+
+        var checkpoints = new AtomicInteger();
+        try (var tasks = table.newScan().useSnapshot(originalSnapshot).planFiles()) {
+            var iterator = tasks.iterator();
+            var task = iterator.next();
+            assertThat(iterator.hasNext()).isFalse();
+            try (var output = new IcebergRollingDataFiles(table, table.schema(), table.spec(), task.file().partition(),
+                    1024L * 1024, SortOrder.unsorted(), table.location() + "/data/row-transfer-",
+                    FileFormat.PARQUET)) {
+                var transfer = IcebergCompactionRows.transfer(table, task,
+                        IcebergCompactionExecutor.deletedPositions(table, task), output, checkpoints::incrementAndGet);
+                assertThat(transfer).isEqualTo(new IcebergCompactionRows.Transfer(physicalRows, 2));
+                var files = output.finish();
+                IcebergCompactionRows.requireFinalizedRows(files, transfer.survivingRows());
+                assertThat(files).singleElement().satisfies(file -> {
+                    assertThat(file.recordCount()).isEqualTo(2);
+                    assertThat(table.io().newInputFile(file.path().toString()).getLength())
+                            .isEqualTo(file.fileSizeInBytes());
+                });
+            }
+        }
+        // Checkpoint cadence follows physical rows. This sparse delete has
+        // long stretches without any survivor.
+        assertThat(checkpoints).hasValue(5);
+        assertThat(table.currentSnapshot().snapshotId()).isEqualTo(originalSnapshot);
+
+        var summary = IcebergCompactionExecutor.compact(table);
+        assertThat(summary.filesCompacted()).isEqualTo(1);
+        assertThat(summary.filesProduced()).isEqualTo(1);
+        table.refresh();
+        assertThat(table.currentSnapshot().parentId()).isEqualTo(originalSnapshot);
+        assertThat(countDeleteFiles(table)).isZero();
+        assertThat(readAllRows(table)).extracting(row -> row.getField("id"))
+                .containsExactly(1L, 8_191L);
     }
 
     @Test

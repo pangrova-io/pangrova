@@ -1,6 +1,7 @@
 package org.pangrova.client.jdbc;
 
 import org.pangrova.common.client.enums.CancelOutcome;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.common.client.query.SqlSessionIdempotencyKeys;
 import org.pangrova.common.client.query.SubmitQueryResponse;
@@ -12,7 +13,6 @@ import org.pangrova.client.jdbc.exception.QueryCancelledException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.transport.client.ResultCursor;
-import org.pangrova.transport.client.exception.TransportConnectionException;
 import org.pangrova.transport.client.exception.TransportException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -21,7 +21,6 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
-import java.sql.SQLTimeoutException;
 import java.sql.SQLWarning;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -242,13 +241,12 @@ public final class PangrovaStatement implements java.sql.Statement {
     }
 
     private static SQLException resultFailure(TransportException failure, String queryId, int timeoutSeconds) {
-        String code = failure.transportErrorCode();
-        if ("TRANSPORT_QUERY_DEADLINE_EXCEEDED".equals(code)) {
-            return new SQLTimeoutException("Query timed out after " + timeoutSeconds
-                    + "s while reading results, queryId=" + queryId, failure);
+        if (failure.transportErrorCode().equals(ClientFailureCode.TRANSPORT_QUERY_DEADLINE_EXCEEDED.code())) {
+            return JdbcExceptions.timeout("Query timed out after " + timeoutSeconds
+                    + "s while reading results, queryId=" + queryId,
+                    ClientFailureCode.TRANSPORT_QUERY_DEADLINE_EXCEEDED, failure);
         }
-        return new SQLException("[" + code + "] " + failure.getMessage(),
-                failure instanceof TransportConnectionException ? "08001" : "HY000", failure);
+        return JdbcExceptions.transportFailure(failure);
     }
 
     private void cancelOnFailure(QueryExecution query, Exception failure) {
@@ -265,10 +263,10 @@ public final class PangrovaStatement implements java.sql.Statement {
 
     @Override
     public void close() throws SQLException {
-        closed = true;
         if (submission.get() != null) {
             throw new SQLException("Statement execution has not drained; cancel and retry close", "HY010");
         }
+        closed = true;
         if (currentQuery.get() != null) {
             cancel();
         }
@@ -372,13 +370,13 @@ public final class PangrovaStatement implements java.sql.Statement {
         if (status.resultDisposition() != ResultDisposition.NONE) {
             throw new SQLException("Query returns a result set, queryId=" + queryId);
         }
-        if (status.stats() != null) {
-            long affectedRows = status.stats().rowsReturned();
+        Long affectedRows = status.stats() == null ? null : status.stats().affectedRows();
+        if (affectedRows != null) {
             if (affectedRows < 0 || affectedRows > Integer.MAX_VALUE) {
                 throw new SQLException(
                         "Affected row count exceeds JDBC int range, queryId=" + queryId);
             }
-            return (int) affectedRows;
+            return affectedRows.intValue();
         }
         // JDBC requires an int; the server's absent statistic cannot prove zero affected rows.
         affectedRowCountUnknown = true;

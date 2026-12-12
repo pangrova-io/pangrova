@@ -12,6 +12,8 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
 
 /** An authenticated, bounded range projection of one already validated immutable manifest. */
 @Internal
@@ -37,11 +39,51 @@ public final class TabularReadIndex {
         }
     }
 
-    public record Index(String root, List<ProvenSegment> segments) {
-        public Index {
-            segments = List.copyOf(segments);
+    /** Compact publication tree; generate each immutable proof only when the caller consumes a segment. */
+    public static final class Index implements Iterable<ProvenSegment> {
+        private final String root;
+        private final List<Segment> segments;
+        private final List<byte[]> levels;
+
+        private Index(String root, List<Segment> segments, List<byte[]> levels) {
+            this.root = root;
+            this.segments = List.copyOf(segments);
+            this.levels = levels;
+        }
+
+        public String root() {
+            return root;
+        }
+
+        public int segmentCount() {
+            return segments.size();
+        }
+
+        /** Produces one detached proof; no complete proof collection is retained by the publication. */
+        public ProvenSegment proofAt(int index) {
+            return new ProvenSegment(segments.get(index), proof(levels, index));
+        }
+
+        @Override
+        public Iterator<ProvenSegment> iterator() {
+            return new Iterator<>() {
+                private int position;
+
+                @Override
+                public boolean hasNext() {
+                    return position < segmentCount();
+                }
+
+                @Override
+                public ProvenSegment next() {
+                    if (!hasNext()) throw new NoSuchElementException();
+                    return proofAt(position++);
+                }
+            };
         }
     }
+
+    private static final int HASH_BYTES = 32;
 
     /** Canonical length-delimited domain-separated digest. */
     public static String digest(String... values) {
@@ -67,45 +109,52 @@ public final class TabularReadIndex {
             start = stop;
         }
         if (segments.isEmpty()) {
-            return new Index(digest("training-range-empty-v1", binding), List.of());
+            return new Index(digest("training-range-empty-v1", binding), List.of(), List.of());
         }
-        List<List<String>> levels = levels(countBinding(binding, segments.size()), segments);
-        List<ProvenSegment> proofs = new ArrayList<>(segments.size());
-        for (var segment : segments) {
-            proofs.add(new ProvenSegment(segment, proof(levels, segment.index())));
-        }
-        return new Index(levels.get(levels.size() - 1).get(0), List.copyOf(proofs));
+        var levels = levels(countBinding(binding, segments.size()), segments);
+        return new Index(HexFormat.of().formatHex(levels.get(levels.size() - 1)), segments, levels);
     }
 
-    private static List<List<String>> levels(String binding, List<Segment> segments) {
-        List<List<String>> levels = new ArrayList<>();
-        List<String> level = new ArrayList<>();
+    private static List<byte[]> levels(String binding, List<Segment> segments) {
+        List<byte[]> levels = new ArrayList<>();
+        int padded = segments.size() == 1 ? 1 : Integer.highestOneBit(segments.size() - 1) << 1;
+        byte[] level = new byte[Math.multiplyExact(padded, HASH_BYTES)];
         for (var segment : segments) {
-            level.add(leaf(binding, segment));
+            putHash(level, segment.index(), leaf(binding, segment));
         }
-        int padded = Integer.highestOneBit(level.size() - 1) << 1;
-        while (level.size() < padded) {
-            level.add(digest("training-range-padding-v1", binding, Integer.toString(level.size())));
+        for (int i = segments.size(); i < padded; i++) {
+            putHash(level, i, digest("training-range-padding-v1", binding, Integer.toString(i)));
         }
         levels.add(level);
-        while (level.size() > 1) {
-            List<String> parent = new ArrayList<>(level.size() / 2);
-            for (int i = 0; i < level.size(); i += 2) {
-                parent.add(node(level.get(i), level.get(i + 1)));
+        for (int count = padded; count > 1; count /= 2) {
+            byte[] parent = new byte[level.length / 2];
+            for (int i = 0; i < count / 2; i++) {
+                // Keep the original length-prefixed hexadecimal transcript, only compact its in-memory storage.
+                putHash(parent, i, node(hexHash(level, i * 2), hexHash(level, i * 2 + 1)));
             }
             levels.add(parent);
             level = parent;
         }
-        return levels;
+        return List.copyOf(levels);
     }
 
-    private static byte[] proof(List<List<String>> levels, int index) {
-        var proof = ByteBuffer.allocate((levels.size() - 1) * 32);
+    private static void putHash(byte[] level, int index, String hash) {
+        byte[] bytes = HexFormat.of().parseHex(hash);
+        System.arraycopy(bytes, 0, level, index * HASH_BYTES, HASH_BYTES);
+    }
+
+    private static String hexHash(byte[] level, int index) {
+        int offset = index * HASH_BYTES;
+        return HexFormat.of().formatHex(level, offset, offset + HASH_BYTES);
+    }
+
+    private static byte[] proof(List<byte[]> levels, int index) {
+        byte[] proof = new byte[(levels.size() - 1) * HASH_BYTES];
         for (int level = 0; level < levels.size() - 1; level++) {
-            proof.put(HexFormat.of().parseHex(levels.get(level).get(index ^ 1)));
+            System.arraycopy(levels.get(level), (index ^ 1) * HASH_BYTES, proof, level * HASH_BYTES, HASH_BYTES);
             index >>>= 1;
         }
-        return proof.array();
+        return proof;
     }
 
     /** Validates both leaf content and its exact ordinal; proof cannot be moved between manifests. */

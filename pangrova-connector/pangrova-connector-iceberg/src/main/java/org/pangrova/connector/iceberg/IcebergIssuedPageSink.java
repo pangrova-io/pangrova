@@ -24,6 +24,7 @@ import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.enums.IcebergPublicationOperation;
 import org.pangrova.protocol.catalog.IcebergIssuedWrite;
+import org.pangrova.protocol.catalog.IcebergEmptyAppendReceipt;
 import org.pangrova.protocol.catalog.IcebergWorkerWriteReceipt;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
@@ -65,6 +66,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     private final IcebergReservedFileIO io;
     private final ColumnarPageSink delegate;
     private final IcebergPublicationOperation operation;
+    private final boolean originalPublication;
     private long rows;
     private byte[] finished;
     private boolean stopped;
@@ -100,13 +102,13 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
                 HexFormat.of().formatHex(serialized.getPayloadChecksum().getDigest().toByteArray()));
     }
 
-    private static void requireNetworkHandle(org.pangrova.protocol.v2.ConnectorWriteBinding connector,
+    static void requireNetworkHandle(org.pangrova.protocol.v2.ConnectorWriteBinding connector,
             IcebergOutputTableHandle handle) {
         var serialized = connector.getOutputHandle();
         var codec = new IcebergOutputHandleCodec();
-        byte[] payload = codec.serialize(handle);
+        byte[] payload = codec.serializeVersion(handle, serialized.getCodecVersion());
         if (!codec.typeUrl().equals(serialized.getTypeUrl())
-                || codec.codecVersion() != serialized.getCodecVersion()
+                || !codec.supportsDecodeVersion(serialized.getCodecVersion())
                 || !Arrays.equals(payload, serialized.getPayload().toByteArray())
                 || !ProtocolChecksums.sha256(payload).equals(serialized.getPayloadChecksum())
                 || !codec.writeColumnNames(handle).equals(serialized.getWriteColumnNamesList())) {
@@ -114,7 +116,7 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
         }
     }
 
-    private static void requireNetworkDeployment(SourceCatalogDeclaration declaration,
+    static void requireNetworkDeployment(SourceCatalogDeclaration declaration,
             org.pangrova.protocol.v2.CatalogExecutionBinding catalog) {
         var deployment = declaration.deployment();
         if (!"iceberg".equals(declaration.provider()) || !"iceberg".equals(catalog.getConnectorProvider())
@@ -158,7 +160,8 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
                 case WHOLE_TABLE_OVERWRITE -> new IcebergOverwritePageSink(context, handle.baseSnapshotId(),
                         allocation.uri());
             };
-            return new IcebergIssuedPageSink(allocation, location, io, sink, operation);
+            return new IcebergIssuedPageSink(allocation, location, io, sink, operation,
+                    handle.requiresOriginalSdkPublication());
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, io::discardAbandonedDrafts, io::close);
             throw failure;
@@ -167,8 +170,12 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
 
     private static void requireBase(IcebergIssuedWrite a, IcebergOutputTableHandle h, TableMetadata base) {
         long snapshot = base.currentSnapshot() == null ? -1 : base.currentSnapshot().snapshotId();
-        String handleSha = Sha256Digests.sha256Hex(new IcebergOutputHandleCodec().serialize(h));
-        if (!Sha256Digests.equalSha256(a.outputHandleSha256(), handleSha)) {
+        var codec = new IcebergOutputHandleCodec();
+        String handleSha = Sha256Digests.sha256Hex(codec.serialize(h));
+        if (!Sha256Digests.equalSha256(a.outputHandleSha256(), handleSha)
+                && (h.requiresOriginalSdkPublication() || !Sha256Digests.equalSha256(a.outputHandleSha256(),
+                        Sha256Digests.sha256Hex(codec.serializeVersion(
+                                h, IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION))))) {
             throw new IllegalArgumentException("Issued Iceberg Worker handle differs from its original allocation");
         }
         if (base.formatVersion() != 2 || base.spec().isPartitioned() || !base.encryptionKeys().isEmpty()
@@ -182,12 +189,14 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
     }
 
     private IcebergIssuedPageSink(IcebergIssuedWrite allocation, ObjectLocation location,
-            IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation) {
+            IcebergReservedFileIO io, ColumnarPageSink delegate, IcebergPublicationOperation operation,
+            boolean originalPublication) {
         this.allocation = allocation;
         this.location = location;
         this.io = io;
         this.delegate = delegate;
         this.operation = operation;
+        this.originalPublication = originalPublication;
     }
 
     private void requireOpen() {
@@ -225,7 +234,8 @@ public final class IcebergIssuedPageSink implements ColumnarPageSink {
             if (!io.freeze().isEmpty()) {
                 throw new IllegalStateException("Empty issued Iceberg writer unexpectedly submitted an object");
             }
-            finished = new byte[0];
+            finished = originalPublication && operation == IcebergPublicationOperation.APPEND
+                    ? IcebergEmptyAppendReceipt.issued(allocation).encode() : new byte[0];
         } else {
             byte[] fragment = delegate.finishWithMetadata();
             var members = io.freeze();

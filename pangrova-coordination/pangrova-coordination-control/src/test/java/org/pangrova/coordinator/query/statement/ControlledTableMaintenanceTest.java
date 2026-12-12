@@ -1,6 +1,14 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.coordinator.exception.MaintenancePostSettlementException;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.enums.MaintenanceRunDisposition;
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 
@@ -40,12 +48,16 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableCapabilities;
+import org.pangrova.connector.api.enums.WriterFenceKind;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
@@ -65,8 +77,11 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongUnaryOperator;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -187,6 +202,99 @@ class ControlledTableMaintenanceTest {
         assertThat(runs.get(0).versionBefore()).isEqualTo("uuid:v1");
         assertThat(runs.get(0).actor()).isEqualTo("statement-user");
         assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void compactionStatusReopensPersistedRunWithoutAnExecutionOwnerOrConnectorProcedure() {
+        var table = registerManagedOrders();
+        var run = policies.admitRun(UUID.randomUUID(), table, MaintenanceOperation.COMPACT,
+                "MANUAL", "original-version", "statement-user",
+                Map.of("compaction_execution", "WORKER", "maintenance_tenant", "tenant-a"));
+        // This tests the dispatch/history projection only, not physical SDK qualification.
+        var task = new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(registry, maintenance);
+        var parser = new org.pangrova.parser.syntax.AntlrSqlParser();
+        var statement = (org.pangrova.parser.api.ast.statement.maintenance.CallStatement) parser.parse(
+                "CALL test_cat.compaction_status('default.orders','" + run.runId() + "')");
+        var executing = task.execute(statement, StatementTestSessions.executionContext());
+        assertThat(executing.category()).isEqualTo(org.pangrova.query.api.enums.StatementCategory.SHOW);
+        assertThat(executing.rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("state")).isEqualTo("RUNNING");
+            assertThat(row.getLong("files_compacted")).isNull();
+            assertThat(row.getString("execution_state")).isNull();
+            assertThat(row.getLong("latest_page")).isNull();
+        });
+        var counts = new org.pangrova.connector.api.compaction.CompactionPublicationMetrics(6, 2);
+        policies.finishRun(run, MaintenanceRunState.SUCCEEDED, "published-version", counts.details());
+        // Allocate a fresh Coordinator executor which has no installed compaction host.
+        var restarted = new ControlledTableMaintenance(registry, policies, lease, "coordinator-2",
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+        var read = new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(registry, restarted);
+        var observed = read.execute(statement, StatementTestSessions.executionContext());
+        assertThat(observed.rows()).singleElement().satisfies(row -> {
+            assertThat(row.getString("task_id")).isEqualTo(run.runId().toString());
+            assertThat(row.getString("state")).isEqualTo("SUCCEEDED");
+            assertThat(row.getString("published_version")).isEqualTo("published-version");
+            assertThat(row.getLong("files_compacted")).isEqualTo(6);
+            assertThat(row.getLong("files_produced")).isEqualTo(2);
+        });
+        var latest = (org.pangrova.parser.api.ast.statement.maintenance.CallStatement) parser.parse(
+                "CALL test_cat.compaction_status('default.orders')");
+        assertThat(read.execute(latest, StatementTestSessions.executionContext()).rows())
+                .isEqualTo(observed.rows());
+        assertThat(lease.epoch).isEqualTo(1);
+        assertThat(metadata.procedureCalls).isEmpty();
+        assertThat(metadata.compactionCalls).isZero();
+        assertThat(policies.listRuns(table.tableId(), 10)).hasSize(1);
+    }
+
+    @Test
+    void workerOnlyCompactionCannotCreateLocalMaintenanceRunWithoutQualifiedHost() {
+        var record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
+        metadata.workerOnlyCompaction = true;
+
+        assertThatThrownBy(() -> maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "external"), context()))
+                .isInstanceOf(org.pangrova.common.exception.PangrovaException.class)
+                .hasMessageContaining("qualified independent Worker deployment");
+        assertThat(metadata.procedureCalls).isEmpty();
+        assertThat(metadata.compactionCalls).isZero();
+        assertThat(policies.listRuns(record.tableId(), 10)).isEmpty();
+        assertThat(lease.epoch).isEqualTo(1);
+    }
+
+    @Test
+    void compactionAdoptsAlreadyCommittedFormatTerminalWithoutRewritingIt() {
+        var record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
+        metadata.onExecute = () -> {
+            var original = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+            policies.finishRun(original, MaintenanceRunState.SUCCEEDED, "uuid:v2", Map.of("format_commit", "exact"));
+        };
+        maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "external"), context());
+        var terminal = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+        assertThat(terminal.versionAfter()).isEqualTo("uuid:v2");
+        assertThat(terminal.details()).containsEntry("format_commit", "exact").doesNotContainKey("rows");
+    }
+
+    @Test
+    void postPublicationFailureNeverRewritesAlreadyCommittedFormatTerminal() {
+        var record = adopt("external");
+        policies.applyAdoptionProperties(record, Map.of("maintenance_operations", "COMPACT"), "alice");
+        metadata.onExecute = () -> {
+            var original = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+            policies.finishRun(original, MaintenanceRunState.SUCCEEDED, "uuid:v2", Map.of("format_commit", "exact"));
+            throw new IllegalStateException("Uncertain post-publication acknowledgement");
+        };
+        assertThatThrownBy(() -> maintenance.execute(MaintenanceOperation.COMPACT,
+                Identifier.of("test_cat", "default", "external"), context()))
+                .isInstanceOf(MaintenancePostSettlementException.class);
+        var terminal = policies.findLatestRun(record.tableId(), MaintenanceOperation.COMPACT).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.SUCCEEDED);
+        assertThat(terminal.versionAfter()).isEqualTo("uuid:v2");
+        assertThat(terminal.details()).containsEntry("format_commit", "exact");
     }
 
     @Test
@@ -324,6 +432,12 @@ class ControlledTableMaintenanceTest {
         assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
                 Map.of("arg0", "default.orders", "arg1", "1"), context()))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg0", "default.orders", "arg2", String.valueOf(NOW.toEpochMilli())), context()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg0", "default.orders", "arg3", "1"), context()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("dry_run");
         assertThatThrownBy(() -> maintenance.executeProcedure("remove_orphan_files", ref,
                 Map.of("arg0", "default.orders", "arg1", String.valueOf(NOW.toEpochMilli())), context()))
                 .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
@@ -345,6 +459,63 @@ class ControlledTableMaintenanceTest {
         assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
                 .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
         assertThat(lease.released).isTrue();
+    }
+
+    @Test
+    void automaticExpirationUsesConnectorDeclaredCountAndCutoff() {
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version()));
+
+        maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS,
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("test_cat", "default", "orders"));
+
+        assertThat(metadata.lastProcedureArguments).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "arg0", "default.orders", "arg1", "10",
+                "arg2", String.valueOf(NOW.minus(Duration.ofDays(7)).toEpochMilli()), "arg3", "false"));
+    }
+
+    @Test
+    void expirationDispatchesCountWindowWithoutInspectingFormatIdentity() {
+        // The registered table still reports the same physical format in every
+        // test. Its metadata contract, not its identifier, supplies argument semantics.
+        metadata.expirationPolicy = Optional.of(SnapshotExpirationArgumentPolicy.countRange());
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version()));
+        var ref = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "test_cat", "default", "orders");
+
+        maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref);
+        assertThat(metadata.lastProcedureArguments).containsExactlyInAnyOrderEntriesOf(
+                Map.of("arg0", "default.orders", "arg1", "10", "arg2", "10", "arg3", "false"));
+
+        maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg0", "default.orders", "arg1", "30", "arg2", "20", "arg3", "true"), context());
+        assertThat(metadata.lastProcedureArguments).containsExactlyInAnyOrderEntriesOf(
+                Map.of("arg0", "default.orders", "arg1", "30", "arg2", "20", "arg3", "true"));
+
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg1", "20", "arg2", "30"), context()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("retain_max");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg1", "20", "arg2", "1"), context()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThatThrownBy(() -> maintenance.executeProcedure("expire_snapshots", ref,
+                Map.of("arg1", "2147483648"), context()))
+                .isInstanceOf(AccessDeniedException.class).hasMessageContaining("retention policy");
+        assertThat(metadata.procedureCalls).hasSize(2);
+    }
+
+    @Test
+    void expirationNotDeclaredByConnectorIsRejectedBeforeProcedure() {
+        metadata.expirationPolicy = Optional.empty();
+        registry.tableControl().registrations().registerCreated("test_cat", "default", "orders", "alice",
+                Optional.of(identity("orders")), Optional.of(version()));
+        var ref = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                "test_cat", "default", "orders");
+
+        assertThatThrownBy(() -> maintenance.executeAutomatic(MaintenanceOperation.EXPIRE_SNAPSHOTS, ref))
+                .hasMessageContaining("expire_snapshots is not supported");
+        assertThat(metadata.procedureCalls).isEmpty();
     }
 
     @Test
@@ -454,6 +625,147 @@ class ControlledTableMaintenanceTest {
                 .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
     }
 
+    @Test
+    void workerBindingRequiresAnExplicitConnectorCandidate() {
+        var record = registerManagedOrders();
+        var session = StatementTestSessions.connector("test_cat", "default");
+        var source = new WorkerCompactionStatement.Source(
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("test_cat", "default", "orders"),
+                record, metadata, session, metadata.getTableHandle(session, new SchemaTableName("default", "orders")));
+        var control = registry.tableControl();
+
+        // The connector still declares its guarded procedure path, so no Worker run may be admitted for it.
+        assertThat(WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual"))
+                .isEmpty();
+        assertThat(metadata.compactionCalls).isZero();
+
+        metadata.optionalWorkerCompaction = true;
+        assertThat(metadata.requiresQualifiedWorkerCompaction(session, source.handle())).isFalse();
+        var optional = WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual");
+        assertThat(optional).isPresent();
+        assertThat(optional.orElseThrow().table().tableId()).isEqualTo(record.tableId());
+
+        metadata.optionalWorkerCompaction = false;
+        metadata.workerOnlyCompaction = true;
+        var hosted = WorkerCompactionStatement.bind(registry, control, source, MaintenanceOperation.COMPACT, "manual");
+        assertThat(hosted).isPresent();
+        assertThat(hosted.orElseThrow().table().tableId()).isEqualTo(record.tableId());
+    }
+
+    @Test
+    void uninstalledDistributedRouteKeepsEstablishedGuardedConnectorCompaction() {
+        var record = registerManagedOrders();
+        // An optional candidate still has its established guarded path if no Worker route is provisioned.
+        metadata.optionalWorkerCompaction = true;
+        var candidate = new PagedCompaction(3, ordinal -> 500);
+        metadata.compaction = Optional.of(candidate);
+        assertThat(compactOrders()).singleElement().satisfies(row ->
+                assertThat(row.getString("result")).isEqualTo("compact succeeded"));
+        assertThat(metadata.compactionCalls).isZero();
+        assertThat(candidate.stages).isZero();
+        assertThat(candidate.published).isNull();
+        assertConfirmedSuccess(record);
+    }
+
+    @Test
+    void compactionPublishesEveryDurablePageExactlyOnce() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(66, ordinal -> 500);
+        var rows = compactOrders();
+
+        assertThat(fixture.loads).isEqualTo(132);
+        assertThat(fixture.stages).isEqualTo(66);
+        assertThat(fixture.published).containsExactlyElementsOf(fixture.states.values().stream()
+                .map(state -> new CompactionMaintenance.Settlement(
+                        state.issued().page(), state.settled().orElseThrow()))
+                .toList());
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getLong("pages")).isEqualTo(66);
+            assertThat(row.getLong("groups")).isEqualTo(66);
+            assertThat(row.getLong("input_files")).isEqualTo(132);
+            assertThat(row.getLong("input_bytes")).isEqualTo(33_000);
+            assertThat(row.getLong("output_files")).isEqualTo(66);
+            assertThat(row.getLong("output_bytes")).isEqualTo(16_896);
+            assertThat(row.getLong("published_input_files")).isEqualTo(132);
+            assertThat(row.getLong("published_output_files")).isEqualTo(66);
+        });
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
+    }
+
+    @Test
+    void unrepresentableStagingStatisticsRemainUnknownAfterSubsequentPages() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(130, ordinal -> ordinal < 2 ? Long.MAX_VALUE / 2 + 1 : 500);
+        var rows = compactOrders();
+
+        assertThat(fixture.published).hasSize(130);
+        assertThat(fixture.stages).isEqualTo(130);
+        assertThat(rows).singleElement().satisfies(row -> {
+            for (String name : List.of("pages", "groups", "input_files", "input_bytes",
+                    "output_files", "output_bytes")) {
+                assertThat(row.containsColumn(name)).isTrue();
+                assertThat(row.getLong(name)).isNull();
+            }
+            assertThat(row.getLong("published_input_files")).isEqualTo(260);
+            assertThat(row.getLong("published_output_files")).isEqualTo(130);
+        });
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.SUCCEEDED));
+    }
+
+    @Test
+    void settledEmptyPageReportsMeasuredZeroWork() {
+        registerManagedOrders();
+        var fixture = registerPagedCompaction(0, ordinal -> 500);
+        var rows = compactOrders();
+
+        assertThat(fixture.published).singleElement()
+                .satisfies(settlement -> assertThat(settlement.receipts()).isEmpty());
+        assertThat(fixture.stages).isZero();
+        assertThat(rows).singleElement().satisfies(row -> {
+            assertThat(row.getLong("pages")).isEqualTo(1);
+            assertThat(row.getLong("groups")).isZero();
+            assertThat(row.getLong("input_bytes")).isZero();
+            assertThat(row.getLong("published_input_files")).isZero();
+        });
+    }
+
+    @Test
+    void compactionCannotPublishWithoutEveryDurableSettlement() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(3, ordinal -> 500);
+        fixture.unsettledOrdinal = 1;
+
+        assertThatThrownBy(this::compactOrders).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("settlement");
+        assertThat(fixture.stages).isEqualTo(2);
+        assertThat(fixture.published).isNull();
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
+    }
+
+    @Test
+    void publicationRequiresCompleteReplayOfDurableSettlements() {
+        var record = registerManagedOrders();
+        var fixture = registerPagedCompaction(3, ordinal -> 500);
+        fixture.missingReplayOrdinal = 1;
+
+        assertThatThrownBy(this::compactOrders).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("missing during publication replay");
+        assertThat(fixture.stages).isEqualTo(3);
+        assertThat(fixture.published).isNull();
+        assertThat(policies.listRuns(record.tableId(), 10)).singleElement()
+                .satisfies(run -> assertThat(run.state()).isEqualTo(MaintenanceRunState.FAILED));
+    }
+
+    private PagedCompaction registerPagedCompaction(int groups, LongUnaryOperator inputBytes) {
+        var fixture = new PagedCompaction(groups, inputBytes);
+        metadata.compaction = Optional.of(fixture);
+        maintenance.setCompactionPageAuthority(fixture);
+        return fixture;
+    }
+
     private TableControlRecord registerManagedOrders() {
         return registry.tableControl().registrations().registerCreated(
                 "test_cat", "default", "orders", "alice",
@@ -543,12 +855,20 @@ class ControlledTableMaintenanceTest {
         @Override public ConnectorPageSourceProvider getPageSourceProvider() { return null; }
     }
 
-    private static final class TestMetadata implements ConnectorMetadata {
+    private static final class TestMetadata implements ConnectorMetadata,
+            CompactionMaintenanceProvider {
 
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();
         private final List<String> procedureCalls = new ArrayList<>();
+        private Map<String, String> lastProcedureArguments;
+        private Optional<SnapshotExpirationArgumentPolicy> expirationPolicy =
+                Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
         private Runnable onExecute = () -> { };
+        private Optional<CompactionMaintenance> compaction = Optional.empty();
+        private int compactionCalls;
+        private boolean workerOnlyCompaction;
+        private boolean optionalWorkerCompaction;
         private Supplier<Optional<TableVersionToken>> version =
                 () -> Optional.of(TableVersionToken.of("ICEBERG", "uuid", "v1"));
 
@@ -596,6 +916,19 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
+
+        @Override
         public Optional<TableIdentity> getTableIdentity(ConnectorSession session,
                 ConnectorTableHandle handle) {
             String key = ((Handle) handle).key;
@@ -610,8 +943,39 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
+        public TableCapabilities getTableCapabilities(ConnectorSession session, ConnectorTableHandle handle) {
+            return new TableCapabilities(false, false, false, false, false, false, Set.of(),
+                    Set.of("COMPACT", "OPTIMIZE", "VACUUM", "REMOVE_ORPHAN_FILES", "EXPIRE_SNAPSHOTS",
+                            "REWRITE_MANIFESTS"), WriterFenceKind.NONE);
+        }
+
+        @Override
+        public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+                ConnectorSession session, ConnectorTableHandle table) {
+            return expirationPolicy;
+        }
+
+        @Override
+        public boolean requiresQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+            return workerOnlyCompaction;
+        }
+
+        @Override
+        public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+            return optionalWorkerCompaction || ConnectorMetadata.super.supportsQualifiedWorkerCompaction(session, table);
+        }
+
+        @Override
+        public Optional<CompactionMaintenance> compactionMaintenance(ConnectorSession session,
+                ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+            compactionCalls++;
+            return compaction;
+        }
+
+        @Override
         public List<TypedRow> executeProcedure(ConnectorSession session, String procedureName,
                 Map<String, String> arguments) {
+            lastProcedureArguments = Map.copyOf(arguments);
             onExecute.run();
             procedureCalls.add(procedureName + "|" + arguments.get("arg0")
                     + (arguments.containsKey("arg1") ? "|" + arguments.get("arg1") : ""));
@@ -619,6 +983,104 @@ class ControlledTableMaintenanceTest {
                     .putString("result", procedureName + " succeeded")
                     .putString("table", arguments.get("arg0"))
                     .build());
+        }
+    }
+
+    // Exercises the real control-plane aggregation against a deterministic in-process authority.
+    // It does not qualify provider commit semantics or physical Worker drainage.
+    private static final class PagedCompaction implements CompactionMaintenance, CompactionPageAuthority {
+        private final Map<CompactionPlanPage.Cursor, State> states = new LinkedHashMap<>();
+        private final int groups;
+        private final LongUnaryOperator inputBytes;
+        private int loads;
+        private int stages;
+        private long unsettledOrdinal = -1;
+        private long missingReplayOrdinal = -1;
+        private List<Settlement> published;
+
+        private PagedCompaction(int groups, LongUnaryOperator inputBytes) {
+            this.groups = groups;
+            this.inputBytes = inputBytes;
+        }
+
+        @Override
+        public CompactionPlan plan(ConnectorMaintenanceRun run, TableIdentity admittedTable,
+                CompactionPlan.Budget budget, Runnable requireAuthority) {
+            requireAuthority.run();
+            return new CompactionPlan(run, admittedTable,
+                    new TableVersionToken(admittedTable.format(), run.versionBefore()),
+                    Sha256Digests.sha256Hex("plan"), budget);
+        }
+
+        @Override
+        public CompactionPlanPage nextPage(CompactionPlanPage.Cursor cursor, Runnable requireAuthority) {
+            requireAuthority.run();
+            if (groups == 0) {
+                return new CompactionPlanPage(cursor, List.of(), Optional.empty());
+            }
+            long ordinal = cursor.ordinal();
+            var scope = new CompactionPlan.Scope(Sha256Digests.sha256Hex("layout"),
+                    Sha256Digests.sha256Hex("partition"), OptionalInt.empty());
+            var group = new CompactionPlan.Group(ordinal, scope, Sha256Digests.sha256Hex("input-" + ordinal),
+                    "input-" + ordinal, 2, inputBytes.applyAsLong(ordinal), 64);
+            var next = ordinal + 1 < groups
+                    ? Optional.of(new CompactionPlanPage.Cursor(cursor.plan(), ordinal + 1,
+                            Optional.of("next-" + (ordinal + 1))))
+                    : Optional.<CompactionPlanPage.Cursor>empty();
+            return new CompactionPlanPage(cursor, List.of(group), next);
+        }
+
+        @Override
+        public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+            loads++;
+            if (loads > groups && cursor.ordinal() == missingReplayOrdinal) {
+                return Optional.empty();
+            }
+            return Optional.ofNullable(states.get(cursor));
+        }
+
+        @Override
+        public State issue(CompactionPlanPage page) {
+            var attempts = page.groups().stream().map(group ->
+                    new CompactionStage.Attempt(page.cursor().plan(), group, new UUID(0, group.ordinal())))
+                    .toList();
+            var state = new State(new Issued(page, attempts), Optional.empty());
+            states.put(page.cursor(), state);
+            return state;
+        }
+
+        @Override
+        public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable requireActive) {
+            requireActive.run();
+            stages++;
+            long ordinal = attempt.group().ordinal();
+            return new CompactionStage.Receipt(attempt.identity(), Sha256Digests.sha256Hex("output-" + ordinal),
+                    "receipt-" + ordinal, 1, 256);
+        }
+
+        @Override
+        public State settleAfterDrains(Issued issued, List<CompactionStage.Receipt> receipts) {
+            var cursor = issued.page().cursor();
+            if (cursor.ordinal() == unsettledOrdinal) {
+                return states.get(cursor);
+            }
+            var settled = new State(issued, Optional.of(receipts));
+            states.put(cursor, settled);
+            return settled;
+        }
+
+        @Override
+        public Publication publish(CompactionPlan plan, SettlementSource settlements, Runnable requireAuthority) {
+            requireAuthority.run();
+            var verified = new ArrayList<Settlement>();
+            settlements.visit(verified::add);
+            requireAuthority.run();
+            published = List.copyOf(verified);
+            long inputs = published.stream().flatMap(settlement -> settlement.page().groups().stream())
+                    .mapToLong(CompactionPlan.Group::inputFiles).sum();
+            long outputs = published.stream().flatMap(settlement -> settlement.receipts().stream())
+                    .mapToLong(CompactionStage.Receipt::outputFiles).sum();
+            return new Publication(inputs, outputs, false);
         }
     }
 
@@ -654,14 +1116,15 @@ class ControlledTableMaintenanceTest {
         }
 
         @Override
-        public boolean tryRenew(String leaseKey, String holderId, long epoch, Duration duration) {
+        public boolean tryRenew(String leaseKey, String holderId, long leaseEpoch, Duration duration) {
             renewals.incrementAndGet();
             LeaseEntry entry = active.get(leaseKey);
-            return renewalAllowed && entry != null && entry.holderId().equals(holderId) && entry.epoch() == epoch;
+            return renewalAllowed && entry != null && entry.holderId().equals(holderId)
+                    && entry.epoch() == leaseEpoch;
         }
 
         @Override
-        public boolean release(String leaseKey, String holderId, long epoch) {
+        public boolean release(String leaseKey, String holderId, long leaseEpoch) {
             if (failRelease) {
                 throw new IllegalStateException("controlled lease release failure");
             }

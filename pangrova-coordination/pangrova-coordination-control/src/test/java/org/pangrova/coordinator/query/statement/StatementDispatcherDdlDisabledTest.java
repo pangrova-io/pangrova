@@ -34,8 +34,10 @@ class StatementDispatcherDdlDisabledTest {
     void createTableIsRoutable() {
         Statement stmt = new CreateTableStatement(
                 new Identifier(List.of("db", "orders")),
-                List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
-                false, List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(new CreateTableStatement.ColumnDefinition("id",
+                        org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"), true, Optional.empty(),
+                Optional.empty())),
+                false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         assertThat(dispatcher.isRoutable(stmt)).isTrue();
     }
 
@@ -57,8 +59,10 @@ class StatementDispatcherDdlDisabledTest {
     void isRoutableDetectsCreateTable() {
         Statement stmt = new CreateTableStatement(
                 new Identifier(List.of("db", "t")),
-                List.of(new CreateTableStatement.ColumnDefinition("id", org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"))),
-                false, List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(new CreateTableStatement.ColumnDefinition("id",
+                        org.pangrova.parser.build.type.RawSqlTypeParser.parse("BIGINT"), true, Optional.empty(),
+                Optional.empty())),
+                false, List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         assertThat(dispatcher.isRoutable(stmt)).isTrue();
     }
 

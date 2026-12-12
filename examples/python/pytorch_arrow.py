@@ -7,15 +7,17 @@ worker owns its own Client and one caller-assigned query or Dataset range.
 import argparse
 import json
 import os
+import sys
 from pathlib import Path
 
-import pyarrow as pa
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from pangrova import Client
 from pangrova.dataset import DatasetRangeRequest
 from pangrova.dataset_client import get_materialized_dataset_manifest, iter_dataset_range
+from arrow_numeric import dense_column
+from trainer_rank import RankAssignment, RankCursors, RankLayout
 
 
 def _connect(max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024):
@@ -30,33 +32,30 @@ def _connect(max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024):
                   max_batch_rows=max_batch_rows, max_batch_bytes=max_batch_bytes)
 
 
-def _worker_index(assigned):
+def _worker_index(layout):
     worker = get_worker_info()
-    index = 0 if worker is None else worker.id
-    count = 1 if worker is None else worker.num_workers
-    if count != len(assigned):
-        raise ValueError("Supply one explicit, disjoint input per external loader worker")
-    return index
+    if worker is not None and sys.platform == "darwin":
+        # Spawn passes the rank's tracker pipe to this worker. The native
+        # torch_shm_manager executable must not keep it alive after rank exit.
+        from multiprocessing import resource_tracker
+        os.set_inheritable(resource_tracker.getfd(), False)
+    return layout.global_slot(0, 1) if worker is None else layout.global_slot(worker.id, worker.num_workers)
 
 
-def _numeric_tensors(batch, columns, *, preserve_int64=False):
-    # One bounded batch converts at a time; arbitrary media uses the FILE reader.
-    arrays = [batch.column(column) for column in columns]
-    if any(array.null_count or not (pa.types.is_integer(array.type) or pa.types.is_floating(array.type))
-           for array in arrays):
-        raise ValueError("Example requires non-null integer or floating-point projection")
-    return tuple(torch.tensor(array.to_numpy(zero_copy_only=False),
-                              dtype=torch.int64 if preserve_int64 and pa.types.is_int64(array.type)
-                              else torch.float32) for array in arrays)
+def _numeric_tensors(batch, columns):
+    # The Arrow view is read-only. Give PyTorch owned, writable tensors,
+    # preserving feature precision and large integral identifiers as supplied.
+    return tuple(torch.tensor(dense_column(batch, column)) for column in columns)
 
 
 class NumericArrowBatches(IterableDataset):
     def __init__(self, queries, columns):
         self.queries = tuple(queries)
+        self.layout = RankLayout.for_inputs(len(self.queries))
         self.columns = tuple(columns)
 
     def __iter__(self):
-        index = _worker_index(self.queries)
+        index = _worker_index(self.layout)
         # Do not serialize a Client or Flight reader into another process.
         with _connect() as client:
             # A managed Query requests logical cancellation if a graceful
@@ -71,22 +70,31 @@ class NumericArrowBatches(IterableDataset):
 class DatasetOrdinalBatches(IterableDataset):
     """External, caller-assigned materialized ranges; not a training scheduler."""
 
-    def __init__(self, manifest, ranges, columns, *, max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024):
-        self.requests = tuple(DatasetRangeRequest(manifest, start, stop, tuple(columns)) for start, stop in ranges)
-        ordered = sorted(self.requests, key=lambda request: request.start)
-        if not ordered or any(left.stop > right.start for left, right in zip(ordered, ordered[1:])):
-            raise ValueError("Caller-assigned Dataset ranges must be nonempty and disjoint")
+    def __init__(self, manifest, ranges, columns, *, max_batch_rows=8192, max_batch_bytes=16 * 1024 * 1024,
+                 checkpoint_dir=None, resume=False, slots=None):
+        if ranges is None:
+            self.layout = RankLayout.for_slots(slots)
+            requests = RankAssignment.whole_version(self.layout, manifest, columns)
+        else:
+            requests = tuple(DatasetRangeRequest(manifest, start, stop, tuple(columns)) for start, stop in ranges)
+            self.layout = RankLayout.for_inputs(len(requests))
+        self.progress = RankCursors(self.layout, requests, checkpoint_dir, resume=resume)
+        self.with_slot = checkpoint_dir is not None
         self.max_batch_rows = max_batch_rows
         self.max_batch_bytes = max_batch_bytes
 
     def __iter__(self):
-        request = self.requests[_worker_index(self.requests)]
+        slot = _worker_index(self.layout) - self.layout.rank * self.layout.slots
+        checkpoint = self.progress.cursors[slot]
+        request = None if checkpoint is None else checkpoint.remaining_request()
+        if request is None:
+            return
         # Every immutable page reauthorizes through a new process-local Client.
         # The external application, not this iterator, owns durable progress.
         with iter_dataset_range(lambda: _connect(self.max_batch_rows, self.max_batch_bytes), request) as batches:
             for start, stop, batch in batches:
-                # Keep BIGINT identifiers exact, unlike the small float32 SQL example.
-                yield start, stop, *_numeric_tensors(batch, request.columns, preserve_int64=True)
+                values = (start, stop, *_numeric_tensors(batch, request.columns))
+                yield (slot, *values) if self.with_slot else values
 
 
 def main():
@@ -95,31 +103,35 @@ def main():
     inputs.add_argument("--queries", type=Path, help="JSON array of caller-assigned, authorized disjoint SELECT statements")
     inputs.add_argument("--dataset", help="Exact materialized Dataset catalog.schema.name")
     parser.add_argument("--version", type=int)
-    parser.add_argument("--ranges", type=Path, help="JSON array of explicit half-open ordinal ranges, one per worker")
+    parser.add_argument("--ranges", type=Path, help="Optional explicit global range file; by default read the entire materialized version across ranks")
     parser.add_argument("--column", action="append", required=True)
     parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument("--checkpoint-dir", type=Path, help="Dedicated POSIX rank-state directory (Dataset only)")
+    parser.add_argument("--resume", action="store_true", help="Require and resume a checkpoint for this exact rank")
     args = parser.parse_args()
+    if args.resume and args.checkpoint_dir is None:
+        raise ValueError("--resume requires --checkpoint-dir")
     if args.workers < 0:
         raise ValueError("Worker count must be nonnegative")
     count = max(1, args.workers)
     if args.queries is not None:
-        if args.version is not None or args.ranges is not None:
-            raise ValueError("Dataset version/ranges require --dataset")
+        if args.version is not None or args.ranges is not None or args.checkpoint_dir is not None:
+            raise ValueError("Dataset version/ranges/checkpoints require --dataset")
         queries = json.loads(args.queries.read_text(encoding="utf-8"))
-        if not isinstance(queries, list) or len(queries) != count:
-            raise ValueError("One explicit SELECT per worker (one when workers=0) is required")
+        if not isinstance(queries, list) or RankLayout.for_inputs(len(queries)).slots != count:
+            raise ValueError("One explicit SELECT per global rank/loader slot is required")
         if any(not isinstance(query, str) or not query.strip() for query in queries):
             raise ValueError("Query list must contain nonempty SQL statements")
         dataset = NumericArrowBatches(queries, args.column)
     else:
-        if args.version is None or args.version <= 0 or args.ranges is None or len(args.dataset.split(".")) != 3:
-            raise ValueError("Provide --dataset catalog.schema.name, positive --version and --ranges")
-        ranges = json.loads(args.ranges.read_text(encoding="utf-8"))
-        if not isinstance(ranges, list) or len(ranges) != count:
-            raise ValueError("One explicit Dataset range per worker is required")
+        if args.version is None or args.version <= 0 or len(args.dataset.split(".")) != 3:
+            raise ValueError("Provide --dataset catalog.schema.name, positive --version")
+        ranges = json.loads(args.ranges.read_text(encoding="utf-8")) if args.ranges is not None else None
+        if args.ranges is not None and (not isinstance(ranges, list) or RankLayout.for_inputs(len(ranges)).slots != count):
+            raise ValueError("One explicit Dataset range per global rank/loader slot is required")
         with _connect() as client:
             manifest = get_materialized_dataset_manifest(client, *args.dataset.split("."), args.version)
-        dataset = DatasetOrdinalBatches(manifest, ranges, args.column)
+        dataset = DatasetOrdinalBatches(manifest, ranges, args.column, checkpoint_dir=args.checkpoint_dir, resume=args.resume, slots=count)
 
     options = {"num_workers": args.workers, "batch_size": None}
     if args.workers:
@@ -128,6 +140,12 @@ def main():
     for values in DataLoader(dataset, **options):
         if args.queries is not None:
             print([tuple(tensor.shape) for tensor in values])
+        elif args.checkpoint_dir is not None:
+            slot, start, stop, *tensors = values
+            print(start, stop, [tuple(tensor.shape) for tensor in tensors], flush=True)
+            # The example consumer has returned. A real trainer must coordinate
+            # this position with its optimizer/model state, not merely dequeue.
+            dataset.progress.consumed(slot, start, stop)
         else:
             start, stop, *tensors = values
             print(start, stop, [tuple(tensor.shape) for tensor in tensors])

@@ -9,7 +9,10 @@ import org.pangrova.common.api.annotation.Experimental;
  * Represents a value domain constraint for a single column.
  *
  * <p>Used by the engine to push predicate information down to connectors,
- * enabling source-level filtering (partition pruning, file skipping, etc.).</p>
+ * enabling source-level filtering (partition pruning, file skipping, etc.).
+ * Temporal bounds use Java LocalDate, LocalTime, LocalDateTime or Instant,
+ * and decimal bounds use BigDecimal. Planner and storage SDK representations
+ * remain within their respective modules.</p>
  */
 @Experimental
 public sealed interface Domain {

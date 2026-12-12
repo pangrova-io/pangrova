@@ -27,10 +27,11 @@ import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.data.ConnectorPageSource;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.types.value.TypedRow;
-import org.pangrova.batch.api.enums.BatchFormat;
+import org.pangrova.batch.api.page.enums.BatchFormat;
 import org.pangrova.batch.api.page.NativePage;
 import org.pangrova.batch.api.page.Page;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplit;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.ConnectorSplitSource;
@@ -339,6 +340,17 @@ class TableWarmupExecutorTest {
                 out.add(new SchemaTableName(key.substring(0, dot), key.substring(dot + 1)));
             }
             return out;
+        }
+        @Override public void createSchema(
+                ConnectorSession s, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("not used");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(
+                ConnectorSession s, String schemaName) {
+            if (!listSchemaNames(s).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
         @Override public ConnectorTableHandle getTableHandle(ConnectorSession s, SchemaTableName name) {
             String key = name.schema() + "." + name.table();

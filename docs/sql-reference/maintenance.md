@@ -14,7 +14,7 @@ Maintenance syntax and catalog procedures have different execution paths.
 | `COMPACT` / `OPTIMIZE` / `VACUUM` | Routed through `ControlledTableMaintenance`: ACTIVE LINKED/MANAGED records only, policy-checked, under a distributed lease. Connector-specific physical cleanup is not production-qualified. |
 | Automatic scan | Maintenance leader only; scans ACTIVE LINKED/MANAGED records, runs due policy operations, records `AUTOMATIC` history |
 | `ANALYZE` | Collects connector statistics for ACTIVE LINKED/MANAGED tables and persists them against the stable table ID and observed version |
-| Catalog-qualified `CALL` | Enforces ownership, maintenance policy, identity and a distributed lease before connector execution |
+| Catalog-qualified `CALL` | Enforces ownership and table authorization. Mutation procedures also require maintenance policy, identity and a distributed lease. |
 | Clustering / `RECLUSTER` | Bounded Iceberg v2 rewrite through the controlled maintenance path |
 
 **A successful standalone maintenance response does not prove complete physical cleanup.**
@@ -91,6 +91,64 @@ writer that commits in between aborts the run.
 COMPACT prod.analytics.events;
 ```
 
+#### Read a durable distributed compaction result
+
+For a qualified Worker compaction, retrieve the latest receipt for the
+table or the exact task ID returned by the original operation:
+
+```sql
+CALL prod.system.compaction_status('analytics.events');
+CALL prod.system.compaction_status('analytics.events', '4c9453d1-d9e8-45aa-8cef-1e2cd03cced0');
+```
+
+The second form is an exact read of one original run. The first returns the
+most recently admitted Worker compaction in the current tenant and table.
+The result includes its task ID, state, mode, source version, published
+version and exact published file counts when the format durably retained
+them. Pending or unavailable counts are `NULL`; a missing run returns no
+rows. For durable deployments it also reports the observed execution
+ownership state, whether the original maintenance lease is still live,
+and the latest issued page's groups, issued Workers, confirmed drains and
+settled groups. These are bounded observations of the **latest page**, not
+totals for the run, nor proof that publication or physical retirement is
+safe. A missing page or unavailable physical observation has `NULL`
+fields. No raw lease, Worker identity, or execution token is returned.
+`ORIGINAL_ACTIVE` and `RECOVERY_ACTIVE` refer to the observed execution
+anchor, not format publication authority. `EXPIRED`, `RETIRED` (anchor
+and tenant permit both absent), and `UNRESOLVED` do not by themselves
+establish physical safety. `UNAVAILABLE` means an original owner was
+not recorded. This operation requires the table's existing `ALTER` privilege and
+an authenticated tenant, and reopens only its current controlled table
+identity. It does not acquire a maintenance lease, restart physical work,
+or claim that an unresolved run's resources have drained.
+
+After a Coordinator restart, a new qualified maintenance request may
+retire an original run that never issued its first physical page. The
+durable backend checks execution retirement and the original table lease
+together with the absence of physical page and task records. The original
+run remains visible as `FAILED` with its original source and no published
+version; the new request must acquire fresh ownership. Issued physical
+work remains unresolved until its own recovery and publication authority
+can establish a terminal disposition.
+
+Routing to that host is decided by the connector, never by the presence of a qualified
+deployment. A table whose connector still provides its own guarded compaction procedure keeps
+that procedure, so installing a Worker compaction deployment cannot admit a second compaction
+authority for it. Only a connector that states it has no local rewrite path is bound to the
+Worker run.
+
+A durable Worker compaction run is closed by its format, never by a Coordinator-side
+write. When the original plan proves that no group needs a rewrite, the format's own
+compaction authority records the durably issued empty page as the terminal receipt. A
+format that cannot record that terminal is refused before its plan is opened and before
+any Worker action is issued, so its admitted run stays recoverable by a later qualified
+request instead of remaining permanently unsettled.
+
+When COMPACT rewrites a supported Iceberg file, an identity partition field need
+not be present inside the data file. Its value is taken from the selected
+snapshot's partition metadata using Iceberg field IDs, including when the
+field is required. This does not infer partition values from directory names.
+
 For ordinary Iceberg tables, COMPACT streams surviving rows from unsorted,
 same-partition, whole Parquet files into rolling output files. Position deletes
 are applied per input file; when several Iceberg v3 deletion vectors share a
@@ -116,6 +174,20 @@ snapshots and, if outside that window, the immediate successor of the original
 snapshot. If the exact commit cannot be identified, its snapshot and file
 metrics remain unknown; the observation never reissues the write. This does
 not qualify atomic publication for retained Paimon tables.
+
+Dedicated COMPACT for ordinary Paimon fixed and dynamic bucket tables (including
+global-key buckets) uses a compaction-only SDK writer, even when ingestion retains
+the table's `write-only = true` setting. The table setting is unchanged; the
+maintenance call does not enable background compaction in ingestion or change
+snapshot expiration.
+
+For admitted fixed-bucket distributed compaction, the SDK restores the files
+from the plan's exact input snapshot rather than a mutable filesystem latest
+pointer. The admitted complete group can contain as few as two files, so its
+private SDK writer uses forced full rewriting instead of the SDK's default
+three-file heuristic. The original table options stay unchanged. The same
+original snapshot and physical before/after effects are verified before
+publication; this does not qualify additional table layouts.
 
 For ordinary append-only Paimon tables using `bucket = -1`, the connector uses
 Paimon's dedicated append compaction planner and tasks rather than its bucketed
@@ -232,6 +304,10 @@ RECLUSTER TABLE prod.analytics.events;
 
 **Partition filtering (qualified Iceberg v2 shapes):**
 
+An admitted whole Parquet file may store its identity partition column only in
+the selected snapshot's partition metadata. RECLUSTER restores that value by
+the Iceberg field ID before sorting and writing the replacement file.
+
 The connector admits exact constraints on current identity partition columns:
 typed equality, `IS NULL`, and ordered integer, long, date, decimal or
 timezone-free microsecond TIMESTAMP bounds (`<`, `<=`, `>`, `>=`, or `BETWEEN`).
@@ -345,8 +421,14 @@ CALL prod_iceberg.warmup_table('analytics.events');
 |-----------|-----------|-------------|
 | `compact` | `table_name` | Rewrite data files for supported delete-file modes; full distributed qualification remains open |
 | `expire_snapshots` | `table_name [, retain_last] [, older_than_millis] [, dry_run]` | Expire snapshot metadata only; `retain_last` defaults to 10 |
-| `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Candidate enumeration and existing physical cleanup path; minimum cutoff age 24 hours. Physical deletion and complete outcome reporting remain unqualified. |
+| `remove_orphan_files` | `table_name [, older_than_millis] [, dry_run]` | Enumerates old candidates; minimum cutoff age 24 hours. Stops on the first unconfirmed deletion rather than returning success. |
 | `rewrite_manifests` | `table_name` | Compact small manifests |
+
+Iceberg orphan removal is not an atomic transaction. If an individual delete
+throws, earlier acknowledged deletions are not rolled back. The error reports
+how many were acknowledged; the failing object may or may not have been
+deleted. Inspect the table and run a fresh dry run before another cleanup.
+Acknowledged path deletes are **not** proof of exact object-version reclamation.
 
 For a managed S3 Iceberg table with a receipt-backed JDBC publication, `COMPACT`
 and `OPTIMIZE` plan compaction using the original versions of the current
@@ -366,6 +448,12 @@ advance the accepted publication together with the SDK pointer. For data
 compaction, rewritten files use the
 original planning snapshot's data sequence number so later delete files still apply.
 
+For an ordinary JDBC Iceberg table, five small files in one partition meet
+the default BinPack minimum. After five single-row commits, `COMPACT` can
+report `files_compacted = 5` and `files_produced = 1`. Read the result row
+from the command. Use `FOR VERSION AS OF` with the snapshot IDs from before
+and after compaction to compare their contents.
+
 Iceberg expiration is metadata-only. Dry runs use the official SDK planner on
 an immutable observed metadata base, including retained tags, branches and
 retention defaults. A successful mutation reports the number of expired
@@ -383,7 +471,7 @@ JDBC metadata CAS have separate qualification boundaries.
 |-----------|-----------|-------------|
 | `compact` | `table_name` | Compact table files |
 | `expire_snapshots` | `table_name [, retain_max] [, retain_min] [, dry_run]` | Local SDK expiry (may remove files); defaults come from the table policy (10 snapshots by default). Dry-run snapshot counts are estimates. Exact physical reclamation remains unqualified. |
-| `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Local SDK cleanup path; minimum cutoff age 24 hours. Exact-version physical reclamation is not production-qualified. |
+| `remove_orphan_files` | `table_name [, older_than_ms] [, dry_run]` | Local SDK cleanup path; minimum cutoff age 24 hours. A non-dry run checks that every candidate path is absent through the same table FileIO. A still-present path or failed check means cleanup is unconfirmed. These path observations are not proof of exact-version physical reclamation. |
 
 Snapshot rollback, cherry-pick, branch and tag mutation through CALL have no
 maintenance-policy contract and are rejected. Use the dedicated authorized SQL
@@ -396,6 +484,12 @@ and `delete_branch`. This list describes implemented connector operations;
 the SQL `CALL` admission rules above still apply. The unsupported Paimon
 operations listed below are excluded from discovery as well as rejected on
 direct connector invocation.
+
+`create_branch` and `delete_branch` accept only a user-managed branch name. A
+blank name and the default `main` branch are rejected before the connector is
+invoked: retained publication reads the table through `main`, so a branch
+procedure must not be able to remove the branch the publication authority
+depends on. A rejected call leaves snapshots and data files untouched.
 
 Each maintenance attempt has a unique lease holder, including concurrent requests
 on the same coordinator. The lease is renewed during execution and checked before
@@ -414,3 +508,11 @@ Procedures that are not implemented for a connector fail with an unsupported-ope
 instead of reporting a no-op success; `merge_branch`, `repair`,
 `rewrite_file_index`, `reset_consumer`, and `rescale_bucket` are currently
 unsupported on Paimon.
+
+## Compaction scope ceiling
+
+A COMPACT run refuses a source scope larger than 1,500,000 snapshot data files **before** any staging output is written. That bound is the largest scope one official Iceberg single-snapshot `RewriteFiles` commit was measured to accept on a 2 GiB heap; the official SDK offers no bounded or streaming commit contract, so a larger scope is rejected rather than silently split into several snapshots.
+
+## Accepted-table procedure eligibility
+
+For an accepted (enrolled) Iceberg table only `compact` has a receipt-backed publication path. `rewrite_manifests`, `expire_snapshots`, `remove_orphan_files`, `rollback_to_snapshot`, `set_current_snapshot` and `cherrypick_snapshot` are rejected for such tables, and the rejection names the requested procedure.

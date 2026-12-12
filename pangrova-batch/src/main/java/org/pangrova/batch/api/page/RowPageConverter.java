@@ -12,7 +12,7 @@ import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.block.ArrayBlock;
 import org.pangrova.batch.api.block.Block;
-import org.pangrova.batch.api.enums.BlockTypeId;
+import org.pangrova.batch.api.block.enums.BlockTypeId;
 import org.pangrova.batch.api.block.DoubleBlock;
 import org.pangrova.batch.api.block.IntBlock;
 import org.pangrova.batch.api.block.LongBlock;

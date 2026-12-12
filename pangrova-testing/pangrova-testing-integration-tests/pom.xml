@@ -103,6 +103,22 @@
         <dependency><groupId>org.pangrova</groupId><artifactId>pangrova-server-coordinator</artifactId><scope>test</scope></dependency>
         <dependency>
             <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-server-coordinator</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>process-fixtures</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-server-worker</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>process-fixtures</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
             <artifactId>pangrova-ai-api</artifactId>
             <scope>test</scope>
         </dependency>
@@ -166,6 +182,14 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-connector-lance</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-connector-lance</artifactId>
+            <classifier>tests</classifier>
+            <type>test-jar</type>
+            <version>${project.version}</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -240,7 +264,7 @@
             <artifactId>pangrova-coordination-control</artifactId>
             <version>${project.version}</version>
             <type>test-jar</type>
-            <classifier>query-fixtures</classifier>
+            <classifier>tests</classifier>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -276,6 +300,15 @@
         <dependency>
             <groupId>org.pangrova</groupId>
             <artifactId>pangrova-protocol</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Recorded Native exporter capture, published by its owning module instead of copied by path. -->
+        <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-protocol</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>native-capture</classifier>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -358,6 +391,14 @@
             <scope>test</scope>
         </dependency>
         <dependency>
+            <groupId>org.pangrova</groupId>
+            <artifactId>pangrova-connector-paimon</artifactId>
+            <version>${project.version}</version>
+            <type>test-jar</type>
+            <classifier>tests</classifier>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
             <groupId>org.apache.paimon</groupId>
             <artifactId>paimon-lance</artifactId>
             <version>${paimon.version}</version>
@@ -366,7 +407,6 @@
         <dependency>
             <groupId>com.lancedb</groupId>
             <artifactId>lance-core</artifactId>
-            <version>0.39.0</version>
             <scope>test</scope>
             <exclusions>
                 <exclusion>
@@ -542,17 +582,6 @@
     </profiles>
 
     <build>
-        <testResources>
-            <testResource>
-                <directory>src/test/resources</directory>
-            </testResource>
-            <testResource>
-                <directory>${project.basedir}/../../pangrova-protocol/src/test/resources</directory>
-                <includes>
-                    <include>function-contracts/actual-native-catalogue.bin</include>
-                </includes>
-            </testResource>
-        </testResources>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

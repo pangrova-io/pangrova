@@ -9,12 +9,13 @@ import org.pangrova.streaming.api.enums.CdcWatermarkState;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.sql.Array;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Instant;
-import java.util.HashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -25,6 +26,7 @@ final class JdbcCdcWatermarkProgress {
     private static final BigInteger NANOS_PER_SECOND = BigInteger.valueOf(1_000_000_000L);
     private static final BigInteger MIN_INSTANT = nanos(Instant.MIN);
     private static final BigInteger MAX_INSTANT = nanos(Instant.MAX);
+    private static final int PARTITION_UPDATE_BATCH_SIZE = 256;
 
     private static final String SELECT_POLICY = """
             SELECT p.policy_id, p.source_format, p.enrollment::text, p.state, p.frontier_ns
@@ -69,8 +71,11 @@ final class JdbcCdcWatermarkProgress {
             ORDER BY obs.ordinal
             """;
     private static final String UPDATE_PARTITION = """
-            UPDATE cdc_watermark_partition_progress SET covered_offset=?,max_event_ns=?,last_receipt_fingerprint=?
-            WHERE policy_id=? AND topic=? AND partition_id=?
+            UPDATE cdc_watermark_partition_progress AS p
+            SET covered_offset=batch.covered_offset,max_event_ns=batch.max_event_ns,last_receipt_fingerprint=?
+            FROM unnest(?::varchar[],?::integer[],?::bigint[],?::numeric[])
+                AS batch(topic,partition_id,covered_offset,max_event_ns)
+            WHERE p.policy_id=? AND p.topic=batch.topic AND p.partition_id=batch.partition_id
             """;
     private static final String UPDATE_POLICY = """
             UPDATE cdc_watermark_policies SET state=?,frontier_ns=?,last_receipt_fingerprint=? WHERE policy_id=?
@@ -234,16 +239,44 @@ final class JdbcCdcWatermarkProgress {
     private static void updatePartitions(Connection connection, UUID policyId, Map<TopicPartitionOffset, Point> points,
             String fingerprint) throws SQLException {
         try (var statement = connection.prepareStatement(UPDATE_PARTITION)) {
-            for (var item : points.entrySet()) {
-                statement.setLong(1, item.getValue().covered());
-                statement.setBigDecimal(2, decimal(item.getValue().maximum()));
-                statement.setString(3, fingerprint);
-                statement.setObject(4, policyId);
-                statement.setString(5, item.getKey().topic());
-                statement.setInt(6, item.getKey().partition());
-                if (statement.executeUpdate() != 1) {
-                    throw new IllegalStateException("CDC watermark lost enrolled partition progress");
-                }
+            statement.setString(1, fingerprint);
+            statement.setObject(6, policyId);
+            var pending = points.entrySet().iterator();
+            for (int remaining = points.size(); remaining > 0;) {
+                int count = Math.min(remaining, PARTITION_UPDATE_BATCH_SIZE);
+                updatePartitionBatch(connection, statement, pending, count);
+                remaining -= count;
+            }
+        }
+    }
+
+    /** Updates one fixed-size group inside the original offset acknowledgement transaction. */
+    private static void updatePartitionBatch(Connection connection, PreparedStatement statement,
+            Iterator<Map.Entry<TopicPartitionOffset, Point>> pending, int count) throws SQLException {
+        var topics = new String[count];
+        var partitions = new Integer[count];
+        var offsets = new Long[count];
+        var maxima = new BigDecimal[count];
+        for (int i = 0; i < count; i++) {
+            var item = pending.next();
+            topics[i] = item.getKey().topic();
+            partitions[i] = item.getKey().partition();
+            offsets[i] = item.getValue().covered();
+            maxima[i] = decimal(item.getValue().maximum());
+        }
+        var arguments = new Array[4];
+        try {
+            arguments[0] = connection.createArrayOf("varchar", topics);
+            arguments[1] = connection.createArrayOf("integer", partitions);
+            arguments[2] = connection.createArrayOf("bigint", offsets);
+            arguments[3] = connection.createArrayOf("numeric", maxima);
+            for (int i = 0; i < arguments.length; i++) statement.setArray(i + 2, arguments[i]);
+            if (statement.executeUpdate() != count) {
+                throw new IllegalStateException("CDC watermark lost enrolled partition progress");
+            }
+        } finally {
+            for (var argument : arguments) {
+                if (argument != null) argument.free();
             }
         }
     }
@@ -328,8 +361,7 @@ final class JdbcCdcWatermarkProgress {
 
         private void observe(TopicPartitionOffset key, long start, long end, long missing,
                 BigInteger earliest, BigInteger latest) {
-            var prior = previous.get(key);
-            var point = updates.getOrDefault(key, prior);
+            var point = updates.getOrDefault(key, previous.get(key));
             if (point == null) {
                 blocked = CdcWatermarkState.BLOCKED_SOURCE_CHANGED;
                 return;
@@ -345,8 +377,10 @@ final class JdbcCdcWatermarkProgress {
                 blocked = CdcWatermarkState.BLOCKED_UNKNOWN;
                 return;
             }
-            if (earliest != null && ((prior.maximum() != null
-                    && earliest.compareTo(prior.maximum().subtract(delay)) < 0)
+            // Earlier contiguous ranges of this partition have known offset order even
+            // when they share one receipt; extrema do not prove order within a range.
+            if (earliest != null && ((point.maximum() != null
+                    && earliest.compareTo(point.maximum().subtract(delay)) < 0)
                     || (header.frontier() != null && earliest.compareTo(header.frontier()) < 0))) {
                 blocked = CdcWatermarkState.BLOCKED_LATE;
                 return;
@@ -359,10 +393,9 @@ final class JdbcCdcWatermarkProgress {
         }
 
         private BigInteger frontier() {
-            var all = new HashMap<>(previous);
-            all.putAll(updates);
             BigInteger result = null;
-            for (var point : all.values()) {
+            for (var entry : previous.entrySet()) {
+                var point = updates.getOrDefault(entry.getKey(), entry.getValue());
                 if (point.maximum() == null) {
                     return null;
                 }

@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 
 import org.apache.paimon.Snapshot;
@@ -12,6 +13,7 @@ import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.write.PaimonNativePhysicalWriteProvider;
 import org.pangrova.connector.paimon.write.PaimonObservedWriteStaging;
+import org.pangrova.connector.paimon.write.PaimonOrdinaryBucketWriteLayout;
 import org.pangrova.connector.paimon.write.PaimonPhysicalWriteAllocations;
 import org.pangrova.protocol.write.PhysicalFileWriteReceipts;
 import org.pangrova.protocol.v2.WriteOutputBinding;
@@ -46,7 +48,10 @@ final class PaimonWriteLifecycle {
     boolean reclaimObservedStaging(ConnectorSession session, PaimonOutputTableHandle verifiedOutput,
             List<byte[]> fragments,
             DistributedWriteCommitContext context) {
-        if (verifiedOutput.nativePhysicalWriteAllocation().isPresent()) return false;
+        // Retained SDK outputs belong to their exact issuance journal, including every fixed bucket slot.
+        // Neither they nor physical files can be reclaimed using ordinary SDK staging names.
+        if (verifiedOutput.authoritativeAppend().isPresent()
+                || verifiedOutput.nativePhysicalWriteAllocation().isPresent()) return false;
         if (!tenantId(session).equals(context.tenantId()) || context.copyFile() != null) {
             throw new IllegalArgumentException("Paimon cleanup context differs from the bound tenant");
         }
@@ -59,6 +64,11 @@ final class PaimonWriteLifecycle {
     }
 
     PaimonOutputTableHandle create(org.pangrova.connector.api.metadata.table.ConnectorTableMetadata metadata) {
+        if (metadata.typedColumns().stream().anyMatch(column -> column.writeDefault().isPresent())) {
+            // Paimon 2.1.1 substitutes its default for explicit NULL at write time.
+            // Until that differs from omission, do not silently claim SQL DEFAULT semantics.
+            throw new UnsupportedOperationException("Paimon CREATE column DEFAULT is not supported");
+        }
         PaimonTableHandleFactory.requireWriteDeclarationSupported(metadata.properties());
         var schema = org.pangrova.connector.paimon.schema.PaimonSchemaBuilder.buildPaimonSchema(metadata);
         var id = PaimonTableIdentity.physicalIdentifier(catalog, metadata.table().schema(), metadata.table().table());
@@ -84,7 +94,7 @@ final class PaimonWriteLifecycle {
     }
 
     PaimonOutputTableHandle insert(PaimonTableHandle handle) {
-        Table table = load(handle.schemaName(), handle.tableName());
+        Table table = ordinaryWriteTarget(handle);
         PaimonDdlOperations.warnCrossPartitionUpdateIfNeeded(table, handle);
         var output = PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(), table, "INSERT");
         if (table instanceof FileStoreTable fileStore
@@ -96,7 +106,7 @@ final class PaimonWriteLifecycle {
     }
 
     PaimonOutputTableHandle merge(PaimonTableHandle handle) {
-        Table table = load(handle.schemaName(), handle.tableName());
+        Table table = ordinaryWriteTarget(handle);
         if (table.primaryKeys().isEmpty()) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "CDC MERGE requires a primary key table: "
@@ -108,16 +118,16 @@ final class PaimonWriteLifecycle {
 
     PaimonOutputTableHandle overwrite(PaimonTableHandle handle) {
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(),
-                load(handle.schemaName(), handle.tableName()), "OVERWRITE");
+                ordinaryWriteTarget(handle), "OVERWRITE");
     }
 
     PaimonOutputTableHandle overwrite(PaimonTableHandle handle, Map<String, String> partition) {
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(),
-                load(handle.schemaName(), handle.tableName()), partition);
+                ordinaryWriteTarget(handle), partition);
     }
 
     PaimonOutputTableHandle delete(PaimonTableHandle handle) {
-        Table table = load(handle.schemaName(), handle.tableName());
+        Table table = ordinaryWriteTarget(handle);
         if (table.primaryKeys().isEmpty()) {
             throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "DELETE requires a primary key table: " + handle.schemaName() + "." + handle.tableName());
@@ -125,11 +135,20 @@ final class PaimonWriteLifecycle {
         return PaimonTableHandleFactory.outputFromTable(handle.schemaName(), handle.tableName(), table, "DELETE");
     }
 
-    void finish(ConnectorSession session, PaimonOutputTableHandle handle, List<byte[]> fragments,
+    private Table ordinaryWriteTarget(PaimonTableHandle handle) {
+        Table table = load(handle.schemaName(), handle.tableName());
+        PaimonOrdinaryBucketWriteLayout.require(table);
+        return table;
+    }
+
+    CommittedWrite finish(ConnectorSession session, PaimonOutputTableHandle handle, List<byte[]> fragments,
             DistributedWriteCommitContext context) {
         byte[] bindingBytes = context.writeOutputBinding();
         WriteOutputBinding binding = parseWriteBinding(bindingBytes);
         PaimonOutputTableHandle journaled = boundHandle(binding);
+        if (handle.authoritativeAppend().isPresent() || journaled.authoritativeAppend().isPresent()) {
+            throw new IllegalStateException("Retained Paimon APPEND must be published by its original catalog owner");
+        }
         requireSameTarget(handle, journaled);
         String tenant = tenantId(session);
         validateFingerprint(tenant, journaled, fragments, context, bindingBytes);
@@ -148,6 +167,10 @@ final class PaimonWriteLifecycle {
                 () -> exactTable.snapshotManager().latestSnapshotOfUser(context.commitFingerprint());
         PaimonDistributedWriteFinisher.DeserializedFragments prepared;
         var allocation = journaled.nativePhysicalWriteAllocation();
+        if (allocation.isEmpty() && !PaimonOrdinaryBucketWriteLayout.supports(exactTable.bucketMode())
+                && existingPublication.get().isEmpty()) {
+            PaimonOrdinaryBucketWriteLayout.require(exactTable);
+        }
         if (allocation.isPresent()) {
             if (!binding.hasPhysical()) {
                 throw new IllegalArgumentException("Durable physical output binding is missing");
@@ -160,8 +183,16 @@ final class PaimonWriteLifecycle {
             existingPublication = () -> snapshot;
         } else {
             prepared = PaimonDistributedWriteFinisher.deserialize(fragments, journaled);
+            if (context.cdcSource() != null && journaled.requiresSingleCdcRange()) {
+                var snapshot = existingPublication.get();
+                if (snapshot.isEmpty() && (context.cdcSource().ranges().size() != 1 || fragments.size() != 1)) {
+                    throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+                            "Paimon CDC MERGE requires one ordered source range and SDK fragment");
+                }
+                existingPublication = () -> snapshot;
+            }
         }
-        PaimonDistributedWriteFinisher.finish(exactTable, journaled, prepared, context, existingPublication,
+        return PaimonDistributedWriteFinisher.finish(exactTable, journaled, prepared, context, existingPublication,
                 (schema, target, added, removed, snapshot, event, fingerprint) -> notifier.notify(
                         tenant, schema, target, added, removed, snapshot, event, fingerprint));
     }

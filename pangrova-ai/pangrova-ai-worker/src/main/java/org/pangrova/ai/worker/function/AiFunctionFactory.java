@@ -20,7 +20,7 @@ import org.pangrova.ai.api.reranking.RerankingProvider;
 import org.pangrova.function.api.registry.FunctionFactory;
 import org.pangrova.function.api.scalar.ScalarFunction;
 import org.pangrova.ai.worker.governance.AiInvocationAuthorizer;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 import org.pangrova.ai.worker.governance.observer.CompositeAiInvocationObserver;
 import org.pangrova.ai.worker.invocation.AiInvocationService;
 import org.pangrova.ai.worker.governance.ConfigurableAiInvocationAuthorizer;
@@ -222,14 +222,16 @@ public final class AiFunctionFactory implements FunctionFactory, AutoCloseable {
         Function<String, InferenceProvider> inference = configured::resolveInference;
         Function<String, EmbeddingProvider> embedding = configured::resolveEmbedding;
         Function<String, RerankingProvider> reranking = configured::resolveReranking;
-        return governedLookups(config, inference, embedding, reranking);
+        return governedLookups(
+                config, inference, embedding, reranking, configured::bindingContract);
     }
 
     private GovernedLookups governedLookups(
             Map<String, String> config,
             Function<String, InferenceProvider> inferenceLookup,
             Function<String, EmbeddingProvider> configuredEmbeddingLookup,
-            Function<String, RerankingProvider> configuredRerankingLookup) {
+            Function<String, RerankingProvider> configuredRerankingLookup,
+            org.pangrova.ai.worker.provider.ModelBindingAuthority bindingAuthority) {
         AiInvocationAuthorizer authorizer = ConfigurableAiInvocationAuthorizer.discover(config);
         AiInvocationObserver observer = CompositeAiInvocationObserver.discover();
         AiInvocationService service = new AiInvocationService(
@@ -237,7 +239,8 @@ public final class AiFunctionFactory implements FunctionFactory, AutoCloseable {
                 configuredEmbeddingLookup,
                 configuredRerankingLookup,
                 authorizer,
-                observer);
+                observer,
+                bindingAuthority);
         return new GovernedLookups(
                 modelName -> new GovernedInferenceProvider(
                         requireExactModel(modelName, inferenceLookup.apply(modelName)), service),

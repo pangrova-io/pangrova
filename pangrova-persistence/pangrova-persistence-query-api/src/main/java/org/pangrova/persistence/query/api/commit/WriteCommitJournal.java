@@ -80,6 +80,21 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
         return entry.commitContext(() -> tryBeginPublication(entry, currentToken));
     }
 
+    /**
+     * Binds the current fenced owner to the original resumable realtime event intent.
+     * Only the format's exact independently observed missing event keys may be appended on replay.
+     */
+    default org.pangrova.connector.api.commit.DistributedWriteCommitContext realtimeEventPublicationContext(
+            WriteCommitEntry entry, long currentToken) {
+        return entry.commitContext(() -> claimRealtimeEventPublication(entry, currentToken));
+    }
+
+    /** Durable stores may renew the same pending event publication without adding another intent or authority. */
+    default boolean claimRealtimeEventPublication(WriteCommitEntry intent, long fencingToken) {
+        throw new UnsupportedOperationException(
+                "Realtime event publication requires the durable current owner journal");
+    }
+
     /** Returns true only to the caller that durably wins first publication of the exact pending intent. */
     boolean tryBeginPublication(WriteCommitEntry intent, long fencingToken);
 

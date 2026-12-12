@@ -30,6 +30,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -105,19 +108,123 @@ class IndexSplitFilterContractTest {
     }
 
     @Test
-    void explicitZeroWaitKeepsItsExistingParallelSemantics() {
+    void explicitZeroWaitDoesNotScheduleEvaluation() {
         var fixture = hintOnlyFixture(false);
         var tasks = new AtomicInteger();
         try (var filter = new IndexSplitFilter(fixture.metadata(), new IndexEvalConfig(metrics(tasks), 0, 8))) {
             var result = filter.filterSplits(fixture.splits(), List.of(fixture.hint()),
                     "lake", null, "1", "selected-source", Map.of(), 0);
-            assertThat(tasks).hasValue(128);
+            assertThat(tasks).hasValue(0);
             assertThat(result).hasSize(128);
             for (int n = 0; n < result.size(); n++) {
                 var split = result.get(n);
                 assertThat(split instanceof IndexEvaluatedSplit evaluated ? evaluated.unwrap() : split)
                         .isSameAs(fixture.splits().get(n));
             }
+        }
+    }
+
+    @Test
+    void boundedEvaluationPreservesOrderAndExhaustsMultipleWindows() {
+        var fixture = hintOnlyFixture(false);
+        var tasks = new AtomicInteger();
+        var active = new AtomicInteger();
+        var peak = new AtomicInteger();
+        try (var filter = new IndexSplitFilter(fixture.metadata(), new IndexEvalConfig(metrics(tasks), 5000, 4))) {
+            var result = filter.evaluateBounded(fixture.splits(), split -> {
+                int current = active.incrementAndGet();
+                peak.accumulateAndGet(current, Math::max);
+                try {
+                    return fixture.splits().indexOf(split) % 2 == 0 ? split : null;
+                } finally {
+                    active.decrementAndGet();
+                }
+            });
+            assertThat(result).containsExactlyElementsOf(java.util.stream.IntStream.range(0, 128)
+                    .filter(i -> i % 2 == 0).mapToObj(fixture.splits()::get).toList());
+            assertThat(tasks).hasValue(128);
+            assertThat(active).hasValue(0);
+            assertThat(peak.get()).isBetween(1, 4);
+        }
+    }
+
+    @Test
+    void deadlineStopsAdmissionAndDrainsActualRunningWorkBeforeFallback() throws Exception {
+        var fixture = hintOnlyFixture(false);
+        var tasks = new AtomicInteger();
+        var entered = new CountDownLatch(2);
+        var interrupted = new CountDownLatch(2);
+        var allowDrain = new CountDownLatch(1);
+        var active = new AtomicInteger();
+        try (var filter = new IndexSplitFilter(fixture.metadata(), new IndexEvalConfig(metrics(tasks), 1000, 2))) {
+            var result = CompletableFuture.supplyAsync(() -> filter.evaluateBounded(fixture.splits(), split -> {
+                active.incrementAndGet();
+                entered.countDown();
+                try {
+                    new CountDownLatch(1).await();
+                    throw new AssertionError("Expected cancellation");
+                } catch (InterruptedException expected) {
+                    interrupted.countDown();
+                    // An SDK can require cleanup after interruption. Keep the
+                    // source owned until that actual operation has drained.
+                    boolean drained = false;
+                    while (!drained) {
+                        try {
+                            allowDrain.await();
+                            drained = true;
+                        } catch (InterruptedException ignored) {
+                            // Repeated cancellation must not abandon cleanup.
+                        }
+                    }
+                    return null;
+                } finally {
+                    active.decrementAndGet();
+                }
+            }));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+                assertThat(active).hasValue(2);
+                assertThat(result.isDone()).isFalse();
+            } finally {
+                allowDrain.countDown();
+            }
+            assertThat(result.get(5, TimeUnit.SECONDS)).containsExactlyElementsOf(fixture.splits());
+            assertThat(tasks).hasValue(2);
+            assertThat(active).hasValue(0);
+        }
+    }
+
+    @Test
+    void terminalEvaluationFailureCancelsAndDrainsItsSibling() {
+        var fixture = hintOnlyFixture(false);
+        var siblingEntered = new CountDownLatch(1);
+        var active = new AtomicInteger();
+        var failure = new CancellationException("query cancelled");
+        try (var filter = new IndexSplitFilter(fixture.metadata(), new IndexEvalConfig(null, 5000, 2))) {
+            assertThatThrownBy(() -> filter.evaluateBounded(fixture.splits(), split -> {
+                if (split == fixture.splits().get(0)) {
+                    try {
+                        if (!siblingEntered.await(5, TimeUnit.SECONDS)) {
+                            throw new AssertionError("Sibling did not start");
+                        }
+                    } catch (InterruptedException unexpected) {
+                        throw new AssertionError(unexpected);
+                    }
+                    throw failure;
+                }
+                active.incrementAndGet();
+                siblingEntered.countDown();
+                try {
+                    new CountDownLatch(1).await();
+                    throw new AssertionError("Expected cancellation");
+                } catch (InterruptedException expected) {
+                    return split;
+                } finally {
+                    active.decrementAndGet();
+                }
+            })).isSameAs(failure);
+            assertThat(active).hasValue(0);
         }
     }
 

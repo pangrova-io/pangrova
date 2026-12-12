@@ -3,8 +3,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
+#include <random>
 #include <cstdint>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -13,13 +16,25 @@
 #include <vector>
 
 #include "TestTempDirectory.h"
+#include "engine/velox/plan/ArtifactInputMemory.h"
 #include "vector/hnsw/HnswConnectivity.h"
+#include "vector/ann/BinaryIndexIo.h"
 #include "vector/hnsw/HnswIndex.h"
 
 namespace pangrova::vector::hnsw::test {
 namespace {
 
 using detail::LevelGraph;
+
+LevelGraph makeGraph(std::initializer_list<std::initializer_list<std::initializer_list<int64_t>>> rows) {
+  auto* owner = &resource::standaloneHeapResource();
+  LevelGraph graph(owner);
+  for (const auto row : rows) {
+    auto& levels = graph.emplace_back(owner);
+    for (const auto level : row) levels.emplace_back(level.begin(), level.end(), owner);
+  }
+  return graph;
+}
 const detail::VertexDistance kDistance = [](uint32_t left, uint32_t right) {
   return static_cast<double>(left > right ? left - right : right - left);
 };
@@ -84,7 +99,7 @@ size_t newEdges(const LevelGraph& before, const LevelGraph& after) {
 }
 
 TEST(HnswConnectivityTest, HealthyGraphIsUnchangedAndMissingInboundNeedsOneBridge) {
-  LevelGraph graph{{{1}, {1}}, {{2}, {0}}, {{0}}, {{0}}};
+  auto graph = makeGraph({{{1}, {1}}, {{2}, {0}}, {{0}}, {{0}}});
   sortLevelZero(graph);
   const auto before = graph;
   detail::ensureLevelZeroConnectivity(graph, 4, kDistance);
@@ -96,7 +111,13 @@ TEST(HnswConnectivityTest, HealthyGraphIsUnchangedAndMissingInboundNeedsOneBridg
 }
 
 TEST(HnswConnectivityTest, SaturatedComponentsKeepAFullDegreeBoundAndAllHigherLayers) {
-  LevelGraph graph(10, std::vector<std::vector<int64_t>>(2));
+  auto* owner = &resource::standaloneHeapResource();
+  LevelGraph graph(owner);
+  for (int64_t row = 0; row < 10; ++row) {
+    auto& levels = graph.emplace_back(owner);
+    levels.emplace_back(owner);
+    levels.emplace_back(owner);
+  }
   for (int64_t node = 0; node < 10; ++node) {
     for (int64_t target = 0; target < 10; ++target) {
       if (node != target && node / 5 == target / 5) graph[node][0].push_back(target);
@@ -111,7 +132,7 @@ TEST(HnswConnectivityTest, SaturatedComponentsKeepAFullDegreeBoundAndAllHigherLa
 }
 
 TEST(HnswConnectivityTest, ExternalReplacementCannotDiscardInternalPaths) {
-  LevelGraph graph{{{1, 4}}, {{0, 5}}, {{3, 4}}, {{2, 5}}, {{5}}, {{4}}};
+  auto graph = makeGraph({{{1, 4}}, {{0, 5}}, {{3, 4}}, {{2, 5}}, {{5}}, {{4}}});
   sortLevelZero(graph);
   const auto before = graph;
   detail::ensureLevelZeroConnectivity(graph, 2, kDistance);
@@ -156,6 +177,159 @@ TEST(HnswConnectivityTest, PersistedEqualDistanceGraphReachesAllOrdinalsAndRebui
   for (int64_t node = 0; node < count; ++node) {
     EXPECT_EQ(found[node].node_id, node);
     EXPECT_EQ(found[node].distance, 0.0);
+  }
+}
+
+TEST(HnswConnectivityTest, WidthOneBreaksResultTiesWithoutExpandingMoreGraphNodes) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 512, dimension = 8, connections = 8, construction = 32;
+  std::vector<float> tied(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t column = 0; column < dimension; ++column) {
+      tied[row * dimension + column] = static_cast<float>(column) * 0.125F;
+    }
+  }
+  HnswConfig config{dimension, connections, construction, DistanceMetric::L2};
+  HnswIndex built(config);
+  const auto grant = HnswIndex::estimatePeakBuildBytes(count, dimension, connections, construction);
+  built.build(tied.data(), count, dimension, grant);
+  const auto path = (directory.path() / "tied.graph").string();
+  ASSERT_TRUE(built.save(path));
+  HnswIndex reopened(config);
+  ASSERT_TRUE(reopened.load(path, grant));
+
+  // Independently inspect this normally produced artifact. At ef=1 every
+  // distance ties so the strict original frontier expands only its entry.
+  // The exact observed cohort consists of the entry and its level-0 edges.
+  std::ifstream input(path, std::ios::binary);
+  uint64_t magic, persistedCount, persistedDimension, persistedConnections, metric, entry;
+  uint32_t maximumLevel;
+  ASSERT_TRUE(ann::readUint64(input, magic) && ann::readUint64(input, persistedCount) &&
+      ann::readUint64(input, persistedDimension) && ann::readUint64(input, persistedConnections) &&
+      ann::readUint64(input, metric) && ann::readUint64(input, entry) && ann::readUint32(input, maximumLevel));
+  ASSERT_EQ(persistedCount, count);
+  ASSERT_EQ(persistedDimension, dimension);
+  ASSERT_EQ(persistedConnections, connections);
+  ASSERT_EQ(metric, static_cast<uint64_t>(DistanceMetric::L2));
+  input.seekg(static_cast<std::streamoff>(count * dimension * sizeof(float)), std::ios::cur);
+  int64_t expected = static_cast<int64_t>(entry);
+  size_t expectedCheckpoints = 3; // search opening, one layer-0 expansion, closing
+  for (uint64_t node = 0; node < persistedCount; ++node) {
+    uint32_t levels;
+    ASSERT_TRUE(ann::readUint32(input, levels));
+    for (uint32_t level = 0; level <= levels; ++level) {
+      uint32_t degree;
+      ASSERT_TRUE(ann::readUint32(input, degree));
+      std::vector<int64_t> neighbors(degree);
+      ASSERT_TRUE(ann::readLittleEndianArray<int64_t>(input, neighbors));
+      if (node != entry) continue;
+      expectedCheckpoints += degree + (level > 0 ? 1 : 0);
+      if (level == 0) {
+        for (const auto neighbor : neighbors) expected = std::min(expected, neighbor);
+      }
+    }
+  }
+  ASSERT_LT(expected, static_cast<int64_t>(entry));
+  ASSERT_GT(maximumLevel, 0);
+  pangrova::velox::ArtifactInputMemory owner(resource::standaloneHeapResource(), 1 << 20);
+  size_t observed = 0;
+  {
+    const auto result = reopened.search(tied.data(), 1, 1, owner, [&] { ++observed; });
+    ASSERT_EQ(result.size(), 1);
+    EXPECT_EQ(result.front().node_id, expected);
+    EXPECT_DOUBLE_EQ(result.front().distance, 0.0);
+  }
+  EXPECT_EQ(observed, expectedCheckpoints);
+  EXPECT_EQ(owner.liveBytes(), 0);
+}
+
+TEST(HnswConnectivityTest, TaskOwnedBuildConnectivityAndReopenKeepExactGraphAndRank) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 1024, dimension = 32, connections = 8, ef = 64;
+  const auto grant = HnswIndex::estimatePeakBuildBytes(count, dimension, connections, ef);
+  std::mt19937 random(211);
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    pangrova::velox::ArtifactInputMemory owner(resource::standaloneHeapResource(), grant);
+    {
+      resource::OwnerVector<float> source(count * dimension, &owner);
+      for (auto& value : source) {
+        value = static_cast<float>(static_cast<int64_t>(random() % 20001) - 10000) / 10000.0F;
+      }
+      const auto retained = owner.liveBytes();
+      const HnswConfig config{dimension, connections, ef, metric};
+      const auto path = (directory.path() / "task-owned.graph").string();
+      const auto baseline = (directory.path() / "standalone.graph").string();
+      std::vector<HnswCandidate> expected;
+      {
+        HnswIndex standalone(config);
+        standalone.build(source.data(), count, dimension);
+        ASSERT_TRUE(standalone.save(baseline));
+        expected = standalone.search(source.data() + dimension * 17, 32, ef);
+      }
+      {
+        HnswIndex index(config, owner);
+        size_t checkpoints = 0;
+        const auto checkpoint = [&] { ++checkpoints; };
+        index.build(source.data(), count, dimension, grant, retained, checkpoint);
+        EXPECT_EQ(owner.liveBytes(), retained + index.memoryBytes() - sizeof(HnswIndex));
+        EXPECT_GT(owner.peakBytes(), owner.liveBytes());
+        EXPECT_LE(owner.peakBytes(), grant);
+        EXPECT_GT(checkpoints, count);
+        const auto before = checkpoints;
+        ASSERT_TRUE(index.save(path, checkpoint));
+        EXPECT_GT(checkpoints, before + count);
+        EXPECT_EQ(bytes(path), bytes(baseline));
+      }
+      EXPECT_EQ(owner.liveBytes(), retained);
+      const auto resident = HnswIndex::residentBytesFromDisk(path, dimension);
+      ASSERT_TRUE(resident.has_value());
+      HnswIndex reopened(config, owner);
+      ASSERT_TRUE(reopened.load(path, *resident));
+      EXPECT_EQ(reopened.memoryBytes(), *resident);
+      EXPECT_EQ(owner.liveBytes(), retained + reopened.memoryBytes() - sizeof(HnswIndex));
+      const auto rank = reopened.search(source.data() + dimension * 17, 32, ef);
+      ASSERT_EQ(rank.size(), expected.size());
+      for (size_t i = 0; i < rank.size(); ++i) {
+        EXPECT_EQ(rank[i].node_id, expected[i].node_id);
+        EXPECT_EQ(std::bit_cast<uint64_t>(rank[i].distance),
+                  std::bit_cast<uint64_t>(expected[i].distance));
+      }
+    }
+    EXPECT_EQ(owner.liveBytes(), 0);
+  }
+}
+
+TEST(HnswConnectivityTest, DistanceReusePreservesDeterministicGraphsAndMetricQueries) {
+  pangrova::test::TestTempDirectory directory;
+  constexpr int64_t count = 128, dimension = 64, connections = 8, ef = 32;
+  std::vector<float> vectors(count * dimension);
+  for (int64_t row = 0; row < count; ++row) {
+    for (int64_t d = 0; d < dimension; ++d) {
+      // Ordinary equal and distinct edges, including deterministic score ties.
+      vectors[row * dimension + d] = static_cast<float>(((row / 2 + 3) * (d + 7) % 101) - 50) / 17;
+    }
+  }
+  const auto grant = HnswIndex::estimatePeakBuildBytes(count, dimension, connections, ef);
+  for (const auto metric : {DistanceMetric::L2, DistanceMetric::COSINE, DistanceMetric::INNER_PRODUCT}) {
+    const HnswConfig config{dimension, connections, ef, metric};
+    HnswIndex first(config), second(config), reopened(config);
+    first.build(vectors.data(), count, dimension, grant);
+    second.build(vectors.data(), count, dimension, grant);
+    const auto first_path = (directory.path() / "first.graph").string();
+    const auto second_path = (directory.path() / "second.graph").string();
+    ASSERT_TRUE(first.save(first_path));
+    ASSERT_TRUE(second.save(second_path));
+    EXPECT_EQ(bytes(first_path), bytes(second_path));
+    ASSERT_TRUE(reopened.load(first_path, grant));
+    for (int64_t row : {int64_t{0}, int64_t{27}, count - 1}) {
+      const auto expected = first.search(vectors.data() + row * dimension, 16, ef);
+      const auto actual = reopened.search(vectors.data() + row * dimension, 16, ef);
+      ASSERT_EQ(actual.size(), expected.size());
+      for (size_t i = 0; i < actual.size(); ++i) {
+        EXPECT_EQ(actual[i].node_id, expected[i].node_id);
+        EXPECT_EQ(actual[i].distance, expected[i].distance);
+      }
+    }
   }
 }
 

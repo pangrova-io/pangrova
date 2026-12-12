@@ -1,12 +1,16 @@
 package org.pangrova.worker.bootstrap.ownership;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
 import org.pangrova.worker.resource.ResourceManager;
+import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.resource.tenant.TenantResourceTracker;
 import org.pangrova.protocol.v2.ExchangeInputBinding;
 import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.shuffle.exchange.ExchangeTransport;
 import org.pangrova.worker.PangrovaWorker;
 import org.pangrova.worker.bootstrap.registration.WorkerRegistrationClient;
@@ -16,9 +20,13 @@ import org.pangrova.worker.http.WorkerHttpServer;
 import org.pangrova.worker.catalog.CatalogResourceResolver;
 import org.pangrova.worker.write.NativeWriteExecutor;
 import org.pangrova.worker.task.TaskManager;
+import org.pangrova.worker.execution.WorkerExecutedTaskBackend;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ScheduledExecutorService;
 
 /**
@@ -49,6 +57,13 @@ public final class WorkerComponentRefs {
     private TaskManager taskManager;
     private WorkerTaskOwnership taskOwnership;
     private Runnable closeStatusReporter;
+    private java.util.Optional<OrdinaryPublicationControl.Transport> publicationTransport = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof> eventProof =
+            java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification>
+            realtimeHistoryQualification = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceOssBlobReadQualification>
+            originalOssBlobReadQualification = java.util.Optional.empty();
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
@@ -56,9 +71,10 @@ public final class WorkerComponentRefs {
     private PangrovaWorker worker;
     private WorkerRegistrationClient registrationClient;
     private NativeMetricsPublisher nativeMetricsPublisher;
+    private org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics;
     private ShuffleBufferManager shuffleBufferManager;
     private AutoCloseable cdcConsumer;
-    private org.pangrova.worker.execution.WorkerExecutedTaskBackend workerExecutedTaskBackend;
+    private final List<WorkerExecutedTaskBackend> workerExecutedTaskBackends = new ArrayList<>();
     private volatile int resultServerPort = -1;
 
     // -- Accessors --
@@ -110,12 +126,127 @@ public final class WorkerComponentRefs {
         return taskManager;
     }
 
+    /** Retains the original status reporter and its private proof transports. */
     public void retainStatusReporter(RemoteTaskStatusReporter reporter) {
         closeStatusReporter = reporter::close;
+        publicationTransport = reporter.ordinaryPublicationTransport();
+        eventProof = reporter.realtimeEventProof();
+        officialIndexProof = reporter.officialIndexProof();
     }
 
+    public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
+        return publicationTransport;
+    }
+
+    public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof>
+            realtimeEventProof() {
+        return eventProof;
+    }
+
+    public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification>
+            realtimeHistoryQualification() {
+        return realtimeHistoryQualification;
+    }
+
+    /** Install the existing independently qualified history read owner. */
+    public void setRealtimeHistoryQualification(
+            org.pangrova.worker.dataset.NativeRealtimeHistoryControl.Qualification qualification) {
+        if (realtimeHistoryQualification.isPresent()) {
+            throw new IllegalStateException("Original retained event read already qualified");
+        }
+        realtimeHistoryQualification = java.util.Optional.of(qualification);
+    }
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOssBlobReadQualification>
+            originalOssBlobReadQualification() {
+        return originalOssBlobReadQualification;
+    }
+
+    /** Install the original independently qualified OSS read owner once. */
+    public void installOriginalOssBlobReadQualification(
+            org.pangrova.protocol.catalog.LanceOssBlobReadQualification qualification) {
+        if (originalOssBlobReadQualification.isPresent()) {
+            throw new IllegalStateException("Original OSS Blob read already qualified");
+        }
+        originalOssBlobReadQualification = java.util.Optional.of(qualification);
+    }
+
+    private java.util.Optional<ExactStagePreparationQualification> exactStagePreparation = java.util.Optional.empty();
+
+    public java.util.Optional<ExactStagePreparationQualification> exactStagePreparation() {
+        return exactStagePreparation;
+    }
+
+    /** The installed Stage mode is immutable throughout the registered process lifetime. */
+    public void installExactStagePreparation(ExactStagePreparationQualification role) {
+        if (exactStagePreparation.isPresent()) {
+            throw new IllegalStateException("Exact FILE preparation was already installed");
+        }
+        exactStagePreparation = java.util.Optional.of(role);
+    }
+
+    private java.util.Optional<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification> paimonOssLogicalRead =
+            java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification> paimonOssLogicalRead() {
+        return paimonOssLogicalRead;
+    }
+
+    /** Installs an independent original read role before Native task admission. */
+    public void installPaimonOssLogicalRead(org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification role) {
+        if (paimonOssLogicalRead.isPresent()) {
+            throw new IllegalStateException("Original Paimon OSS logical read already qualified");
+        }
+        paimonOssLogicalRead = java.util.Optional.of(role);
+    }
+
+    private java.util.Map<LanceIndexQualificationRole,
+            org.pangrova.protocol.catalog.LanceOfficialIndexQualification> officialIndexQualifications =
+                    java.util.Map.of();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
+            officialIndexProof = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
+            officialIndexProof() {
+        return officialIndexProof;
+    }
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOfficialIndexQualification>
+            officialIndexQualification(LanceIndexQualificationRole role) {
+        return java.util.Optional.ofNullable(officialIndexQualifications.get(role));
+    }
+
+    /** One explicit immutable role composition before Native startup and registration. */
+    public void installOfficialIndexQualifications(
+            java.util.List<org.pangrova.protocol.catalog.LanceOfficialIndexQualification> roles) {
+        if (!officialIndexQualifications.isEmpty() || roles.isEmpty()) {
+            throw new IllegalStateException("Missing or already installed independent official index roles");
+        }
+        var qualifications = new java.util.EnumMap<LanceIndexQualificationRole,
+                org.pangrova.protocol.catalog.LanceOfficialIndexQualification>(
+                        LanceIndexQualificationRole.class);
+        for (var role : roles) {
+            if (qualifications.putIfAbsent(role.role(), role) != null) {
+                throw new IllegalArgumentException("Duplicate official index role");
+            }
+        }
+        officialIndexQualifications = java.util.Map.copyOf(qualifications);
+    }
+
+    /** Prove the signed roles against the actual immutable inventory before registration. */
+    public void requireOfficialIndexInventory() {
+        if (officialIndexQualifications.isEmpty()) return;
+        var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                nativeCapabilityInventory());
+        officialIndexQualifications.values().forEach(role -> role.requireInventory(actual));
+    }
+
+    /** Stops both original status reporting and its private publication transport. */
     public void closeStatusReporter() {
         if (closeStatusReporter == null) return;
+        publicationTransport = java.util.Optional.empty();
+        eventProof = java.util.Optional.empty();
+        officialIndexProof = java.util.Optional.empty();
         closeStatusReporter.run();
         closeStatusReporter = null;
     }
@@ -168,6 +299,14 @@ public final class WorkerComponentRefs {
         this.metricsExecutor = v;
     }
 
+    public org.pangrova.observability.sdk.metrics.WorkerMetrics workerMetrics() {
+        return workerMetrics;
+    }
+
+    public void setWorkerMetrics(org.pangrova.observability.sdk.metrics.WorkerMetrics v) {
+        this.workerMetrics = v;
+    }
+
     public PangrovaWorker worker() {
         return worker;
     }
@@ -212,14 +351,31 @@ public final class WorkerComponentRefs {
         this.cdcConsumer = v;
     }
 
-    /** Returns the pending JVM backend until task bootstrap takes ownership. */
-    public org.pangrova.worker.execution.WorkerExecutedTaskBackend workerExecutedTaskBackend() {
-        return workerExecutedTaskBackend;
+    /** Returns the pending JVM backends until task bootstrap takes ownership. */
+    public List<WorkerExecutedTaskBackend> workerExecutedTaskBackends() {
+        return List.copyOf(workerExecutedTaskBackends);
     }
 
-    public void setWorkerExecutedTaskBackend(
-            org.pangrova.worker.execution.WorkerExecutedTaskBackend v) {
-        this.workerExecutedTaskBackend = v;
+    /** Accepts a distinct backend owner only when all of its task-kind claims are disjoint. */
+    public void addWorkerExecutedTaskBackend(WorkerExecutedTaskBackend backend) {
+        Objects.requireNonNull(backend, "backend");
+        for (var existing : workerExecutedTaskBackends) {
+            if (existing == backend) {
+                throw new IllegalStateException("Worker-executed task backend already installed");
+            }
+            for (var kind : TaskKind.values()) {
+                if (existing.supports(kind) && backend.supports(kind)) {
+                    throw new IllegalStateException("Multiple Worker backends claim task kind " + kind
+                            + "; exactly one owner is required");
+                }
+            }
+        }
+        workerExecutedTaskBackends.add(backend);
+    }
+
+    /** Forget only the exact owner that was transferred or successfully closed. */
+    public void removeWorkerExecutedTaskBackend(WorkerExecutedTaskBackend backend) {
+        workerExecutedTaskBackends.removeIf(candidate -> candidate == backend);
     }
 
     public int resultServerPort() {

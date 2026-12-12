@@ -21,6 +21,7 @@ class CdcSourceRegistryTest {
         assertThatThrownBy(() -> registry.validate("unknown", Map.of()))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("unknown");
         registry.validate("feed", Map.of("channel", "orders"));
+        registry.validateTaskSource("feed", "orders", Map.of("channel", "orders"));
         assertThatThrownBy(() -> registry.validate("feed", Map.of("topic", "orders")))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("channel");
     }
@@ -34,7 +35,15 @@ class CdcSourceRegistryTest {
         }
 
         @Override
-        public CdcSourceReader open(String checkpointId, Map<String, String> properties) {
+        public void validateTaskSource(String admittedSource, Map<String, String> properties) {
+            if (!admittedSource.equals(properties.get("channel"))) {
+                throw new IllegalArgumentException("Task does not name its admitted channel");
+            }
+        }
+
+        @Override
+        public CdcSourceReader open(String checkpointId, Map<String, String> properties,
+                org.pangrova.streaming.api.source.CdcBufferBudget budget) {
             throw new AssertionError("No external reader should be opened by validation");
         }
     }

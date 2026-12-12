@@ -31,8 +31,10 @@ class TrainingDatasetDefinitionValidatorTest {
                 java.util.List.of(new org.pangrova.planner.analysis.AuthorizedStageGraph.SerializedStage(
                         0, 1, "OUTPUT", new org.pangrova.planner.api.fragment.SerializedPlanFragment(
                                 plan.toByteArray(), java.util.List.of(), java.util.List.of()),
-                        java.util.List.of(), java.util.List.of("label"), java.util.List.of(), java.util.List.of(),
-                        0, 0)), java.util.List.of());
+                        java.util.List.of(new org.pangrova.planner.analysis.SplitSourceDescriptor("lake", "raw",
+                                "source", org.pangrova.connector.api.metadata.Constraint.EMPTY,
+                                java.util.List.of("label"), java.util.Optional.empty())),
+                        java.util.List.of("label"), java.util.List.of(), java.util.List.of(), 0, 0)), java.util.List.of());
         var relation = new org.pangrova.planner.analysis.AuthorizedRelation(plan.toByteArray(), java.util.List.of(),
                 java.util.List.of("label"), java.util.List.of("BIGINT"), "effective", true,
                 java.util.Map.of(), java.util.Map.of(), graph);
@@ -96,6 +98,12 @@ class TrainingDatasetDefinitionValidatorTest {
                 .hasMessageContaining("every exact declared source");
         assertThatThrownBy(() -> validator.validate(multi.replace("SNAPSHOT", "MATERIALIZED")))
                 .hasMessageContaining("Multi-source materialized");
+        var candidate = validator.validateMaterializedQualification(multi.replace("SNAPSHOT", "MATERIALIZED"));
+        assertThat(candidate.sourceSnapshots()).isEqualTo(definition.sourceSnapshots());
+        assertThat(candidate.strategy().name()).isEqualTo("MATERIALIZED");
+        var ordinaryQualified = validator.validatePublic(multi.replace("SNAPSHOT", "MATERIALIZED"), true);
+        assertThat(ordinaryQualified).isEqualTo(candidate);
+
         assertThatThrownBy(() -> validator.validate(DEFINITION.replace("\"42\"", "\"042\"")))
                 .hasMessageContaining("canonical positive decimal");
         var tooMany = new java.util.LinkedHashMap<String, String>();

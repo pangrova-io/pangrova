@@ -1,6 +1,13 @@
 #pragma once
 #include "pangrova/protocol/v2/task.pb.h"
+#include <array>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <vector>
+#include <utility>
 #include <string_view>
 
 namespace pangrova::resource::test::fixture {
@@ -63,6 +70,45 @@ inline DataSplit qualifiedOss(bool newer = false) {
   revision->set_provider(ExactObjectRevisionRef::PROVIDER_OSS);
   revision->set_scope_sha256(unhex("7c39e02a7d555bc9304801115f59d4cbf88fa4fe005a86ccf23740e4a8e6739f"));
   return split;
+}
+
+// Original canonical Java fixture, produced from the official SDK's actual
+// fixed-primary-key snapshot and independently received immutable files.
+struct ActualPaimonMorGroup {
+  std::string capture;
+  std::string expected_provider;
+  std::string expected_snapshot;
+  std::string expected_id;
+  size_t expected_members;
+  DataSplit source;
+  ObjectStoreExecutionBinding binding;
+};
+
+inline std::vector<ActualPaimonMorGroup> actualPaimonMorGroups() {
+  const auto path = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path() /
+      "resources" / "paimon" / "exact-mor-sdk-2.1.1.tsv";
+  std::ifstream fixture(path);
+  if (!fixture) throw std::runtime_error("Missing official Paimon MOR descriptor corpus");
+  std::vector<ActualPaimonMorGroup> result;
+  for (std::string line; std::getline(fixture, line);) {
+    std::array<std::string, 7> fields;
+    std::istringstream row(line);
+    for (auto& field : fields) {
+      if (!std::getline(row, field, '\t')) throw std::runtime_error("Incomplete Paimon MOR fixture row");
+    }
+    if (fields[0] == "capture") continue;
+    ActualPaimonMorGroup group;
+    group.capture = fields[0];
+    group.expected_provider = fields[1];
+    group.expected_snapshot = fields[2];
+    group.expected_id = fields[3];
+    group.expected_members = std::stoull(fields[4]);
+    if (!group.source.ParseFromString(unhex(fields[5])) || !group.binding.ParseFromString(unhex(fields[6]))) {
+      throw std::runtime_error("Cannot decode original Paimon MOR fixture");
+    }
+    result.push_back(std::move(group));
+  }
+  return result;
 }
 
 }  // namespace pangrova::resource::test::fixture

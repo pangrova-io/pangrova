@@ -76,6 +76,36 @@ class AuditEventEmitterTest {
         }
     }
 
+    @Test
+    void dropsAndCountsEventsWhenTheBoundedQueueIsFull() throws InterruptedException {
+        CountDownLatch started = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        AuditEventWriter blockingWriter = event -> {
+            started.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        AuditEventEmitter emitter = new AuditEventEmitter(blockingWriter);
+        try {
+            emitter.emit(createEvent("evt-blocking", AuditEventType.QUERY_SUBMITTED));
+            assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+            for (int index = 0; index < 1000; index++) {
+                emitter.emit(createEvent("evt-" + index, AuditEventType.QUERY_SUBMITTED));
+            }
+            assertThat(emitter.eventsDroppedTotal()).isZero();
+            emitter.emit(createEvent("evt-overflow", AuditEventType.QUERY_SUBMITTED));
+            assertThat(emitter.eventsDroppedTotal()).isEqualTo(1);
+            assertThat(emitter.eventsRejectedAfterClose()).isZero();
+        } finally {
+            release.countDown();
+            emitter.close();
+        }
+    }
+
     private AuditEvent createEvent(String eventId, AuditEventType type) {
         return new AuditEvent(eventId, type, Instant.now(), "alice", "127.0.0.1",
                 "trace-1", "span-1", "q-1", "SELECT 1", "iceberg", "default",

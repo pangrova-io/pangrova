@@ -79,7 +79,13 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
         builds = ModelAuthorityFixtures.artifacts().builds(dataSource);
         executions = new org.pangrova.coordinator.testinfra.CoordinatorGenerationExecutionFixtures(dataSource);
         factory = new GenerationDispatchRequestFactory(
-                ModelAuthorityFixtures.artifacts().stages(dataSource), new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
+                ModelAuthorityFixtures.artifacts().stages(dataSource),
+                new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory(),
+                new org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation(
+                        ignored -> { throw new AssertionError("Index jobs have their existing pre-claim validator"); },
+                        java.time.Clock.fixed(NOW, java.time.ZoneOffset.UTC), (job, candidates) -> {
+                            throw new AssertionError("Index fixture has no retained receipt candidates");
+                        }));
     }
 
     @ParameterizedTest
@@ -105,8 +111,14 @@ class GenerationDispatchDeadlineIntegrationTest extends ContainerTestBase {
                 .isEqualTo(lease.executionAnchor().ownerIncarnation());
         assertThat(request.getAttempt().getExecutionOwner().getFencingToken())
                 .isEqualTo(lease.executionAnchor().fencingToken());
-        assertThat(builds.renewPage(lease, Duration.ofMinutes(10), NOW.plusSeconds(10))).isTrue();
-        var rebound = factory.prepare(lease, NOW.plusSeconds(10)).request().taskRequest();
+        var renewedAt = NOW.plusSeconds(10).plusNanos(123);
+        var confirmedExpiry = builds.renewPage(lease, Duration.ofMinutes(10), renewedAt).orElseThrow();
+        assertThat(confirmedExpiry).isEqualTo(NOW.plusSeconds(10).plus(Duration.ofMinutes(10)));
+        var confirmedLease = lease.withConfirmedExpiry(confirmedExpiry);
+        var preparedLease = ModelAuthorityFixtures.artifacts().stages(dataSource)
+                .prepareLeasedPartition(confirmedLease, renewedAt, prepared -> prepared.lease());
+        assertThat(preparedLease).isEqualTo(confirmedLease);
+        var rebound = factory.prepare(lease, renewedAt).request().taskRequest();
         assertThat(rebound.getDeadlineEpochMs()).isLessThanOrEqualTo(lease.expiresAt().toEpochMilli());
         assertThat(request.getDeadlineEpochMs()).isEqualTo(expected);
         assertThatThrownBy(() -> factory.prepare(lease, lease.expiresAt()))

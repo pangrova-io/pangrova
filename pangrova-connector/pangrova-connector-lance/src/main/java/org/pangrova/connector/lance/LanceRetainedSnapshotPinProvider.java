@@ -84,7 +84,8 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
     }
 
     private void verify(SourceSnapshot accepted) {
-        var page = control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1);
+        var page = control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1,
+                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
         if (page.version() != accepted.table().version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), accepted.table().schemaSha256())
                 || !MessageDigest.isEqual(page.manifestSha256(), accepted.reference().manifestSha256())) {

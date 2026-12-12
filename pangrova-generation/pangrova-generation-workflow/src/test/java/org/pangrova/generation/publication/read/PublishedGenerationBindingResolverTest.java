@@ -408,8 +408,8 @@ class PublishedGenerationBindingResolverTest {
 
         @Override public void createJob(GenerationJob job, GenerationDispatchSpec spec,
                 List<GenerationPage> pages) { throw unsupported(); }
-        @Override public List<GenerationJobKey> listRunnableJobs(
-                int limit, Instant now) { throw unsupported(); }
+        @Override public List<RunnableJob> listRunnableJobs(
+                int limit, long availableMemoryBytes, Instant now) { throw unsupported(); }
         @Override public boolean deferUnqualifiedRunnableJob(
                 GenerationJob observed, Instant available, String reason, Instant now) { throw unsupported(); }
         @Override public List<GenerationJobKey> listReadyForPublication(
@@ -417,7 +417,7 @@ class PublishedGenerationBindingResolverTest {
         @Override public Optional<GenerationLease> claimNextPage(
                 String tenantId, String jobId, org.pangrova.execution.api.ownership.ExecutionAnchor owner,
                 long epoch, Duration duration, Instant now) { throw unsupported(); }
-        @Override public boolean renewPage(GenerationLease lease, Duration duration,
+        @Override public Optional<Instant> renewPage(GenerationLease lease, Duration duration,
                 Instant now) { throw unsupported(); }
         @Override public boolean completePage(
                 org.pangrova.generation.api.page.GenerationPageCompletion completion) {

@@ -27,7 +27,14 @@ public record SourcePublicationReservation(SourceTableState base, String executi
     public SourcePublicationReservation {
         java.util.Objects.requireNonNull(base);
         java.util.Objects.requireNonNull(baseSnapshot);
-        AcceptedSourceSnapshot.requireRevisionScope(base.datasetUri(), exactRevisionScopeSha256);
+        // A private ordinary OSS reservation freezes its actual route before any exact closure.
+        // This is not an accepted snapshot, public source qualification, or provider observation.
+        boolean originalOrdinary = base.datasetUri().startsWith("oss://")
+                && Sha256Digests.isSha256Hex(exactRevisionScopeSha256)
+                && receiptProtocol == WINNER_CHECKSUM_V3;
+        if (!originalOrdinary) {
+            AcceptedSourceSnapshot.requireRevisionScope(base.datasetUri(), exactRevisionScopeSha256);
+        }
         requireReceiptProtocol(exactRevisionScopeSha256, receiptProtocol);
         if (executionId == null || executionId.isBlank() || fingerprint == null
                 || !Sha256Digests.isSha256Hex(fingerprint)
@@ -40,7 +47,9 @@ public record SourcePublicationReservation(SourceTableState base, String executi
                     || !snapshot.tenant().equals(base.key().tenant())
                     || !snapshot.datasetUri().equals(base.datasetUri()) || snapshot.generation() != base.generation()
                     || !java.util.Arrays.equals(snapshot.schemaSha256(), base.schemaSha256())
-                    || !compatibleScope(snapshot.exactRevisionScopeSha256(), exactRevisionScopeSha256)) {
+                    || (originalOrdinary
+                            ? !Sha256Digests.equalSha256(snapshot.exactRevisionScopeSha256(), exactRevisionScopeSha256)
+                            : !compatibleScope(snapshot.exactRevisionScopeSha256(), exactRevisionScopeSha256))) {
                 throw new IllegalArgumentException("Source reservation base membership differs");
             }
         });

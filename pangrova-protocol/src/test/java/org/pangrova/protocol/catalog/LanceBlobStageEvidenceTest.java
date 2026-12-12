@@ -1,0 +1,286 @@
+package org.pangrova.protocol.catalog;
+
+import com.google.protobuf.ByteString;
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobCandidateSelection;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Wire and bounded catalog-target evidence, not official SDK execution or provider receipts. */
+class LanceBlobStageEvidenceTest {
+    private static final String ID = "4a".repeat(32);
+    private static final String MANIFEST = "_pangrova/prepared/" + ID + ".manifest";
+    private static final UUID TX = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
+    private static final LanceBlobStageEvidence.Expected GRANT =
+            new LanceBlobStageEvidence.Expected(TX, 1234567, 65536, 65536);
+
+    @Test
+    void preservesOriginalSdkOrderPathsAndSeparatesTheTwoSchemaIdentities() {
+        var evidence = verify(original());
+        assertThat(evidence.inventory().getMembersList()).extracting(Member::getRelativePath)
+                .containsExactly("_blobs/media", MANIFEST, "_transactions/0-" + TX + ".txn", "data/part.lance");
+        assertThat(evidence.target(0).objectKey()).isEqualTo("warehouse/set/_blobs/media");
+        assertThat(evidence.target(3).sizeBytes()).isEqualTo(10);
+        assertThat(evidence.inventory().getPhysicalSchemaSha256())
+                .isNotEqualTo(evidence.inventory().getSemanticSchemaSha256());
+        assertThat(evidence.inventory().getBlobFieldIdsList()).containsExactly(0);
+    }
+
+    @Test
+    void originalPublicationStillRequiresOneExplicitStableSdkField() {
+        assertThat(verify(original()).inventory().getBlobFieldIdsList()).containsExactly(0);
+        assertThatThrownBy(() -> verify(original().toBuilder().clearBlobFieldIds().build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> verify(original().toBuilder().addBlobFieldIds(7).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(verify(original().toBuilder().clearBlobFieldIds().addBlobFieldIds(7).build())
+                .inventory().getBlobFieldIdsList()).containsExactly(7);
+    }
+
+    @Test
+    void verifiesEveryOriginalMemberNotOnlyTheHeader() {
+        var altered = original().toBuilder();
+        altered.getMembersBuilder(3).setSha256(bytes("cc".repeat(32)));
+        assertThatThrownBy(() -> verify(altered.build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void verifiesOriginalStageAndMetadataGrantsIndependently() {
+        var original = original();
+        var grant = new LanceBlobStageEvidence.Expected(TX, 1234567, 20, 65536);
+        assertThatThrownBy(() -> LanceBlobStageEvidence.verify(reservation(), grant, original.toByteArray()))
+                .hasMessageContaining("inventory");
+    }
+
+    @Test
+    void matchesTheActualOriginalTransactionAndIntentEvenForIdenticalData() {
+        var other = new LanceBlobStageEvidence.Expected(UUID.randomUUID(), 1234567, 65536, 65536);
+        assertThatThrownBy(() -> LanceBlobStageEvidence.verify(reservation(), other, original().toByteArray()))
+                .hasMessageContaining("original CREATE");
+    }
+
+    @Test
+    void joinsEveryDurableOrdinalAndSealsOnlyDataAndMedia() {
+        var evidence = verify(original());
+        var receipts = receipts(evidence);
+        var result = evidence.verifyReceipts(receipts.iterator());
+        var scope = new CatalogObjectMembership.Scope(reservation().exactRevisionScopeSha256(),
+                reservation().base().datasetUri());
+        assertThat(result.manifest()).isEqualTo(receipts.get(1));
+        assertThat(result.transaction()).isEqualTo(receipts.get(2));
+        assertThat(result.dataAndMedia()).containsExactly(receipts.get(0), receipts.get(3));
+        var keys = List.of(new Required(receipts.get(0).uri(), 11), new Required(receipts.get(3).uri(), 10));
+        var seal = CatalogObjectMembership.verifyExact(scope, keys.iterator(), result.dataAndMedia().iterator());
+        assertThat(result.membership().digest(scope)).isEqualTo(seal.digest(scope));
+        assertThat(result.membership().objectCount(scope)).isEqualTo(2);
+        receipts.clear();
+        assertThat(result.dataAndMedia()).hasSize(2);
+    }
+
+    @Test
+    void requiresEntireOriginalInventoryIncludingTheTransactionAtItsOrdinal() {
+        var evidence = verify(original());
+        var receipts = receipts(evidence);
+        var transaction = receipts.remove(2);
+        assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                .isInstanceOf(IllegalArgumentException.class);
+        receipts.add(transaction);
+        assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                .isInstanceOf(IllegalArgumentException.class);
+        Collections.swap(receipts, 2, 3);
+        receipts.add(transaction);
+        assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void checksContentAndExactTargetsForMetadataAndPayloadAlike() {
+        var evidence = verify(original());
+        for (int i = 0; i < evidence.inventory().getMembersCount(); i++) {
+            var receipts = receipts(evidence);
+            var expected = receipts.get(i);
+            receipts.set(i, new ExactReceipt(expected.uri(), expected.revision(), ID));
+            assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            var other = receipts.get((i + 1) % receipts.size());
+            receipts.set(i, new ExactReceipt(expected.uri(), other.revision(), expected.sha256()));
+            assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            receipts.set(i, new ExactReceipt(other.uri(), expected.revision(), expected.sha256()));
+            assertThatThrownBy(() -> evidence.verifyReceipts(receipts.iterator()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
+    void catalogProjectionPreservesTheOriginalMemberIdentityAndOrder() {
+        var evidence = verify(original());
+        var candidate = evidence.candidate(evidence.verifyReceipts(receipts(evidence).iterator()));
+        assertThat(candidate.version()).isEqualTo(evidence.inventory().getVersion());
+        assertThat(evidence.memberCount()).isEqualTo(evidence.inventory().getMembersCount());
+        for (int i = 0; i < evidence.memberCount(); i++) {
+            var original = evidence.inventory().getMembers(i);
+            var member = evidence.member(i);
+            assertThat(member).isEqualTo(candidate.members().get(i));
+            assertThat(member.role()).isEqualTo(original.getRole().name());
+            assertThat(member.relativePath()).isEqualTo(original.getRelativePath());
+            assertThat(member.sizeBytes()).isEqualTo(original.getSizeBytes());
+            assertThat(member.sha256()).isEqualTo(HexFormat.of().formatHex(original.getSha256().toByteArray()));
+        }
+    }
+
+    @Test
+    void catalogSelectionPreservesTheOriginalWireBytesAndJoinedObservation() {
+        var evidence = verify(original());
+        var candidate = evidence.candidate(evidence.verifyReceipts(receipts(evidence).iterator()));
+        byte[] retirement = new byte[] {7, 8};
+        var selection = LanceBlobCandidateCodec.selection(candidate, GRANT, retirement);
+        var expectedWire = LanceBlobCandidateSelection.newBuilder().setInventory(candidate.inventory())
+                .setManifest(candidate.manifest()).setTransaction(candidate.transaction())
+                .addAllDataAndMedia(candidate.dataAndMedia()).setMetadataBudgetBytes(GRANT.metadataBytes())
+                .setRetirementResponseSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(retirement))).build();
+        assertThat(selection.wireSelection().toByteArray()).isEqualTo(expectedWire.toByteArray());
+        assertThat(selection).isEqualTo(LanceBlobCandidateCodec.selection(candidate, GRANT, retirement));
+        assertThat(selection).isNotEqualTo(LanceBlobCandidateCodec.selection(candidate, GRANT, new byte[] {9}));
+
+        var original = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setSelectionSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(expectedWire.toByteArray())))
+                .setInventorySha256(candidate.inventory().getInventorySha256())
+                .setPhysicalSchemaSha256(candidate.inventory().getPhysicalSchemaSha256())
+                .setSemanticSchemaSha256(candidate.inventory().getSemanticSchemaSha256())
+                .setRows(candidate.inventory().getRows()).addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(0).setRowsSha256(bytes(ID))).build();
+        var observed = LanceBlobCandidateCodec.observeOriginal(candidate, "https://worker.invalid", selection,
+                original.toByteArray());
+        assertThat(LanceBlobCandidateCodec.requireOriginalResult(selection, original.toByteArray())
+                .getFieldRows(0).getFieldId()).isZero();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalResult(selection,
+                original.toBuilder().clearFieldRows().build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var undeclared = original.getFieldRows(0).toBuilder().setFieldId(7);
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalResult(selection,
+                original.toBuilder().setFieldRows(0, undeclared).build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var immutable = original.getFieldRows(0).toBuilder().clearFieldId();
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.requireOriginalResult(selection,
+                original.toBuilder().setFieldRows(0, immutable).build().toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(observed.rows()).isEqualTo(original.getRows());
+        assertThat(observed.selectionSha256()).isEqualTo(original.getSelectionSha256().toByteArray());
+        assertThat(observed.observationSha256()).isEqualTo(Sha256Digests.sha256().digest(original.toByteArray()));
+        assertThatThrownBy(() -> LanceBlobCandidateCodec.observeOriginal(candidate, "https://worker.invalid",
+                LanceBlobCandidateCodec.selection(candidate, GRANT, new byte[] {9}), original.toByteArray()))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void appendParentReopensOriginalCompleteMediaReceiptAndStableFieldWitness() {
+        var initial = reservation();
+        var inventory = original();
+        var evidence = verify(inventory);
+        var retained = evidence.verifyReceipts(receipts(evidence).iterator());
+        var deployment = new org.pangrova.connector.api.metadata.SourceCatalogDeployment("scope", "instance", 1);
+        var manifest = retained.manifest();
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(deployment,
+                initial.base().key().tenant(), initial.base().tableId(), initial.base().generation(),
+                initial.base().datasetUri(), 1, MANIFEST, HexFormat.of().parseHex(manifest.sha256()),
+                initial.base().schemaSha256(), manifest.revision().sizeBytes(), "V2", ID,
+                deployment.revision(), initial.exactRevisionScopeSha256());
+        var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
+                .setCatalogName(deployment.catalog()).setCatalogIncarnationId(deployment.incarnation())
+                .setCatalogRevision(deployment.revision()).setConnectorProvider("lance")
+                .setConfigurationFingerprint(org.pangrova.protocol.checksum.ProtocolChecksums.sha256(
+                        new byte[] {1})).build();
+        var snapshot = org.pangrova.protocol.source.SourceSnapshotCodec.encode(accepted, catalog);
+        var binding = org.pangrova.protocol.v2.WriteOutputBinding.newBuilder()
+                .setLance(org.pangrova.protocol.v2.LanceWriteBinding.newBuilder()
+                        .setCatalog(catalog).setOperation(
+                                org.pangrova.protocol.v2.LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND)
+                        .setExpectedReadVersion(1).setBaseSnapshot(snapshot))
+                .build();
+        var old = initial.base();
+        var state = new SourceTableState(old.key(), old.tableId(), old.datasetUri(), old.generation(),
+                2, 1, inventory.getRows(), old.schemaSha256(), old.payload());
+        String next = "5b".repeat(32);
+        var append = new SourcePublicationReservation(state, "append", next,
+                "_pangrova/prepared/" + next + ".manifest", Optional.of(accepted),
+                initial.exactRevisionScopeSha256());
+        var scope = new CatalogObjectMembership.Scope(initial.exactRevisionScopeSha256(), old.datasetUri());
+        var closure = new AcceptedSourceClosure(
+                org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(accepted),
+                manifest, retained.membership().objectCount(scope), retained.membership().digest(scope));
+        var observation = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setSelectionSha256(bytes("ba".repeat(32))).setInventorySha256(inventory.getInventorySha256())
+                .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
+                .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256()).setRows(inventory.getRows())
+                .addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(0).setRowsSha256(bytes("d1".repeat(32)))).build();
+        var parent = LanceBlobAppendParent.original(append, closure, retained.dataAndMedia(),
+                binding.toByteArray(), inventory.toByteArray(), observation.toByteArray());
+        assertThat(parent.wire().getSnapshot()).isEqualTo(snapshot);
+        assertThat(parent.wire().getFieldRowsSha256()).isEqualTo(observation.getFieldRows(0).getRowsSha256());
+        assertThat(parent.members()).containsExactlyElementsOf(retained.dataAndMedia());
+        assertThat(parent.rows()).isEqualTo(4);
+        assertThat(parent.memberBytes()).isEqualTo(21);
+    }
+
+    private static List<ExactReceipt> receipts(LanceBlobStageEvidence evidence) {
+        var receipts = new ArrayList<ExactReceipt>();
+        for (var member : evidence.inventory().getMembersList()) {
+            int ordinal = receipts.size();
+            receipts.add(new ExactReceipt(reservation().base().datasetUri() + "/" + member.getRelativePath(),
+                    evidence.target(ordinal).acknowledged("opaque-version-" + ordinal),
+                    HexFormat.of().formatHex(member.getSha256().toByteArray())));
+        }
+        return receipts;
+    }
+
+    private static LanceBlobStageEvidence verify(LanceBlobStageInventory report) {
+        return LanceBlobStageEvidence.verify(reservation(), GRANT, report.toByteArray());
+    }
+
+    private static SourcePublicationReservation reservation() {
+        var base = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("db", "media")), "id",
+                "s3://bucket/warehouse/set", 1, 1, 0, 0, bytes("ab".repeat(32)).toByteArray(), new byte[]{1});
+        return new SourcePublicationReservation(base, "ordinary", ID, MANIFEST, Optional.empty(), "11".repeat(32));
+    }
+
+    private static LanceBlobStageInventory original() {
+        return LanceBlobStageInventory.newBuilder().setPublicationIntentSha256(bytes(ID))
+                .setTransactionUuid(bytes("102030405060708090a0b0c0d0e0f001")).setTimestampNanos(1234567)
+                .setVersion(1).setRows(4).addBlobFieldIds(0).setTotalBytes(40)
+                .setInventorySha256(bytes("c6d3d6904d0519156ec59bba8dffb051d67bc5f9e55342cb162e479aef61242e"))
+                .setPhysicalSchemaSha256(bytes("ab".repeat(32))).setSemanticSchemaSha256(bytes("ef".repeat(32)))
+                .addMembers(member(Member.Role.MEDIA, "_blobs/media", "hello media"))
+                .addMembers(member(Member.Role.MANIFEST, MANIFEST, "manifest"))
+                .addMembers(member(Member.Role.TRANSACTION, "_transactions/0-" + TX + ".txn", "transaction"))
+                .addMembers(member(Member.Role.DATA, "data/part.lance", "lance data")).build();
+    }
+
+    private static Member member(Member.Role role, String path, String data) {
+        var payload = data.getBytes(StandardCharsets.UTF_8);
+        return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(payload.length)
+                .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(payload))).build();
+    }
+
+    private static ByteString bytes(String hex) { return ByteString.copyFrom(HexFormat.of().parseHex(hex)); }
+}

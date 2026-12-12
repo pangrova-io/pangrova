@@ -18,6 +18,8 @@ public final class BuiltInCapabilityIdentifiers {
             "pangrova.ai.invoke.multimodal_generation";
     public static final String AI_EMBEDDING_ID = "pangrova.ai.invoke.embedding";
     public static final String AI_INVOCATION_VERSION = "1.0.0";
+    /** Privilege Native declares on every governed model capability; Coordinator enforces it. */
+    public static final String AI_MODEL_USAGE_PRIVILEGE = "AI_MODEL_USAGE";
     public static final String NATIVE_BUILD_ID = "pangrova-native-0.1.0";
     public static final String DISKANN_ARTIFACT_BUILD_ID =
             "pangrova.artifact.build.diskann";

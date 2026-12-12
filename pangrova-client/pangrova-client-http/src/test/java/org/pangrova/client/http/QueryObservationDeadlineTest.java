@@ -4,6 +4,7 @@ import java.time.Duration;
 import java.util.Optional;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.enums.ClientFailureCode;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -13,11 +14,15 @@ class QueryObservationDeadlineTest {
 
     @Test
     void queryBudgetOwnsBothRequestAndConnectTimeouts() {
-        for (String code : new String[]{"REQUEST_TIMEOUT", "CONNECTION_TIMEOUT"}) {
-            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(code, 1, REQUEST, Optional.of(CONNECT))).isTrue();
-            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(code, 3_000, REQUEST, Optional.of(CONNECT))).isTrue();
-            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(code, 3_001, REQUEST, Optional.of(CONNECT))).isFalse();
-            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(code, Long.MAX_VALUE,
+        for (ClientFailureCode code : new ClientFailureCode[]{ClientFailureCode.REQUEST_TIMEOUT,
+                ClientFailureCode.CONNECTION_TIMEOUT}) {
+            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(Optional.of(code), 1, REQUEST,
+                    Optional.of(CONNECT))).isTrue();
+            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(Optional.of(code), 3_000, REQUEST,
+                    Optional.of(CONNECT))).isTrue();
+            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(Optional.of(code), 3_001, REQUEST,
+                    Optional.of(CONNECT))).isFalse();
+            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(Optional.of(code), Long.MAX_VALUE,
                     REQUEST, Optional.of(CONNECT))).isFalse();
         }
     }
@@ -25,14 +30,19 @@ class QueryObservationDeadlineTest {
     @Test
     void independentConnectionBudgetAndOtherFailuresRetainTheirOwnMeaning() {
         var shortConnect = Optional.of(Duration.ofMillis(50));
-        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout("CONNECTION_TIMEOUT", 51, REQUEST, shortConnect))
-                .isFalse();
-        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout("CONNECTION_TIMEOUT", 50, REQUEST, shortConnect))
-                .isTrue();
-        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout("CONNECTION_TIMEOUT", 1, REQUEST, Optional.empty()))
-                .isTrue();
-        for (String code : new String[]{"CONNECTION_FAILED", "CONNECTION_REFUSED", "CONNECTION_INTERRUPTED"}) {
-            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(code, 1, REQUEST, Optional.of(CONNECT))).isFalse();
+        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(
+                Optional.of(ClientFailureCode.CONNECTION_TIMEOUT), 51, REQUEST, shortConnect)).isFalse();
+        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(
+                Optional.of(ClientFailureCode.CONNECTION_TIMEOUT), 50, REQUEST, shortConnect)).isTrue();
+        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(
+                Optional.of(ClientFailureCode.CONNECTION_TIMEOUT), 1, REQUEST, Optional.empty())).isTrue();
+        for (ClientFailureCode code : new ClientFailureCode[]{ClientFailureCode.CONNECTION_FAILED,
+                ClientFailureCode.CONNECTION_REFUSED, ClientFailureCode.CONNECTION_INTERRUPTED,
+                ClientFailureCode.INTERRUPTED}) {
+            assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(Optional.of(code), 1, REQUEST,
+                    Optional.of(CONNECT))).isFalse();
         }
+        assertThat(PangrovaRestClient.queryDeadlineOwnsTimeout(Optional.empty(), 1, REQUEST,
+                Optional.of(CONNECT))).isFalse();
     }
 }

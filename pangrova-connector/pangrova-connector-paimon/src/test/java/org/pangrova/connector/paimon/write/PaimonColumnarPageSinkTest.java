@@ -2,6 +2,8 @@ package org.pangrova.connector.paimon.write;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.batch.arrow.ColumnarBatch;
+import org.pangrova.batch.api.page.Page;
+import org.pangrova.types.value.TypedRow;
 import org.pangrova.connector.api.data.ColumnarPageSink;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
@@ -29,6 +31,9 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalTime;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -82,6 +87,95 @@ class PaimonColumnarPageSinkTest {
         assertThat(second.getArray(2).size()).isZero();
         assertThat(second.isNullAt(3)).isTrue();
         assertThat(second.isNullAt(4)).isTrue();
+    }
+
+    @Test
+    void binaryFloatingIntegersReachTheExactPublishedBigintValues() throws Exception {
+        var schema = Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
+                .column("double_value", DataTypes.BIGINT()).column("float_value", DataTypes.BIGINT())
+                .primaryKey("id").option("bucket", "1").option("file.format", "parquet").build();
+        var identity = Identifier.create("db", "table");
+        catalog.createTable(identity, schema, false);
+        var table = catalog.getTable(identity);
+        var output = output(table, "APPEND");
+        try (var staged = sink(table, output); var allocator = new RootAllocator()) {
+            try (var batch = PaimonColumnarTestBatch.openBinaryIntegers(allocator,
+                    new double[]{0x1.0p62, Math.nextDown(0x1.0p63), -0x1.0p63},
+                    new float[]{-0x1.0p62f, Math.nextDown(0x1.0p63f), -0x1.0p63f})) {
+                assertThat(batch.value(0, 1)).isEqualTo(0x1.0p62);
+                assertThat(batch.value(0, 2)).isEqualTo(-0x1.0p62f);
+                staged.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            commit(table, staged.finishWithMetadata(), output, "APPEND");
+        }
+        var options = new Options();
+        options.setString("warehouse", warehouse.resolve("catalog").toString());
+        try (var independent = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            var published = (FileStoreTable) independent.getTable(identity);
+            long original = published.latestSnapshot().orElseThrow().id();
+            var rows = readRows(published);
+            assertThat(rows).hasSize(3);
+            assertThat(rows.get(0).getLong(1)).isEqualTo(1L << 62);
+            assertThat(rows.get(0).getLong(2)).isEqualTo(-(1L << 62));
+            assertThat(rows.get(1).getLong(1)).isEqualTo(Long.MAX_VALUE - 1023L);
+            assertThat(rows.get(1).getLong(2)).isEqualTo(Long.MAX_VALUE - (1L << 39) + 1L);
+            assertThat(rows.get(2).getLong(1)).isEqualTo(Long.MIN_VALUE);
+            assertThat(rows.get(2).getLong(2)).isEqualTo(Long.MIN_VALUE);
+            var next = output(published, "APPEND");
+            try (var staged = sink(published, next); var allocator = new RootAllocator()) {
+                try (var invalid = PaimonColumnarTestBatch.openBinaryIntegers(allocator,
+                        new double[]{0x1.0p63}, new float[]{1.0f})) {
+                    assertThatThrownBy(() -> staged.appendColumnarBatch(invalid))
+                            .isInstanceOf(ConnectorException.class);
+                    staged.abort();
+                }
+                assertThat(allocator.getAllocatedMemory()).isZero();
+                assertThat(staged.finishWithMetadata()).isEmpty();
+            }
+            assertThat(((FileStoreTable) independent.getTable(identity)).latestSnapshot().orElseThrow().id())
+                    .isEqualTo(original);
+        }
+    }
+
+    @Test
+    void writesExactDecimalAndTemporalValuesFromArrowAndTypedRows() throws Exception {
+        var schema = Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
+                .column("amount", DataTypes.DECIMAL(24, 2)).column("day", DataTypes.DATE())
+                .column("tm", DataTypes.TIME(3)).primaryKey("id")
+                .option("bucket", "1").option("file.format", "parquet").build();
+        var identity = Identifier.create("db", "table");
+        catalog.createTable(identity, schema, false);
+        var table = catalog.getTable(identity);
+        var output = output(table, "APPEND");
+        try (var staged = sink(table, output); var allocator = new RootAllocator()) {
+            try (var batch = PaimonColumnarTestBatch.openExactTemporal(allocator)) {
+                staged.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            var row = TypedRow.builder().putRaw("id", 2L).putRaw("amount", new BigDecimal("12.3"))
+                    .putRaw("day", LocalDate.of(1969, 12, 31))
+                    .putRaw("tm", LocalTime.of(23, 59, 59, 999_000_000)).build();
+            staged.appendPage(new Page(List.of("id", "amount", "day", "tm"), List.of(row)));
+            var fragment = PaimonSdkWriteFragment.decode(staged.finishWithMetadata(), output);
+            assertThat(fragment.eventType().name()).isEqualTo("APPEND");
+            try (var commit = table.newBatchWriteBuilder().newCommit()) {
+                commit.commit(fragment.messages());
+            }
+        }
+        var options = new Options();
+        options.setString("warehouse", warehouse.resolve("catalog").toString());
+        try (var independent = CatalogFactory.createCatalog(CatalogContext.create(options))) {
+            var rows = readRows(independent.getTable(identity));
+            assertThat(rows).hasSize(2);
+            assertThat(rows.get(0).getLong(0)).isEqualTo(1L);
+            assertThat(rows.get(1).getLong(0)).isEqualTo(2L);
+            assertThat(rows).allSatisfy(row -> {
+                assertThat(row.getDecimal(1, 24, 2).toBigDecimal()).isEqualTo(new BigDecimal("12.30"));
+                assertThat(row.getInt(2)).isEqualTo(-1);
+                assertThat(row.getInt(3)).isEqualTo(86_399_999);
+            });
+        }
     }
 
     @Test
@@ -197,6 +291,26 @@ class PaimonColumnarPageSinkTest {
     }
 
     @Test
+    void ordinaryAbortAndRepeatedCloseRetireActualUnpublishedOwners() throws Exception {
+        Table table = createTable(1);
+        var output = output(table, "APPEND");
+        try (ColumnarPageSink sink = sink(table, output); RootAllocator allocator = new RootAllocator()) {
+            try (ColumnarBatch batch = PaimonColumnarTestBatch.open(allocator, false)) {
+                sink.appendColumnarBatch(batch);
+            }
+            assertThat(allocator.getAllocatedMemory()).isZero();
+            sink.abort();
+            sink.abort();
+            assertThat(sink.finishWithMetadata()).isEmpty();
+            sink.close();
+        }
+        assertThat(readRows(table)).isEmpty();
+        try (var files = Files.walk(warehouse.resolve("spill"))) {
+            assertThat(files.filter(Files::isRegularFile)).isEmpty();
+        }
+    }
+
+    @Test
     void conversionFailureCanBeAbortedWithoutRetainingBatchOrCommittingRows() throws Exception {
         Table table = createTable(1);
         var output = output(table, "APPEND");
@@ -207,7 +321,8 @@ class PaimonColumnarPageSinkTest {
                 assertThatThrownBy(() -> sink.appendColumnarBatch(invalid))
                         .isInstanceOfSatisfying(ConnectorException.class,
                                 error -> assertThat(error.getErrorCode()).isEqualTo(PangrovaErrorCode.CONNECTOR_WRITE_ERROR))
-                        .hasCauseInstanceOf(ClassCastException.class);
+                        .hasCauseInstanceOf(ConnectorException.class)
+                        .hasMessageContaining("column id");
                 assertThat(batch.value(0, 1)).isEqualTo("café");
                 sink.abort();
                 assertThat(sink.finishWithMetadata()).isEmpty();

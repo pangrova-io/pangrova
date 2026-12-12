@@ -303,6 +303,34 @@ class JdbcStorageProfileRegistryTest {
         }
     }
 
+    @Test
+    void exactProfileRevisionRetainsDeclaredMultipartPolicyAcrossRecreation() throws Exception {
+        checkExactProfileWritePolicy(MigratedPostgres.create());
+    }
+
+    static void checkExactProfileWritePolicy(javax.sql.DataSource source) {
+        var writer = new JdbcStorageProfileRegistry(source);
+        var reader = new JdbcStorageProfileRegistry(source);
+        var options = Map.of(StorageProfile.ARTIFACT_WRITE_MODE, StorageProfile.VERIFIED_MULTIPART,
+                StorageProfile.SSE_TYPE, "AES256", StorageProfile.EXPECTED_BUCKET_OWNER, "123456789012");
+        var selected = new StorageProfile("results", StorageType.S3, "bucket", "data",
+                "", "us-east-1", Map.of(), options);
+        assertThat(writer.createIfAbsent(selected)).isTrue();
+        var original = reader.getCurrentRevision("results").orElseThrow();
+        var expected = original.multipartWrite().orElseThrow();
+        assertThat(expected.profileName()).isEqualTo("results");
+        assertThat(expected.incarnationId()).isEqualTo(original.incarnationId());
+        assertThat(expected.revision()).isEqualTo(original.revision());
+        assertThat(expected.encryption()).isEqualTo("AES256");
+        assertThat(expected.expectedBucketOwner()).contains("123456789012");
+        assertThat(writer.unregister("results")).isTrue();
+        var replacement = profile("results", "bucket", "data");
+        assertThat(writer.createIfAbsent(replacement)).isTrue();
+        assertThat(reader.getCurrentRevision("results").orElseThrow().multipartWrite()).isEmpty();
+        assertThat(reader.findRevision("results", original.incarnationId(), original.revision())
+                .orElseThrow().multipartWrite()).contains(expected);
+    }
+
     private static StorageProfile profile(String name, String bucket, String prefix) {
         return new StorageProfile(name, StorageType.S3, bucket, prefix,
                 "", "us-east-1", Map.of(), Map.of("path-style-access", "true"));

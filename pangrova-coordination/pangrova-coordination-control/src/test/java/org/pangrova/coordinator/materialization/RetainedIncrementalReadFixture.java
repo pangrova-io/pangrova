@@ -48,6 +48,8 @@ final class RetainedIncrementalReadFixture {
         var actor = old.actor();
         var lifetime = new TestConnectorQuery("incremental-retained-" + UUID.randomUUID(),
                 actor.userIdentity().principal(), actor.tenantId(), actor.sessionProperties());
+        var leases = org.pangrova.materialization.usecase.ReaderPinLeases.forActiveQueries(context.repository(), java.time.Instant::now);
+        SuspendedPublicationFixture.grantLogical(old, actor.userIdentity().principal(), context.published().object().name().parts());
         old.metadata().beginQuery(lifetime.metadataSession());
         try {
             var nextActor = new QuerySession(lifetime.authority().queryId(), actor.sessionProperties(),
@@ -55,12 +57,23 @@ final class RetainedIncrementalReadFixture {
                     new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory().capture())
                     .withQueryAuthority(lifetime.authority()).withInternalMaterializationExecution();
             work.run(new AffectedKeyInsertReadFenceIntegrationTest.Fixture(
-                    old.db(), old.sdk(), old.registry(), old.metadata(), nextActor));
+                    old.db(), old.sdk(), old.registry(), old.metadata(), nextActor, Optional.of(leases)));
         } finally {
             lifetime.seal();
             old.metadata().cleanupQuery(lifetime.authority());
             lifetime.retire();
+            leases.release(new org.pangrova.execution.api.identity.QueryId(lifetime.authority().queryId()));
         }
+    }
+
+    static PublishedMaterializationBaseRead originalBase(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,
+            Generation generation) {
+        var actor = fixture.actor();
+        var requester = new QuerySession(actor.queryId(), actor.sessionProperties(), actor.userIdentity(),
+                actor.tenantId(), actor.queryAuthority(), actor.traceContext());
+        return PublishedMaterializationBaseRead.observe(generation, requester, fixture.registry(),
+                new org.pangrova.persistence.materialization.postgresql.JdbcNativeMaterializationCommits(fixture.db()),
+                fixture::compiler, fixture.sourceAuthority());
     }
 
     static void requireNoReleaseCandidate(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture,

@@ -78,7 +78,7 @@ class MetadataShowResultSchemaTest {
 
             var session = SessionContextConverter.toConnectorSession(session("schema-mutate"), "test_cat", "default");
             var metadata = registry.getCatalog("test_cat").getMetadata(session);
-            metadata.createSchema(session, "default");
+            metadata.createSchema(session, "default", Map.of());
             assertThat(results.execute(new ShowSchemasStatement("test_cat"), showSchemas, List.of("schema_name")))
                     .containsExactly(List.of("default"));
             var tables = new ShowTablesStatement(List.of("test_cat", "default"));

@@ -4,11 +4,14 @@
 #include <arrow/ipc/reader.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -16,9 +19,12 @@
 #include "TestMemoryHelper.h"
 #include "capabilities/artifact/ArtifactWorkReportState.h"
 #include "capabilities/artifact/GeneratedValueSegment.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/artifact/ImmutableArtifactWriter.h"
 #include "capabilities/artifact/RowLocatorSidecar.h"
+#include "capabilities/artifact/TabularExportWriter.h"
+#include "capabilities/artifact/TrainingReadOperator.h"
+#include "engine/observability/ColumnarReadMetrics.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionContractEncoding.h"
 #include "engine/resource/TaskObjectReadBudget.h"
@@ -34,6 +40,7 @@
 #include "velox/core/QueryCtx.h"
 #include "velox/exec/Task.h"
 #include "engine/velox/plan/ArtifactBuildOperator.h"
+#include "velox/vector/FlatVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace pangrova::velox::test {
@@ -42,8 +49,8 @@ namespace {
 class ArtifactCacheGuard final {
  public:
   explicit ArtifactCacheGuard(const std::filesystem::path& root) {
-    if (!artifact::ImmutableArtifactCache::instance().enabled()) {
-      artifact::ImmutableArtifactCache::instance().configure(root.string(),
+    if (!resource::ImmutableArtifactCache::instance().enabled()) {
+      resource::ImmutableArtifactCache::instance().configure(root.string(),
                                                              8 * 1024 * 1024);
       owns_cache_ = true;
     }
@@ -51,7 +58,7 @@ class ArtifactCacheGuard final {
 
   ~ArtifactCacheGuard() {
     if (owns_cache_) {
-      artifact::ImmutableArtifactCache::instance().shutdown();
+      resource::ImmutableArtifactCache::instance().shutdown();
     }
   }
 
@@ -492,6 +499,123 @@ TEST_F(ArtifactBuildExecutionTest, StreamsImmutableTabularExportAndReport) {
   EXPECT_EQ(rows, 3);
 }
 
+TEST_F(ArtifactBuildExecutionTest, ReadsNonzeroProjectedImmutableTabularRange) {
+  pangrova::test::TestTempDirectory directory;
+  ArtifactCacheGuard cache(directory.path() / "cache");
+  namespace fv = facebook::velox;
+  facebook::velox::test::VectorMaker maker(pool_.get());
+  auto input = maker.rowVector({"customer_id", "country"},
+      {maker.flatVector<int64_t>({10, 20, 30, 40, 50, 60}),
+       maker.flatVectorNullable<std::string>({"CN", "SG", std::nullopt, "DE", "FR", "US"})});
+  auto source_type = std::dynamic_pointer_cast<const fv::RowType>(input->type());
+  auto output_type = fv::ROW({"country", "customer_id"}, {fv::VARCHAR(), fv::BIGINT()});
+  const auto path = (directory.path() / "range.arrow").string();
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  {
+    artifact::TabularExportWriter writer(path, pool_.get(), source_type, budget);
+    writer.write(input);
+    writer.finish();
+  }
+  const auto stored = artifact::ImmutableArtifactWriter::putFile(
+      path, (directory.path() / "objects").string(), "TABULAR_DATA");
+
+  protocol::v2::TrainingReadDetail detail;
+  detail.set_plan_node_id("training-range");
+  detail.set_read_id("read-immutable-range");
+  detail.set_generation("11");
+  detail.set_manifest_sha256(stored.sha256());
+  auto* source_schema = detail.mutable_source_schema();
+  source_schema->add_names("customer_id");
+  source_schema->add_names("country");
+  auto* fields = source_schema->mutable_struct_();
+  fields->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  fields->add_types()->mutable_i64()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  fields->add_types()->mutable_string()->set_nullability(substrait::Type::NULLABILITY_NULLABLE);
+  auto* output_schema = detail.mutable_output_schema();
+  output_schema->add_names("country");
+  output_schema->add_names("customer_id");
+  output_schema->mutable_struct_()->set_nullability(substrait::Type::NULLABILITY_REQUIRED);
+  *output_schema->mutable_struct_()->add_types() = fields->types(1);
+  *output_schema->mutable_struct_()->add_types() = fields->types(0);
+  detail.set_schema_sha256(capability::functionContractDigest(detail.source_schema()));
+  *detail.mutable_format() = capability::tabularExportFormat();
+  detail.add_projection("country");
+  detail.add_projection("customer_id");
+  detail.set_split_row_count(input->size());
+  detail.set_range_start(1);
+  detail.set_range_stop(5);
+  auto* range = detail.add_object_ranges();
+  range->set_start_row(1);
+  range->set_stop_row(5);
+  auto* object = range->mutable_object();
+  object->set_object_id("immutable-range-object");
+  object->set_source_object_id("page-11");
+  object->set_object_role("TABULAR_DATA");
+  object->set_scope(protocol::v2::ARTIFACT_OBJECT_SCOPE_WORK_UNIT);
+  object->set_opaque_uri(stored.uri());
+  object->set_size_bytes(stored.sizeBytes());
+  object->set_row_count(input->size());
+  object->mutable_checksum()->set_algorithm(protocol::v2::Checksum::ALGORITHM_SHA256);
+  object->mutable_checksum()->set_digest(stored.sha256());
+
+  const auto deadline_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      (std::chrono::system_clock::now() + std::chrono::minutes(1)).time_since_epoch()).count();
+  auto context = std::make_shared<TrainingReadTaskContext>(TrainingReadTaskContext{
+      detail.read_id(), deadline_ms, budget, budget,
+      std::make_shared<resource::TaskObjectReadBudget>(budget)});
+  auto node = std::make_shared<artifact::TrainingReadNode>(
+      std::move(detail), source_type, output_type, context);
+  auto query = fv::core::QueryCtx::create(pangrova::jni::globalExecutor().get(),
+      fv::core::QueryConfig({{"require_function_registry_snapshot", "true"},
+                            {"preferred_output_batch_rows", "2"}},
+          fv::exec::FunctionRegistrySnapshot::capture()));
+  std::vector<int64_t> ids;
+  std::vector<std::optional<std::string>> countries;
+  auto task = fv::exec::Task::create("training-range-execution-test",
+      fv::core::PlanFragment{node}, 0, std::move(query),
+      fv::exec::Task::ExecutionMode::kParallel,
+      [&](fv::RowVectorPtr batch, bool, fv::ContinueFuture*) {
+        if (batch) {
+          auto* text = batch->childAt(0)->asFlatVector<fv::StringView>();
+          auto* values = batch->childAt(1)->asFlatVector<int64_t>();
+          for (fv::vector_size_t row = 0; row < batch->size(); ++row) {
+            countries.push_back(text->isNullAt(row) ? std::nullopt :
+                std::optional<std::string>(text->valueAt(row).str()));
+            ids.push_back(values->valueAt(row));
+          }
+        }
+        return fv::exec::BlockingReason::kNotBlocked;
+      });
+  task->start(1);
+  task->taskCompletionFuture().wait();
+  ASSERT_FALSE(task->error()) << task->errorMessage();
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (task->numRunningDrivers() != 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  ASSERT_EQ(task->numRunningDrivers(), 0);
+  EXPECT_EQ(countries, (std::vector<std::optional<std::string>>{"SG", std::nullopt, "DE", "FR"}));
+  EXPECT_EQ(ids, (std::vector<int64_t>{20, 30, 40, 50}));
+  uint64_t copiedBytes = 0, offsetBytes = 0;
+  const auto stats = task->taskStats();
+  for (const auto& pipeline : stats.pipelineStats) {
+    for (const auto& op : pipeline.operatorStats) {
+      const auto copied = op.runtimeStats.find(std::string(observability::kColumnarReadCopiedBytes));
+      if (copied != op.runtimeStats.end()) {
+        EXPECT_EQ(copied->second.unit, fv::RuntimeCounter::Unit::kBytes);
+        copiedBytes += copied->second.sum;
+      }
+      const auto offsets = op.runtimeStats.find(std::string(observability::kColumnarReadOffsetBytes));
+      if (offsets != op.runtimeStats.end()) {
+        EXPECT_EQ(offsets->second.unit, fv::RuntimeCounter::Unit::kBytes);
+        offsetBytes += offsets->second.sum;
+      }
+    }
+  }
+  EXPECT_EQ(copiedBytes, 2);
+  EXPECT_GT(offsetBytes, 0);
+}
+
 TEST_F(ArtifactBuildExecutionTest, PublishesSchemaBearingZeroRowTabularExport) {
   pangrova::test::TestTempDirectory directory;
   facebook::velox::test::VectorMaker maker(pool_.get());
@@ -733,6 +857,82 @@ TEST_F(ArtifactBuildExecutionTest, BuildsImmutableBm25WorkPageAndReport) {
   EXPECT_EQ(artifact::RowLocatorSidecar::readPhysicalRowPositions(
                 report->outputs(1).opaque_uri(), 3),
             (std::vector<uint64_t>{2, 5, 9}));
+}
+
+TEST_F(ArtifactBuildExecutionTest, ImmutableLocalArtifactsCheckTaskLivenessAcrossWriteAndReopen) {
+  pangrova::test::TestTempDirectory directory;
+  const auto path = (directory.path() / "prepared.bin").string();
+  const auto staging = (directory.path() / "objects").string();
+  constexpr uint64_t kWindow = 8U * 1024U * 1024U;
+  constexpr uint64_t kBytes = 3 * kWindow + 17;
+  const std::string block(64 * 1024, 'q');
+  {
+    std::ofstream output(path, std::ios::binary);
+    for (uint64_t written = 0; written < kBytes;) {
+      const auto count = std::min<uint64_t>(block.size(), kBytes - written);
+      output.write(block.data(), static_cast<std::streamsize>(count));
+      written += count;
+    }
+    output.close();
+    ASSERT_TRUE(output);
+  }
+  auto root = pangrova::test::testRootPool("immutable_file_task");
+  auto task_pool = root->addLeafChild("writer");
+  uint64_t checks = 0;
+  const auto baseline = task_pool->usedBytes();
+  uint64_t peakScratch = 0;
+  const auto observe = [&] {
+    ++checks;
+    peakScratch = std::max<uint64_t>(peakScratch, task_pool->usedBytes() - baseline);
+  };
+  const auto stored = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, task_pool.get(),
+      observe);
+  EXPECT_EQ(peakScratch, kWindow);
+  EXPECT_EQ(task_pool->usedBytes(), baseline);
+  EXPECT_GE(checks, 20U);
+  EXPECT_EQ(stored.sizeBytes(), kBytes);
+  EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
+
+  checks = 0;
+  peakScratch = 0;
+  const auto reopened = artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS", {}, task_pool.get(),
+      observe);
+  EXPECT_EQ(peakScratch, kWindow);
+  EXPECT_EQ(task_pool->usedBytes(), baseline);
+  EXPECT_GE(checks, 20U);
+  EXPECT_EQ(reopened.uri(), stored.uri());
+  EXPECT_EQ(reopened.sha256(), stored.sha256());
+
+  // A normal stopped reader must not claim a successful existing-object
+  // observation, and a stopped new write must not use provider-race recovery.
+  struct OrdinaryTaskStop : std::runtime_error {
+    OrdinaryTaskStop() : std::runtime_error("ordinary task stopped") {}
+  };
+  for (const auto& target : {staging, (directory.path() / "stopped-objects").string()}) {
+    checks = 0;
+    EXPECT_THROW((void)artifact::ImmutableArtifactWriter::putFile(path, target, "RAW_VECTORS", {}, task_pool.get(),
+        [&] {
+          if (++checks == 13) throw OrdinaryTaskStop{};
+        }), OrdinaryTaskStop);
+    EXPECT_EQ(checks, 13U);
+  }
+  EXPECT_EQ(std::filesystem::file_size(stored.uri()), kBytes);
+  const auto stopped_staging = directory.path() / "stopped-objects";
+  ASSERT_TRUE(std::filesystem::is_directory(stopped_staging));
+  EXPECT_TRUE(std::filesystem::is_empty(stopped_staging));
+  const auto recovered = artifact::ImmutableArtifactWriter::putFile(
+      path, stopped_staging.string(), "RAW_VECTORS");
+  EXPECT_EQ(recovered.sha256(), stored.sha256());
+  EXPECT_EQ(std::filesystem::file_size(recovered.uri()), kBytes);
+  // The registered SDK local provider resolves ordinary file: aliases to
+  // the same physical immutable winner.
+  const auto alias = artifact::ImmutableArtifactWriter::putFile(
+      path, "file:" + stopped_staging.string(), "RAW_VECTORS");
+  EXPECT_EQ(alias.sha256(), stored.sha256());
+  EXPECT_EQ(alias.sizeBytes(), kBytes);
+  EXPECT_EQ(std::filesystem::file_size(recovered.uri()), kBytes);
+  EXPECT_EQ(artifact::ImmutableArtifactWriter::putFile(path, staging, "RAW_VECTORS").sha256(),
+            stored.sha256());
 }
 
 TEST_F(ArtifactBuildExecutionTest, FinalizesGlobalBm25StatisticsInNative) {

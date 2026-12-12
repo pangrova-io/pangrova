@@ -1,5 +1,11 @@
 package org.pangrova.protocol.task;
 
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
@@ -31,6 +37,15 @@ public final class CanonicalTaskRequests {
     private static final int MAX_PORT = 65_535;
 
     private CanonicalTaskRequests() {}
+
+    /** Private whole-source selections rely on the independently qualified original Worker.
+     * Generic task cloning must not substitute another process without the original stage planner. */
+    public static boolean requiresOriginalWorkerPlacement(TaskRequest task) {
+        return PaimonOssLogicalReadContract.containsCandidate(task)
+                || task.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
+                && (split.getFileDetail().hasLanceScalarIndex() || split.getFileDetail().hasLanceOfficialIndex()
+                        || split.getFileDetail().hasLanceRealtimeHistory()));
+    }
 
     /** Validates Native adapter observations in the signed accounting domain. */
     public static boolean nativeObjectReadsWithinUsage(org.pangrova.protocol.v2.TaskReport status) {
@@ -104,12 +119,7 @@ public final class CanonicalTaskRequests {
     /** Validates the same admitted task authority used by every Native callback. */
     public static ExecutionCallbackContext callbackFor(TaskRequest request) {
         validateForAdmission(request);
-        var callback = projectCallbackContext(request);
-        validateCallback(callback);
-        return callback;
-    }
 
-    static ExecutionCallbackContext projectCallbackContext(TaskRequest request) {
         var callback = ExecutionCallbackContext.newBuilder()
                 .setProtocol(request.getProtocol()).setSecurity(request.getSecurity())
                 .setAttempt(request.getAttempt()).setResourceGrant(request.getResourceGrant())
@@ -120,7 +130,7 @@ public final class CanonicalTaskRequests {
         return callback.build();
     }
 
-    /** Validates the same admitted task authority used by every Native callback. */
+    /** Validates the authority received across the Native execution boundary. */
     public static void validateCallback(ExecutionCallbackContext context) {
         if (context == null || !context.getUnknownFields().asMap().isEmpty()
                 || !context.hasProtocol() || !context.hasAttempt() || !context.hasSecurity()
@@ -132,7 +142,11 @@ public final class CanonicalTaskRequests {
         requireSecurityContext(context.getSecurity());
         requireDeadline(context.getDeadlineEpochMs());
         StageResourceGrants.validate(context.getResourceGrant());
-        if (!context.getTraceContext().getUnknownFields().asMap().isEmpty()) {
+        requireKnownTraceContext(context.getTraceContext());
+    }
+
+    private static void requireKnownTraceContext(org.pangrova.protocol.v2.TraceContext trace) {
+        if (!trace.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Callback trace context contains unknown fields");
         }
     }
@@ -171,17 +185,33 @@ public final class CanonicalTaskRequests {
         CanonicalProtocolIdentity.validate(request.getProtocol());
         validateAttempt(request.getAttempt());
         requireTaskKind(request);
+        validateHistorySourceManifest(request);
         validateCopySourceStagingCommand(request);
         requireSecurityContext(request.getSecurity());
-        request.getSplitsList().forEach(split -> org.pangrova.protocol.source.ExactSourceReadContract
-                .requireTaskReaderSupported(split, request.getTaskKind()));
-        if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST) {
-            validateCdcIngest(request);
+        requireTaskReadersSupported(request);
+        requireKnownTraceContext(request.getTraceContext());
+        boolean compact = request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
+        if (!compact && request.getResourceGrant().hasCompactionNativeSort()) {
+            throw new IllegalArgumentException("A Native sort reservation requires its original COMPACT stage");
+        }
+        if (compact) {
+            org.pangrova.protocol.maintenance.CompactionStageCodec.decodeTask(request);
         } else {
-            requireValidPlanChecksum(request);
+            if (request.hasCompactionStage()) {
+                throw new IllegalArgumentException("Compaction stage binding requires its own task kind");
+            }
+            if (request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_CDC_INGEST) {
+                validateCdcIngest(request);
+            } else {
+                requireValidPlanChecksum(request);
+            }
         }
         requireDeadline(request.getDeadlineEpochMs());
-        StageResourceGrants.validate(request.getResourceGrant());
+        if (compact) {
+            StageResourceGrants.validateSourcePreparation(request.getResourceGrant());
+        } else {
+            StageResourceGrants.validate(request.getResourceGrant());
+        }
         validateSerializedOutputGrant(request);
         validateShuffleExecution(request);
         validateUniqueBindings(request);
@@ -189,6 +219,20 @@ public final class CanonicalTaskRequests {
         validateExchangeInputs(request);
         validateRuntimeFilters(request);
         validateBuildKeyOrdinals(request);
+    }
+
+    private static void validateHistorySourceManifest(TaskRequest request) {
+        boolean history = request.getSplitsList().stream().anyMatch(split -> split.hasFileDetail()
+                && split.getFileDetail().hasLanceRealtimeHistory());
+        if (history) {
+            if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
+                    || request.getSplitsCount() != 1
+                    || request.getSourceManifestSha256().size() != SHA256_BYTES) {
+                throw new IllegalArgumentException("Retained event READ requires its immutable source manifest");
+            }
+        } else if (!request.getSourceManifestSha256().isEmpty()) {
+            throw new IllegalArgumentException("Ordinary tasks do not carry a realtime history source manifest");
+        }
     }
 
     private static void validateBuildKeyOrdinals(TaskRequest request) {
@@ -321,6 +365,9 @@ public final class CanonicalTaskRequests {
         }
         if (!cdc.hasWrite()) {
             throw new IllegalArgumentException("CDC ingest task requires its exact connector write binding");
+        }
+        if (cdc.hasRealtimeOutput()) {
+            org.pangrova.protocol.source.RealtimeEventOutputCodec.requireTask(request);
         }
         var checksum = cdc.getCommitIdentitySha256();
         if (cdc.getCommitIdentitySha256().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
@@ -622,6 +669,38 @@ public final class CanonicalTaskRequests {
                                                     .PredicateCase.PREDICATE_NOT_SET)) {
                 throw new IllegalArgumentException(
                         "TaskRequest initial runtime-filter binding is invalid");
+            }
+        }
+    }
+
+    /** The full original task contract is required for retained export stages, never the task kind alone. */
+    public static void requireTaskReadersSupported(TaskRequest request) {
+        if (PaimonOssLogicalReadContract.containsCandidate(request)) {
+            // Only canonical shape is checked at the network boundary. The selected Worker
+            // independently verifies its installed release before lending any local credential.
+            PaimonOssLogicalReadContract.requireTask(request);
+            return;
+        }
+        boolean retained = (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE)
+                && request.getSplitsList().stream().anyMatch(split ->
+                        ExactSourceReadContract.requiresExactFileReader(split)
+                                || ExactSourceReadContract.requiresRetainedPartitionReader(split));
+        if (!retained) {
+            request.getSplitsList().forEach(split ->
+                    ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
+            return;
+        }
+        var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+        NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
+        for (var split : request.getSplitsList()) {
+            if (!ExactSourceReadContract.requiresExactFileReader(split)) continue;
+            var source = ExactSourceReadContract.publicationScope(split).orElseThrow(() ->
+                    new IllegalArgumentException("Retained exact file requires its original retained table root"));
+            if (ExactSourceReadContract.locatorKind(source.format().name()) != ExactSourceLocatorKind.OBJECT_REVISION
+                    || ExactSourceReadContract.isPaimonLogicalRead(split)
+                    || ExactSourceReadContract.require(split).provider() != StorageType.S3) {
+                throw new IllegalArgumentException("Retained exact file must use its qualified original S3 reader");
             }
         }
     }

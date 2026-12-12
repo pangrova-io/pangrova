@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon.handle;
 
+import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
@@ -52,6 +53,14 @@ public final class PaimonTableIdentity {
             throws org.apache.paimon.catalog.Catalog.TableNotExistException {
         catalog.invalidateTable(identifier);
         return catalog.getTable(identifier);
+    }
+
+    /** Identifies one exact SDK table and its immutable snapshot metadata. */
+    public static String snapshotIdentity(FileStoreTable table, Snapshot snapshot) {
+        // The SDK may synthesize uuid() from the name and earliest schema time.
+        // The actual manifest metadata remains part of the physical identity.
+        return Sha256Digests.sha256Hex(table.uuid() + "\0" + table.location() + "\0"
+                + (snapshot == null ? "EMPTY" : snapshot.toJson()));
     }
 
     /** Fingerprints the schema fields, primary keys and partition keys. */

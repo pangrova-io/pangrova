@@ -8,11 +8,6 @@ import org.pangrova.parser.api.enums.StatementType;
  */
 public record SetSessionStatement(String propertyName, String value, boolean stringLiteral) implements Statement {
 
-    /** Compatibility constructor for callers supplying a decoded text assignment. */
-    public SetSessionStatement(String propertyName, String value) {
-        this(propertyName, value, true);
-    }
-
     @Override
     public StatementType type() {
         return StatementType.SET_SESSION;

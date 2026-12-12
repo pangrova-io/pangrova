@@ -9,6 +9,7 @@ import org.pangrova.batch.api.page.Page;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.types.value.ColumnValue;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -165,9 +166,11 @@ public final class TestDatasetLoader {
     private static void createDefaultSchema(ConnectorMetadata metadata,
                                             ConnectorSession session) {
         try {
-            metadata.createSchema(session, DEFAULT_SCHEMA);
+            metadata.createSchema(session, DEFAULT_SCHEMA, Map.of());
         } catch (UnsupportedOperationException e) {
             LOG.debug("Connector does not support createSchema, skipping");
+        } catch (SchemaAlreadyExistsException e) {
+            LOG.debug("Schema '{}' already exists, skipping", DEFAULT_SCHEMA);
         } catch (Exception e) {
             // Schema may already exist
             LOG.debug("Schema creation skipped: {}", e.getMessage());

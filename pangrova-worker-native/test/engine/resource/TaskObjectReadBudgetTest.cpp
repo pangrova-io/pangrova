@@ -8,6 +8,7 @@
 #include <fstream>
 #include <future>
 #include <thread>
+#include <vector>
 
 #include "TestTempDirectory.h"
 #include "TestMemoryHelper.h"
@@ -125,6 +126,75 @@ TEST_F(TaskObjectReadBudgetTest, WholeContentQualificationAdmitsBeforeAnyMultiWi
   EXPECT_EQ(admitted.pread(0, bytes.size(), bytes.data()), "qqqq");
   EXPECT_EQ(owner->requestedBytes(), contents.size() + bytes.size());
   EXPECT_EQ(owner->snapshot().payload_calls, 4u);
+}
+
+TEST_F(TaskObjectReadBudgetTest, LargeBorrowedReadJoinsBoundedBackendRangesIntoCallerAllocation) {
+  constexpr uint64_t offset = 13;
+  constexpr uint64_t bytes = 2 * kExactReadRangeBytes + 17;
+  std::string contents(offset + bytes, '\0');
+  for (size_t i = 0; i < contents.size(); ++i) contents[i] = static_cast<char>(i % 251);
+  {
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    output.close();
+    ASSERT_TRUE(output.good());
+  }
+  auto owner = std::make_shared<TaskObjectReadBudget>(bytes + 4);
+  TaskBudgetReadFile input(open(), owner, {});
+  std::string output(bytes, '\0');
+  const auto view = input.pread(offset, bytes, output.data());
+  EXPECT_EQ(view.data(), output.data());
+  EXPECT_TRUE(view == std::string_view(contents).substr(offset, bytes));
+  const auto sample = owner->snapshot();
+  EXPECT_EQ(sample.requested_bytes, bytes);
+  EXPECT_EQ(sample.returned_bytes, bytes);
+  EXPECT_EQ(sample.payload_calls, 3u);
+  EXPECT_EQ(sample.metadata_calls, 1u);
+  EXPECT_EQ(sample.failed_calls, 0u);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  std::array<char, 4> small{};
+  EXPECT_EQ(input.pread(0, small.size(), small.data()), std::string_view(contents).substr(0, small.size()));
+  EXPECT_EQ(owner->snapshot().payload_calls, 4u);
+  EXPECT_EQ(owner->completedReturnedBytes(), bytes + small.size());
+}
+
+TEST_F(TaskObjectReadBudgetTest, LargeBorrowedVectorUsesBoundedCoalescedGroupsAndJoinedAsyncResult) {
+  constexpr uint64_t start = 13;
+  constexpr uint64_t prefix = 6 * 1024 * 1024;
+  constexpr uint64_t gap = 3 * 1024 * 1024;
+  constexpr uint64_t span = 19 * 1024 * 1024 + 137;
+  std::string contents(start + span, '\0');
+  for (size_t i = 0; i < contents.size(); ++i) contents[i] = static_cast<char>(i % 251);
+  {
+    std::ofstream output(path_, std::ios::binary | std::ios::trunc);
+    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    output.close();
+    ASSERT_TRUE(output.good());
+  }
+  auto owner = std::make_shared<TaskObjectReadBudget>(span * 2);
+  auto backend = open();
+  ASSERT_FALSE(backend->hasPreadvAsync());
+  TaskBudgetReadFile input(std::move(backend), owner, {});
+  std::string first(prefix, '\0'), last(span - prefix - gap, '\0');
+  const std::vector<folly::Range<char*>> buffers{{first.data(), first.size()},
+      {static_cast<char*>(nullptr), gap}, {last.data(), last.size()}};
+  ASSERT_EQ(input.preadv(start, buffers), span);
+  EXPECT_TRUE(first == std::string_view(contents).substr(start, first.size()));
+  EXPECT_TRUE(last == std::string_view(contents).substr(start + prefix + gap, last.size()));
+  EXPECT_EQ(owner->snapshot().payload_calls, 3u);
+  std::fill(first.begin(), first.end(), '\0');
+  std::fill(last.begin(), last.end(), '\0');
+  auto future = input.preadvAsync(start, buffers);
+  EXPECT_EQ(owner->activeReads(), 0u);
+  ASSERT_EQ(std::move(future).get(), span);
+  EXPECT_TRUE(first == std::string_view(contents).substr(start, first.size()));
+  EXPECT_TRUE(last == std::string_view(contents).substr(start + prefix + gap, last.size()));
+  const auto sample = owner->snapshot();
+  EXPECT_EQ(sample.requested_bytes, span * 2);
+  EXPECT_EQ(sample.returned_bytes, span * 2);
+  EXPECT_EQ(sample.payload_calls, 6u);
+  EXPECT_EQ(sample.metadata_calls, 1u);
+  EXPECT_EQ(sample.failed_calls, 0u);
 }
 
 TEST_F(TaskObjectReadBudgetTest, DownloadQualificationAndHydrationShareOneActualReadGrant) {

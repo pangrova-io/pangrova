@@ -28,6 +28,11 @@ final class QueryTerminalJournalFixture implements AutoCloseable {
             // PostgreSQL row locking requires UPDATE privilege on at least one column.
             execute("GRANT UPDATE (expires_at) ON execution_anchor TO " + role);
             execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA " + schema + " TO " + role);
+            // The journal spans the retained-execution owners that live in the materialization schema.
+            execute("GRANT USAGE ON SCHEMA materialization TO " + role);
+            execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA materialization TO " + role);
+            execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA materialization TO " + role);
+            execute("GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA materialization TO " + role);
             var source = new PGSimpleDataSource();
             source.setURL(administrator.getURL());
             source.setCurrentSchema(schema);

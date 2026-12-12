@@ -12,6 +12,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.paimon.handle.PaimonTableHandle;
 import org.pangrova.connector.paimon.handle.PaimonTableHandleFactory;
 import org.pangrova.connector.paimon.scan.PaimonReadSchema;
+import org.pangrova.connector.paimon.statistics.PaimonTableStatisticsReader;
 import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -33,8 +34,13 @@ final class PaimonReadBinder {
 
     static ConnectorReadSelection bind(Catalog catalog, PaimonTableHandle selector) {
         FileStoreTable table = load(catalog, selector);
+        String originalIdentity = selector.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY);
+        if (originalIdentity != null) requireSelectedTable(table, selector);
         Snapshot snapshot = selectedSnapshot(table, selector);
         String identity = identity(table, snapshot);
+        if (originalIdentity != null && !originalIdentity.equals(identity)) {
+            throw new IllegalStateException("Selected snapshot changed while reopening the read");
+        }
         var schema = PaimonReadSchema.resolve(selector, table, snapshot);
         var columns = PaimonTypeMapper.toPangrovaColumns(schema.rowType(), schema.options());
         var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
@@ -43,15 +49,16 @@ final class PaimonReadBinder {
                 TableDeclarationEvidence.EXACT);
         var properties = new LinkedHashMap<>(schema.options());
         properties.put(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY, identity);
-        if (selector.snapshotId().isEmpty()) properties.put(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY, "true");
+        if (selector.snapshotId().isEmpty()
+                || "true".equals(selector.properties().get(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY))) {
+            properties.put(PaimonTableHandle.CURRENT_SCHEMA_PROPERTY, "true");
+        }
         var bound = new PaimonTableHandle(selector.schemaName(), selector.tableName(),
-                table.location().toString(), table.uuid(),
-                org.pangrova.connector.paimon.handle.PaimonTableIdentity
-                        .schemaFingerprint(table.schema()),
+                table.location().toString(), table.uuid(), schema.schemaFingerprint(),
                 snapshot == null ? Optional.empty() : Optional.of(snapshot.id()),
                 org.apache.paimon.utils.JsonSerdeUtil.toFlatJson(schema.rowType()),
                 table.primaryKeys(), table.partitionKeys(), properties, selector.pushedLimit(),
-                selector.incrementalRange());
+                selector.incrementalRange(), selector.retainedTag());
         var statistics = snapshot != null && selector.incrementalRange().isPresent()
                 ? TableStatistics.UNKNOWN : PaimonTableStatisticsReader.build(table, snapshot, schema.rowType());
         validateSelected(table, bound);
@@ -76,6 +83,33 @@ final class PaimonReadBinder {
         return TableVersionToken.of("PAIMON", table.uuid(),
                 snapshot == null ? "EMPTY" : Long.toString(snapshot.id()),
                 Long.toString(table.schema().id()), Sha256Digests.sha256Hex(table.location().toString()));
+    }
+
+    /** Reopens the original ordinary SDK snapshot of our own canonical version token. */
+    static Snapshot reopenVersion(FileStoreTable table, String token) {
+        String prefix = table.uuid() + ":";
+        String suffix = ":" + table.schema().id() + ":" + Sha256Digests.sha256Hex(table.location().toString());
+        if (token.length() <= prefix.length() + suffix.length()
+                || !token.startsWith(prefix) || !token.endsWith(suffix)) {
+            throw new IllegalStateException("Paimon compaction source differs from the admitted table version");
+        }
+        String selector = token.substring(prefix.length(), token.length() - suffix.length());
+        long id;
+        try {
+            id = Long.parseLong(selector);
+        } catch (NumberFormatException failure) {
+            throw new IllegalStateException("Paimon compaction original snapshot cannot be reopened", failure);
+        }
+        var manager = table.snapshotManager();
+        manager.invalidateCache();
+        if (id < Snapshot.FIRST_SNAPSHOT_ID || !manager.snapshotExists(id)) {
+            throw new IllegalStateException("Paimon compaction original snapshot cannot be reopened");
+        }
+        Snapshot source = manager.snapshot(id);
+        if (!version(table, source).token().equals(token)) {
+            throw new IllegalStateException("Paimon compaction source differs from the admitted table version");
+        }
+        return source;
     }
 
     static void validate(Catalog catalog, ConnectorReadSelection binding) {
@@ -141,6 +175,11 @@ final class PaimonReadBinder {
         }
         if (handle.snapshotId().isEmpty()) return table.snapshotManager().latestSnapshot();
         long version = handle.snapshotId().orElseThrow();
+        if (handle.retainedTag().isPresent()) {
+            // The existing bounded planner consumes this verified Snapshot; do not
+            // substitute another tag lookup for the admitted physical metadata.
+            return PaimonReadSchema.readRetainedTag(table, handle.retainedTag().orElseThrow());
+        }
         try {
             return PaimonReadSchema.readSnapshot(table, version);
         } catch (FileNotFoundException missing) {
@@ -164,9 +203,6 @@ final class PaimonReadBinder {
     }
 
     static String identity(FileStoreTable table, Snapshot snapshot) {
-        // The SDK may synthesize uuid() from name and earliest schema time. It is
-        // additional evidence, not a replacement for the actual manifest identity.
-        return Sha256Digests.sha256Hex(table.uuid() + "\0" + table.location() + "\0"
-                + (snapshot == null ? "EMPTY" : snapshot.toJson()));
+        return PaimonTableIdentity.snapshotIdentity(table, snapshot);
     }
 }

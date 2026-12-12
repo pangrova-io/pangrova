@@ -58,6 +58,15 @@ Worker listing pages without opening file bytes. A different metadata provider
 must preserve the same attempt fencing and publication semantics. Relational
 directory scans still use their separate execution component.
 
+The OSS directory integration exercises the official Java SDK, actual Worker
+HTTP, Coordinator grant issuance and PostgreSQL index publication. An empty
+observed page caused by a provider directory marker still advances its opaque
+continuation; a scoped refresh replaces only the existing requested directory
+observations, and an already-open Worker snapshot reader finishes the prior
+generation while a new reader sees the new publication. Listing metadata does
+not invent immutable provider versions. The isolated TLS fixture is not live OSS
+or cross-host Native qualification.
+
 Worker file endpoints consume Filesystem API and signed File access descriptors, not
 File Persistence API or PostgreSQL. The control-plane service resolves the current profile
 revision and validates the namespace root before signing; Worker verifies the signature
@@ -86,9 +95,29 @@ Providers sharing canonical parent directories cooperate across overlapping root
 classloaders and JVMs on the same host. JVM admission is acquired before opening the
 OS lock channel; closing a waiting channel must not release another holder's lock.
 Durability requires working file/directory force, atomic publication and advisory
-locks. These tests do not qualify network filesystems or non-cooperating writers.
+locks. LOCAL, S3 and OSS object-range transfers share the bounded response stream:
+each provider-side read consumes at most 64 KiB into the supplied buffer, and early
+close releases the owned response or local channel without consuming the rest of
+the range. LOCAL keyset listing keeps at most one page plus one lookahead key,
+prunes directory subtrees whose lexical key interval cannot contribute to that page,
+and computes content versions only for returned objects. The continuation key does
+not require the previous object to remain present. This avoids rescanning descendants
+of completed partitions, but flat directories still require an enumeration per page;
+LOCAL is not a distributed object index. These tests do not qualify network filesystems
+or non-cooperating writers.
+
+<!-- behaviour: storage.canonical-object-key -->
+
+LOCAL, S3 and OSS use the shared ordered multipart manifest, including its checked
+total length, before any completion publication. LOCAL verifies that length and each
+part's content receipt against its forced private candidate before the existing
+atomic publication boundary. Its persisted staging namespace permits an authorized
+ordinary upload to resume through a fresh Worker on the same filesystem using a
+still-live session and renewed grant; this is not a cross-host filesystem claim.
 
 Multipart staging binds the upload id to the exact object key in a durable private
+
+<!-- behaviour: storage.canonical-object-key -->
 marker. Completion consumes that marker before publication. If publication or cleanup
 has an uncertain outcome, completion cannot be replayed over a later writer. Abort
 cannot resurrect parts and concurrent abort is idempotent. Private staging, mutation
@@ -113,11 +142,35 @@ or other cloud deployment. See the official
 
 `pangrova-filesystem-api` has a separate content-publication contract used by governed
 FILE values. Its LOCAL, S3 and OSS implementations do not grant Volume/Stage
-access or provide directory metadata. Ordinary OSS FileSpace transfer uses the
-separate object-accessor SPI, including qualified component tests for explicit
-CNAME addressing. OSS governed FILE publication does not by itself qualify
-COPY source admission or managed storage; those require their own durable
-authority and transfer contracts.
+access or provide directory metadata. OSS content-addressed Blob reads use the
+shared bounded response stream with full SHA-256 verification on the final byte;
+a partial close releases the response without claiming complete content verification.
+Ordinary OSS FileSpace transfer uses the separate object-accessor SPI, including
+qualified component tests for explicit CNAME addressing. Ordinary and
+reservation-addressed multipart operations share acknowledgement validation
+against the provider's original [initiation](https://www.alibabacloud.com/help/en/oss/developer-reference/initiatemultipartupload)
+and [completion](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+responses. Ordinary completion returns metadata after an exact-version HEAD;
+reservation-addressed completion returns its original version before the
+separate readback stage. A local HTTP integration exercises Coordinator-issued
+grants across two independent Worker endpoints, streaming ordinary multipart
+writes and exact reads across part boundaries, then confirming incomplete upload
+retirement without modifying the completed object. Ordinary incomplete uploads
+tracked by their originating Worker now have a dedicated once-per-minute
+maintenance loop: no new upload is needed to retire expired parts. Each
+cycle scans at most 512 tracked sessions and joins at most eight original
+expired upload aborts, retaining failed ones for a later scan. Worker shutdown
+first seals synchronous file operations and joins already entered metadata,
+upload, part and completion calls through their original returned receipts.
+The same operation boundary covers range admission before the separate
+streaming read owner takes over. Shutdown then stops the maintenance loop and
+joins any entered abort and its absence observation before closing provider
+clients. Independent ordinary operations remain concurrent during serving. The original 24-hour absolute upload lifetime and
+authorization are unchanged; nonexpired or unknown sessions after process
+loss still rely on the existing client or provider lifecycle policy. The
+integration uses the official OSS SDK over local TLS, not a real OSS service. OSS governed FILE publication does not by
+itself qualify COPY source admission or managed storage; those require their own
+durable authority and transfer contracts.
 
 Metadata provider tests live with the JDBC artifact and apply the canonical migrations
 through the shared test kit. Object-transfer tests live with their physical provider;
@@ -143,6 +196,24 @@ CNAME until its pinned format SDK supports and qualifies the corresponding route
 No Native public execution, catalog dispatch, data retention or write/GC gate is
 opened by this component qualification.
 
+The dedicated never-versioned OSS content-addressed BlobStorage path uses the
+official Java V2 SDK for both single immutable publication and larger
+multipart blobs. It creates a private disk snapshot and computes one original
+SHA-256 plus per-part Content-MD5 in that same bounded pass. Ordinary parts
+start at 16 MiB and adapt to the provider's 10,000-part and 5 GiB per-part
+limits. The borrowed stream windows are bounded to 64 KiB. Both multipart
+initiation and completion request no overwrite; the dedicated bucket's
+never-versioned state is checked before each of those operations. Known
+incomplete upload sessions are aborted and independently observed absent;
+a definitive existing-object conflict must still verify the actual stored
+winner. This follows Alibaba's [InitiateMultipartUpload](https://www.alibabacloud.com/help/en/oss/developer-reference/initiatemultipartupload),
+[UploadPart](https://www.alibabacloud.com/help/en/oss/developer-reference/uploadpart)
+and [CompleteMultipartUpload](https://www.alibabacloud.com/help/en/oss/developer-reference/completemultipartupload)
+contracts. Ambiguous initiation without an upload ID or a process loss still
+requires the deployment's incomplete-upload lifecycle policy. This does not
+enable managed/COPY publication, versioned object retention or any additional
+Native OSS capability.
+
 ## Private exact Worker source qualification
 
 The private ordinary Iceberg exact-file reader accepts a Worker-enriched
@@ -153,9 +224,25 @@ and actual provider. Its owner still supplies the admitted shared byte budget
 and task fence. The absolute task deadline is checked before metadata and each
 bounded range, including after provider acquisition, after reservation and
 before publishing the output position. This does not claim interruption of an
-already-entered provider transport before its own bounded timeout. Provider
-closure joins the synchronous reader and preserves the original cleanup failure
-on repeated close, rather than reporting a false successful drain. S3 and OSS
+already-entered provider transport before its own bounded timeout. Whole-file
+Native artifact materialization and task-file digest verification reserve the
+original complete payload in one shared read-budget owner; each joined range
+reports its actual returned bytes, and the owner remains active through private
+output consumption and the final digest checkpoint. Large contiguous Native
+task-file reads also fill the caller's existing payload in joined ranges of at
+most 8 MiB under one prospective reservation, reusing the task-owned region
+range transfer. Small reads keep their single-call path. Large borrowed
+vectors keep ordering and skipped spans but join coalescible windows of at
+most 8 MiB and 1024 descriptors; short EOF results retain the original
+borrowed-vector semantics. The pinned
+[Velox S3 implementation](https://github.com/facebookincubator/velox/blob/v2026.04.17.00/velox/connectors/hive/storage_adapters/s3fs/S3ReadFile.cpp)
+allocates a coalesced temporary payload, so bounding each call bounds that
+allocation without discarding the within-window coalescing. This may increase
+the request count for large vectors; the provider's actual throughput and
+request-cost tradeoff still requires measurement. This bounds the individual
+backend transfer, not the size of the output already owned by the caller.
+Provider closure joins the synchronous reader and preserves the original cleanup failure on repeated close,
+rather than reporting a false successful drain. S3 and OSS
 historical reads, including the OSS CNAME TLS route, are exercised through the
 same private task entry; this does not install a Native DWIO adapter or qualify
 actual cloud throughput or public scan admission.
@@ -223,6 +310,8 @@ S3 format integration is not an actual AWS provider-wire qualification.
 
 ## Reservation-addressed immutable object writes
 
+<!-- behaviour: storage.reserved-object-write -->
+
 Both providers use the filesystem SPI's single-pass exact upload window for
 reservation-addressed PUTs. S3 conditional immutable creation uses the same
 window but retains its separate atomic precondition and version-specific
@@ -247,6 +336,15 @@ The domain's existing durable reservation still owns START, the original ACK,
 and confirmation after exact historical readback. Recovery consumes the saved
 ACK without repeating the PUT. This is a filesystem component contract; it
 does not admit Native OSS artifact publication or authorize physical cleanup.
+
+Iceberg and Paimon catalog-owned reserved object writers share the same physical
+target preflight, single exact PUT, and original-version readback operations in
+`ReservedObjectTransfer`. The physical operations do not acquire an owner or
+combine format-specific state transitions: Iceberg retains its original ACK
+before verifying, and Paimon may submit and later verify its durable ACK under a
+separate original owner call. Both keep their own catalog membership and
+snapshot publication logic. The single shared physical transfer bounds borrowed
+input and historical digest reads independently of the table format.
 
 The OSS implementation sends the declared borrowed byte window once through the
 bounded, non-replayable filesystem stream. It accepts only the documented
@@ -348,7 +446,11 @@ explicit exact-version absence observation (already absent, or confirmed
 after the deletion request). Current-owner completion joins every observation
 to its original ordered reservation and commits an immutable receipt with
 retirement. A generic 404, delete marker, uncertain response or request hash
-echo cannot complete it. The existing owner fence also applies throughout
+echo cannot complete it. After a version-specific S3 or OSS deletion loses its
+response or returns a server error, the provider can check that exact version
+once, without replaying the deletion. Only an explicit version-scoped absence
+response completes the receipt; permission denial, owner loss and a still-present
+version do not. The existing owner fence also applies throughout
 bounded byte verification, immediately before provider mutation and before
 accepting the final absence observation. Cancellation stops new I/O and receipt
 issuance; an already in-flight request remains subject to exact reconciliation
@@ -469,9 +571,9 @@ uses actual original task issuance, the existing Stage PostgreSQL authority and
 the private exact resource; its isolated OSS source projection is not a change
 to public Stage provider eligibility. This does not qualify real cloud
 deployments, Native execution, real large-file workloads, production scheduler
-registration, child acceptance or all managed-reference readers. The exact
-publication resource is not registered in the production control plane;
-normal active transport does not expose a remote late-receipt operation.
+registration, child acceptance or all managed-reference readers. Only the
+independently enrolled exact host registers the internal publication resource.
+Normal active transport does not expose a remote late-receipt operation.
 No new public managed-provider route or physical GC is admitted by these
 private proofs.
 
@@ -506,6 +608,23 @@ rollout therefore requires draining pre-mode work before migration. Drained
 historical terminal records and their exact durable ownership evidence are
 retained verbatim, not reinterpreted, assigned a default or removed. This does
 not activate exact public import, child acceptance, public reads or reclamation.
+
+The trusted release owner can install `FILE_EXACT_STAGE_PREPARATION` on the
+original Coordinator and Worker. Its single signed cohort is the installed
+destination's revision scope SHA-256, including provider, physical root,
+addressing and encryption. The same release must cover the actual registered
+Worker inventory. The Worker requires a configured HTTPS Coordinator URL
+and a private COPY mTLS listener. The Coordinator requires its COPY mTLS
+client, authenticated tenant and durable query services, the matching
+filesystem location and versioned capability key references. An explicitly
+configured governed Stage backend cannot share this host.
+
+Only the original enrolled embedding can submit or cancel preparation.
+Each call consumes a fresh authentication request and resolves current
+tenant membership. The Worker advertises preparation only after its TLS
+listener starts. The Coordinator checks that registration, its inventory,
+source policy and root before issuing work. There is no Native COPY
+materializer on this host. Ordinary startup leaves the role absent.
 
 The explicit private exact host uses the same Stage job reconciler, current
 subject/source and table authority, installed filesystem location, Worker
@@ -558,6 +677,15 @@ transfer uses at most 64 KiB per transport read and 8 MiB per admitted window.
 Heap-backed buffers receive the bytes directly; other buffers use at most 64
 KiB scratch. The reader does not commit buffer progress before the response
 joins and the current authority is confirmed.
+
+COPY and Stage source preparation use the same provider-neutral historical
+stream as reserved-object readback. For a sealed source, the caller selects
+and checks the exact version before streaming, admits each transport window
+and each private draft write, and receives a complete SHA-256 only after every
+response joins. One reusable buffer of at most 64 KiB spans the entire
+source, including files larger than the transport window; the caller still
+owns the private spool, flush/force, deadline and cleanup. The transfer never
+reselects latest, opens a second provider, or changes publication admission.
 
 The isolated PostgreSQL and official OSS SDK/TLS fixture verifies historical
 bytes when the current object changes, canonical empty content, owner yield,
@@ -667,3 +795,30 @@ See [Volume and Stage file access](../getting-started/catalogs/volumes-stages-fi
 for operations and current qualification limits, and
 [Worker configuration](../configuration/worker.md#filespace-storage-credentials)
 for credential ownership and cache lifetime.
+
+### Ordinary Native data-file receipts
+
+The private, bounded ordinary Lance OSS custody contract carries file metadata,
+not file contents, on the original task control channel. A positive start reply permits exactly one submission for
+the original durable slot. If the slot already started and has no recorded
+provider version, its outcome is unknown; a repeated request cannot grant a
+second PUT. Acknowledgement retains the exact original version. Verification
+compares the digest from a separate read of that specific version to the digest
+of the closed file. Neither receipt publishes the table.
+
+For the qualified initial nonempty ordinary producer, the same immutable task
+inventory also bounds the official transaction sidecar. Its content-addressed
+path is derived from the original attempt's staging prefix and the SDK
+transaction SHA-256. The data and transaction roles share the existing original
+owner and each retain their own physical receipt. The transaction can start
+only after the original data is verified. The Native producer finishes the
+official local SDK stage, retains the data version, verifies a separate exact
+readback, obtains the official uncommitted transaction and independently repeats
+the receipt lifecycle for that metadata. Only then may the producer return the
+bounded uncommitted fragment. The Catalog remains the sole publisher.
+
+This private task RPC requires a deployment-authenticated Worker identity bound
+to the original issuance and the explicit original storage encryption policy.
+Absent that qualified deployment, the route stays closed. The cluster service
+token, a claimed Worker ID, a progress report and a terminal status are not
+substitutes. This does not change S3 writes or qualify public OSS table creation.

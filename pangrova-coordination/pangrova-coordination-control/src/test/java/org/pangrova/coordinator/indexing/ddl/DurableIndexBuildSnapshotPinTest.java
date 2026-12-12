@@ -215,10 +215,13 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         assertThatThrownBy(() -> opaqueService.submit(descriptor(snapshot), TABLE, session(), initialAttempt))
                 .hasMessageContaining("exact selected source snapshot and schema");
 
-        assertThat(pins.tokens).containsExactly(snapshot);
+        // The selected source is proven before any durable pin is taken, so an opaque snapshot never pins.
+        assertThat(pins.tokens).isEmpty();
         assertThat(opaqueConnector.enumerations()).isZero();
         assertThat(store.findJob(TENANT, jobId(descriptor(snapshot)))).isEmpty();
-        assertThat(store.findSnapshotPin(TENANT, pins.owner.id())).hasValueSatisfying(intent -> {
+        assertThat(store.findSnapshotPin(TENANT,
+                new SnapshotPinOwner("index-1", 0, attempt(descriptor(snapshot))).id()))
+                .hasValueSatisfying(intent -> {
             assertThat(intent.sourceSnapshot()).isEqualTo(snapshot);
             assertThat(intent.state()).isEqualTo(SnapshotPinState.INTENDED);
             assertThat(intent.jobId()).isNull();
@@ -439,8 +442,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("native-attempt-fence", false, null, null), null, null, null), null);
              var executor = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)),
-                     null, null)) {
+                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)), null)) {
             executor.recordBuildFailure(first, firstAttempt, new IllegalStateException("late submission failure"));
         }
         assertThat(indexes.isIndexGenerationSnapshotBuildable("index-1", 1, SNAPSHOT, secondStarted)).isTrue();
@@ -477,8 +479,7 @@ class DurableIndexBuildSnapshotPinTest extends ContainerTestBase {
         try (var coordinator = new IndexBuildCoordinator(new IndexBuildContext(
                 new IndexingConfig("native-attempt-initial", false, null, null), null, null, null), null);
              var executor = new IndexDdlExecutor(new IndexDdlContext(indexes,
-                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)),
-                     null, null)) {
+                     new IndexBuildServices(coordinator, service), registry, new ConnectorAccessorResolver(registry)), null)) {
             executor.recordBuildFailure(descriptor, capturedAttempt, new IllegalStateException("initial failed"));
         }
         assertThat(indexes.findIndex(descriptor.indexId())).hasValueSatisfying(failed -> {

@@ -32,6 +32,7 @@ import org.pangrova.parser.api.ast.statement.CreateIndexStatement;
 import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.api.ast.statement.CreateSemanticViewStatement;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement;
 import org.pangrova.parser.api.ast.statement.DescribeCatalogStatement;
 import org.pangrova.parser.api.ast.statement.DescribeDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DescribeMaterializedViewStatement;
@@ -41,6 +42,7 @@ import org.pangrova.parser.api.ast.statement.DropDynamicTableStatement;
 import org.pangrova.parser.api.ast.statement.DropIndexStatement;
 import org.pangrova.parser.api.ast.statement.DropMaterializedViewStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
+import org.pangrova.parser.api.ast.statement.ExternalTableStatement;
 import org.pangrova.parser.api.ast.statement.IncrementalReadStatement;
 import org.pangrova.parser.api.ast.statement.MaterializeFeatureViewStatement;
 import org.pangrova.parser.api.ast.statement.PublishFeatureViewStatement;
@@ -169,7 +171,14 @@ final class StatementPrinter {
                                 ((ShowMaterializationGcHistoryStatement) s).object())),
                 // DDL
                 Map.entry(CreateTableStatement.class, s -> printCreateTable((CreateTableStatement) s)),
+                Map.entry(CreateTableAsSelectStatement.class,
+                        s -> printCreateTableAsSelect((CreateTableAsSelectStatement) s)),
                 Map.entry(DropTableStatement.class, s -> printDropTable((DropTableStatement) s)),
+                Map.entry(ExternalTableStatement.Register.class,
+                        s -> printRegisterTable((ExternalTableStatement.Register) s)),
+                Map.entry(ExternalTableStatement.Unregister.class,
+                        s -> "UNREGISTER TABLE "
+                                + printer.printId(((ExternalTableStatement.Unregister) s).tableName())),
                 Map.entry(AlterTableStatement.AddColumn.class, s -> printAlterTableAddColumn((
                         AlterTableStatement.AddColumn) s)),
                 Map.entry(AlterTableStatement.DropColumn.class, s -> printAlterTableDropColumn((
@@ -389,7 +398,8 @@ final class StatementPrinter {
             return "SET TARGET_LAG = '" + stl.newLag() + "'";
         }
         if (action instanceof AlterDynamicTableAction.SetRefreshMode mode) {
-            return "SET REFRESH_MODE = " + mode.mode().name();
+            return "SET REFRESH_MODE = " + mode.mode().name() + mode.incrementalStrategy()
+                    .map(strategy -> " INCREMENTAL_STRATEGY = " + strategy.name()).orElse("");
         }
         if (action instanceof AlterDynamicTableAction.Rename rename) {
             return "RENAME TO " + printer.printId(rename.newName());
@@ -410,18 +420,33 @@ final class StatementPrinter {
         return sb.toString();
     }
 
+    private String printCreateTableAsSelect(CreateTableAsSelectStatement statement) {
+        return "CREATE TABLE " + (statement.ifNotExists() ? "IF NOT EXISTS " : "")
+                + printer.printId(statement.tableName()) + " AS " + printer.print(statement.query());
+    }
+
     private String printCreateTable(CreateTableStatement s) {
         var sb = new StringBuilder("CREATE TABLE ");
         if (s.ifNotExists()) sb.append("IF NOT EXISTS ");
         sb.append(printer.printId(s.tableName()));
         sb.append(" (");
         sb.append(s.columns().stream()
-                .map(col -> printer.quote(col.name()) + " " + col.type().toCanonicalString())
+                .map(this::printCreateColumn)
                 .collect(Collectors.joining(", ")));
         appendPrimaryKey(sb, s.primaryKeyColumns());
         sb.append(")");
         appendTableClauses(sb, s);
         return sb.toString();
+    }
+
+    private String printCreateColumn(CreateTableStatement.ColumnDefinition column) {
+        var text = new StringBuilder(printer.quote(column.name())).append(' ')
+                .append(column.type().toCanonicalString());
+        if (!column.nullable()) {
+            text.append(" NOT NULL");
+        }
+        column.defaultValue().ifPresent(value -> text.append(" DEFAULT ").append(printer.printLiteral(value)));
+        return text.toString();
     }
 
     private void appendPrimaryKey(StringBuilder sb, List<String> pkColumns) {
@@ -457,6 +482,10 @@ final class StatementPrinter {
         }
     }
 
+    private String printRegisterTable(ExternalTableStatement.Register s) {
+        return "REGISTER TABLE " + printer.printId(s.tableName()) + " LOCATION '"
+                + s.location().replace("'", "''") + "' VERSION " + s.version();
+    }
     private String printDropTable(DropTableStatement s) {
         var sb = new StringBuilder("DROP TABLE ");
         if (s.ifExists()) sb.append("IF EXISTS ");

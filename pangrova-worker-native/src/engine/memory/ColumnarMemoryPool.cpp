@@ -1,4 +1,5 @@
 #include "engine/memory/ColumnarMemoryPool.h"
+#include "engine/memory/ArrowBufferOwnership.h"
 
 #include <arrow/array.h>
 #include <arrow/buffer.h>
@@ -58,30 +59,11 @@ void ColumnarMemoryPool::Free(uint8_t* buffer, int64_t size, int64_t) {
 
 std::shared_ptr<arrow::Buffer> retainColumnarBuffer(
     std::shared_ptr<arrow::Buffer> buffer, std::shared_ptr<ColumnarMemoryPool> pool) {
-  struct Owner {
-    std::shared_ptr<ColumnarMemoryPool> pool;
-    std::shared_ptr<arrow::Buffer> buffer;
-  };
-  if (!buffer) return nullptr;
-  auto owner = std::make_shared<Owner>(Owner{std::move(pool), std::move(buffer)});
-  return std::shared_ptr<arrow::Buffer>(owner, owner->buffer.get());
+  return retainArrowBuffer(std::move(buffer), std::move(pool));
 }
-
-namespace {
-std::shared_ptr<arrow::ArrayData> retainedArray(
-    const std::shared_ptr<arrow::ArrayData>& data, const std::shared_ptr<ColumnarMemoryPool>& pool) {
-  auto result = data->Copy();
-  for (auto& buffer : result->buffers) buffer = retainColumnarBuffer(std::move(buffer), pool);
-  for (auto& child : result->child_data) child = retainedArray(child, pool);
-  if (result->dictionary) result->dictionary = retainedArray(result->dictionary, pool);
-  return result;
-}
-}  // namespace
 
 std::shared_ptr<arrow::RecordBatch> retainColumnarBatch(
     const std::shared_ptr<arrow::RecordBatch>& batch, const std::shared_ptr<ColumnarMemoryPool>& pool) {
-  std::vector<std::shared_ptr<arrow::Array>> columns;
-  for (const auto& column : batch->columns()) columns.push_back(arrow::MakeArray(retainedArray(column->data(), pool)));
-  return arrow::RecordBatch::Make(batch->schema(), batch->num_rows(), std::move(columns));
+  return retainArrowBatch(batch, pool);
 }
 }  // namespace pangrova::memory

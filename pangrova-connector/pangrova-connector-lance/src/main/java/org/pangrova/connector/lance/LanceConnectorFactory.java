@@ -5,6 +5,9 @@ import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 
 import java.net.URI;
 import java.nio.file.Path;
@@ -23,6 +26,14 @@ public final class LanceConnectorFactory implements ConnectorFactory {
     @Override
     public Set<ConnectorRole> roles() {
         return Set.of(ConnectorRole.COORDINATOR, ConnectorRole.WORKER);
+    }
+
+    @Override
+    public ConnectorStorageContract storageContract() {
+        return new ConnectorStorageContract(getName(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
     }
 
     @Override
@@ -76,17 +87,18 @@ public final class LanceConnectorFactory implements ConnectorFactory {
     }
 
     private static void validateWarehouseUri(URI uri) {
-        if (!("s3".equals(uri.getScheme()) || "file".equals(uri.getScheme()))
+        if (!("s3".equals(uri.getScheme()) || "oss".equals(uri.getScheme()) || "file".equals(uri.getScheme()))
                 || uri.getQuery() != null || uri.getFragment() != null || uri.getUserInfo() != null
                 || !uri.normalize().equals(uri)) {
-            throw new IllegalArgumentException("Lance warehouse must be a normalized local or S3 location");
+            throw new IllegalArgumentException("Lance warehouse must be a normalized local, S3, or OSS location");
         }
         validateWarehouseAuthority(uri);
     }
 
     private static void validateWarehouseAuthority(URI uri) {
-        if ("s3".equals(uri.getScheme()) && (uri.getHost() == null || uri.getHost().isBlank())) {
-            throw new IllegalArgumentException("Lance S3 warehouse requires a bucket");
+        if (("s3".equals(uri.getScheme()) || "oss".equals(uri.getScheme()))
+                && (uri.getHost() == null || uri.getHost().isBlank())) {
+            throw new IllegalArgumentException("Lance S3/OSS warehouse requires a bucket");
         }
         if ("file".equals(uri.getScheme()) && !Path.of(uri).isAbsolute()) {
             throw new IllegalArgumentException("Lance file warehouse must be absolute");

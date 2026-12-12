@@ -4,9 +4,12 @@ import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAd
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.query.api.session.QuerySession;
+import java.util.function.BiFunction;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction;
 import org.pangrova.coordinator.query.execution.dispatch.dag.runtime.DAGCompletionEvaluator;
@@ -43,13 +46,13 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
 
     private final DdlExecutor ddlExecutor;
     private final NativeDmlCompileFunction dmlDispatch;
-    private final java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler;
+    private final BiFunction<String, QuerySession, PlannedQuery> compileSource;
 
     public CtasTask(DdlExecutor ddlExecutor, NativeDmlCompileFunction dmlDispatch,
-            java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler) {
+            BiFunction<String, QuerySession, PlannedQuery> compileSource) {
         this.ddlExecutor = ddlExecutor;
         this.dmlDispatch = dmlDispatch;
-        this.compiler = compiler;
+        this.compileSource = compileSource;
     }
 
     @Override
@@ -74,10 +77,7 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
             StatementExecutionContext context, Optional<MaterializationInsertAdmission> materialization) {
         // 1. Compile the inner SELECT to derive output schema
         String innerSql = new AstPrinter().print(statement.query());
-        PlannedQuery plannedQuery = compiler.get().forSession(
-                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(context.session()),
-                context.session().publicationRevision())
-                .compileToPlannedQuery(innerSql);
+        PlannedQuery plannedQuery = compileSource.apply(innerSql, context.session());
 
         // 2. Build column definitions from derived schema
         List<CreateTableStatement.ColumnDefinition> columns = deriveColumnDefinitions(plannedQuery);
@@ -85,8 +85,10 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
         // 3. Create the target table
         CreateTableStatement createStmt = new CreateTableStatement(
                 statement.tableName(), columns, statement.ifNotExists(),
-                List.of(), List.of(), Optional.empty(), Map.of());
-        ddlExecutor.executeCreateTable(createStmt, context.session());
+                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
+        if (!ddlExecutor.executeCreateTable(createStmt, context.session())) {
+            return CompletableFuture.completedFuture(StatementResult.fromRows(List.of(), null, StatementCategory.DDL));
+        }
         LOG.info("event=ctas_table_created table={}", String.join(".", statement.tableName().parts()));
 
         // 4. Route data insertion through native DML pipeline (workers write directly)
@@ -122,7 +124,8 @@ public final class CtasTask implements MetadataTask<CreateTableAsSelectStatement
         }
         return java.util.stream.IntStream.range(0, names.size())
                 .mapToObj(i -> new CreateTableStatement.ColumnDefinition(
-                        names.get(i), org.pangrova.parser.build.type.RawSqlTypeParser.parse(types.get(i))))
+                        names.get(i), org.pangrova.parser.build.type.RawSqlTypeParser.parse(types.get(i)), true,
+                        Optional.empty(), Optional.empty()))
                 .toList();
     }
 

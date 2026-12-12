@@ -35,6 +35,7 @@ import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.index.SnapshotDataFile;
 import org.pangrova.connector.api.index.SnapshotFileDelta;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
@@ -436,7 +437,6 @@ class IndexCommitHandlerStatisticsTest {
             return indexesForTable.stream().filter(index -> index.indexId().equals(id)).findFirst();
         }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return indexesForTable; }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
@@ -448,7 +448,6 @@ class IndexCommitHandlerStatisticsTest {
         @Override public void removeIndexFileMapping(String id, String path) {}
 
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
-        @Override public List<IndexFileMapping> listStaleFileMappings(long ms) { return List.of(); }
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(String tenantId, String c, String s, String t, String col) { return List.of(); }
         @Override public void renameColumnInIndexes(String tenantId, String c, String s, String t, String o, String n) {}
@@ -469,6 +468,12 @@ class IndexCommitHandlerStatisticsTest {
     }
 
     private static final class SupersededSnapshotMetadata implements SnapshotAwareMetadata {
+
+        @Override
+        public boolean snapshotAppliesDeletes(String snapshotId) {
+            return true;
+        }
+
         private final AtomicInteger lineageReads = new AtomicInteger();
         private final AtomicInteger fileLists = new AtomicInteger();
         private final AtomicInteger sourceProofReads = new AtomicInteger();
@@ -562,6 +567,8 @@ class IndexCommitHandlerStatisticsTest {
         @Override public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return null; }
         @Override public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return Map.of(); }
         @Override public org.pangrova.connector.api.metadata.table.TableStatistics getTableStatistics(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN; }
+        @Override public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) { throw new UnsupportedOperationException("createSchema not supported"); }
+        @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) { throw new SchemaNotFoundException(schemaName); }
     }
 
     /** ConnectorMetadata that throws on getFileStatistics. */
@@ -578,6 +585,8 @@ class IndexCommitHandlerStatisticsTest {
         @Override public org.pangrova.connector.api.metadata.table.ConnectorTableMetadata getTableMetadata(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return null; }
         @Override public Map<String, org.pangrova.connector.api.metadata.table.ColumnHandle> getColumnHandles(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return Map.of(); }
         @Override public org.pangrova.connector.api.metadata.table.TableStatistics getTableStatistics(ConnectorSession s, org.pangrova.connector.api.metadata.table.ConnectorTableHandle t) { return org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN; }
+        @Override public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) { throw new UnsupportedOperationException("createSchema not supported"); }
+        @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) { throw new SchemaNotFoundException(schemaName); }
     }
 
     /** Minimal Connector delegating to a ConnectorMetadata. */

@@ -24,6 +24,8 @@ import org.pangrova.connector.api.enums.PageOutputFormat;
 import org.pangrova.types.value.TypedRow;
 import org.pangrova.batch.api.page.NativePage;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.types.Type;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.CloseableIterator;
 import java.util.ArrayList;
@@ -46,14 +48,25 @@ public class IcebergPageSource implements ConnectorPageSource {
 
     private final CloseableIterable<Record> records;
     private final List<IcebergColumnHandle> projectedColumns;
+    private final List<String> columnNames;
+    private final List<Type> projectedTypes;
+    private final PageOutputFormat preferredFormat;
     private CloseableIterator<Record> iterator;
     private boolean finished;
 
+    /** Owns the selected SDK record iterable and its projected output columns. */
     public IcebergPageSource(
             CloseableIterable<Record> records,
-            List<IcebergColumnHandle> projectedColumns) {
+            List<IcebergColumnHandle> projectedColumns,
+            Schema selectedSchema) {
         this.records = records;
         this.projectedColumns = List.copyOf(projectedColumns);
+        this.columnNames = this.projectedColumns.stream().map(IcebergColumnHandle::name).toList();
+        this.projectedTypes = this.projectedColumns.stream()
+                .map(column -> selectedSchema.findField(column.fieldId()).type()).toList();
+        this.preferredFormat = !columnNames.isEmpty() && projectedTypes.stream()
+                .map(IcebergPageSource::canonicalValueClass).allMatch(ConnectorBinaryPageCodec::supportsRawClass)
+                ? PageOutputFormat.NATIVE : PageOutputFormat.ROW;
         this.finished = false;
     }
 
@@ -67,20 +80,17 @@ public class IcebergPageSource implements ConnectorPageSource {
             finished = true;
             return null;
         }
-        List<String> columnNames = projectedColumns.stream()
-                .map(IcebergColumnHandle::name)
-                .toList();
         return new Page(columnNames, rows);
     }
 
     @Override
     public PageOutputFormat preferredFormat() {
-        return PageOutputFormat.NATIVE;
+        return preferredFormat;
     }
 
     @Override
     public NativePage getNextNativePage() {
-        if (finished) {
+        if (finished || preferredFormat != PageOutputFormat.NATIVE) {
             return null;
         }
         List<TypedRow> rows = readBatchSafe();
@@ -88,9 +98,6 @@ public class IcebergPageSource implements ConnectorPageSource {
             finished = true;
             return null;
         }
-        List<String> columnNames = projectedColumns.stream()
-                .map(IcebergColumnHandle::name)
-                .toList();
         return ConnectorBinaryPageCodec.fromPage(new Page(columnNames, rows));
     }
 
@@ -140,10 +147,30 @@ public class IcebergPageSource implements ConnectorPageSource {
         return iterator;
     }
 
+    /** Canonical JVM output class of the declared SDK scalar, before binary codec negotiation. */
+    private static Class<?> canonicalValueClass(Type type) {
+        return switch (type.typeId()) {
+            case BOOLEAN -> Boolean.class;
+            case INTEGER -> Integer.class;
+            case LONG -> Long.class;
+            case FLOAT -> Float.class;
+            case DOUBLE -> Double.class;
+            case STRING -> String.class;
+            case DECIMAL -> java.math.BigDecimal.class;
+            case BINARY, FIXED -> byte[].class;
+            case DATE -> java.time.LocalDate.class;
+            case TIME -> java.time.LocalTime.class;
+            case TIMESTAMP, TIMESTAMP_NANO -> java.time.LocalDateTime.class;
+            case UUID -> java.util.UUID.class;
+            default -> Object.class;
+        };
+    }
+
     private TypedRow extractRow(Record record) {
         TypedRow.Builder builder = TypedRow.builder();
         for (int i = 0; i < projectedColumns.size(); i++) {
-            builder.putRaw(projectedColumns.get(i).name(), record.get(i));
+            builder.put(projectedColumns.get(i).name(),
+                    IcebergReadValues.convert(projectedTypes.get(i), record.get(i)));
         }
         return builder.build();
     }

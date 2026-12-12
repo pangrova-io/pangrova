@@ -1,16 +1,21 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.display.TerminalStyle;
+
+import org.pangrova.client.cli.display.ResultDisplay;
+
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.QueryObservation;
 import org.pangrova.common.client.query.SqlSessionSelection;
 import org.pangrova.common.client.exception.PangrovaClientException;
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.query.SubmitQueryResponse;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 import org.pangrova.transport.client.exception.TransportException;
 import org.slf4j.Logger;
@@ -20,8 +25,6 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
 
 /**
  * Read-Eval-Print Loop for interactive SQL execution.
@@ -35,7 +38,6 @@ final class SqlShell {
 
     private static final Logger LOG = LoggerFactory.getLogger(SqlShell.class);
     private static final Duration REVOCATION_STATUS_BUDGET = Duration.ofMillis(500);
-    private static final int DISPLAY_PAGE_ROWS = 128;
     private static final String PROMPT = "pangrova> ";
     private static final String CONTINUATION_PROMPT = "     -> ";
     private static final int COMPACT_BANNER_WIDTH = 80;
@@ -126,7 +128,8 @@ final class SqlShell {
         }
         output.println();
         output.println(style.bold("Pangrova SQL Shell") + ". Type \\q or exit to quit.");
-        output.println(style.dim("End statements with ';'. Results are paged in groups of up to 128 rows."));
+        output.println(style.dim("End statements with ';'. Results are paged in groups of up to "
+                + ResultDisplay.PAGE_ROWS + " rows."));
         output.println();
     }
 
@@ -201,14 +204,14 @@ final class SqlShell {
             QueryStatusResponse ready = readableSubmission(submitResp);
             if (ready == null) ready = observation.await(query, QueryWaitTarget.RESULT_OR_TERMINAL);
             ResultDisplay result = null;
-            if (ready.resultDisposition() == ResultDisposition.STREAM && !isFailedOrCancelled(ready.state())) {
+            if (ready.resultDisposition() == ResultDisposition.STREAM && !isFailedOrCancelled(ready.lifecycleState())) {
                 result = consumeResult(query, ready, observation);
                 observation.checkActive();
             }
-            QueryStatusResponse terminal = isTerminalState(ready.state())
+            QueryStatusResponse terminal = ready.lifecycleState().terminal()
                     ? ready : observation.await(query, QueryWaitTarget.TERMINAL);
             handleQueryResult(terminal, result);
-            success = "FINISHED".equalsIgnoreCase(terminal.state());
+            success = terminal.lifecycleState() == QueryLifecycleState.FINISHED;
         } catch (PangrovaClientException failure) {
             if ("TRANSPORT_QUERY_DEADLINE_EXCEEDED".equals(failure.errorCode())
                     || "QUERY_STATUS_DEADLINE_EXCEEDED".equals(failure.errorCode())) {
@@ -228,9 +231,9 @@ final class SqlShell {
 
     private static QueryStatusResponse readableSubmission(SubmitQueryResponse receipt) {
         boolean streamReady = receipt.resultDisposition() == ResultDisposition.STREAM
-                && (readable(receipt.state()) || "FINISHED".equalsIgnoreCase(receipt.state()));
+                && (readable(receipt.lifecycleState()) || receipt.lifecycleState() == QueryLifecycleState.FINISHED);
         boolean noResultReady = receipt.resultDisposition() == ResultDisposition.NONE
-                && "FINISHED".equalsIgnoreCase(receipt.state());
+                && receipt.lifecycleState() == QueryLifecycleState.FINISHED;
         if (streamReady || noResultReady) {
             return QueryStatusResponse.of(receipt.queryId(), receipt.state(), null,
                     receipt.resultDisposition(), receipt.resultEndpoint());
@@ -239,11 +242,11 @@ final class SqlShell {
     }
 
     private void handleQueryResult(QueryStatusResponse status, ResultDisplay result) {
-        if (isFailedOrCancelled(status.state())) {
+        if (isFailedOrCancelled(status.lifecycleState())) {
             throw queryFailure(status, null);
         }
         if (result != null) {
-            result.finish();
+            result.finish(out);
         } else if (status.resultDisposition() == ResultDisposition.NONE) {
             out.println(style.success("OK (no result set)"));
         } else if (status.resultDisposition() == ResultDisposition.UNAVAILABLE) {
@@ -256,9 +259,9 @@ final class SqlShell {
 
     private ResultDisplay consumeResult(QueryExecution query, QueryStatusResponse ready, QueryObservation observation) {
         try (ResultCursor cursor = client.openResult(ready.resultEndpoint(), observation.deadlineEpochMillis())) {
-            var display = new ResultDisplay(cursor.columns().stream().map(ColumnDescriptor::name).toList(), out, style);
+            var display = new ResultDisplay(cursor.columns().stream().map(ColumnDescriptor::name).toList(), style);
             while (cursor.next()) {
-                display.add(cursor);
+                display.add(cursor, out);
             }
             return display;
         } catch (TransportException failure) {
@@ -271,12 +274,12 @@ final class SqlShell {
 
     private PangrovaClientException resultFailure(QueryExecution query, QueryStatusResponse ready,
             QueryObservation observation, PangrovaClientException failure) {
-        if (!"TRANSPORT_UNAUTHORIZED".equals(failure.errorCode()) || isTerminalState(ready.state())) {
+        if (!"TRANSPORT_UNAUTHORIZED".equals(failure.errorCode()) || ready.lifecycleState().terminal()) {
             return failure;
         }
         // A failed task can release Flight authority before the Coordinator publishes its terminal state.
         QueryStatusResponse status = readStatusAfterRevocation(query, observation, failure);
-        if (status != null && isFailedOrCancelled(status.state())) {
+        if (status != null && isFailedOrCancelled(status.lifecycleState())) {
             return queryFailure(status, failure);
         }
         return failure;
@@ -288,7 +291,7 @@ final class SqlShell {
         try {
             var probe = observation.capped(REVOCATION_STATUS_BUDGET);
             QueryStatusResponse status = query.awaitStatus(QueryWaitTarget.TERMINAL, probe.deadlineEpochMillis());
-            if (!isTerminalState(status.state())) {
+            if (!status.lifecycleState().terminal()) {
                 return query.awaitStatus(QueryWaitTarget.TERMINAL, probe.deadlineEpochMillis());
             }
             return status;
@@ -299,7 +302,7 @@ final class SqlShell {
     }
 
     private static PangrovaClientException queryFailure(QueryStatusResponse status, Throwable cause) {
-        if ("CANCELLED".equalsIgnoreCase(status.state())) {
+        if (status.lifecycleState() == QueryLifecycleState.CANCELLED) {
             return new PangrovaClientException("QUERY_CANCELLED", "Query cancelled", cause);
         }
         var error = status.error();
@@ -307,12 +310,12 @@ final class SqlShell {
                 error == null ? "Query failed without error detail" : error.message(), cause);
     }
 
-    private static boolean readable(String state) {
-        return "RUNNING".equalsIgnoreCase(state) || "FINISHING".equalsIgnoreCase(state);
+    private static boolean readable(QueryLifecycleState state) {
+        return state == QueryLifecycleState.RUNNING || state == QueryLifecycleState.FINISHING;
     }
 
-    private static boolean isFailedOrCancelled(String state) {
-        return "FAILED".equalsIgnoreCase(state) || "CANCELLED".equalsIgnoreCase(state);
+    private static boolean isFailedOrCancelled(QueryLifecycleState state) {
+        return state == QueryLifecycleState.FAILED || state == QueryLifecycleState.CANCELLED;
     }
 
     private void bestEffortCancel(QueryExecution query) {
@@ -326,57 +329,8 @@ final class SqlShell {
         }
     }
 
-    static final class ResultDisplay {
-        private final List<String> headers;
-        private final PrintStream output;
-        private final TerminalStyle style;
-        private final List<List<String>> page = new ArrayList<>(DISPLAY_PAGE_ROWS);
-        private long rowCount;
-
-        ResultDisplay(List<String> headers, PrintStream output) {
-            this(headers, output, TerminalStyle.plain());
-        }
-
-        ResultDisplay(List<String> headers, PrintStream output, TerminalStyle style) {
-            this.headers = headers;
-            this.output = output;
-            this.style = style;
-        }
-
-        void add(ResultCursor cursor) {
-            if (page.size() == DISPLAY_PAGE_ROWS) {
-                printPage();
-                page.clear();
-            }
-            var row = new ArrayList<String>(headers.size());
-            for (int column = 0; column < headers.size(); column++) {
-                row.add(TableFormatter.formatCell(cursor.value(column)));
-            }
-            page.add(row);
-            rowCount++;
-        }
-
-        void finish() {
-            printPage();
-            if (!headers.isEmpty()) {
-                output.println(style.dim(rowCount + (rowCount == 1 ? " row" : " rows")));
-            }
-        }
-
-        private void printPage() {
-            output.print(TableFormatter.formatPage(headers, page, style));
-            if (output.checkError()) throw new IllegalStateException("Failed to write query results");
-        }
-    }
-
     static boolean isQuitCommand(String input) {
         return "\\q".equals(input) || "exit".equalsIgnoreCase(input);
-    }
-
-    static boolean isTerminalState(String state) {
-        return "FINISHED".equalsIgnoreCase(state)
-                || "FAILED".equalsIgnoreCase(state)
-                || "CANCELLED".equalsIgnoreCase(state);
     }
 
     static String stripTrailingSemicolon(String sql) {

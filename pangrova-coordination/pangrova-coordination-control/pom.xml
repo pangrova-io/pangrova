@@ -397,7 +397,7 @@
             <scope>test</scope>
         </dependency>
         <!-- Independent official Lance SDK oracle for historical cross-format metadata planning (matches connector tests). -->
-        <dependency><groupId>com.lancedb</groupId><artifactId>lance-core</artifactId><version>0.39.0</version><scope>test</scope></dependency>
+        <dependency><groupId>com.lancedb</groupId><artifactId>lance-core</artifactId><scope>test</scope></dependency>
         <!-- Actual JNI lifecycle fixtures have a separate, non-production package owner. -->
         <dependency>
             <groupId>org.pangrova</groupId>
@@ -472,6 +472,11 @@
         </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
+            <artifactId>testcontainers-kafka</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
             <artifactId>testcontainers-postgresql</artifactId>
             <scope>test</scope>
         </dependency>
@@ -505,24 +510,6 @@
             <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId>
                 <executions>
                     <execution><id>domain-test-fixtures</id><goals><goal>test-jar</goal></goals></execution>
-                    <execution>
-                        <id>query-test-fixtures</id>
-                        <phase>test-compile</phase>
-                        <goals><goal>test-jar</goal></goals>
-                        <configuration>
-                            <classifier>query-fixtures</classifier>
-                            <includes>
-                                <include>org/pangrova/coordinator/metadata/TestMetadataBootstrap.class</include>
-                                <include>org/pangrova/coordinator/testinfra/QueryManagerTestContexts.class</include>
-                                <include>org/pangrova/coordinator/feature/DatasetSnapshotReadAssertions.class</include>
-                            </includes>
-                            <archive>
-                                <manifestEntries>
-                                    <Automatic-Module-Name>org.pangrova.testing.queryfixture</Automatic-Module-Name>
-                                </manifestEntries>
-                            </archive>
-                        </configuration>
-                    </execution>
                 </executions>
             </plugin>
             <plugin>

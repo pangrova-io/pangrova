@@ -17,6 +17,7 @@ import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Function;
 
@@ -84,7 +85,7 @@ public final class TestCatalogRegistrar {
         CatalogHandle handle = registry.getCatalog(config.catalogName());
         ConnectorMetadata metadata = handle.getMetadata(session);
         if (!metadata.listSchemaNames(session).contains(config.schemaName())) {
-            metadata.createSchema(session, config.schemaName());
+            metadata.createSchema(session, config.schemaName(), Map.of());
             LOG.info("Created default schema '{}' for catalog '{}'",
                     config.schemaName(), config.catalogName());
         }

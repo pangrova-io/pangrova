@@ -79,7 +79,8 @@ class TaskIdentityRegistryDrainContractTest {
             assertThat(authority.acquireQueryOwnership("query", "owner")).isTrue();
             var grant = authority.requireExecutionAnchor("query");
             var executionOwner = new QueryOwnershipTracker(
-                    tracker, workerManager, null, new TaskCancelRetrier((attempt, worker) -> null, tracker));
+                    tracker, workerManager, null,
+                    new TaskCancelRetrier((attempt, worker) -> null, tracker)::cancelWithRetry);
             executionOwner.setOwnershipTracking(authority, "owner");
             executionOwner.setShuffleCleanup(new ShuffleCleanupIntentStore() {
                 @Override

@@ -142,30 +142,26 @@ class RetentionPolicyManagerTest {
         volatile boolean failOnExpire;
 
         @Override
-        public CompletableFuture<CompactionResult> compactAsync(String tableName) {
-            return CompletableFuture.completedFuture(
-                CompactionResult.completed(tableName, 0, 0, 0L));
+        public CompactionResult compact(String tableName, Runnable requireActive) {
+            return CompactionResult.completed(tableName, 0, 0, 0L);
         }
 
         @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(
-                String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                OrphanCleanupResult.completed(tableName, 0, 0L));
+        public OrphanCleanupResult cleanOrphans(
+                String tableName, Duration olderThan, Runnable requireActive) {
+            return OrphanCleanupResult.completed(tableName, 0, 0L);
         }
 
         @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(
-                String tableName, Duration olderThan) {
+        public SnapshotExpirationResult expireSnapshots(
+                String tableName, Duration olderThan, Runnable requireActive) {
             expireCalls.incrementAndGet();
             lastExpireTable = tableName;
             lastExpireDuration = olderThan;
             if (failOnExpire) {
-                return CompletableFuture.failedFuture(
-                    new RuntimeException("expiration failed"));
+                throw new RuntimeException("expiration failed");
             }
-            return CompletableFuture.completedFuture(
-                SnapshotExpirationResult.completed(tableName, 3));
+            return SnapshotExpirationResult.completed(tableName, 3);
         }
 
         @Override

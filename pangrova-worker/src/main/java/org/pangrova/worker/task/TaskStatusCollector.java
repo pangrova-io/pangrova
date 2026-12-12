@@ -1,8 +1,9 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.protocol.rest.task.TaskReportEvidence;
-
-import org.pangrova.worker.task.report.TaskStatusReporter;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
 import org.pangrova.common.client.error.ErrorDetail;
@@ -10,7 +11,6 @@ import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.v2.NativeTaskStats;
 import org.pangrova.worker.enums.TaskState;
-import org.pangrova.worker.task.memory.TaskMemoryAllocator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -29,13 +29,10 @@ final class TaskStatusCollector {
 
     private final TaskStatusReporter reporter;
     private final String workerId;
-    private final TaskMemoryAllocator memoryAllocator;
 
-    TaskStatusCollector(TaskStatusReporter reporter, String workerId,
-                        TaskMemoryAllocator memoryAllocator) {
+    TaskStatusCollector(TaskStatusReporter reporter, String workerId) {
         this.reporter = reporter;
         this.workerId = workerId;
-        this.memoryAllocator = memoryAllocator;
     }
 
     void reportStatus(TaskInfo info, String state, ErrorDetail error) {
@@ -63,33 +60,55 @@ final class TaskStatusCollector {
     }
 
     void reportWorkerTerminalStatus(TaskInfo info, String state, ErrorDetail error) {
-        if (reporter == null) {
-            return;
-        }
         if (!"FAILED".equals(state) && !"CANCELLED".equals(state)) {
             throw new IllegalArgumentException("Worker terminal status must be unsuccessful");
         }
-        var taskState = "CANCELLED".equals(state)
-                ? org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED
-                : org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED;
+        var taskState = TaskStateMapper.toProtoState(TaskState.valueOf(state));
         var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(
                 info.request().taskRequest(), taskState, error, releasedReportMessage(info));
-        reportReconciledStatus(info, state, error, canonical);
+        if ("FAILED".equals(state)) {
+            info.retainFailure(canonical.getError());
+            reportClassifiedFailure(info);
+        } else if (reporter != null) {
+            reportReconciledStatus(info, state, error, canonical);
+        }
     }
 
-    void reportWorkerTerminalFailure(TaskInfo info, org.pangrova.protocol.v2.ExecutionError error) {
+    void reportClassifiedFailure(TaskInfo info) {
         if (reporter == null) return;
+        var canonical = failedDrainReport(info, releasedReportMessage(info));
+        reportReconciledStatus(info, "FAILED", terminalError(canonical), canonical);
+    }
+
+    private static org.pangrova.protocol.v2.TaskReport failedDrainReport(
+            TaskInfo info, org.pangrova.protocol.v2.TaskReport actual) {
+        var failure = info.classifiedFailure();
+        if (failure == null && actual != null
+                && actual.getState() == org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED && actual.hasError()) {
+            failure = info.retainFailure(actual.getError());
+        }
+        if (failure == null) throw new IllegalStateException("Failed task lacks its classified execution failure");
         var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessfulWithError(
-                info.request().taskRequest(), org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED,
-                error, releasedReportMessage(info));
-        reportReconciledStatus(info, "FAILED", new ErrorDetail(error.getCode(), error.getErrorClass().name(),
-                error.getMessage()), canonical);
+                info.request().taskRequest(), org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED, failure, actual);
+        return attachActualDrain(info, canonical);
     }
 
     private void reportReconciledStatus(TaskInfo info, String state, ErrorDetail error,
             org.pangrova.protocol.v2.TaskReport canonical) {
         var initial = attachActualDrain(info, canonical);
         boolean released = info.resourcesReleased();
+        if (TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())) {
+            if (!released) {
+                throw new IllegalStateException("Compaction failure precedes actual resource release");
+            }
+            var drain = CanonicalExecutionDrainReports.decode(
+                    CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(initial).toByteArray(),
+                    info.request().taskRequest().getAttempt());
+            info.publishTerminalStatus(true,
+                    () -> buildReport(info, state, terminalError(drain), TaskReportEvidence.encode(drain)),
+                    reporter::report);
+            return;
+        }
         info.publishTerminalStatus(released,
                 () -> {
                     if (released && "CANCELLED".equals(state)) {
@@ -137,7 +156,8 @@ final class TaskStatusCollector {
     java.util.Optional<org.pangrova.protocol.v2.TaskReport> controlDrainReceipt(TaskInfo info) {
         var state = info.getState();
         return switch (state) {
-            case FINISHED, FAILED -> executionDrainReceipt(info);
+            case FINISHED -> executionDrainReceipt(info);
+            case FAILED -> executionDrainReceipt(info).map(actual -> failedDrainReport(info, actual));
             case CANCELLED -> executionDrainReceipt(info).map(actual -> cancelledDrainEvidence(info, actual).report());
             default -> java.util.Optional.empty();
         };
@@ -148,6 +168,11 @@ final class TaskStatusCollector {
         if (reporter == null) {
             return;
         }
+        if ("FINISHED".equals(state) && info.request() != null
+                && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())) {
+            publishCompactionSuccess(info, false);
+            return;
+        }
         if ("FINISHED".equals(state) || "FAILED".equals(state) || "CANCELLED".equals(state)) {
             boolean released = info.resourcesReleased();
             info.publishTerminalStatus(released,
@@ -155,6 +180,48 @@ final class TaskStatusCollector {
         } else {
             reporter.reportProgress(buildReport(info, state, error, terminalReport));
         }
+    }
+
+    /** Stage output has its own ACK before the independent actual physical exit can be published. */
+    private void publishCompactionSuccess(TaskInfo info, boolean requireReleased) {
+        var stage = requireCompactionStage(info);
+        boolean released = info.resourcesReleased();
+        if (requireReleased && !released) {
+            throw new IllegalStateException("Compaction retirement precedes actual resource release");
+        }
+        var drain = released ? requireCompactionDrain(info) : null;
+        info.publishTerminalStatus(false, () -> buildReport(info, "FINISHED", null, stage), reporter::report);
+        if (released) {
+            info.publishTerminalStatus(true, () -> buildReport(info, "FINISHED", null, drain), reporter::report);
+        }
+    }
+
+    private static TaskReportEvidence requireCompactionStage(TaskInfo info) {
+        var stage = info.initialTerminalTaskEvidence();
+        if (stage == null) {
+            throw new IllegalStateException("Compaction success lacks original stage evidence");
+        }
+        CompactionStageCodec.requireStageReport(info.request().taskRequest(), stage.report());
+        return stage;
+    }
+
+    private static boolean finishedCompaction(TaskInfo info) {
+        return info.getState() == TaskState.FINISHED && info.request() != null
+                && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest());
+    }
+
+    private static TaskReportEvidence requireCompactionDrain(TaskInfo info) {
+        var actual = info.executorReleaseReceipt();
+        if (actual == null || !info.resourcesReleased()) {
+            throw new IllegalStateException("Compaction publication lacks actual executor drain evidence");
+        }
+        var drain = CanonicalExecutionDrainReports.decode(
+                CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(actual.report()).toByteArray(),
+                info.request().taskRequest().getAttempt());
+        if (drain.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FINISHED) {
+            throw new IllegalStateException("Successful compaction stage conflicts with actual drain state");
+        }
+        return TaskReportEvidence.encode(drain);
     }
 
     private TaskStatusReport prepareTerminalReport(
@@ -173,11 +240,25 @@ final class TaskStatusCollector {
     /** Publishes the actual later release, without cancelling a successfully consumed result. */
     void reportReleasedTerminal(TaskInfo info) {
         if (reporter == null) return;
+        if (finishedCompaction(info)) {
+            // Explicit successful retirement uses the same stage-then-drain owner as
+            // ordinary completion, even when it reaches publication first.
+            publishCompactionSuccess(info, true);
+            return;
+        }
         info.publishTerminalStatus(true, () -> releasedReport(info), reporter::report);
     }
 
     java.util.concurrent.CompletionStage<Void> reportReleasedTerminalAsync(TaskInfo info) {
         if (reporter == null) return java.util.concurrent.CompletableFuture.completedFuture(null);
+        if (finishedCompaction(info)) {
+            var stage = requireCompactionStage(info);
+            var drain = requireCompactionDrain(info);
+            return info.publishResultStatus(false, () -> buildReport(info, "FINISHED", null, stage),
+                    reporter::reportTerminal, null).thenCompose(ignored ->
+                            info.publishResultStatus(true, () -> buildReport(info, "FINISHED", null, drain),
+                                    reporter::reportTerminal, null));
+        }
         return info.publishResultStatus(true, () -> releasedReport(info), reporter::reportTerminal, null);
     }
 
@@ -207,14 +288,8 @@ final class TaskStatusCollector {
             }
             return buildReport(info, state, null, retainedEvidence(info, actual));
         } else if ("FAILED".equals(state)) {
-            if (!actual.hasError()) {
-                throw new IllegalStateException("Failed terminal publication lacks its original classified failure");
-            }
-            ErrorDetail failure = terminalError(actual);
-            var canonical = org.pangrova.protocol.task.WorkerTerminalTaskReports.unsuccessful(
-                    info.request().taskRequest(), TaskStateMapper.toProtoState(TaskState.valueOf(state)),
-                    failure, actual);
-            return buildReport(info, state, failure, withActualDrain(info, canonical));
+            var canonical = failedDrainReport(info, actual);
+            return buildReport(info, state, terminalError(canonical), TaskReportEvidence.encode(canonical));
         } else {
             throw new IllegalStateException("Released task is not terminal: " + state);
         }
@@ -247,8 +322,12 @@ final class TaskStatusCollector {
     private TaskStatusReport buildReport(TaskInfo info, String state, ErrorDetail error, TaskReportEvidence terminal) {
         long seq = info.nextReportSequence();
         var canonical = terminal == null ? null : terminal.report();
-        var taskStats = collectTaskStats(info, state, canonical);
-        WriteResultDescriptor writeResult = collectWriteResult(info, state);
+        // The compaction envelopes carry only the typed stage inventory or independent exit.
+        // They cannot acquire synthetic Native statistics or ordinary write fragments.
+        boolean compact = info.request() != null
+                && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest());
+        var taskStats = compact ? null : collectTaskStats(info, state, canonical);
+        WriteResultDescriptor writeResult = compact ? null : collectWriteResult(info, state);
         SubmitTaskRequest req = info.request();
         if (req == null || !req.taskRequest().hasAttempt()) {
             throw new IllegalStateException(
@@ -324,32 +403,19 @@ final class TaskStatusCollector {
 
     private NativeTaskStats collectInProgressTaskStats(TaskInfo info) {
         long elapsed = java.time.Duration.between(info.startTime(), Instant.now()).toMillis();
-        long outputRows = info.outputBatches();
-        long outputBytes = info.outputBytes();
-        long memoryBytes = (memoryAllocator != null)
-                ? memoryAllocator.resolveCurrentMemoryUsage(info.memoryAccount()) : 0;
-        long peakMemory = (memoryAllocator != null) ? memoryAllocator.resolvePeakMemoryUsage(info.memoryAccount()) : 0;
-        if (memoryAllocator != null) {
-            memoryAllocator.logMemoryWarningIfNeeded(info.memoryAccount(), memoryBytes);
-        }
-        return NativeTaskStats.newBuilder()
-                .setRowsRead(outputRows).setRowsWritten(outputRows)
-                .setBytesRead(outputBytes).setBytesWritten(outputBytes)
-                .setElapsedTimeMs(elapsed).setMemoryBytes(memoryBytes).setPeakMemoryBytes(peakMemory)
-                .build();
+        // Per-task allocation measurements come from the Native executor's retained report.
+        return NativeTaskStats.newBuilder().setElapsedTimeMs(elapsed).build();
     }
 
     private WriteResultDescriptor collectWriteResult(TaskInfo info, String state) {
         if (!info.isWriteTask() && !info.isWorkerExecuted()) {
             return null;
         }
-        long totalRows = info.outputBatches();
-        long totalBytes = info.outputBytes();
         // Only the successful logical terminal outcome may publish a commit fragment. The
         // joined resource-release owner has already retained its exact original bytes in TaskInfo.
         boolean finished = "FINISHED".equals(state);
         byte[] metadata = finished ? info.commitMetadata() : null;
-        return new WriteResultDescriptor(List.of(), totalRows, totalBytes,
+        return new WriteResultDescriptor(
                 metadata != null ? metadata : new byte[0],
                 info.isWorkerExecuted() ? info.terminalCommitFragments() : List.of());
     }

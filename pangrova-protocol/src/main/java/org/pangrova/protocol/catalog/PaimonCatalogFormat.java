@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
@@ -9,6 +10,10 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.protocol.maintenance.CompactionCatalogFormat;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.maintenance.CompactionWorkerResources;
+import org.pangrova.protocol.v2.TaskRequest;
 
 import java.nio.file.Path;
 import java.util.Iterator;
@@ -19,7 +24,18 @@ import java.util.function.Consumer;
 
 /** Internal bundled format SPI. The host owns journals/authorization; the implementation alone knows the SDK. */
 @Internal
-public interface PaimonCatalogFormat {
+public interface PaimonCatalogFormat extends CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess> {
+    @Override default boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration,
+            TaskRequest request, CompactionStageCodec.Work work,
+            long spoolLimit) {
+        return false;
+    }
+
+    /** Independent pre-qualified MOW maintenance role; never implied by the ordinary Paimon role. */
+    default CompactionCatalogFormat<PaimonCompactionAuthority.WorkerAccess> withMowCompaction() {
+        throw new UnsupportedOperationException("Paimon deployment has no qualified MOW maintenance role");
+    }
+
     /** Immutable projection of the already locked and authenticated journal, never client-supplied authority. */
     record JournalIntent(String tableName, String writeMode, long baseSnapshotId, byte[] outputWire,
             String commitFingerprint, boolean ordinary) {
@@ -38,17 +54,54 @@ public interface PaimonCatalogFormat {
 
     PaimonInitialSchema initialSchema(ConnectorTableMetadata definition, String tableRoot);
 
+    /** The installed format validates the exact typed original SDK compact request before catalog publication. */
+    default void verifyCompactionProposal(PaimonCompactionAuthority.Recorded recorded, PaimonCatalogProposal proposal) {
+        throw new UnsupportedOperationException("Paimon compact proposal is not supported by this format");
+    }
+
+    /**
+     * Reconstruct the original SDK metadata proposal; only the host-issued
+     * exact original source and one-shot preparation port may perform work.
+     */
+    default PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
+            PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
+            Map<String, String> resolvedCatalog, Runnable checkpoint) throws Exception {
+        throw new UnsupportedOperationException("Paimon metadata-only compaction recovery is unavailable");
+    }
+
+    /** Exact stage resources for a host-resolved catalog deployment. Does not grant dispatch or publication. */
+    /** Metadata recovery after the original settled Worker drain. Ordinary roles stay unchanged. */
+    default PaimonRetainedPublication prepareRecoveredCompaction(CompactionPlan plan,
+            PaimonCompactionAuthority.OriginalSource source, PaimonCompactionAuthority.Preparation preparation,
+            Map<String, String> resolvedCatalog, boolean qualifiedMow, Runnable checkpoint) throws Exception {
+        if (qualifiedMow) throw new UnsupportedOperationException("No independent MOW recovery format role");
+        return prepareRecoveredCompaction(plan, source, preparation, resolvedCatalog, checkpoint);
+    }
+
+    @Override default CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
+            String tenant, Map<String, String> resolvedCatalog, PaimonCompactionAuthority.WorkerAccess authority,
+            Path drafts, long fileLimit, long spoolLimit) {
+        throw new UnsupportedOperationException("Paimon Worker compaction is unavailable");
+    }
+
     /** Pure route proof; no provider is opened for metadata admission or transactional checks. */
     CatalogObjectMembership.Scope scope(Map<String, String> catalog, String tableRoot);
 
     /** Build the existing canonical journaled output handle from an authoritative SDK seed and selected head. */
     byte[] planOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection);
 
+    /** Check ordinary connector output against authoritative metadata, preserving its original allocation. */
+    void requireOriginalOutput(SourceCatalogDeclaration declaration, PaimonAppendSelection selection,
+            org.pangrova.protocol.v2.WriteOutputBinding original);
+
     /** The original output must describe the SDK row declaration that the authoritative seed actually contains. */
     void requireSeedOutput(JournalIntent intent, PaimonInitialSchema seed);
 
+    /** The exact installed format may require a single original writer for its selected immutable seed. */
+    default boolean requiresSingleIssuedWriter(PaimonInitialSchema seed) { return false; }
+
     /** Allocate the actual bound original NETWORK request against the selected authoritative parent and seed. */
-    OriginalSdkWriteAdmission.Paimon allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
+    OriginalSdkWriteAdmission.PaimonAppend allocateWorker(org.pangrova.protocol.v2.TaskRequest request,
             SourceCatalogDeclaration declaration, PaimonAppendSelection selection);
 
     /** Pure recognition of the private authoritative connector handle; no mutable catalog or filesystem I/O. */
@@ -64,6 +117,12 @@ public interface PaimonCatalogFormat {
             columns = List.copyOf(columns);
             Objects.requireNonNull(pageSinkProvider);
         }
+    }
+
+    /** Reconstruct a retained original task from its canonical output handle; no current head selection. */
+    default OriginalSdkWriteAdmission.PaimonAppend reopenWorkerAdmission(org.pangrova.protocol.v2.TaskRequest request,
+            SourceCatalogDeclaration declaration) {
+        throw new UnsupportedOperationException("Original Paimon task reopening is unavailable");
     }
 
     WorkerAppendResources workerAppendResources(org.pangrova.protocol.v2.TaskRequest request,
@@ -98,12 +157,13 @@ public interface PaimonCatalogFormat {
 
     /**
      * Exact retained schema and already admitted physical file candidates, not an ordinary task or row read.
-     * The host must confirm each emitted ordinal against the same publication owner and only use a complete result.
+     * Each callback is a bounded immutable cohort. The host must confirm every emitted ordinal
+     * against the same publication owner and only use a complete result.
      */
     ConnectorReadSelection inspect(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,
             Map<String, String> resolvedCatalog, SourceCatalogDeclaration declaration,
             Consumer<PaimonRetainedPublication> requireOwner, Runnable checkpoint,
-            Consumer<PaimonRetainedFileRead.Candidate> visitor) throws Exception;
+            Consumer<List<PaimonRetainedFileRead.Candidate>> visitor) throws Exception;
 
     /** Complete immutable file scan; the caller's retained owner is checked by the actual SDK session. */
     void read(PaimonAcceptedRequest accepted, Iterator<CatalogObjectMembership.Receipt> members,

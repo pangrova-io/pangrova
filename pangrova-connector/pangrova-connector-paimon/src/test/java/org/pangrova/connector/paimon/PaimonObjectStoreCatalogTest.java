@@ -9,6 +9,7 @@ import org.apache.paimon.catalog.CatalogFactory;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.types.DataTypes;
@@ -16,11 +17,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageAddressingMode;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.testing.testkit.file.OssVersionedObjectFixture;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
@@ -32,12 +33,14 @@ import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.function.IntSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -66,7 +69,9 @@ class PaimonObjectStoreCatalogTest {
         settings.remove("native.storage.s3.secret-key");
         assertThatThrownBy(() -> factory.validateConfiguration(settings)).isInstanceOf(IllegalArgumentException.class);
         settings.put("warehouse", "oss://fixture-bucket/root");
-        assertThatThrownBy(() -> factory.validateConfiguration(settings)).hasMessageContaining("S3 warehouse");
+        // Canonical routing validates the provider-specific configuration before the public storage gate.
+        assertThatThrownBy(() -> factory.validateConfiguration(settings))
+                .hasMessageContaining("another provider's settings");
     }
 
     @Test
@@ -112,6 +117,7 @@ class PaimonObjectStoreCatalogTest {
                 if ("GET".equals(request.method())) assertThat(request.query()).contains("versionId=v1");
             });
             assertThat(wire.requests).anyMatch(request -> "GET".equals(request.method()));
+            verifyReadAdmission(io, path, CONTENT, wire.requests::size);
             int readRequests = wire.requests.size();
             rejectMutations(io, "s3", path);
             assertThat(wire.requests).hasSize(readRequests);
@@ -187,12 +193,12 @@ class PaimonObjectStoreCatalogTest {
             SSLContext tls, StorageAddressingMode mode, String endpoint) throws Exception {
         var config = configuration("oss", endpoint, mode);
         var location = PaimonObjectStoreCatalog.route(config);
-        Function<StorageType, ObjectStoreAccessorProvider> providers = type -> {
-            assertThat(type).isEqualTo(StorageType.OSS);
+        Function<StorageProfile, ObjectStoreAccessorProvider> providers = profile -> {
+            assertThat(profile).isEqualTo(location.profile());
             // Deliberately different fallback credentials: the explicit profile must be used.
             return new OssObjectStoreAccessorProvider(new StaticCredentialsProvider("unused", "unused"), tls);
         };
-        try (var writer = providers.apply(StorageType.OSS)) {
+        try (var writer = providers.apply(location.profile())) {
             var accessor = writer.accessor(location.profile());
             try (var files = Files.walk(source)) {
                 for (var file : files.filter(Files::isRegularFile).toList()) {
@@ -229,7 +235,7 @@ class PaimonObjectStoreCatalogTest {
     }
 
     private static void verifyExactProbes(Map<String, String> config,
-            Function<StorageType, ObjectStoreAccessorProvider> providers, ObjectStoreAccessorProvider writer,
+            Function<StorageProfile, ObjectStoreAccessorProvider> providers, ObjectStoreAccessorProvider writer,
             ObjectLocation location, ExactObjectRevision original, OssVersionedObjectFixture wire,
             StorageAddressingMode mode) throws Exception {
         var path = new Path(config.get("warehouse") + "/probe");
@@ -246,10 +252,36 @@ class PaimonObjectStoreCatalogTest {
             try (var input = io.newInputStream(path)) {
                 assertThat(input.readAllBytes()).containsExactly(LATER);
             }
+            if (mode == StorageAddressingMode.PATH_STYLE) {
+                verifyReadAdmission(io, path, LATER, () -> wire.requests().size());
+            }
             int reads = wire.requests().size();
             rejectMutations(io, "oss", path);
             assertThat(wire.requests()).hasSize(reads);
             assertReadWire(wire, mode);
+        }
+    }
+
+    /** Holds ordinary exact streams while a metadata status call uses the remaining provider capacity. */
+    private static void verifyReadAdmission(FileIO io, Path path, byte[] content, IntSupplier requestCount)
+            throws IOException {
+        var reads = new ArrayList<SeekableInputStream>();
+        try {
+            for (int i = 0; i < PaimonSharedObjectFileIO.MAX_READ_STREAMS; i++) {
+                var input = io.newInputStream(path);
+                reads.add(input);
+                assertThat(input.read()).isEqualTo(Byte.toUnsignedInt(content[0]));
+            }
+            int admittedRequests = requestCount.getAsInt();
+            assertThatThrownBy(() -> io.newInputStream(path)).hasMessageContaining("read stream limit");
+            assertThat(requestCount.getAsInt()).isEqualTo(admittedRequests);
+            assertThat(io.getFileStatus(path).getLen()).isEqualTo(content.length);
+            reads.remove(reads.size() - 1).close();
+            try (var next = io.newInputStream(path)) {
+                assertThat(next.readAllBytes()).containsExactly(content);
+            }
+        } finally {
+            for (var input : reads) input.close();
         }
     }
 

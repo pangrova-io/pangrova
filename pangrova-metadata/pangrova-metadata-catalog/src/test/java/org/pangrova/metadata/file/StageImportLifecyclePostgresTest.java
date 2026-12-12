@@ -1,16 +1,16 @@
 package org.pangrova.metadata.file;
 
-import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
-import org.pangrova.persistence.file.api.enums.StageImportTerminal;
-import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
+import org.pangrova.persistence.file.api.importing.enums.StageImportTerminal;
+import org.pangrova.persistence.file.api.importing.StageImportTransactionAuthority;
 
 import org.flywaydb.core.Flyway;
 import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
@@ -28,7 +28,6 @@ import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 import org.pangrova.testing.testkit.postgres.SharedPostgres;
 
-import javax.sql.DataSource;
 import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
@@ -37,6 +36,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import javax.sql.DataSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;

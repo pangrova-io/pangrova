@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
@@ -14,9 +15,13 @@ import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
+import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
+import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 
+import java.security.MessageDigest;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -75,6 +80,146 @@ final class JdbcSourceExactClosures {
         }
         byte[] ack = SourceExactClosureAck.digest(reservation, prepared, invocation, manifest, count, dataSha256);
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, ack);
+        admitReceiptClosure(connection, reservation, invocation, manifest, count, dataSha256,
+                selected, receipts, inheritance, ack);
+    }
+
+    /** The actual ordinary SDK response is retained separately from the final owner provider receipts. */
+    static void admitOriginalOrdinary(Connection connection,
+            org.pangrova.protocol.catalog.LanceOrdinaryPublicationInvocation original,
+            PreparedSourcePublication prepared, ExactReceipt manifest, long count, String dataSha256,
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts, byte[] joinedCandidateSha256)
+            throws SQLException {
+        var reservation = original.publication().reservation();
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        requireAcceptedBase(connection, reservation);
+        if (StorageObjectScope.remoteProvider(reservation.base().datasetUri()).isEmpty()
+                || !inheritance.equals(baseMembership(reservation))
+                || !enrolled(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
+                || !manifest.uri().equals(reservation.base().datasetUri() + "/" + reservation.manifestRelativePath())
+                || manifest.revision().provider()
+                        != StorageObjectScope.requireRemoteProvider(reservation.base().datasetUri())
+                || manifest.revision().sizeBytes() != prepared.candidate().manifestSize()
+                || !manifest.sha256().equals(java.util.HexFormat.of().formatHex(
+                        prepared.candidate().manifestSha256()))) {
+            throw new IllegalStateException("Original ordinary closure differs from its enrolled final owner");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.issuance(), joinedCandidateSha256);
+        if (inheritance.isEmpty()) {
+            admitReceiptClosure(connection, reservation, original.issuance(), manifest, count, dataSha256,
+                    selected, receipts, "", joinedCandidateSha256);
+        } else {
+            var base = reservation.baseSnapshot().orElseThrow();
+            JdbcLanceOrdinaryFinalSlots.requireSealed(connection, base);
+            var old = accepted(connection, base).orElseThrow();
+            if (!original.publication().baseManifest().equals(Optional.of(old.manifest()))) {
+                throw new IllegalStateException("Ordinary APPEND differs from its original accepted manifest");
+            }
+            // The new SDK transaction contributes only newly closed elected files. Old members are
+            // copied by their original receipt references, never re-observed or physically duplicated.
+            var priorSealed = alreadySealed(connection, reservation.fingerprint(), original.issuance(),
+                    joinedCandidateSha256);
+            if (!priorSealed) {
+                insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), manifest);
+                try (var insert = connection.prepareStatement("""
+                        INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
+                        SELECT ?,relative_path,receipt_fingerprint FROM managed_source_exact_closure_members
+                        WHERE fingerprint=?
+                        """)) {
+                    insert.setString(1, reservation.fingerprint());
+                    insert.setString(2, inheritance);
+                    if (insert.executeLargeUpdate() != old.dataObjects()) {
+                        throw new IllegalStateException("Original APPEND inherited count differs");
+                    }
+                }
+            } else {
+                requireReplayedManifest(connection, reservation, manifest);
+            }
+            var added = new Iterator<ExactReceipt>() {
+                @Override public boolean hasNext() { return receipts.hasNext(); }
+                @Override public ExactReceipt next() {
+                    var receipt = receipts.next();
+                    try {
+                        if (!priorSealed) {
+                            registerMember(connection, reservation, "", receipt);
+                        } else if (!reservation.fingerprint().equals(inheritedOwner(connection, reservation,
+                                reservation.fingerprint(), relativePath(reservation.base().datasetUri(), receipt),
+                                receipt))) {
+                            throw new IllegalStateException("Original APPEND replay differs from its retained member");
+                        }
+                    } catch (SQLException failure) {
+                        throw new IllegalStateException("Original APPEND exact receipt admission failed", failure);
+                    }
+                    return receipt;
+                }
+            };
+            verifyClosure(reservation, selected, added, count, dataSha256);
+            var complete = retainedMembership(connection, reservation);
+            if (complete.objectCount(scope(reservation)) != Math.addExact(old.dataObjects(), count)) {
+                throw new IllegalStateException("Original APPEND complete exact member count differs");
+            }
+            if (!priorSealed) {
+                insertSeal(connection, reservation, original.issuance(), joinedCandidateSha256,
+                        complete.objectCount(scope(reservation)), complete.digest(scope(reservation)));
+            } else {
+                try (var query = connection.prepareStatement("SELECT data_count,data_sha256 "
+                        + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
+                    query.setString(1, reservation.fingerprint());
+                    try (var row = query.executeQuery()) {
+                        if (!row.next() || row.getLong(1) != complete.objectCount(scope(reservation))
+                                || !row.getString(2).equals(complete.digest(scope(reservation)))) {
+                            throw new IllegalStateException("Original APPEND replay differs from its sealed closure");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static CatalogObjectMembership retainedMembership(Connection connection,
+            SourcePublicationReservation reservation) throws SQLException {
+        var scope = scope(reservation);
+        try (var query = connection.prepareStatement("SELECT r.* FROM managed_source_exact_closure_members m "
+                + "JOIN managed_source_exact_closure_receipts r "
+                + "ON r.fingerprint=m.receipt_fingerprint AND r.relative_path=m.relative_path "
+                + "WHERE m.fingerprint=? ORDER BY m.relative_path COLLATE \"C\"")) {
+            query.setString(1, reservation.fingerprint());
+            query.setFetchSize(FETCH_SIZE);
+            try (var rows = query.executeQuery()) {
+                return CatalogObjectMembership.retained(scope, new Iterator<>() {
+                    private boolean pending;
+                    private boolean ended;
+                    @Override public boolean hasNext() {
+                        if (!pending && !ended) {
+                            try {
+                                pending = rows.next();
+                                ended = !pending;
+                            } catch (SQLException failure) {
+                                throw new IllegalStateException("Failed to stream original APPEND membership", failure);
+                            }
+                        }
+                        return pending;
+                    }
+                    @Override public CatalogObjectMembership.Receipt next() {
+                        if (!hasNext()) throw new java.util.NoSuchElementException();
+                        pending = false;
+                        try {
+                            return readReceipt(rows, reservation.base().datasetUri()).toMembershipReceipt(scope);
+                        } catch (SQLException failure) {
+                            throw new IllegalStateException("Failed to decode original exact receipt", failure);
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    private static void admitReceiptClosure(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, ExactReceipt manifest, long count, String dataSha256,
+            Iterator<Required> selected, Iterator<ExactReceipt> receipts, String inheritance, byte[] ack)
+            throws SQLException {
         var save = connection.setSavepoint();
         try {
             if (alreadySealed(connection, reservation.fingerprint(), invocation, ack)) {
@@ -108,6 +253,276 @@ final class JdbcSourceExactClosures {
             }
             throw failure;
         }
+    }
+
+    /** Metadata-only mutation retains the exact original complete data rows and actual joined result digest. */
+    static void adoptUnchangedSchemaClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] responseDigest,
+            org.pangrova.protocol.catalog.LanceSchemaEvolutionCandidateProof proof) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Schema mutation requires its original accepted exact closure");
+        }
+        var base = reservation.baseSnapshot().orElseThrow();
+        var original = accepted(connection, base).orElseThrow();
+        if (!original.equals(proof.acceptedBase()) || proof.dataObjects() != original.dataObjects()
+                || !proof.dataMembershipSha256().equals(original.dataMembershipSha256())) {
+            throw new IllegalStateException("Schema candidate differs from the durable original data closure");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, responseDigest);
+        // Target schema differs from the original reserved schema; freeze it before the V191 closure seal.
+        try (var update = connection.prepareStatement("UPDATE managed_source_publications SET schema_sha256=? "
+                + "WHERE fingerprint=? AND state='PREPARED' AND schema_sha256=?")) {
+            update.setBytes(1, prepared.candidate().schemaSha256());
+            update.setString(2, reservation.fingerprint());
+            update.setBytes(3, reservation.base().schemaSha256());
+            if (update.executeUpdate() != 1) {
+                throw new IllegalStateException("Schema mutation lost its original reserved schema");
+            }
+        }
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
+                proof.targetManifest());
+        try (var insert = connection.prepareStatement("""
+                INSERT INTO managed_source_exact_closure_members(fingerprint,relative_path,receipt_fingerprint)
+                SELECT ?,relative_path,receipt_fingerprint FROM managed_source_exact_closure_members
+                WHERE fingerprint=?
+                """)) {
+            insert.setString(1, reservation.fingerprint());
+            insert.setString(2, base.membershipId());
+            if (insert.executeLargeUpdate() != original.dataObjects()) {
+                throw new IllegalStateException("Schema mutation original dependency count differs");
+            }
+        }
+        insertSeal(connection, reservation, invocation, responseDigest, original.dataObjects(),
+                original.dataMembershipSha256());
+    }
+
+    /** Empty event table: the independently observed inline MemWAL has no DATA or INDEX file members. */
+    static void adoptRealtimeEventClosure(Connection connection,
+            org.pangrova.protocol.catalog.SourceMutationEvidence.Issuance original,
+            PreparedSourcePublication prepared,
+            org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority.ObservationIssued observation)
+            throws SQLException {
+        var reservation = original.reservation();
+        requireTransaction(connection);
+        var inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Realtime initialization requires its original accepted closure");
+        }
+        var base = reservation.baseSnapshot().orElseThrow();
+        var source = accepted(connection, base).orElseThrow();
+        if (base.version() != 1 || source.dataObjects() != 0 || prepared.rows() != 0) {
+            throw new IllegalStateException("Realtime initialization must preserve the original empty data closure");
+        }
+        observation.request().requireOriginal(original);
+        var observed = observation.joined().orElseThrow();
+        observed.requireOriginal(observation.request());
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        var preparedDigest = original.joined().orElseThrow().digest();
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.invocation(), preparedDigest);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, observation.invocation(), observed.digest());
+        var manifest = observation.request().outputs().manifest();
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), manifest);
+        insertSeal(connection, reservation, original.invocation(), preparedDigest, 0,
+                source.dataMembershipSha256(), observed.digest());
+    }
+
+    /** Adopt only independently observed members of the original accepted inline mutation source. */
+    static void adoptInlineRowClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] responseDigest,
+            QualifiedObservation observation) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !inheritance.equals(baseMembership(reservation))) {
+            throw new IllegalStateException("Row mutation requires its original accepted exact closure");
+        }
+        var proof = observation.proof();
+        var base = reservation.baseSnapshot().orElseThrow();
+        var original = accepted(connection, base).orElseThrow();
+        if (!original.equals(proof.acceptedBase()) || proof.rows() != prepared.rows()) {
+            throw new IllegalStateException("Row candidate differs from its exact original data closure");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, responseDigest);
+        var retained = proof.retainedMembers();
+        var selected = retained.stream().map(r -> new Required(r.uri(), r.revision().sizeBytes())).toList();
+        verifyClosure(reservation, selected.iterator(), retained.iterator(), retained.size(),
+                proof.retainedMembershipSha256());
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(), proof.manifest());
+        for (var member : retained) {
+            String path = relativePath(reservation.base().datasetUri(), member);
+            String owner = inheritedOwner(connection, reservation, inheritance, path, member);
+            if (owner == null) {
+                throw new IllegalStateException("Inline row mutation cannot create a data receipt");
+            }
+            insertMember(connection, reservation.fingerprint(), path, owner);
+        }
+        insertSeal(connection, reservation, invocation, responseDigest, retained.size(),
+                proof.retainedMembershipSha256(), observation.responseDigest());
+    }
+
+    /** The Blob retirement ACK and independently joined read are separate immutable receipts.
+     * The transaction is retained on its original V269 member; exact read membership contains DATA/MEDIA. */
+    static void adoptBlobClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation invocation, byte[] retirementDigest,
+            byte[] observationDigest, org.pangrova.protocol.catalog.LanceBlobStageEvidence.StageReceipts receipts,
+            Optional<org.pangrova.protocol.catalog.LanceBlobAppendParent> parent) throws SQLException {
+        requireTransaction(connection);
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!enrolled(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
+                || !inheritance.equals(parent.map(value -> value.snapshot().membershipId()).orElse(""))
+                || (parent.isEmpty() != (reservation.base().version() == 0))) {
+            throw new IllegalStateException("Managed Blob closure requires its original enrolled parent");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, retirementDigest);
+        var members = receipts.dataAndMedia();
+        var scope = scope(reservation);
+        long added = receipts.membership().objectCount(scope);
+        String addedDigest = receipts.membership().digest(scope);
+        var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
+                .toList();
+        verifyClosure(reservation, required.iterator(), members.iterator(), added, addedDigest);
+        var inherited = parent.map(org.pangrova.protocol.catalog.LanceBlobAppendParent::members).orElse(List.of());
+        var completeMembers = new ArrayList<ExactReceipt>(inherited.size() + members.size());
+        completeMembers.addAll(inherited);
+        completeMembers.addAll(members);
+        completeMembers.sort(Comparator.comparing(ExactReceipt::uri));
+        if (completeMembers.size() > org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_MEMBERS) {
+            throw new IllegalStateException("Blob APPEND exceeds its original complete member bound");
+        }
+        var complete = CatalogObjectMembership.verifyExact(scope, completeMembers.stream()
+                .map(member -> new Required(member.uri(), member.revision().sizeBytes())).iterator(),
+                completeMembers.iterator());
+        long count = complete.objectCount(scope);
+        String digest = complete.digest(scope);
+        if (alreadySealed(connection, reservation.fingerprint(), invocation, retirementDigest)) {
+            requireReplayedManifest(connection, reservation, receipts.manifest());
+            try (var query = connection.prepareStatement("SELECT data_count,data_sha256,candidate_observation_sha256 "
+                    + "FROM managed_source_exact_closure_seals WHERE fingerprint=?")) {
+                query.setString(1, reservation.fingerprint());
+                try (var row = query.executeQuery()) {
+                    if (!row.next() || row.getLong(1) != count
+                            || !Sha256Digests.equalSha256(digest, row.getString(2))
+                            || !MessageDigest.isEqual(observationDigest, row.getBytes(3))) {
+                        throw new IllegalStateException(
+                                "Original Blob closure replay differs from the joined candidate");
+                    }
+                }
+            }
+            return;
+        }
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
+                receipts.manifest());
+        // Each old physical object is retained under its already accepted
+        // exact receipt owner, including every managed MEDIA dependency.
+        for (var member : inherited) {
+            String path = relativePath(scope.tableRoot(), member);
+            String owner = inheritedOwner(connection, reservation, inheritance, path, member);
+            if (owner == null) throw new IllegalStateException("Blob APPEND lost an inherited receipt");
+            insertMember(connection, reservation.fingerprint(), path, owner);
+        }
+        for (var member : members) {
+            if (!inheritance.isEmpty() && inheritedOwner(connection, reservation, inheritance,
+                    relativePath(scope.tableRoot(), member), member) != null) {
+                throw new IllegalStateException("Blob APPEND cannot replace an accepted member");
+            }
+            registerMember(connection, reservation, "", member);
+        }
+        insertSeal(connection, reservation, invocation, retirementDigest, count, digest, observationDigest);
+    }
+
+    /** Retain the complete original DATA plus newly independently observed INDEX exact membership. */
+    static void adoptIndexClosure(Connection connection, LanceScalarIndexAuthority.Issued issued,
+            LanceScalarIndexAuthority.ObservationIssued observation, PreparedSourcePublication prepared)
+            throws SQLException {
+        var proposal = issued.request().proposal();
+        var actual = observation.joined().orElseThrow();
+        var verified = observation.request().verified();
+        adoptIndexClosure(connection, prepared, new IndexAdoption(issued.request().reservation(),
+                proposal.source().reference(), proposal.closure(), proposal.sourceData(), issued.invocation(),
+                issued.joined().orElseThrow().digest(), observation.invocation(), actual.digest(),
+                verified.manifest(), verified.indexMembers(), actual.members(), actual.membershipSha256()));
+    }
+
+    static void adoptIndexClosure(Connection connection, LanceOfficialIndexAuthority.Issued issued,
+            LanceOfficialIndexAuthority.ObservationIssued observation, PreparedSourcePublication prepared)
+            throws SQLException {
+        var proposal = issued.request().proposal();
+        var actual = observation.joined().orElseThrow();
+        var verified = observation.request().verified();
+        adoptIndexClosure(connection, prepared, new IndexAdoption(issued.request().reservation(),
+                proposal.source().reference(), proposal.closure(), proposal.sourceData(), issued.invocation(),
+                issued.joined().orElseThrow().digest(), observation.invocation(), actual.digest(),
+                verified.manifest(), verified.indexMembers(), actual.members(), actual.membershipSha256()));
+    }
+
+    private record IndexAdoption(SourcePublicationReservation reservation, AcceptedSourceSnapshot base,
+            AcceptedSourceClosure closure, List<ExactReceipt> data, SourcePrepareInvocation preparation,
+            byte[] preparationDigest, SourcePrepareInvocation observation, byte[] observationDigest,
+            ExactReceipt manifest, List<ExactReceipt> index, List<ExactReceipt> members, String membershipDigest) {
+        IndexAdoption {
+            data = List.copyOf(data);
+            index = List.copyOf(index);
+            members = List.copyOf(members);
+            preparationDigest = preparationDigest.clone();
+            observationDigest = observationDigest.clone();
+        }
+
+        @Override public byte[] preparationDigest() { return preparationDigest.clone(); }
+        @Override public byte[] observationDigest() { return observationDigest.clone(); }
+    }
+
+    private static void adoptIndexClosure(Connection connection, PreparedSourcePublication prepared,
+            IndexAdoption evidence) throws SQLException {
+        requireTransaction(connection);
+        var reservation = evidence.reservation();
+        String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
+        if (!inheritance.equals(evidence.base().membershipId()) || !enrolled(connection, reservation)) {
+            throw new IllegalStateException("Index closure requires the enrolled original exact accepted base");
+        }
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, evidence.preparation(),
+                evidence.preparationDigest());
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, evidence.observation(),
+                evidence.observationDigest());
+        var scope = scope(reservation);
+        var members = evidence.members();
+        var required = members.stream().map(member -> new Required(member.uri(), member.revision().sizeBytes()))
+                .toList();
+        verifyClosure(reservation, required.iterator(), members.iterator(), members.size(),
+                evidence.membershipDigest());
+        // The original closure is resolved independently. Every DATA version is inherited, never rewritten.
+        var selected = evidence.data().stream()
+                .map(value -> new Required(value.uri(), value.revision().sizeBytes())).toList();
+        var original = selectAcceptedMembers(connection, evidence.base(), selected);
+        if (!original.closure().equals(evidence.closure()) || !original.receipts().equals(evidence.data())) {
+            throw new IllegalStateException("Index source differs from its original accepted exact DATA closure");
+        }
+        if (alreadySealed(connection, reservation.fingerprint(), evidence.preparation(),
+                evidence.preparationDigest())) {
+            throw new IllegalStateException("Original index adoption already sealed outside its atomic accept");
+        }
+        insertOwnedReceipt(connection, reservation.fingerprint(), reservation.manifestRelativePath(),
+                evidence.manifest());
+        for (var data : evidence.data()) {
+            String path = relativePath(scope.tableRoot(), data);
+            String owner = inheritedOwner(connection, reservation, inheritance, path, data);
+            if (owner == null) throw new IllegalStateException("Original index DATA cannot create a new receipt");
+            insertMember(connection, reservation.fingerprint(), path, owner);
+        }
+        for (var index : evidence.index()) {
+            String path = relativePath(scope.tableRoot(), index);
+            if (inheritedOwner(connection, reservation, inheritance, path, index) != null) {
+                throw new IllegalStateException("Original newly built index cannot reuse an existing member");
+            }
+            insertOwnedReceipt(connection, reservation.fingerprint(), path, index);
+            insertMember(connection, reservation.fingerprint(), path, reservation.fingerprint());
+        }
+        insertSeal(connection, reservation, evidence.preparation(), evidence.preparationDigest(), members.size(),
+                evidence.membershipDigest(), evidence.observationDigest());
     }
 
     private static void verifyClosure(SourcePublicationReservation reservation, Iterator<Required> selected,
@@ -246,9 +661,14 @@ final class JdbcSourceExactClosures {
             owner = reservation.fingerprint();
             insertOwnedReceipt(connection, owner, path, receipt);
         }
+        insertMember(connection, reservation.fingerprint(), path, owner);
+    }
+
+    private static void insertMember(Connection connection, String fingerprint, String path, String owner)
+            throws SQLException {
         try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_members "
                 + "(fingerprint,relative_path,receipt_fingerprint) VALUES(?,?,?)")) {
-            insert.setString(1, reservation.fingerprint());
+            insert.setString(1, fingerprint);
             insert.setString(2, path);
             insert.setString(3, owner);
             insert.executeUpdate();
@@ -309,15 +729,22 @@ final class JdbcSourceExactClosures {
 
     private static void insertSeal(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] ack, long count, String digest) throws SQLException {
+        insertSeal(connection, reservation, invocation, ack, count, digest, null);
+    }
+
+    private static void insertSeal(Connection connection, SourcePublicationReservation reservation,
+            SourcePrepareInvocation invocation, byte[] ack, long count, String digest, byte[] candidateObservation)
+            throws SQLException {
         try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_seals "
-                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256) "
-                + "VALUES(?,?,?,?,?,?)")) {
+                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256,"
+                + "candidate_observation_sha256) VALUES(?,?,?,?,?,?,?)")) {
             insert.setString(1, reservation.fingerprint());
             insert.setString(2, reservation.manifestRelativePath());
             insert.setLong(3, count);
             insert.setString(4, digest);
             insert.setString(5, invocation.invocationId());
             insert.setBytes(6, ack);
+            insert.setBytes(7, candidateObservation);
             insert.executeUpdate();
         }
     }

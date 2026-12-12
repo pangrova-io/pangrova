@@ -56,6 +56,37 @@ public interface GenerationJobStore {
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
             List<GenerationPage> pages, String pinOwner);
 
+    /** Reauthorizes the separately typed generated-value source owner bound to this durable job. */
+    default Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            loadAuthorizedGeneratedValueSnapshotPin(String tenantId, String jobId) {
+        throw new UnsupportedOperationException("Generated value source retention is unavailable");
+    }
+
+    /** Retains the exact published generated source for this original live read execution. */
+    default void retainGeneratedValueSnapshotPinForExecution(String tenantId, String jobId, String artifactId,
+            String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,
+            org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity expected,
+            String executionId) {
+        throw new UnsupportedOperationException("Generated value read retention is unavailable");
+    }
+
+    /** Existing failed/cancelled generated job owner may be released only after every actual execution drains. */
+    default List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            listGeneratedValueSnapshotPinCleanup(int limit, Instant cutoff, Instant now) {
+        throw new UnsupportedOperationException("Generated value retention cleanup is unavailable");
+    }
+
+    /** Claims only the same durable eligible owner, never merely a previously listed candidate. */
+    default Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            claimGeneratedValueSnapshotPinCleanup(String tenantId, String pinOwner, Instant cutoff, Instant now) {
+        throw new UnsupportedOperationException("Generated value retention cleanup is unavailable");
+    }
+
+    /** Completes the existing RELEASING owner after actual connector release. */
+    default boolean markGeneratedValueSnapshotPinReleased(String tenantId, String pinOwner, Instant now) {
+        throw new UnsupportedOperationException("Generated value retention cleanup is unavailable");
+    }
+
     /** Lists orphaned, terminal, or dropped-generation pins whose durable read references have drained. */
     List<SnapshotPinIntent> listSnapshotPinCleanupCandidates(
             int limit, Instant orphanGraceCutoff, Instant droppedGraceCutoff);
@@ -77,8 +108,11 @@ public interface GenerationJobStore {
             String tenantId, String artifactId, String generation,
             String sourceSnapshot, String executionId);
 
-    /** Returns runnable jobs in stable age order; page claiming remains fenced and atomic. */
-    List<GenerationJobKey> listRunnableJobs(int limit, Instant now);
+    /** Immutable memory demand selected with the runnable job, before any attempt is claimed. */
+    record RunnableJob(GenerationJobKey key, long maxMemoryBytes) {}
+
+    /** Lists runnable jobs that fit the largest available Worker grant, in stable age order. */
+    List<RunnableJob> listRunnableJobs(int limit, long availableMemoryBytes, Instant now);
 
     /**
      * Nonterminal pre-claim source deferral of one exact observed runnable job.
@@ -96,7 +130,8 @@ public interface GenerationJobStore {
             org.pangrova.execution.api.ownership.ExecutionAnchor executionAnchor, long ownerEpoch,
             Duration leaseDuration, Instant now);
 
-    boolean renewPage(GenerationLease lease, Duration leaseDuration, Instant now);
+    /** Returns the original persisted expiry, or empty when the exact lease was not renewed. */
+    Optional<Instant> renewPage(GenerationLease lease, Duration leaseDuration, Instant now);
 
     /** Commits one validated Native report and atomically advances the all-pages barrier. */
     boolean completePage(GenerationPageCompletion completion);
@@ -174,6 +209,20 @@ public interface GenerationJobStore {
     /** Cancels only while the exact publication claim and fencing token remain current. */
     boolean cancelPublicationClaim(
             GenerationJob claim, String owner, long ownerEpoch, String reason, Instant now);
+
+    /** Reads only the current authorized subject's exact generated work for one table. */
+    default List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus>
+            listOwnedGeneratedValueBuilds(
+                    org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
+        throw new UnsupportedOperationException("Generated value maintenance is unavailable");
+    }
+
+    /** Cancels only the exact subject's nonterminal generated jobs after current authority is rechecked. */
+    default int cancelOwnedGeneratedValueBuilds(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String artifactId, Instant now) {
+        throw new UnsupportedOperationException("Generated value maintenance is unavailable");
+    }
 
     /** Cancels every non-terminal generation for an artifact and fences its work pages. */
     int cancelArtifactBuilds(String tenantId, String artifactId, Instant now);

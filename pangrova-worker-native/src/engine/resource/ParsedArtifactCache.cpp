@@ -6,7 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
-namespace pangrova::artifact {
+namespace pangrova::resource {
 
 ParsedArtifactCache& ParsedArtifactCache::instance() {
   static ParsedArtifactCache cache;
@@ -236,4 +236,4 @@ void ParsedArtifactCache::finishFailedLoad(
   completeFailedLoad(key, load);
 }
 
-}  // namespace pangrova::artifact
+}  // namespace pangrova::resource

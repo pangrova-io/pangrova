@@ -16,6 +16,7 @@ import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metadata.api.catalog.ConnectorHandleFactory;
 import org.pangrova.persistence.catalog.api.catalog.CatalogDeploymentRepository;
 import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.parser.api.ast.statement.AlterTableStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
@@ -24,6 +25,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -32,6 +34,8 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.types.enums.PangrovaType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -75,7 +79,8 @@ class DdlExecutorAlterTableTest {
     void addColumnCallsConnectorMetadataAddColumn() {
         AlterTableStatement stmt = new AlterTableStatement.AddColumn(
                 Identifier.of("test_cat", "default", "users"),
-                "email", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"));
+                "email", org.pangrova.parser.build.type.RawSqlTypeParser.parse("VARCHAR"),
+                Optional.empty(), Optional.empty());
 
         ddlExecutor.executeAlterTable(stmt, statementSession());
 
@@ -332,6 +337,33 @@ class DdlExecutorAlterTableTest {
                 "changeColumnType(name, STRUCT)", "changeColumnType(id, VECTOR)", "changeColumnType(id, ARRAY)");
     }
 
+    @ParameterizedTest
+    @EnumSource(SqlDialect.class)
+    void partitionColumnTokensReachTheConnectorAsExactNames(SqlDialect dialect) {
+        var parser = new AntlrSqlParser(dialect);
+        String quote = dialect.allowsBackticks() ? "`" : "\"";
+        String table = String.join(".", List.of("test_cat", "default", "users").stream()
+                .map(part -> quote + part + quote).toList());
+        String escaped = quote + "MiX" + quote + quote + "Field" + quote;
+        String numericName = quote + "16" + quote;
+        var spec = (AlterTableStatement.SetPartitionSpec) parser.parse(
+                "ALTER TABLE " + table + " SET PARTITION SPEC (Region, day(EventTime), "
+                        + "bucket(UserId, " + escaped + ", 16), truncate(Label, 5), bucket(" + numericName + ", 8))");
+
+        ddlExecutor.executeAlterTable(spec, statementSession());
+
+        assertThat(recordingMetadata.partitionSpecs).hasSize(1);
+        assertThat(recordingMetadata.partitionSpecs.get(0).stream()
+                .map(ConnectorMetadata.PartitionTransform::arguments))
+                .containsExactly(List.of(dialect.foldIdentifier("Region")),
+                        List.of(dialect.foldIdentifier("EventTime")),
+                        List.of(dialect.foldIdentifier("UserId"), "MiX" + quote + "Field", "16"),
+                        List.of(dialect.foldIdentifier("Label"), "5"), List.of("16", "8"));
+        assertThat(recordingMetadata.partitionSpecs.get(0).subList(1, 5).stream()
+                .map(transform -> transform.functionName().toLowerCase(java.util.Locale.ROOT)))
+                .containsExactly("day", "bucket", "truncate", "bucket");
+    }
+
     // ── Test infrastructure ──
 
     private static CatalogRegistry buildRegistry(ConnectorMetadata metadata) {
@@ -365,6 +397,7 @@ class DdlExecutorAlterTableTest {
 
         final List<String> operations = new CopyOnWriteArrayList<>();
         final Map<String, Object> defaults = new LinkedHashMap<>();
+        final List<List<ConnectorMetadata.PartitionTransform>> partitionSpecs = new ArrayList<>();
         RuntimeException dropFailure;
         ConnectorTableMetadata.Column typeDeclaration;
         Map<String, String> typeProperties;
@@ -419,6 +452,19 @@ class DdlExecutorAlterTableTest {
         }
 
         @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!listSchemaNames(session).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
+        }
+
+        @Override
         public void addColumn(ConnectorSession session, ConnectorTableHandle table,
                               String columnName, PangrovaType columnType, Object defaultValue) {
             operations.add("addColumn(" + columnName + ", " + columnType + ", " + defaultValue + ")");
@@ -452,6 +498,12 @@ class DdlExecutorAlterTableTest {
             if (type != null) {
                 columns.put(newName, type);
             }
+        }
+
+        @Override
+        public void setPartitionSpec(ConnectorSession session, ConnectorTableHandle table,
+                List<ConnectorMetadata.PartitionTransform> transforms) {
+            partitionSpecs.add(List.copyOf(transforms));
         }
 
         @Override

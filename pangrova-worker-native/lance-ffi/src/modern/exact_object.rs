@@ -9,6 +9,9 @@ use std::{
     },
 };
 
+#[cfg(feature = "managed-dataset-abi")]
+use std::{collections::{HashMap, HashSet}, sync::Mutex};
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::{stream, stream::BoxStream, StreamExt};
@@ -164,7 +167,26 @@ impl ExactObject {
             };
         }
         let range = expected_range(options.range.as_ref(), self.receipt.size)?;
-        self.read_observed_range(&self.receipt, range, options).await
+        let length = range.end - range.start;
+        if length <= self.bound as u64 || length > JOINED_RANGE_BYTES as u64 || options.range.is_none() {
+            return self.read_observed_range(&self.receipt, range, options).await;
+        }
+
+        // The SDK can coalesce adjacent pages into one bounded logical read.
+        // Every physical request still uses the original receipt and conditions.
+        let first_end = range.start + self.bound as u64;
+        let first = self.read_observed_range(&self.receipt, range.start..first_end, options.clone()).await?;
+        let object = self.clone();
+        let end = range.end;
+        let rest = stream::try_unfold((object, first_end, options), move |(object, start, options)| async move {
+            if start == end { return Ok(None); }
+            let next = start.saturating_add(object.bound as u64).min(end);
+            let part = object.read_observed_range(&object.receipt, start..next, options.clone()).await?;
+            Ok(Some((part.bytes().await?, (object, next, options))))
+        });
+        let mut result = crate::storage_sdk::wrap_get_stream(first, |head| head.chain(rest).boxed());
+        result.range = range;
+        Ok(result)
     }
 
     async fn read_observed_range(
@@ -211,11 +233,23 @@ impl MetadataReadBudget {
 }
 
 /// Same generic ObjectStore SPI the official file scheduler consumes. It
-/// exposes exactly one accepted generation; all other objects and all mutations
-/// are outside the capability.
+/// exposes only the accepted generation(s); all other objects and all
+/// mutations are outside the capability. The single-file path retains its
+/// existing allocation behavior; SDK dataset-level operations may consume a
+/// bounded selected object inventory from the same receipt authority.
+#[derive(Debug)]
+enum ExactReadInventory {
+    Single(ExactObject),
+    #[cfg(feature = "managed-dataset-abi")]
+    Selected {
+        objects: HashMap<Path, ExactObject>,
+        read_paths: Arc<Mutex<HashSet<Path>>>,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct ExactReadOnlyStore {
-    object: ExactObject,
+    inventory: ExactReadInventory,
     metadata_budget: MetadataReadBudget,
     data_phase: AtomicBool,
 }
@@ -228,9 +262,40 @@ impl ExactReadOnlyStore {
 
     pub(crate) fn with_budget(object: ExactObject, metadata_budget: MetadataReadBudget) -> Self {
         Self {
-            object,
+            inventory: ExactReadInventory::Single(object),
             metadata_budget,
             data_phase: AtomicBool::new(false),
+        }
+    }
+
+    /// The supplied keys are already authenticated original object receipts;
+    /// no directory discovery, provider construction, or write capability.
+    #[cfg(feature = "managed-dataset-abi")]
+    pub(crate) fn with_inventory(
+        objects: HashMap<Path, ExactObject>,
+        read_budget: u64,
+    ) -> object_store::Result<Self> {
+        if objects.is_empty() || read_budget == 0
+            || objects.iter().any(|(path, object)| object.location() != path)
+        {
+            return Err(denied("Invalid selected exact object inventory"));
+        }
+        Ok(Self {
+            inventory: ExactReadInventory::Selected {
+                objects,
+                read_paths: Arc::new(Mutex::new(HashSet::new())),
+            },
+            metadata_budget: MetadataReadBudget::new(read_budget),
+            data_phase: AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(feature = "managed-dataset-abi")]
+    pub(crate) fn read_selected_bytes(&self, path: &Path) -> object_store::Result<bool> {
+        match &self.inventory {
+            ExactReadInventory::Selected { read_paths, .. } => Ok(read_paths.lock()
+                .map_err(|_| denied("Selected read evidence is unavailable"))?.contains(path)),
+            ExactReadInventory::Single(_) => Ok(false),
         }
     }
 
@@ -238,11 +303,11 @@ impl ExactReadOnlyStore {
         self.data_phase.store(true, Ordering::Release);
     }
 
-    fn charge_metadata(&self, options: &GetOptions) -> object_store::Result<()> {
+    fn charge_metadata(&self, object: &ExactObject, options: &GetOptions) -> object_store::Result<()> {
         if options.head || self.data_phase.load(Ordering::Acquire) {
             return Ok(());
         }
-        let range = expected_range(options.range.as_ref(), self.object.size())?;
+        let range = expected_range(options.range.as_ref(), object.size())?;
         let size = range.end - range.start;
         self.metadata_budget.charge(size)
     }
@@ -257,8 +322,40 @@ impl std::fmt::Display for ExactReadOnlyStore {
 #[async_trait]
 impl ObjectStore for ExactReadOnlyStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        self.charge_metadata(&options)?;
-        self.object.request(path, options).await
+        let object = match &self.inventory {
+            ExactReadInventory::Single(object) => object,
+            #[cfg(feature = "managed-dataset-abi")]
+            ExactReadInventory::Selected { objects, .. } => objects.get(path)
+                .ok_or_else(|| denied("Object is absent from the selected exact inventory"))?,
+        };
+        self.charge_metadata(object, &options)?;
+        #[cfg(feature = "managed-dataset-abi")]
+        let read_bytes = !options.head;
+        let response = object.request(path, options).await?;
+        #[cfg(feature = "managed-dataset-abi")]
+        if read_bytes && !response.range.is_empty() {
+            if let ExactReadInventory::Selected { read_paths, .. } = &self.inventory {
+                // A GET response is not evidence that the SDK consumed data.
+                // Witness an actual non-empty chunk without allocating a copy
+                // or materializing the stream.
+                let read_paths = read_paths.clone();
+                let path = path.clone();
+                return Ok(crate::storage_sdk::wrap_get_stream(response, move |source| {
+                    let mut witnessed = false;
+                    source.map(move |entry| {
+                        let bytes = entry?;
+                        if !witnessed && !bytes.is_empty() {
+                            read_paths.lock()
+                                .map_err(|_| denied("Selected read evidence is unavailable"))?
+                                .insert(path.clone());
+                            witnessed = true;
+                        }
+                        Ok(bytes)
+                    }).boxed()
+                }));
+            }
+        }
+        Ok(response)
     }
     async fn put_opts(
         &self,
@@ -305,5 +402,32 @@ impl ObjectStore for ExactReadOnlyStore {
     }
     async fn rename_opts(&self, _: &Path, _: &Path, _: RenameOptions) -> object_store::Result<()> {
         Err(denied("Read-only exact object cannot rename data"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::{memory::InMemory, GetRange, ObjectStoreExt};
+
+    #[test]
+    fn coalesced_read_pins_the_same_revision_across_physical_chunks() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let store = Arc::new(InMemory::new());
+            let path = Path::from("immutable-member");
+            store.put(&path, Bytes::from_static(b"abcdef").into()).await.unwrap();
+            let object = ExactObject::new(store.clone(), store.head(&path).await.unwrap(), 2).unwrap();
+            let options = GetOptions { range: Some(GetRange::Bounded(1..6)), ..Default::default() };
+            let first = object.request(&path, options.clone()).await.unwrap();
+            assert_eq!(first.range, 1..6);
+            assert_eq!(first.bytes().await.unwrap().as_ref(), b"bcdef");
+
+            let mut stream = object.request(&path, options).await.unwrap().into_stream();
+            assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"bc");
+            store.put(&path, Bytes::from_static(b"ABCDEF").into()).await.unwrap();
+            assert!(stream.next().await.unwrap().is_err());
+            assert!(stream.next().await.is_none());
+        });
     }
 }

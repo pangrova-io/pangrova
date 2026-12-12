@@ -118,8 +118,7 @@ final class SecurityBootstrap {
         JdbcRoleStore roles = new JdbcRoleStore(dataSource);
         JdbcGrantStore grants = new JdbcGrantStore(dataSource);
         // A missing or unavailable authority prevents the process from serving secured traffic.
-        roles.listRoles();
-        grants.listGrants();
+        roles.verifyReadAuthority();
         return new DynamicRbacAccessControl(grants, roles, policySources.apply(dataSource), roles);
     }
 

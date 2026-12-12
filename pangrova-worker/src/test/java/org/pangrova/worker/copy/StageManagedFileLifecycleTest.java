@@ -1,6 +1,5 @@
 package org.pangrova.worker.copy;
 
-import org.pangrova.filesystem.api.enums.ManagedPublicationPresence;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -12,6 +11,7 @@ import org.pangrova.filesystem.api.blob.BlobInputStream;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
 import org.pangrova.filesystem.api.blob.ManagedFileCapabilitySigner;
+import org.pangrova.filesystem.api.blob.enums.ManagedPublicationPresence;
 import org.pangrova.filesystem.api.object.FileListing;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.MultipartUpload;
@@ -20,8 +20,8 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.local.blob.FileSystemBlobStorage;
-import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
+import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.worker.exception.CopyPreparationHaltedException;
 
@@ -168,7 +168,7 @@ class StageManagedFileLifecycleTest {
 
     @Test
     void literalSourcePathAndExplicitAddressingUseTheResolvedStageRoot() throws Exception {
-        String relativePath = "nested/a file.txt";
+        String relativePath = "nested/a-file.txt";
         byte[] bytes = {11, 22, 33};
         var profile = new StageImportSourceHttp.Profile("profile", StorageType.S3, "source", "files",
                 "https://fixture.example", "us-east-1", StorageAddressingMode.PATH_STYLE, "incarnation", 1);

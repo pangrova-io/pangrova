@@ -56,7 +56,10 @@ this body, using the values from that Worker's original registration:
 }
 ```
 
-Missing identity is rejected. An already absent or replaced incarnation can be
+Missing identity is rejected with HTTP 400 and the flat `error_code` body used by every
+other Coordinator route (`REST_BAD_REQUEST`), so a Worker can distinguish a malformed
+withdrawal from an authentication failure without a special parser. An already absent or
+replaced incarnation can be
 acknowledged as deregistered without removing the replacement. The real Worker
 registration client retains its attempted identity and sends this body after its
 existing task-owner shutdown sequence. The persistence port requires an atomic
@@ -716,12 +719,27 @@ The following metrics from [14 §3](./observability.md) are emitted by the distr
 | Metric | Source Component | Description |
 |--------|-----------------|-------------|
 | `pangrova.coordinator.workers.active` | WorkerManager | Active Worker count |
-| `pangrova.coordinator.scheduling.latency` | TaskScheduler | Task scheduling latency |
-| `pangrova.coordinator.tasks.scheduled` | TaskScheduler | Total tasks scheduled |
-| `pangrova.worker.tasks.received` | TaskManager | Tasks received by Worker |
-| `pangrova.worker.tasks.completed` | TaskManager | Tasks completed |
-| `pangrova.worker.tasks.failed` | TaskManager | Tasks failed |
+| `pangrova.coordinator.queries.running` | QueryManager | Accepted queries without published logical terminal effects, by `tenant_id` |
+| `pangrova.coordinator.query.duration` | QueryManager | Accepted submission to logical terminal publication, by `tenant_id` |
 | `pangrova.worker.memory.used` | ResourceMonitor | Current memory usage |
+| `pangrova.worker.tasks.received` | WorkerTaskRegistry | Task records admitted into the task registry |
+| `pangrova.worker.tasks.running` | WorkerTaskRegistry | Task records holding a running observation claim |
+| `pangrova.worker.tasks.completed` | TaskManager | Terminal transitions that reached `FINISHED` |
+| `pangrova.worker.tasks.failed` | TaskManager | Terminal transitions that reached `FAILED` |
+| `pangrova.worker.task.duration` | TaskManager | Task start to terminal instant, in seconds |
+
+The worker task instruments carry no dimensional attributes, because a task record exposes no
+tenant accessor. `tasks.received` moves once per successful registration; a record retained only
+for rollback cleanup contributes nothing. `tasks.running` moves once per task record because the
+record itself holds an exactly-once observation claim, so removal, an insert-conflict rollback, a
+rejected conflicting task record and a repeated release can never leave an unpaired increment or
+decrement. Terminal observations follow the single terminal transition: `task.duration` is recorded
+for every terminal state, including cancellation, while `tasks.completed` and `tasks.failed` count
+only their own outcome. None of these instruments is evidence of remote drain or physical Worker
+exit.
+
+`WorkerMetrics` also registers the `pangrova.worker.io.bytes.*` and `pangrova.worker.io.rows.*`
+counters, but no production path records them yet, so they are not emitted.
 
 ### 7.2 Tracing Spans
 
@@ -803,12 +821,12 @@ class ShuffleOutputDedup:
 
 ### 8.3 Trade-offs
 
-| Aspect | Current | With Speculative Execution |
+| Aspect | Current | With Speculative Execution (planned, not implemented) |
 |--------|---------|---------------------------|
 | Tail latency | Unbounded by slow Workers; 60s+ penalty | Detected in seconds; bounded by healthy Worker speed |
 | Resource overhead | None | Up to 10% extra tasks (configurable cap) |
 | Complexity | Simple | Medium — duplicate management + shuffle dedup |
-| Correctness | N/A | Shuffle dedup ensures exactly-once downstream semantics |
+| Correctness | N/A | Duplicate management and shuffle dedup suppress duplicate records; no end-to-end exactly-once guarantee is claimed, because the downstream sink owns deduplication |
 
 ### 8.4 Migration Path
 

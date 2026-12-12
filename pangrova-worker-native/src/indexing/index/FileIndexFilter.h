@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 namespace pangrova::index {
 
@@ -9,7 +10,7 @@ class FileIndexFilter {
  public:
   /// Returns false only when a supported SBBF payload excludes the value.
   static bool mayContainValue(
-      const std::string& index_data,
+      std::string_view index_data,
       const std::string& column_name,
       const std::string& value);
 };

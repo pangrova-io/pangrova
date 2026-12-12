@@ -63,12 +63,17 @@ class LiteralConverterTimestampTest {
 
     @ParameterizedTest
     @CsvSource({"00:00:00, 0, 0", "12:34:56, 0, 45296",
-            "12:34:56.123, 3, 45296123", "23:59:59.999999, 6, 86399999999"})
+            "00:00:00.000000, 6, 0", "12:34:56.000000, 6, 45296000000",
+            "12:34:56.100000, 6, 45296100000", "12:34:56.123, 3, 45296123",
+            "12:34:56.123456, 6, 45296123456", "23:59:59.999999, 6, 86399999999"})
     void timeLiteralUsesItsDeclaredUnits(String text, int precision, long expectedValue) {
         RexLiteral literal = rexBuilder.makeTimeLiteral(new TimeString(text), precision);
 
-        assertThat(converter.convert(literal)).isEqualTo(
-                ExpressionCreator.precisionTime(false, expectedValue, precision));
+        var converted = (Expression.PrecisionTimeLiteral) converter.convert(literal);
+        assertThat(converted.getType()).isEqualTo(io.substrait.type.Type.withNullability(false)
+                .precisionTime(precision));
+        assertThat(converted.precision()).isEqualTo(precision);
+        assertThat(converted.value()).isEqualTo(expectedValue);
     }
 
     private RexLiteral timestamp(String text, int precision, boolean withTimezone) {

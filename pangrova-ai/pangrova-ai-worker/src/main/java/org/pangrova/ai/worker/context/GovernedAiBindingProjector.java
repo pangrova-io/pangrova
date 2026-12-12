@@ -31,6 +31,7 @@ public final class GovernedAiBindingProjector {
                 text(values, "model_id"),
                 text(values, "model_version"),
                 signature(values, "model_signature"),
+                deploymentContract(binding),
                 operation,
                 text(values, "idempotency_base"),
                 new AiRequestConstraints(
@@ -82,6 +83,16 @@ public final class GovernedAiBindingProjector {
 
     private static String text(Map<String, GovernedScalarValue> values, String name) {
         return ((GovernedScalarValue.Text) values.get(name)).value();
+    }
+
+    private static byte[] deploymentContract(OperatorBinding binding) {
+        if (!binding.hasModel()) throw mismatch();
+        var contract = binding.getModel().getBindingContractSha256();
+        if (contract.size() != 32
+                || contract.equals(binding.getModel().getModel().getSignatureSha256())) {
+            throw mismatch();
+        }
+        return contract.toByteArray();
     }
 
     private static byte[] signature(Map<String, GovernedScalarValue> values, String name) {

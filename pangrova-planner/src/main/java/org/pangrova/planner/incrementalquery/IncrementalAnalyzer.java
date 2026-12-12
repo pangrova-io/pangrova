@@ -1,6 +1,6 @@
 package org.pangrova.planner.incrementalquery;
 
-import org.pangrova.planner.enums.MergeOperator;
+import org.pangrova.planner.incrementalquery.enums.MergeOperator;
 
 import org.apache.calcite.rel.RelNode;
 import org.apache.calcite.rel.core.Aggregate;

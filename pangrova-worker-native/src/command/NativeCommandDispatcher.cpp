@@ -26,6 +26,10 @@
 #include "jni/RuntimeInitializer.h"
 #include "jni/JniEntryPoints.h"
 #include "lance/NativeDatasetControl.h"
+#include "lance/NativeScalarIndexControl.h"
+#include "lance/NativeOfficialIndexControl.h"
+#include "lance/NativeRealtimeEventControl.h"
+#include "lance/NativeRealtimeHistoryControl.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/resource/NativeResourceDrainControl.h"
 #include "command/resource/NativeCreationControl.h"
@@ -43,7 +47,7 @@
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
 // Velox AsyncDataCache for cache operations.
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/NativeCapabilityCatalog.h"
 #include "capabilities/capability/FunctionCatalogAssembler.h"
 #include "capabilities/capability/NativeCapabilityInventory.h"
@@ -294,34 +298,6 @@ void handleInjectRuntimeFilter(const proto::RuntimeCommand& cmd,
   resp = successResponse();
 }
 
-void handleUpdateResourceGrant(const proto::RuntimeCommand& cmd,
-                               int64_t executor_handle,
-                               proto::RuntimeCommandResponse& resp) {
-  proto::UpdateResourceGrantRequest payload;
-  if (!unpackPayload(cmd, &payload, resp,
-                     "pangrova.protocol.v2.UpdateResourceGrantRequest")) {
-    return;
-  }
-  if (!payload.has_resource_grant() ||
-      payload.resource_grant().native_memory_bytes() == 0) {
-    resp =
-        errorResponse("Resource grant requires positive native_memory_bytes");
-    return;
-  }
-
-  std::shared_ptr<pangrova::executor::TaskExecutor> executor;
-  try {
-    executor = HandleRegistry::instance().acquire(executor_handle);
-  } catch (const std::runtime_error& e) {
-    resp = errorResponse(e.what());
-    return;
-  }
-
-  executor->updateMemoryLimit(
-      static_cast<int64_t>(payload.resource_grant().native_memory_bytes()));
-  resp = successResponse();
-}
-
 void handlePrefetchArtifacts(const proto::RuntimeCommand& cmd,
                              proto::RuntimeCommandResponse& resp) {
   proto::PrefetchArtifactsRequest payload;
@@ -468,8 +444,9 @@ void handleGetMetrics(const proto::RuntimeCommand& /*cmd*/,
     cache_metrics->set_demotions(stats.numEvict);
     cache_metrics->set_evictions(stats.numEvict);
     cache_metrics->set_ram_used_bytes(stats.tinySize + stats.largeSize);
+    // Velox exposes current resident payload separately from lifetime IO.
     cache_metrics->set_ssd_used_bytes(
-        stats.ssdStats ? stats.ssdStats->bytesWritten : 0);
+        stats.ssdStats ? stats.ssdStats->bytesCached : 0);
     const auto total = stats.numHit + stats.numNew;
     cache_metrics->set_prefetch_hit_rate(
         total > 0
@@ -1075,11 +1052,103 @@ std::vector<uint8_t> dispatchParsedCommand(const proto::RuntimeCommand& cmd,
     case proto::RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS:
       resp = NativeDatasetControl::scanPartitions(cmd);
       break;
+    case proto::RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ:
+      resp = NativeDatasetControl::planPartitionRead(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE:
+      resp = NativeDatasetControl::prepareRowDelete(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION:
+      resp = NativeDatasetControl::prepareSchemaEvolution(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION:
+      resp = NativeDatasetControl::observeSchemaMutation(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION:
+      resp = NativeDatasetControl::observeRowDeletion(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER:
+    case proto::RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN:
+    case proto::RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL:
+      if (executor_handle != 0) {
+        resp = errorResponse("Scalar index control is not a generic task executor command");
+        break;
+      }
+      resp = lance::NativeScalarIndexControl::execute(cmd, globalVeloxMemoryGovernor());
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER:
+    case proto::RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN:
+    case proto::RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL:
+      if (executor_handle != 0) {
+        resp = errorResponse("Official index control is not a generic task executor command");
+        break;
+      }
+      resp = lance::NativeOfficialIndexControl::execute(cmd, globalVeloxMemoryGovernor());
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION:
+    case proto::RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION:
+      if (executor_handle != 0) {
+        resp = errorResponse("Realtime initialization is not a generic task executor command");
+        break;
+      }
+      resp = cmd.command_type() == proto::RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION
+          ? NativeRealtimeEventControl::prepareInitialization(cmd, globalVeloxMemoryGovernor())
+          : NativeRealtimeEventControl::observeInitialization(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE:
+      if (executor_handle != 0) {
+        resp = errorResponse("Retained event history is not a generic task executor command");
+        break;
+      }
+      resp = NativeRealtimeHistoryControl::observe(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH:
+      if (executor_handle != 0) {
+        resp = errorResponse("Original realtime event control is not a generic task executor command");
+        break;
+      }
+      resp = cmd.command_type() == proto::RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH
+          ? NativeRealtimeEventControl::publish(cmd, globalVeloxMemoryGovernor())
+          : NativeRealtimeEventControl::observe(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE:
+      if (executor_handle != 0) {
+        resp = errorResponse("External metadata observation is not a generic task executor command");
+        break;
+      }
+      resp = NativeDatasetControl::observeExternalManifest(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN:
+      resp = NativeDatasetControl::planBlob(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ:
+      resp = NativeDatasetControl::readBlob(cmd);
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE:
+      resp = NativeDatasetControl::controlBlobStage(cmd, globalVeloxMemoryGovernor());
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL:
+      resp = NativeDatasetControl::drainBlobStage();
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE:
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY:
+      resp = NativeDatasetControl::controlBlobStageMember(cmd, globalVeloxMemoryGovernor());
+      break;
+    case proto::RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE:
+      resp = NativeDatasetControl::observeBlobCandidate(cmd);
+      break;
     case proto::RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER:
       handleInjectRuntimeFilter(cmd, executor_handle, resp);
-      break;
-    case proto::RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT:
-      handleUpdateResourceGrant(cmd, executor_handle, resp);
       break;
     case proto::RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS:
       handlePrefetchArtifacts(cmd, resp);

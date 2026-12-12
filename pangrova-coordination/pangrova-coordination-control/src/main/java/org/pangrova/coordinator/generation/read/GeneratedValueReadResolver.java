@@ -19,6 +19,11 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
+import org.pangrova.coordinator.ai.embedding.GeneratedValueRetainedSource;
+import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
+import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
+import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -30,11 +35,27 @@ import java.util.stream.Collectors;
 /** Binds protected query reads to generated values of their exact SDK declaration and source snapshot. */
 public final class GeneratedValueReadResolver {
     private final GeneratedValueGenerationBindingResolver artifacts;
+    private final Optional<CatalogRegistry> catalogs;
 
     /** Uses the same immutable publication store and task-local generic artifact reader as other capabilities. */
     public GeneratedValueReadResolver(GenerationJobStore builds,
                                        GeneratedValueBuildMetadataStore metadata) {
         this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds);
+        this.catalogs = Optional.empty();
+    }
+
+    /** Actual protected query read uses the original independent source snapshot validator. */
+    public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator) {
+        this(builds, metadata, sourceValidator, null);
+    }
+
+    /** Original query-bound format observations use the actor's existing lifecycle and deployment. */
+    public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
+            java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
+            CatalogRegistry catalogs) {
+        this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds, sourceValidator);
+        this.catalogs = Optional.ofNullable(catalogs);
     }
 
     /** Resolves unsigned read-local templates; Native consumes objects only after exact task partitioning. */
@@ -98,27 +119,54 @@ public final class GeneratedValueReadResolver {
         }
         var declaration = binding.declaration().requireExactDeclaration();
         var definitions = GeneratedColumnMetadataCodec.decode(declaration.properties());
-        return new ReadSource(table, splits, snapshot, declaration, definitions);
+        return new ReadSource(table, splits, snapshot, binding, declaration, definitions);
     }
 
     private void bindRead(QuerySession actor, ReadSite site, int ordinal, ReadSource source,
                           Map<PublicationRead, Optional<ResolvedRead>> publications,
                           List<GeneratedValuesOverlayPlanBinder.ReadOverlay> overlays) {
-        if (source.definitions.getDefinitionsCount() == 0) return;
-        source.captureGeneratedDeclaration();
-        for (var definition : source.definitions.getDefinitionsList()) {
+        var deferred = source.definitions.getDefinitionsList().stream().filter(definition ->
+                definition.getExecutionMode() == org.pangrova.protocol.v2.ExecutionMode.EXECUTION_MODE_ASYNC).toList();
+        // A synchronous target is a physically stored value from its own table commit.
+        // Only the explicitly deferred definitions may consult the separate generation publication.
+        if (deferred.isEmpty()) return;
+        var declaration = source.captureGeneratedDeclaration();
+        for (var definition : deferred) {
             if (!site.usesColumn(definition.getTargetColumn())) continue;
             String node = actor.queryId() + ":generated-read:" + ordinal + ":" + definition.getTargetColumn();
             var publication = new PublicationRead(source.table, definition.getTargetColumn(), source.snapshot);
-            var template = publications.computeIfAbsent(publication, key -> {
-                var resolved = artifacts.resolveTemplate(actor.tenantId(), key.table().toString(),
-                        key.column(), key.snapshot(), source.splits);
-                resolved.ifPresent(source::requirePublishedDeclaration);
-                return resolved;
-            });
+            var template = publications.computeIfAbsent(publication, key ->
+                    artifacts.resolveRetainedTemplate(actor.tenantId(), key.table().toString(),
+                            key.column(), key.snapshot(), source.splits, () -> sourceProof(actor, source),
+                            actor.queryId(), declaration));
             template.ifPresent(resolved -> overlays.add(new GeneratedValuesOverlayPlanBinder.ReadOverlay(
                     ordinal, site.read().getNamedTable().getNamesList(),
                     definition.getTargetColumn(), resolved.bind(node))));
+        }
+    }
+
+    private NativeSourceIdentity sourceProof(QuerySession actor, ReadSource source) {
+        var selected = source.selected;
+        if (selected.physicalOwner().isPresent() && selected.schemaIdentity().isPresent()) {
+            return new NativeSourceIdentity(selected.sourceIdentity(),
+                    selected.physicalOwner().orElseThrow().identity());
+        }
+        var registry = catalogs.orElseThrow(() ->
+                new IllegalStateException("Generated read has no selected physical source owner"));
+        var authority = actor.queryAuthority().orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var deployment = RetainedCatalogDeployment.open(registry, source.table.catalog(), actor.tenantId());
+            if (source.splits.stream().anyMatch(split -> !split.hasCatalog()
+                    || !org.pangrova.common.crypto.Sha256Digests.equalSha256(deployment.fingerprint(),
+                            org.pangrova.common.crypto.Sha256Digests.sha256Hex(split.getCatalog().toByteArray())))) {
+                throw new IllegalStateException("Generated read differs from its selected deployment");
+            }
+            var session = SessionContextConverter.toConnectorSession(
+                    actor, source.table.catalog(), source.table.schema());
+            var metadata = deployment.queryCatalog(session).metadata();
+            var proof = GeneratedValueRetainedSource.observe(session, metadata, selected);
+            deployment.verifyCurrent();
+            return new NativeSourceIdentity(selected.sourceIdentity(), proof.evidence().owner().identity());
         }
     }
 
@@ -128,14 +176,16 @@ public final class GeneratedValueReadResolver {
         private final QualifiedTableName table;
         private final List<DataSplit> splits;
         private final String snapshot;
+        private final ConnectorReadSelection selected;
         private final ConnectorTableMetadata declaration;
         private final GeneratedColumnSet definitions;
         private final NamedStruct schema;
         private WriteDeclarationSnapshot digest;
 
         private ReadSource(QualifiedTableName table, List<DataSplit> splits, String snapshot,
-                ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
+                ConnectorReadSelection selected, ConnectorTableMetadata declaration, GeneratedColumnSet definitions) {
             this.table = table;
+            this.selected = selected;
             this.splits = splits;
             this.snapshot = snapshot;
             this.declaration = declaration;
@@ -143,20 +193,12 @@ public final class GeneratedValueReadResolver {
             this.schema = NativeDatasetSchemaCompiler.compile(declaration.typedColumns()).schema();
         }
 
-        private void captureGeneratedDeclaration() {
+        private WriteDeclarationSnapshot captureGeneratedDeclaration() {
             if (digest == null) {
                 parseSnapshot(snapshot);
                 digest = WriteDeclarationSnapshot.capture(table, declaration, definitions.toByteArray(), true);
             }
-        }
-
-        private void requirePublishedDeclaration(ResolvedRead resolved) {
-            var published = resolved.definitionSnapshot().orElseThrow(() ->
-                    new IllegalStateException("Generated query publication has no declared generated definition"));
-            if (!published.declaration().equals(digest)) {
-                throw new IllegalStateException(
-                        "Generated query definition differs from the exact published declaration");
-            }
+            return digest;
         }
     }
 

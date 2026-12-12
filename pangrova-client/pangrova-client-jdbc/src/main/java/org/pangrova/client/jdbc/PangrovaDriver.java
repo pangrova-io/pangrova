@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -45,7 +46,18 @@ public final class PangrovaDriver implements Driver {
             "resultTlsRootCa", "resultTlsCertificateChain", "resultTlsPrivateKey",
             "failover", "retries", "connectTimeoutMs", "requestTimeoutMs",
             "poolSize");
-    private static final Set<String> SECURITY_PREFIXES = Set.of("ssl", "auth", "resultTls");
+    // Matched against a lower-cased key, so these literals stay lower-case even where the documented
+    // spelling is mixed case ("resultTls...").
+    private static final Set<String> SECURITY_PREFIXES = Set.of("ssl", "auth", "resulttls");
+    private static final Map<String, String> CANONICAL_PROPERTIES = documentedSpellings();
+
+    private static Map<String, String> documentedSpellings() {
+        Map<String, String> byLowerName = new LinkedHashMap<>();
+        for (String name : KNOWN_PROPERTIES.stream().sorted().toList()) {
+            byLowerName.put(name.toLowerCase(Locale.ROOT), name);
+        }
+        return Map.copyOf(byLowerName);
+    }
 
     /**
      * Shared HttpClient instance across all JDBC connections.
@@ -108,21 +120,33 @@ public final class PangrovaDriver implements Driver {
 
     private static void validateProperties(Map<String, String> props) throws SQLException {
         for (String key : props.keySet()) {
-            if (KNOWN_PROPERTIES.contains(key)) {
+            String lower = key.toLowerCase(Locale.ROOT);
+            String documented = CANONICAL_PROPERTIES.get(lower);
+            if (documented != null) {
+                if (!documented.equals(key)) {
+                    // Applying only the documented spelling would turn "SSL=false" or "Password" into an
+                    // inactive setting, so a mis-spelled security knob must fail rather than connect without it.
+                    throw new SQLException("Connection property '" + key + "' must be spelled '" + documented + "'");
+                }
                 continue;
             }
             for (String prefix : SECURITY_PREFIXES) {
-                if (key.startsWith(prefix)) {
+                if (lower.startsWith(prefix)) {
                     throw new SQLException("Unknown security property: " + key);
                 }
             }
         }
-        if (props.containsKey("ssl")) {
-            String sslVal = props.get("ssl");
-            if (!"true".equalsIgnoreCase(sslVal) && !"false".equalsIgnoreCase(sslVal)) {
-                throw new SQLException("Invalid value for 'ssl': " + sslVal
-                        + " (expected 'true' or 'false')");
-            }
+        String ssl = props.get("ssl");
+        if (ssl != null && !"true".equalsIgnoreCase(ssl) && !"false".equalsIgnoreCase(ssl)) {
+            throw new SQLException("Invalid value for 'ssl': " + ssl + " (expected 'true' or 'false')");
+        }
+        boolean tls = "true".equalsIgnoreCase(ssl);
+        if (!props.containsKey("sslTrustStore") && props.containsKey("sslTrustStorePassword")) {
+            throw new SQLException("'sslTrustStorePassword' requires 'sslTrustStore'");
+        }
+        if (!tls && (props.containsKey("sslTrustStore") || props.containsKey("sslTrustStorePassword"))) {
+            throw new SQLException("TLS trust store settings require 'ssl=true' and are never loaded "
+                    + "into a plaintext connection");
         }
     }
 
@@ -221,16 +245,16 @@ public final class PangrovaDriver implements Driver {
             info.forEach((k, v) -> current.put(String.valueOf(k), String.valueOf(v)));
         }
         return new DriverPropertyInfo[]{
-                propInfo("token", current.get("token"), "Bearer token for authentication"),
+                secretInfo("token", "Bearer token for authentication"),
                 propInfo("user", current.get("user"), "Username for Basic authentication"),
-                propInfo("password", current.get("password"), "Password for Basic authentication"),
+                secretInfo("password", "Password for Basic authentication"),
                 propInfo("ssl", current.get("ssl"), "Enable TLS (true/false)"),
                 propInfo("sslTrustStore", current.get("sslTrustStore"), "Path to trust store"),
-                propInfo("sslTrustStorePassword", current.get("sslTrustStorePassword"), "Trust store password"),
+                secretInfo("sslTrustStorePassword", "Trust store password"),
                 propInfo("resultTlsRootCa", current.get("resultTlsRootCa"), "PEM result-channel trust roots"),
                 propInfo("resultTlsCertificateChain", current.get("resultTlsCertificateChain"),
                         "PEM result client certificate chain"),
-                propInfo("resultTlsPrivateKey", current.get("resultTlsPrivateKey"), "PEM result client private key"),
+                secretInfo("resultTlsPrivateKey", "PEM result client private key"),
                 propInfo("failover", current.get("failover"), "Comma-separated backup host:port endpoints"),
                 propInfo("retries", current.get("retries"), "Max retry attempts"),
                 propInfo("connectTimeoutMs", current.get("connectTimeoutMs"), "Connect timeout in milliseconds"),
@@ -244,6 +268,15 @@ public final class PangrovaDriver implements Driver {
         pi.required = false;
         pi.description = description;
         return pi;
+    }
+
+    /**
+     * Advertises a credential-bearing property without echoing its configured value. Tooling that
+     * inspects {@link DriverPropertyInfo} routinely logs or displays the reported values, so a
+     * credential must never travel back out through this metadata surface.
+     */
+    private static DriverPropertyInfo secretInfo(String name, String description) {
+        return propInfo(name, null, description + " (never echoed)");
     }
 
     @Override

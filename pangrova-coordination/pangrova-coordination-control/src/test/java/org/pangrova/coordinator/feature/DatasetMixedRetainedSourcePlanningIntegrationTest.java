@@ -40,6 +40,8 @@ import org.pangrova.connector.iceberg.read.IcebergExpressionToSubstrait;
 import org.pangrova.connector.lance.LanceHistoricalReadFixture;
 import org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.FixtureCatalog;
 import org.pangrova.coordinator.feature.DatasetRetainedSourceAuthorityIntegrationTest.Selected;
+import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
+import org.pangrova.coordinator.query.execution.split.SplitPlacementWeight;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -56,6 +58,8 @@ import org.pangrova.planner.analysis.SqlCompiler;
 import org.pangrova.planner.substrait.SubstraitConverter;
 import org.pangrova.planner.substrait.SubstraitPlanSerializer;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission;
@@ -105,7 +109,20 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
         assertThatThrownBy(expired::requireCurrent).hasMessageContaining("stage deadline");
     }
 
+    @Test
+    void actualRetainedIcebergLanceJoinReopensItsGenerationAllocation() throws Exception {
+        verifyMaterializedPlan(MigratedPostgres.create(), warehouse);
+    }
+
+    static void verifyMaterializedPlan(DataSource db, Path warehouse) throws Exception {
+        verifyMixed(db, warehouse, true);
+    }
+
     static void verifyMixed(DataSource db, Path warehouse) throws Exception {
+        verifyMixed(db, warehouse, false);
+    }
+
+    private static void verifyMixed(DataSource db, Path warehouse, boolean materialize) throws Exception {
         verifyMixedCoverageBudget();
         Path icebergWarehouse = warehouse.resolve("iceberg");
         Path lanceWarehouse = warehouse.resolve("lance");
@@ -145,8 +162,11 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 var second = new Selected(new Source(lance.catalog() + "." + lance.table(), "1",
                         identity.format(), identity.formatTableUuid(), identity.location(), identity.schemaFingerprint()),
                         identity, selected, lance.table().table());
-                DatasetServerEnrollmentFixture.verify(db, registry, context, first, second, MIXED_SQL, sdk);
-                verifyMixedPlanning(db, registry, context, first, second, sdk, iceberg, iceSession, lanceSession);
+                if (!materialize) {
+                    DatasetServerEnrollmentFixture.verify(db, registry, context, first, second, MIXED_SQL, sdk);
+                }
+                verifyMixedPlanning(db, registry, context, first, second, sdk, iceberg, iceSession, lanceSession,
+                        materialize);
             } finally {
                 registry.shutdown();
             }
@@ -158,7 +178,7 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
 
     private static void verifyMixedPlanning(DataSource db, CatalogRegistry registry, QuerySession context,
             Selected first, Selected second, HadoopCatalog lake, IcebergMetadata iceberg,
-            ConnectorSession iceSession, ConnectorSession lanceSession) throws Exception {
+            ConnectorSession iceSession, ConnectorSession lanceSession, boolean materialize) throws Exception {
         Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
         var relation = compileMixed(first, second);
         var qualification = DatasetRetainedSourceAuthority.qualificationPlanner(registry);
@@ -190,6 +210,11 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 retention.pin(hold.source(), hold.owner(), iceSession, hold.catalogSha256()), now);
         store.confirmSourceHold(key, intent, b, hold ->
                 retention.pin(hold.source(), hold.owner(), lanceSession, hold.catalogSha256()), now);
+        verifyLanceTrainingAllocation(registry, lanceSession, second);
+        if (materialize) {
+            verifyOrdinaryExport(db, registry, relation, key, logical, a, b, iceSession, lanceSession);
+            return;
+        }
         var anchors = new JdbcExecutionAnchorStore(db);
         var anchor = anchors.tryAcquireLimitedQuery(context.queryId(), "coordinator", "qualification-process",
                 Duration.ofMinutes(2), context.tenantId(), 4).orElseThrow().anchor();
@@ -262,6 +287,75 @@ class DatasetMixedRetainedSourcePlanningIntegrationTest extends ContainerTestBas
                 .isPresent();
         verifyUnacknowledgedAcquisition(db, relation, definition, a, b, retention, iceSession, lanceSession, true);
         verifyUnacknowledgedAcquisition(db, relation, definition, a, b, retention, iceSession, lanceSession, false);
+    }
+
+    /** Real historical SDK fragment membership, with an independently persisted source hold. */
+    private static void verifyOrdinaryExport(DataSource db, CatalogRegistry registry, AuthorizedRelation relation,
+            Key key, org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical,
+            DatasetSourceHold a, DatasetSourceHold b, ConnectorSession iceSession, ConnectorSession lanceSession)
+            throws Exception {
+        // Exercise the real protected materialization planner on the two held SDK inputs.
+        // The SNAPSHOT fixture does not bind the job or grant public materialized admission.
+        String root = registry.getCatalog("lake").getDescriptor().properties().get("warehouse") + "/exports";
+        var exportPlanner = new DurableTabularExportPlanner(new SnapshotGenerationSplitPlanner(registry), root, registry);
+        var export = new DurableTabularExportPlanner.ExportDefinition("tenant-a",
+                org.pangrova.ai.control.enums.CatalogExportKind.TRAINING_DATASET, "lake", "ml", "mixed", 1,
+                a.source().id(), logical.definitionSha256(), "training-dataset/" + logical.definitionSha256());
+        var retained = List.of(new RetainedTrainingExportSources.Member(a, iceSession,
+                        RetainedCatalogDeployment.open(registry, "lake", "tenant-a")),
+                new RetainedTrainingExportSources.Member(b, lanceSession,
+                        RetainedCatalogDeployment.open(registry, "lance_schema", "tenant-a")));
+        var ordinary = exportPlanner.prepareRetained(export, "owner", relation, retained);
+        assertThat(ordinary.job().dependencySet().tabularInputs().orElseThrow().snapshots())
+                .containsExactlyInAnyOrderEntriesOf(logical.sourceSnapshots());
+        var stageSources = new java.util.HashSet<String>();
+        for (var page : ordinary.pages()) {
+            var keys = ordinary.dispatch().stageGraph().requireStage(page.stageId()).sourceKeys();
+            for (var split : page.splits()) {
+                var decoded = DataSplit.parseFrom(split.canonicalSplitBytes());
+                assertThat(keys).contains(decoded.getSourceId());
+                assertThat(decoded.getSourceSnapshot()).isEqualTo(logical.sourceSnapshots().get(decoded.getSourceId()));
+                stageSources.add(decoded.getSourceId());
+            }
+        }
+        assertThat(stageSources).isEqualTo(logical.sourceSnapshots().keySet());
+        // This is the ordinary production PG generation store, not a snapshot fixture's job sink.
+        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(db, key.id().tenantId(), "owner",
+                ordinary.dispatch().authorizationScope());
+        var builds = org.pangrova.coordinator.testinfra.ModelAuthorityFixtures.artifacts().builds(db);
+        builds.createJob(ordinary.job(), ordinary.dispatch(), ordinary.pages());
+        var reopenedJobs = org.pangrova.coordinator.testinfra.ModelAuthorityFixtures.artifacts().builds(db);
+        assertThat(reopenedJobs.findJob(key.id().tenantId(), ordinary.job().jobId()).orElseThrow().dependencySet())
+                .isEqualTo(ordinary.job().dependencySet());
+        assertThat(reopenedJobs.loadAuthorizedDispatchSpec(key.id().tenantId(), ordinary.job().jobId()).stageGraph())
+                .isEqualTo(ordinary.dispatch().stageGraph());
+        assertThatThrownBy(() -> exportPlanner.prepareRetained(export, "owner", relation, List.of(retained.get(0))))
+                .hasMessageContaining("exact set");
+        assertThatThrownBy(() -> exportPlanner.prepareRetained(export, "someone-else", relation, retained))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+    }
+
+    private static void verifyLanceTrainingAllocation(CatalogRegistry registry, ConnectorSession session,
+            Selected selected) throws Exception {
+        var deployment = RetainedCatalogDeployment.open(registry, "lance_schema", "tenant-a");
+        var splits = new SnapshotGenerationSplitPlanner(registry).enumerateSelected(
+                new QualifiedTableName("lance_schema", "db", "records"), "1", session,
+                selected.selection(), deployment);
+        assertThat(splits).hasSize(3);
+        for (var split : splits) {
+            var data = DataSplit.parseFrom(split.canonicalSplitBytes());
+            assertThat(data.getLength()).isZero();
+            assertThat(data.getFileDetail().getScanPartition().getPhysicalRows()).isEqualTo(1);
+            assertThat(SplitPlacementWeight.forBoundSplit(data)).isGreaterThan(1L);
+            // Membership of an accepted snapshot is not an exact object byte range or a row locator.
+            assertThat(ExactSourceReadContract.publicationScope(data)).isEmpty();
+        }
+        var planned = TrainingExportPartitionPlanner.allocate(2, splits);
+        var reversed = new ArrayList<>(splits);
+        java.util.Collections.reverse(reversed);
+        assertThat(TrainingExportPartitionPlanner.allocate(2, reversed)).isEqualTo(planned);
+        assertThat(planned.pages()).hasSize(2);
+        assertThat(planned.pages().stream().flatMap(List::stream)).containsExactlyInAnyOrderElementsOf(splits);
     }
 
     /** Actual connector-side acquisition succeeded, but its independent lifecycle transaction did not. */

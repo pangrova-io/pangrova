@@ -59,6 +59,39 @@ class GeneratedValuesOverlayPlanBinderTest {
     }
 
     @Test
+    void independentGeneratedTargetsReuseOnePhysicalLocatorAndRestoreBothFieldOrdinals() throws Exception {
+        var first = read();
+        var schema = first.getBaseSchema().toBuilder().addNames("body_embedding")
+                .setStruct(first.getBaseSchema().getStruct().toBuilder()
+                        .addTypes(first.getBaseSchema().getStruct().getTypes(2)));
+        var original = first.toBuilder().setBaseSchema(schema).setCommon(RelCommon.newBuilder()
+                .setEmit(RelCommon.Emit.newBuilder().addOutputMapping(3).addOutputMapping(0).addOutputMapping(2)))
+                .build();
+        var second = new GeneratedValuesOverlayPlanBinder.ReadOverlay(0, TABLE, "body_embedding", binding("body"));
+        var bound = bind(plan(Rel.newBuilder().setRead(original).build()), List.of(second, intent(0, "title")));
+        assertThat(bound.operatorBindings()).extracting(OperatorBinding::getPlanNodeId).containsExactly("title", "body");
+        var projected = Plan.parseFrom(bound.planBytes()).getRelations(0).getRoot().getInput().getProject();
+        assertThat(projected.getCommon().getEmit().getOutputMappingList()).containsExactly(3, 0, 2);
+        var restored = projected.getInput().getProject();
+        assertThat(restored.getCommon().getEmit().getOutputMappingList()).containsExactly(0, 1, 4, 5);
+        var body = restored.getInput().getExtensionSingle();
+        var title = body.getInput().getExtensionSingle();
+        var titleDetail = title.getDetail().unpack(RelationDetailEnvelope.class).getTableFunction();
+        var bodyDetail = body.getDetail().unpack(RelationDetailEnvelope.class).getTableFunction();
+        assertThat(titleDetail.getOutputSchema().getNamesList()).containsExactly("id", "content",
+                "$pangrova$source_object_id", "$pangrova$row_position", "embedding");
+        assertThat(bodyDetail.getOutputSchema().getNamesList()).containsExactly("id", "content",
+                "$pangrova$source_object_id", "$pangrova$row_position", "embedding", "body_embedding");
+        for (var overlay : List.of(titleDetail, bodyDetail)) {
+            assertThat(overlay.getInvocation().getArgumentsList())
+                    .extracting(argument -> argument.getExpression().getSelection()
+                            .getDirectReference().getStructField().getField()).containsExactly(2, 3);
+        }
+        assertThat(title.getInput().getRead().getCommon().getEmit().getOutputMappingList())
+                .containsExactly(0, 1, 4, 5);
+    }
+
+    @Test
     void overlaysBeforeExistingPolicyFilterAndMaskProjectWithoutChangingTheirExpressions() throws Exception {
         var condition = isNotNull(0);
         var mask = Expression.newBuilder().setLiteral(Expression.Literal.newBuilder().setString("masked")).build();

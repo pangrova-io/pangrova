@@ -16,8 +16,11 @@ use futures::{stream::BoxStream, Stream, TryStreamExt};
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore as LanceStore;
 use lance_table::{
-    format::{Fragment, Manifest},
-    io::manifest::read_manifest,
+    format::{Fragment, IndexMetadata, Manifest},
+    io::{
+        commit::{ManifestLocation, ManifestNamingScheme},
+        manifest::{read_manifest, read_manifest_indexes},
+    },
 };
 use object_store::path::Path;
 use sha2::{Digest, Sha256};
@@ -25,7 +28,7 @@ use tokio::sync::OnceCell;
 
 use crate::{
     accepted_objects::{AcceptedObjects, SnapshotAuthority},
-    blob_descriptor::{self, DataFileLocation, ResolvedBlob},
+    blob_descriptor::{self, ResolvedBlob},
     exact_object::{ExactObject, ExactReadOnlyStore, MetadataReadBudget},
     joined_owner::JoinedReadTask,
     physical_file::{legacy_digest, read_visible_blob_row, METADATA_BUDGET},
@@ -191,6 +194,8 @@ pub(crate) struct SnapshotReadSession {
     manifest_object: ExactObject,
     objects: AcceptedObjects,
     stable_rows: OnceCell<StableRowScope>,
+    manifest_inline_visibility: bool,
+    index_inventory: OnceCell<Vec<IndexMetadata>>,
     row_budget: u64,
     membership: ReadMembership,
     manifest_sha256: [u8; 32],
@@ -198,15 +203,60 @@ pub(crate) struct SnapshotReadSession {
     decoded_budget: usize,
 }
 
-#[cfg(feature = "ordinary-row-delete")]
+#[cfg(all(feature = "ordinary-row-delete", any(feature = "qualification", feature = "official-candidate")))]
 #[path = "modern/row_delete.rs"]
 mod row_delete;
+
+#[cfg(feature = "official-candidate")]
+#[path = "modern/ordinary_compaction_descriptor.rs"]
+mod ordinary_compaction_descriptor;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/ordinary_compaction.rs"]
+pub(crate) mod ordinary_compaction;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/schema_mutation.rs"]
+mod schema_mutation;
+
+#[cfg(feature = "official-candidate")]
+#[path = "modern/transaction_observe.rs"]
+mod transaction_observe;
+
+#[cfg(feature = "official-candidate")]
+#[path = "modern/schema_mutation_observe.rs"]
+mod schema_mutation_observe;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/row_deletion_observe.rs"]
+mod row_deletion_observe;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/realtime_event_initialization.rs"]
+pub(crate) mod realtime_event_initialization;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/realtime_event_history.rs"]
+pub(crate) mod realtime_event_history;
+
+#[cfg(feature = "managed-dataset-abi")]
+#[path = "modern/index_query.rs"]
+pub(crate) mod index_query;
+#[cfg(feature = "official-candidate")]
+#[path = "modern/scalar_index_build.rs"]
+pub(crate) mod scalar_index_build;
+#[cfg(feature = "official-candidate")]
+#[path = "modern_scalar_index_control.rs"]
+pub(crate) mod scalar_index_control;
 
 /// Actual physical partition metadata from the immutable accepted manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestPartition {
     pub(crate) partition_id: u64,
     pub(crate) physical_rows: u64,
+    pub(crate) visible_rows: Option<u64>,
+}
+
+/// The SDK's top-level field identity in its exact stored schema order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ManifestSourceField {
+    pub(crate) field_id: i32,
+    pub(crate) name: String,
 }
 
 pub(crate) struct ManifestPartitionPage {
@@ -217,9 +267,39 @@ pub(crate) struct ManifestPartitionPage {
     pub(crate) next_partition_id: Option<u64>,
 }
 
+/// A bounded page of the official stored index metadata, in original manifest
+/// order. This is a declaration, not verified physical index object coverage,
+/// a list of usable index implementations, or authority to query/delete them.
+/// The borrowed entries never cross the Native storage SPI.
+pub(crate) struct ManifestIndexPage<'a> {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) total_segments: usize,
+    pub(crate) segments: &'a [IndexMetadata],
+    pub(crate) next_offset: Option<usize>,
+}
+
+/// Declared index file metadata paired with the original selected provider
+/// receipt. The receipt has been verified, but does not confer write/GC
+/// authority or establish retrieval eligibility.
+pub(crate) struct ManifestIndexFilePage<'a> {
+    pub(crate) version: u64,
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) segment_uuid: uuid::Uuid,
+    pub(crate) total_declared_files: usize,
+    pub(crate) files: Vec<&'a ExactObject>,
+    pub(crate) next_offset: Option<usize>,
+}
+
+const MAX_INDEX_PAGE_SEGMENTS: usize = 256;
+// Use the same bounded exact receipt request budget as physical partition
+// reads without coupling the segment/page semantics of the two operations.
+const MAX_INDEX_FILE_PAGE: usize = MAX_PARTITION_REQUIREMENTS;
+const MAX_INDEX_FILE_PAGE_BYTES: usize = MAX_PARTITION_REQUIREMENT_BYTES;
+
 /// A local write stage tied to the exact accepted source manifest. The
 /// surrounding catalog still owns allocation, provider receipts and CAS.
-#[cfg(feature = "staged-writer")]
+#[cfg(all(feature = "staged-writer", feature = "qualification"))]
 pub(crate) struct AcceptedAppendStage {
     source_manifest_sha256: [u8; 32],
     writer: crate::modern_staged_writer::ModernStagedWriter,
@@ -227,13 +307,13 @@ pub(crate) struct AcceptedAppendStage {
 
 /// Closed immutable append metadata remains tied to the same original
 /// accepted manifest even after the local encoder and spill are released.
-#[cfg(feature = "ordinary-append")]
+#[cfg(all(feature = "ordinary-append", feature = "qualification"))]
 pub(crate) struct VerifiedAppendFile {
     source_manifest_sha256: [u8; 32],
     file: crate::modern_staged_writer::VerifiedStagedFile,
 }
 
-#[cfg(feature = "staged-writer")]
+#[cfg(all(feature = "staged-writer", feature = "qualification"))]
 impl AcceptedAppendStage {
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         self.writer.write(batch).await
@@ -310,6 +390,15 @@ impl SnapshotReadSession {
         metadata_budget: u64,
         decoded_budget: usize,
     ) -> Result<Arc<Self>> {
+        Self::open_with(input, row_budget, metadata_budget, decoded_budget, |membership, _| Ok(membership)).await
+    }
+
+    // The only alternative resolver is observe_blob_manifest below. It runs
+    // after exact path/bytes/version verification and cannot publish a session.
+    async fn open_with(
+        input: SnapshotReadInput, row_budget: u64, metadata_budget: u64, decoded_budget: usize,
+        resolve: impl FnOnce(ReadMembership, &Manifest) -> Result<ReadMembership>,
+    ) -> Result<Arc<Self>> {
         if input.version == 0
             || row_budget == 0
             || row_budget > MAX_PARTITION_ROWS
@@ -354,7 +443,8 @@ impl SnapshotReadSession {
                 "Accepted manifest version or base inventory differs",
             ));
         }
-        input.membership.require_manifest(&manifest)?;
+        let membership = resolve(input.membership, &manifest)?;
+        membership.require_manifest(&manifest)?;
         require_readable_fragments(&manifest)?;
         let mut roots = HashMap::from([(None, input.dataset_root)]);
         for (&id, definition) in &manifest.base_paths {
@@ -395,13 +485,16 @@ impl SnapshotReadSession {
         // Admission is exact manifest metadata, not a whole-table row index.
         // Only an explicit stable-ID lookup below lazily builds that separately
         // bounded index. Ordinary Native reads qualify one partition at a time.
+        let manifest_inline_visibility = crate::row_visibility::manifest_has_inline_visibility(&manifest);
         Ok(Arc::new(Self {
+            manifest_inline_visibility,
             manifest,
             manifest_object: input.manifest,
             objects,
             stable_rows: OnceCell::new(),
+            index_inventory: OnceCell::new(),
             row_budget,
-            membership: input.membership,
+            membership,
             manifest_sha256: hash,
             metadata_budget,
             decoded_budget,
@@ -492,6 +585,147 @@ impl SnapshotReadSession {
         })
     }
 
+    /// Positive complete ordinary mutation closure derived from the actual
+    /// accepted format manifest, not from the caller's echoed seal. The
+    /// first cohort is stable-row, no-index, no-Blob, single-base snapshots.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn require_complete_mutation_scope(&self) -> Result<()> {
+        if !self.manifest.uses_stable_row_ids()
+            || self.manifest.index_section.is_some()
+            || self.manifest.has_managed_blobs()
+            || self.manifest.branch.is_some()
+            || !self.manifest.base_paths.is_empty()
+            || self.manifest.fragments.iter().any(|fragment| !fragment.overlays.is_empty())
+        {
+            return Err(invalid("Mutation requires an ordinary complete stable-row snapshot"));
+        }
+        let mut required = HashSet::new();
+        let mut rows = 0u64;
+        for fragment in self.manifest.fragments.iter() {
+            let physical_rows = fragment.physical_rows
+                .ok_or_else(|| invalid("Mutation scope lacks its physical row count"))? as u64;
+            rows = rows.checked_add(physical_rows)
+                .filter(|count| *count <= self.row_budget)
+                .ok_or_else(|| invalid("Mutation scope exceeds its accepted physical row grant"))?;
+            for file in &fragment.files {
+                let receipt = self.objects.file(&self.manifest, file)?;
+                required.insert((file.base_id, receipt.location().clone()));
+            }
+            if let Some(deletion) = fragment.deletion_file.as_ref().filter(|file| !file.is_inline()) {
+                let path = self.objects.deletion_path(&self.manifest, fragment.id, deletion)?;
+                self.objects.require(deletion.base_id, &path)?;
+                required.insert((deletion.base_id, path));
+            }
+        }
+        if required.len() != self.objects.receipts.len()
+            || self.objects.receipts.keys().any(|key| !required.contains(key))
+        {
+            return Err(invalid("Mutation receipt scope differs from the complete SDK manifest dependencies"));
+        }
+        Ok(())
+    }
+
+    /// Read the complete stored index declarations for this selected snapshot
+    /// from its original exact manifest receipt. Unlike the high-level SDK
+    /// index selection API, the raw metadata reader preserves unknown and
+    /// system entries. No directory listing or SDK latest version is used.
+    pub(crate) async fn index_inventory_page(
+        &self,
+        manifest_sha256: [u8; 32],
+        offset: usize,
+        page_size: usize,
+    ) -> Result<ManifestIndexPage<'_>> {
+        if manifest_sha256 != self.manifest_sha256
+            || page_size == 0
+            || page_size > MAX_INDEX_PAGE_SEGMENTS
+        {
+            return Err(invalid("Invalid accepted index inventory page"));
+        }
+        let inventory = self.index_inventory.get_or_try_init(|| async {
+            if self.manifest.index_section.is_none() {
+                return Ok(Vec::new());
+            }
+            let mut sdk = LanceStore::memory();
+            sdk.inner = Arc::new(ExactReadOnlyStore::new(
+                self.manifest_object.clone(),
+                self.metadata_budget,
+            ));
+            // The raw section reader consumes the explicit path and size. The
+            // prepared catalog path is not inferred from a naming convention.
+            let location = ManifestLocation {
+                version: self.manifest.version,
+                path: self.manifest_object.location().clone(),
+                size: Some(self.manifest_object.size()),
+                naming_scheme: ManifestNamingScheme::V1,
+                e_tag: None,
+                identity: Some(self.membership.id().to_owned()),
+                last_modified: None,
+            };
+            read_manifest_indexes(&sdk, &location, &self.manifest).await
+        }).await?;
+        if offset > inventory.len() {
+            return Err(invalid("Accepted index inventory offset is out of range"));
+        }
+        let end = offset.saturating_add(page_size).min(inventory.len());
+        Ok(ManifestIndexPage {
+            version: self.manifest.version,
+            manifest_sha256: self.manifest_sha256,
+            total_segments: inventory.len(),
+            segments: &inventory[offset..end],
+            next_offset: (end < inventory.len()).then_some(end),
+        })
+    }
+
+    /// Reconcile one selected segment's declared file page with exact
+    /// provider receipts from the original accepted object inventory.
+    /// None means the SDK has no declared file inventory; it is not an empty
+    /// authoritative inventory. Index execution and GC remain gated.
+    pub(crate) async fn index_file_page(
+        &self,
+        manifest_sha256: [u8; 32],
+        segment_offset: usize,
+        file_offset: usize,
+        page_size: usize,
+    ) -> Result<Option<ManifestIndexFilePage<'_>>> {
+        if page_size == 0 || page_size > MAX_INDEX_FILE_PAGE {
+            return Err(invalid("Invalid accepted index file page size"));
+        }
+        let page = self.index_inventory_page(manifest_sha256, segment_offset, 1).await?;
+        let segment = page.segments.first()
+            .ok_or_else(|| invalid("Selected index segment is absent from the accepted manifest"))?;
+        let Some(declarations) = segment.files.as_deref().filter(|files| !files.is_empty()) else {
+            return Ok(None);
+        };
+        if file_offset > declarations.len() || declarations.len() > MAX_RECEIPTS {
+            return Err(invalid("Declared index file inventory exceeds its accepted scope"));
+        }
+        let end = file_offset.saturating_add(page_size).min(declarations.len());
+        let mut receipts = Vec::with_capacity(end - file_offset);
+        let mut page_bytes = 0usize;
+        for declaration in &declarations[file_offset..end] {
+            page_bytes = page_bytes.checked_add(declaration.path.len())
+                .ok_or_else(|| invalid("Index file metadata page exceeds its byte bound"))?;
+            if page_bytes > MAX_INDEX_FILE_PAGE_BYTES {
+                return Err(invalid("Index file metadata page exceeds its byte bound"));
+            }
+            receipts.push(self.objects.index_file(&self.manifest, segment, declaration)?);
+        }
+        // Verify all selected receipts before returning any of them. This
+        // checks the original observed revision, never discovers a new one.
+        self.manifest_object.verify().await?;
+        for receipt in &receipts {
+            receipt.verify().await?;
+        }
+        Ok(Some(ManifestIndexFilePage {
+            version: page.version,
+            manifest_sha256: page.manifest_sha256,
+            segment_uuid: segment.uuid,
+            total_declared_files: declarations.len(),
+            files: receipts,
+            next_offset: (end < declarations.len()).then_some(end),
+        }))
+    }
+
     /// Page the same immutable SDK manifest already verified at admission.
     /// No new listing, metadata clone or row read is performed.
     pub(crate) fn partition_page(
@@ -505,6 +739,7 @@ impl SnapshotReadSession {
             page_size,
         )
         .map_err(invalid)?;
+        let metadata = MetadataReadBudget::new(self.metadata_budget);
         let partitions = page
             .iter()
             .map(|fragment| {
@@ -514,6 +749,10 @@ impl SnapshotReadSession {
                         .physical_rows
                         .ok_or_else(|| invalid("Accepted partition lacks physical rows"))?
                         as u64,
+                    visible_rows: self.manifest_inline_visibility.then(|| {
+                        crate::row_visibility::manifest_partition_visible_rows(
+                            fragment, self.manifest.version, &metadata)
+                    }).transpose()?,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -542,7 +781,7 @@ impl SnapshotReadSession {
 
     /// Build an ordinary metadata-only candidate from this exact accepted
     /// parent; neither these bytes nor a successful SDK build publish it.
-    #[cfg(feature = "schema-project")]
+    #[cfg(all(feature = "schema-project", feature = "qualification"))]
     pub(crate) async fn prepare_schema_reorder(
         &self,
         order: &[i32],
@@ -564,7 +803,7 @@ impl SnapshotReadSession {
 
     /// Private ordinary append encoding uses exactly this accepted schema.
     /// Its successful local stage remains a candidate, never publication.
-    #[cfg(feature = "staged-writer")]
+    #[cfg(all(feature = "staged-writer", feature = "qualification"))]
     pub(crate) async fn stage_ordinary_append(
         &self,
         parent: &std::path::Path,
@@ -601,7 +840,7 @@ impl SnapshotReadSession {
     /// exact output receipt through its allocated producer route. Read back
     /// that same immutable object in bounded ranges, not a latest observation.
     /// Nothing here grants a new receipt, updates the catalog or publishes.
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     pub(crate) async fn prepare_ordinary_append(
         &self,
         stage: &mut AcceptedAppendStage,
@@ -619,7 +858,7 @@ impl SnapshotReadSession {
 
     /// Complete one member of a multi-file append. The caller gets the
     /// verified descriptor once the stage has released its private spill.
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     pub(crate) async fn complete_ordinary_append_file(
         &self,
         stage: &mut AcceptedAppendStage,
@@ -631,7 +870,7 @@ impl SnapshotReadSession {
         Ok(file)
     }
 
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     async fn verify_ordinary_append_file(
         &self,
         stage: &AcceptedAppendStage,
@@ -655,7 +894,7 @@ impl SnapshotReadSession {
 
     /// Prepare a deterministic metadata-only append from the caller's
     /// existing attempt order, using the same original accepted manifest.
-    #[cfg(feature = "ordinary-append")]
+    #[cfg(all(feature = "ordinary-append", feature = "qualification"))]
     pub(crate) async fn prepare_ordinary_append_many(
         &self,
         files: &[VerifiedAppendFile],
@@ -684,7 +923,7 @@ impl SnapshotReadSession {
     /// Ordinary replacement uses the modern accepted V3 source and the
     /// official fresh field-ID allocation. The private local file stage
     /// cannot publish or alter that source.
-    #[cfg(feature = "ordinary-create")]
+    #[cfg(all(feature = "ordinary-create", feature = "qualification"))]
     pub(crate) async fn stage_ordinary_replacement(
         &self,
         parent: &std::path::Path,
@@ -705,7 +944,7 @@ impl SnapshotReadSession {
     /// The candidate references only newly allocated successful outputs.
     /// The original exact accepted version and historical objects remain
     /// owned by the existing metadata lifecycle.
-    #[cfg(feature = "ordinary-create")]
+    #[cfg(all(feature = "ordinary-create", feature = "qualification"))]
     pub(crate) async fn prepare_ordinary_replacement_many(
         &self,
         stages: &[crate::modern_dataset_stage::CompletedOverwriteFile],
@@ -732,6 +971,215 @@ impl SnapshotReadSession {
         }).await
     }
 
+    /// Manifest-only: authenticates the persisted physical shape and actual
+    /// Lance15 Blob semantics independently. It returns planning evidence,
+    /// never a reader or an authority for an object discovered in a manifest.
+    pub(crate) async fn observe_blob_manifest(
+        input: SnapshotReadInput, partition_id: u64, physical_rows: u64, field_id: i32,
+        metadata_budget: u64,
+    ) -> Result<(SemanticSchemaIdentityV3, Vec<PartitionObjectRequirement>)> {
+        if field_id < 0 { return Err(invalid("Blob field ID must be nonnegative")); }
+        let manifest_sha256 = input.manifest_sha256;
+        let session = Self::open_retained_metadata(input, metadata_budget).await?;
+        let ReadMembership::CatalogV3 { schema_identity, .. } = &session.membership else {
+            return Err(invalid("Missing independently observed semantic schema"));
+        };
+        // Checks manifest fragment membership, original row bound and row budget;
+        // unlike a projected reader, no carrier/deletion/row-index bytes are read.
+        session.partition_v3(partition_id, physical_rows, manifest_sha256, *schema_identity)?;
+        let selected = session.blob_descriptor_requirements(manifest_sha256, partition_id, field_id)?;
+        if !(1..=3).contains(&selected.len()) || selected.iter().any(|r| r.base.is_some()) {
+            return Err(invalid("Blob observation requires bounded root-local descriptor dependencies"));
+        }
+        Ok((*schema_identity, selected))
+    }
+
+    /// Enumerate physical coordinates and, where proved by the manifest alone,
+    /// visible rows. This never opens external deletion or data carriers, an
+    /// index or payload, and does not qualify a row reader.
+    pub(crate) async fn retained_partition_page(
+        input: SnapshotReadInput, after: Option<u64>, page_size: usize, metadata_budget: u64,
+    ) -> Result<ManifestPartitionPage> {
+        Self::open_retained_metadata(input, metadata_budget).await?.partition_page(after, page_size)
+    }
+
+    /// Observe original top-level IDs from the same authenticated manifest and
+    /// bounded first page, without assigning IDs from Arrow/declaration ordinals.
+    pub(crate) async fn retained_partition_page_with_fields(
+        input: SnapshotReadInput, metadata_budget: u64,
+    ) -> Result<(ManifestPartitionPage, Vec<ManifestSourceField>)> {
+        let session = Self::open_retained_metadata(input, metadata_budget).await?;
+        let fields = &session.manifest.schema.fields;
+        if fields.is_empty() || fields.len() > MAX_FIELDS {
+            return Err(invalid("Original manifest field roster exceeds its bound"));
+        }
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        let original_fields = fields.iter().map(|field| {
+            if field.id < 0 || field.name.trim().is_empty() || field.name.len() > 1024
+                || field.name.bytes().any(|byte| byte < 32 || byte == 127)
+                || !ids.insert(field.id) || !names.insert(field.name.as_str()) {
+                return Err(invalid("Invalid original manifest field identity"));
+            }
+            Ok(ManifestSourceField { field_id: field.id, name: field.name.clone() })
+        }).collect::<Result<Vec<_>>>()?;
+        Ok((session.partition_page(None, 1)?, original_fields))
+    }
+
+    async fn open_retained_metadata(input: SnapshotReadInput, metadata_budget: u64) -> Result<Arc<Self>> {
+        if !input.objects.is_empty() || !input.bases.is_empty() {
+            return Err(invalid("Retained metadata observation requires only its root-local manifest"));
+        }
+        Self::open_with(input, MAX_PARTITION_ROWS, metadata_budget, MAX_DECODED_BYTES, |original, manifest| {
+            let ReadMembership::CatalogV1 { id, schema_sha256 } = original else {
+                return Err(invalid("Retained metadata needs the catalog's original physical fence"));
+            };
+            manifest.schema.validate()?;
+            let schema = Schema::from(&manifest.schema);
+            if crate::physical_file::physical_shape_digest(&schema)? != schema_sha256 {
+                return Err(invalid("Manifest differs from its retained physical schema shape"));
+            }
+            Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
+        }).await
+    }
+
+    /// Resolve the exact selected Blob descriptor's physical prerequisites
+    /// without opening them, so the authority can hydrate only its original
+    /// accepted carrier/lineage/deletion receipts.
+    /// The actual SDK manifest supplies the logical name for its stable Blob field.
+    pub(crate) fn blob_field_name(&self, field_id: i32) -> Result<&str> {
+        self.manifest.schema.fields.iter().find(|field| field.id == field_id && field.is_blob_v2())
+            .map(|field| field.name.as_str())
+            .ok_or_else(|| invalid("Blob logical field is absent from its exact manifest"))
+    }
+
+    pub(crate) fn blob_descriptor_requirements(
+        &self, manifest_sha256: [u8; 32], partition_id: u64, field_id: i32,
+    ) -> Result<Vec<PartitionObjectRequirement>> {
+        use lance_table::format::{RowIdMeta, ROW_ID_FIELD_ID};
+        if manifest_sha256 != self.manifest_sha256 || !self.manifest.uses_stable_row_ids() {
+            return Err(invalid("Blob descriptor plan requires its immutable stable-row manifest"));
+        }
+        let field = self.manifest.schema.fields.iter().find(|field|
+            field.id == field_id && field.is_blob_v2())
+            .ok_or_else(|| invalid("Blob descriptor plan requires its accepted semantic field ID"))?;
+        let fragment_index = crate::fragment_page::find_fragment(&self.manifest.fragments, partition_id)
+            .ok_or_else(|| invalid("Blob descriptor plan requires its accepted fragment"))?;
+        let fragment = &self.manifest.fragments[fragment_index];
+        if !fragment.overlays.is_empty() || fragment.files.len() > MAX_PARTITION_REQUIREMENTS {
+            return Err(invalid("Blob descriptor plan requires one bounded ordinary fragment"));
+        }
+        let mut carriers = fragment.files.iter().filter(|file| file.fields.contains(&field.id));
+        let file = carriers.next().ok_or_else(|| invalid("Blob descriptor carrier is absent"))?;
+        if carriers.next().is_some() || file.file_version()? != lance_file::version::ConcreteFileVersion::V2_2 {
+            return Err(invalid("Blob descriptor carrier is not one exact V2.2 file"));
+        }
+        let mut selected = BTreeMap::new();
+        let mut add = |file: &lance_table::format::DataFile| -> Result<()> {
+            let path = self.objects.file_path(&self.manifest, file)?;
+            let bytes = file.file_size_bytes.get().map(|size| size.get());
+            if let Some(previous) = selected.insert((file.base_id, path), bytes) {
+                if previous != bytes { return Err(invalid("Blob prerequisite sizes disagree")); }
+            }
+            Ok(())
+        };
+        add(file)?;
+        match fragment.row_id_meta.as_ref() {
+            Some(RowIdMeta::Column) => {
+                let file = fragment.row_lineage_file(ROW_ID_FIELD_ID)?
+                    .ok_or_else(|| invalid("Blob stable row prerequisite is absent"))?;
+                add(file)?;
+            }
+            Some(RowIdMeta::Inline(_)) => (),
+            None => return Err(invalid("Blob stable row prerequisite is absent")),
+        }
+        if let Some(deletion) = fragment.deletion_file.as_ref().filter(|file| !file.is_inline()) {
+            let path = self.objects.deletion_path(&self.manifest, fragment.id, deletion)?;
+            if selected.insert((deletion.base_id, path), None).is_some() {
+                return Err(invalid("Blob deletion prerequisite overlaps a data carrier"));
+            }
+        }
+        Ok(selected.into_iter().map(|((base, path), expected_bytes)|
+            PartitionObjectRequirement { base, path, expected_bytes }).collect())
+    }
+
+    /// Freeze the actual required carrier selection under one joined task.
+    /// The original immutable manifest was already read; do not reopen it
+    /// or admit unrelated object receipts.
+    pub(crate) fn hydrate_blob_descriptor_receipts(
+        self: &mut Arc<Self>,
+        task: &Arc<JoinedReadTask>,
+        manifest_sha256: [u8; 32], partition_id: u64, field_id: i32,
+        receipts: HashMap<(Option<u32>, Path), ExactObject>,
+    ) -> Result<()> {
+        let required = self.blob_descriptor_requirements(manifest_sha256, partition_id, field_id)?;
+        require_joined_read_sources(task, &self.manifest_object, receipts.values())?;
+        if required.len() != receipts.len() || required.iter().any(|need|
+            receipts.get(&(need.base, need.path.clone())).is_none_or(|receipt|
+                receipt.location() != &need.path
+                    || need.expected_bytes.is_some_and(|bytes| bytes != receipt.size())))
+        {
+            return Err(invalid("Blob descriptor receipts differ from SDK-selected prerequisites"));
+        }
+        let session = Arc::get_mut(self).ok_or_else(|| invalid("Blob metadata session is already shared"))?;
+        if !session.objects.receipts.is_empty() || session.stable_rows.get().is_some() {
+            return Err(invalid("Blob metadata session already owns selected data receipts"));
+        }
+        session.objects.receipts = receipts;
+        Ok(())
+    }
+
+    /// Native Blob v2 selected-row route: one immutable manifest, exact
+    /// fragment/physical offset, stable row identity and persistent field ID.
+    /// Unlike the older stable-ID-only fixture API this does not build a
+    /// global row-ID index, so the bounded path scales with selected data.
+    pub(crate) async fn prepare_blob_at(
+        self: &Arc<Self>,
+        manifest_sha256: [u8; 32],
+        partition_id: u64,
+        physical_offset: u32,
+        stable_row_id: u64,
+        field_id: i32,
+    ) -> Result<Option<PreparedBlob>> {
+        if manifest_sha256 != self.manifest_sha256 {
+            return Err(invalid("Blob selection differs from its retained manifest"));
+        }
+        self.manifest_object.verify().await?;
+        let field = self.manifest.schema.fields.iter().find(|field| field.id == field_id)
+            .filter(|field| field.is_blob_v2())
+            .ok_or_else(|| invalid("Blob selection requires an exact accepted semantic field ID"))?;
+        let fragment_index = crate::fragment_page::find_fragment(&self.manifest.fragments, partition_id)
+            .ok_or_else(|| invalid("Blob selection requires an accepted fragment"))?;
+        let fragment = &self.manifest.fragments[fragment_index];
+        let metadata = MetadataReadBudget::new(self.metadata_budget);
+        let row = crate::row_lineage::select_exact_stable_row(
+            &self.manifest, &self.objects, self.membership.id(), fragment,
+            physical_offset, stable_row_id, self.row_budget, &metadata,
+        ).await?;
+        let (batch, location) = crate::physical_file::read_visible_blob_row_with_budget(
+            &self.objects, &self.manifest, self.membership.id(), &row, &field.name, metadata,
+        ).await?;
+        if batch.get_array_memory_size() > self.decoded_budget {
+            return Err(invalid("Selected descriptor exceeds its decoded memory grant"));
+        }
+        let descriptors = batch.column(0).as_any().downcast_ref::<StructArray>()
+            .ok_or_else(|| invalid("Exact selected Blob is not an accepted descriptor"))?;
+        let Some(descriptor) = blob_descriptor::decode(batch.schema().field(0), descriptors, 0)? else {
+            return Ok(None);
+        };
+        let target = blob_descriptor::select_from_file(
+            &self.objects, self.membership.id(), &row, &location, &descriptor,
+        )?;
+        Ok(Some(PreparedBlob {
+            target,
+            selection: BlobSelection {
+                manifest_sha256, partition_id, physical_offset,
+                stable_row_id, field_id,
+            },
+            session: self.clone(),
+        }))
+    }
+
     /// Resolve one qualified Blob through exact stable visibility and the
     /// accepted field's actual single carrier. Need no Arrow binary payload,
     /// provider-specific URI opening, listing or whole-object collection.
@@ -745,8 +1193,7 @@ impl SnapshotReadSession {
         self.manifest_object.verify().await?;
         let stable_rows = self.stable_scope().await?;
         let row = stable_rows.resolve(stable_row_id)?;
-        let address = row.address();
-        let (batch, field_id) = read_visible_blob_row(
+        let (batch, location) = read_visible_blob_row(
             &self.objects, &self.manifest, self.membership.id(), &row, column, self.metadata_budget,
         ).await?;
         let descriptors = batch
@@ -757,30 +1204,6 @@ impl SnapshotReadSession {
         let Some(descriptor) = blob_descriptor::decode(batch.schema().field(0), descriptors, 0)?
         else {
             return Ok(None);
-        };
-        let fragment = self
-            .manifest
-            .fragments
-            .iter()
-            .find(|fragment| fragment.id == u64::from(address.fragment_id()))
-            .ok_or_else(|| invalid("Blob row partition is absent"))?;
-        let mut files = fragment
-            .files
-            .iter()
-            .filter(|file| file.fields.contains(&(field_id as i32)));
-        let file = files
-            .next()
-            .ok_or_else(|| invalid("Missing exact Blob carrier"))?;
-        if files.next().is_some() {
-            return Err(invalid("Ambiguous exact Blob carrier"));
-        }
-        let location = DataFileLocation {
-            base: file.base_id,
-            path: self.objects.file_path(&self.manifest, file)?,
-            physical_rows: fragment
-                .physical_rows
-                .ok_or_else(|| invalid("Missing Blob row bound"))?
-                as u64,
         };
         blob_descriptor::resolve_from_file(
             &self.objects,
@@ -795,6 +1218,120 @@ impl SnapshotReadSession {
                 blob,
             })
         })
+    }
+}
+
+/// Persistent typed identity of a privately selected Blob descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BlobSelection {
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) partition_id: u64,
+    pub(crate) physical_offset: u32,
+    pub(crate) stable_row_id: u64,
+    pub(crate) field_id: i32,
+}
+
+/// One exact descriptor selection. This is a format dependency, not a
+/// provider read permission: opening still needs the original exact receipt.
+pub(crate) struct PreparedBlob {
+    target: blob_descriptor::BlobTarget,
+    selection: BlobSelection,
+    session: Arc<SnapshotReadSession>,
+}
+
+impl PreparedBlob {
+    pub(crate) fn selection(&self) -> &BlobSelection { &self.selection }
+    pub(crate) fn requirement(&self) -> &blob_descriptor::BlobRequirement {
+        self.target.requirement()
+    }
+
+    pub(crate) async fn open(self) -> Result<BlobRead> {
+        self.session.manifest_object.verify().await?;
+        let blob = self.target.resolve(&self.session.objects)?;
+        // Do not fetch any Blob payload when opening a descriptor/handle.
+        blob.object.verify().await?;
+        Ok(BlobRead { blob, session: self.session })
+    }
+
+    /// Production-shaped Native caller retains its existing joined task.
+    /// No private Blob handle may retire a shared storage owner.
+    pub(crate) async fn open_with_joined_task(self, task: &Arc<JoinedReadTask>) -> Result<BlobRead> {
+        require_joined_read_sources(task, &self.session.manifest_object,
+            self.session.objects.receipts.values())?;
+        self.open().await
+    }
+
+    /// Hydrate exactly one independently retained payload receipt under the
+    /// same task as the descriptor. No mutation of the original accepted
+    /// session, no duplicate lookup, no other path or provider owner.
+    pub(crate) async fn open_with_joined_payload(
+        self, task: &Arc<JoinedReadTask>, payload: ExactObject,
+    ) -> Result<BlobRead> {
+        require_joined_read_sources(task, &self.session.manifest_object,
+            self.session.objects.receipts.values())?;
+        let requirement = self.target.requirement();
+        let key = (requirement.base_id, requirement.object_path.clone());
+        if !payload.belongs_to_joined_task(task) || payload.location() != &key.1
+            || self.session.objects.receipts.contains_key(&key)
+        {
+            return Err(invalid("Blob payload receipt differs from its selected task or dependency"));
+        }
+        self.session.manifest_object.verify().await?;
+        let mut original = self.session.objects.clone();
+        original.receipts.insert(key, payload);
+        let blob = self.target.resolve(&original)?;
+        blob.object.verify().await?;
+        Ok(BlobRead { blob, session: self.session })
+    }
+}
+
+const MAX_BLOB_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Pull-based data cursor. No prefetch buffer or whole payload allocation.
+/// A cursor owns exactly one immutable range stream and stops permanently
+/// after EOF, error or explicit close by dropping it.
+pub(crate) struct BlobCursor {
+    stream: BlobRangeStream,
+    position: u64,
+    end: u64,
+    chunk_size: usize,
+    state: BlobCursorState,
+}
+
+#[derive(Clone, Copy)]
+enum BlobCursorState { Active, Eof, Failed }
+
+impl BlobCursor {
+    pub(crate) fn position(&self) -> u64 { self.position }
+
+    pub(crate) async fn next(&mut self) -> Result<Option<bytes::Bytes>> {
+        match self.state {
+            BlobCursorState::Eof => return Ok(None),
+            BlobCursorState::Failed => return Err(invalid("Selected Blob cursor is terminal after a read failure")),
+            BlobCursorState::Active => (),
+        }
+        // The SDK stream only advances on this explicit pull. No independent
+        // consumer task can accumulate unconsumed chunks in background.
+        let result = self.stream.try_next().await;
+        match result {
+            Ok(Some(bytes)) if !bytes.is_empty() && bytes.len() <= self.chunk_size
+                && self.position.checked_add(bytes.len() as u64).is_some_and(|next| next <= self.end) => {
+                    self.position += bytes.len() as u64;
+                    Ok(Some(bytes))
+            }
+            Ok(None) if self.position == self.end => {
+                self.state = BlobCursorState::Eof;
+                Ok(None)
+            }
+            Ok(_) => {
+                self.state = BlobCursorState::Failed;
+                Err(invalid("Selected Blob stream differs from admitted bounded range"))
+            }
+            Err(error) => {
+                self.state = BlobCursorState::Failed;
+                Err(error.into())
+            }
+        }
     }
 }
 
@@ -826,6 +1363,40 @@ impl Stream for BlobRangeStream {
 impl BlobRead {
     pub(crate) fn size(&self) -> u64 {
         self.blob.size()
+    }
+
+    pub(crate) async fn cursor(
+        &self, relative: Range<u64>, chunk_size: usize,
+    ) -> Result<BlobCursor> {
+        if chunk_size == 0 || chunk_size > MAX_BLOB_CHUNK.min(self.session.decoded_budget) {
+            return Err(invalid("Blob cursor chunk exceeds its granted decoded memory"));
+        }
+        let position = relative.start;
+        let end = relative.end;
+        let stream = self.stream_range(relative, chunk_size).await?;
+        Ok(BlobCursor { stream, position, end, chunk_size, state: BlobCursorState::Active })
+    }
+
+    /// Stateless bounded random access to this same resolved slice. Like
+    /// sequential reads, this cannot open another provider URI or row.
+    pub(crate) async fn read_at(&self, position: u64, length: usize) -> Result<bytes::Bytes> {
+        if length == 0 {
+            // Zero-byte reads still need to stay within this logical slice.
+            if position > self.size() { return Err(invalid("Blob random range exceeds selected bytes")); }
+            self.session.manifest_object.verify().await?;
+            self.blob.object.verify().await?;
+            return Ok(bytes::Bytes::new());
+        }
+        let end = position.checked_add(length as u64)
+            .ok_or_else(|| invalid("Blob random range overflow"))?;
+        let mut cursor = self.cursor(position..end, length).await?;
+        let bytes = cursor.next().await?
+            .filter(|bytes| bytes.len() == length)
+            .ok_or_else(|| invalid("Blob random range returned incomplete bytes"))?;
+        if cursor.next().await?.is_some() {
+            return Err(invalid("Blob random range returned another page"));
+        }
+        Ok(bytes)
     }
 
     pub(crate) async fn stream_range(

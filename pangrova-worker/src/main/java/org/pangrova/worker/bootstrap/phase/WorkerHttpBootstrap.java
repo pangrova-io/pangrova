@@ -1,5 +1,10 @@
 package org.pangrova.worker.bootstrap.phase;
 
+import org.pangrova.protocol.storage.ExactStagePreparationQualification;
+import org.pangrova.common.enums.StagePublicationMode;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.worker.copy.StagePreparationHost;
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.enums.ClusterNodeType;
 
 import java.net.InetAddress;
@@ -23,6 +28,7 @@ import org.pangrova.worker.WorkerComponents;
 import org.pangrova.worker.bootstrap.config.WorkerBootstrapConfig;
 import org.pangrova.worker.copy.CopyStageLeases;
 import org.pangrova.worker.dataset.NativeDatasetControlService;
+import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.worker.file.FileSpaceFileResource;
 import org.pangrova.worker.bootstrap.ownership.WorkerComponentRefs;
 import org.pangrova.worker.bootstrap.lifecycle.WorkerShutdownSequence;
@@ -76,10 +82,10 @@ public final class WorkerHttpBootstrap {
             CopyStageLeases stageLeases = null;
             FileSpaceFileResource fileSpace = null;
             WorkerHttpServer server;
+            var controlPort = new java.util.concurrent.atomic.AtomicInteger();
             try {
-                control = datasetControl(refs);
-                stageLeases = copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
-                        WorkerHttpBootstrap.class.getClassLoader()));
+                control = datasetControl(config, workerHost, controlPort::get, refs);
+                stageLeases = copyStageLeases(config, refs);
                 fileSpace = buildFileSpaceResource(config, fileAudit);
                 server = new WorkerHttpServer(
                             httpConfig,
@@ -98,6 +104,7 @@ public final class WorkerHttpBootstrap {
             }
             // The server owns each endpoint once constructed, including failed starts.
             server.start();
+            controlPort.set(server.getPort());
             refs.setHttpServer(server);
             refs.setWorker(new PangrovaWorker(new WorkerComponents(refs.taskManager())));
             LOG.info(
@@ -131,6 +138,33 @@ public final class WorkerHttpBootstrap {
             return new FileSpaceFileResource(accessors, secret, fileAudit);
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(failure, accessors);
+            throw failure;
+        }
+    }
+
+    static CopyStageLeases copyStageLeases(WorkerBootstrapConfig config, WorkerComponentRefs refs) {
+        var exact = refs.exactStagePreparation();
+        if (exact.isEmpty()) {
+            return copyStageLeases(config, ServiceLoader.load(BlobStorageFactory.class,
+                    WorkerHttpBootstrap.class.getClassLoader()));
+        }
+        ExactStagePreparationQualification role = exact.orElseThrow();
+        if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                || !role.matchesInventory(CapabilityInventoryCodec.decode(refs.nativeCapabilityInventory()))) {
+            throw new IllegalStateException("Exact FILE preparation requires the accepted registered Worker");
+        }
+        var admissions = new org.pangrova.worker.copy.CopySourceReadClient(
+                config.coordinatorUrl(), config.internalAuthSecret());
+        var leases = StagePreparationHost.openExact(config.fileStorageConfig(), admissions);
+        try {
+            var capability = leases.stagePreparationCapability().orElseThrow();
+            if (!capability.matches(StagePublicationMode.EXACT_VERSIONED, role.backendSha256())
+                    || leases.supportsNativeInputs()) {
+                throw new IllegalStateException("Exact FILE preparation differs from the accepted destination");
+            }
+            return leases;
+        } catch (RuntimeException | Error failure) {
+            closeAfterFailure(failure, leases);
             throw failure;
         }
     }
@@ -210,14 +244,79 @@ public final class WorkerHttpBootstrap {
                 security.copyTaskTlsPort());
     }
 
-    private static NativeDatasetControlService datasetControl(
-            WorkerComponentRefs refs) {
-        if (refs.catalogResourceResolver()
-                instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs) {
-            return new NativeDatasetControlService(
-                    refs.taskManager(), catalogs, refs.nativeAllocationListener());
+    private static NativeDatasetControlService datasetControl(WorkerBootstrapConfig config, String host,
+            java.util.function.IntSupplier boundPort, WorkerComponentRefs refs) {
+        if (!(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime catalogs)) {
+            return null;
         }
-        return null;
+        var memory = refs.nativeAllocationListener();
+        var transport = refs.ordinaryPublicationTransport();
+        if (transport.isEmpty()) return new NativeDatasetControlService(refs.taskManager(), catalogs, memory);
+        if (!refs.nativeAvailable() || memory == null) {
+            throw new IllegalStateException("Enrolled ordinary publication requires its real Native memory owner");
+        }
+        var ordinary = new OrdinaryPublicationControl(config.workerId(),
+                refs.taskManager().workerExecutionIdentity().toProto(),
+                () -> registeredControlEndpoint(host, boundPort.getAsInt()),
+                transport.orElseThrow(), OrdinaryPublicationControl::nativeCandidate, memory);
+        var realtime = refs.realtimeEventProof().map(proof ->
+                new org.pangrova.worker.dataset.NativeRealtimeEventControl(config.workerId(), refs.taskManager(),
+                        catalogs, memory, proof)).orElse(null);
+        org.pangrova.worker.dataset.NativeRealtimeHistoryControl history = null;
+        org.pangrova.worker.dataset.NativeOfficialIndexControl officialIndex = null;
+        org.pangrova.worker.dataset.NativeOfficialIndexReadControl officialRead = null;
+        try {
+            var build = refs.officialIndexQualification(
+                    LanceIndexQualificationRole.BUILD);
+            var observe = refs.officialIndexQualification(
+                    LanceIndexQualificationRole.INDEPENDENT_OBSERVE);
+            var read = refs.officialIndexQualification(
+                    LanceIndexQualificationRole.SELECTED_READ);
+            if (build.isPresent() || observe.isPresent() || read.isPresent()) {
+                var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                        refs.nativeCapabilityInventory());
+                if (build.isPresent() || observe.isPresent()) {
+                    officialIndex = new org.pangrova.worker.dataset.NativeOfficialIndexControl(config.workerId(),
+                            refs.taskManager(), catalogs, memory, refs.officialIndexProof().orElseThrow(),
+                            build, observe, actual);
+                }
+                if (read.isPresent()) {
+                    officialRead = new org.pangrova.worker.dataset.NativeOfficialIndexReadControl(config.workerId(),
+                            refs.taskManager(), catalogs, memory, read.orElseThrow(), actual);
+                }
+            }
+            if (refs.realtimeHistoryQualification().isPresent()) {
+                var qualification = refs.realtimeHistoryQualification().orElseThrow();
+                var stores = org.pangrova.worker.file.ObjectStoreAccessorFactory.discover();
+                try {
+                    history = new org.pangrova.worker.dataset.NativeRealtimeHistoryControl(config.workerId(),
+                            refs.taskManager(), catalogs, memory, stores, qualification::supports);
+                } catch (RuntimeException | Error failure) {
+                    closeAfterFailure(failure, stores);
+                    throw failure;
+                }
+            }
+            // A Worker cannot authorize a release: original Coordinator proof is required for every READ.
+            var ossBlobRead = refs.originalOssBlobReadQualification().map(qualification ->
+                    new org.pangrova.worker.dataset.NativeOssBlobReadControl(config.workerId(), refs.taskManager(),
+                            qualification, org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                                    refs.nativeCapabilityInventory()))).orElse(null);
+            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null,
+                    realtime, officialIndex, officialRead, ossBlobRead, history);
+        } catch (RuntimeException | Error failure) {
+            closeAfterFailure(failure, history, officialRead, officialIndex, realtime, ordinary);
+            throw failure;
+        }
+    }
+
+    /** Uses the actual started port and the same advertised host sent by the heartbeat registration. */
+    private static java.net.URI registeredControlEndpoint(String host, int port) {
+        if (port <= 0) throw new IllegalStateException("No live Worker HTTP endpoint");
+        try {
+            return new java.net.URI("http", null, host, port, "/v1/native-dataset/control", null, null);
+        } catch (java.net.URISyntaxException invalid) {
+            throw new IllegalStateException("Invalid registered Worker HTTP endpoint", invalid);
+        }
     }
 
     /**

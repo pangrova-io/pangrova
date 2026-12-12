@@ -10,7 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "pangrova/protocol/v2/execution_binding.pb.h"
 #include "engine/split/SplitConfig.h"
 
@@ -26,7 +26,7 @@ namespace pangrova::artifact {
 struct ArtifactRetrievalPreparation final {
   std::unordered_map<std::string, std::vector<split::SplitConfig>>
       split_overrides;
-  std::vector<MaterializedArtifact> leases;
+  std::vector<resource::MaterializedArtifact> leases;
   uint64_t downloaded_bytes{0};
 };
 

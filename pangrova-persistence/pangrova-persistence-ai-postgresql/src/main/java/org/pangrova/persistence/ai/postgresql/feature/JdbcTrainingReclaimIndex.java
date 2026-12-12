@@ -49,8 +49,8 @@ final class JdbcTrainingReclaimIndex {
         }
         var manifest = published.orElseThrow(() ->
                 new IllegalStateException("Historical Dataset reclaim needs its manifest"));
-        JdbcTrainingReadIndex.requirePublishedIdentity(connection, version.definition().key(), version,
-                version.export().orElseThrow(), manifest, "RETIRED");
+        JdbcTrainingReadIndex.requireRetiredIdentity(connection, version.definition().key(), version,
+                version.export().orElseThrow(), manifest);
         JdbcTrainingReadIndex.requireCompletePages(connection, version);
         var originals = new ArrayList<GenerationOutput>();
         try (var query = connection.prepareStatement("""

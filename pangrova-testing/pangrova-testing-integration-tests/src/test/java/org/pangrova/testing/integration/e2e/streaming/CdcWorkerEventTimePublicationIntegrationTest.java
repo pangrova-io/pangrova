@@ -396,7 +396,7 @@ class CdcWorkerEventTimePublicationIntegrationTest extends ContainerTestBase {
                 assertThat(backend.awaitFinished(handle, 40_000)).isTrue();
                 var terminal = TaskReport.parseFrom(backend.getTaskStatus(handle));
                 var write = terminal.getState() == TaskState.TASK_STATE_FINISHED
-                        ? new WriteResultDescriptor(List.of(), 0, 0, new byte[0], backend.getCommitFragments(handle)) : null;
+                        ? new WriteResultDescriptor(new byte[0], backend.getCommitFragments(handle)) : null;
                 byte[] raw = backend.release(handle).orElseThrow();
                 var report = TaskStatusReport.fromAttempt(attempt, "CDC_INGEST", "worker-" + index,
                         terminal.getState().name().substring("TASK_STATE_".length()), null,

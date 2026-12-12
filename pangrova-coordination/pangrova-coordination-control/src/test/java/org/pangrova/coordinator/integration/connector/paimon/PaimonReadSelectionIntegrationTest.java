@@ -237,7 +237,7 @@ class PaimonReadSelectionIntegrationTest {
                         narrowedHandle.snapshotId(), ((org.pangrova.connector.paimon.handle.PaimonTableHandle)
                                 currentSelector).rowTypeJson(), narrowedHandle.primaryKeys(),
                         narrowedHandle.partitionKeys(), narrowedHandle.properties(), narrowedHandle.pushedLimit(),
-                        narrowedHandle.incrementalRange());
+                        narrowedHandle.incrementalRange(), narrowedHandle.retainedTag());
                 assertThatThrownBy(() -> metadata.bindRead(actor, forged)).hasMessageContaining("first-access binding");
             } finally {
                 query.seal();
@@ -329,7 +329,7 @@ class PaimonReadSelectionIntegrationTest {
         var query = new TestConnectorQuery("read", "reader", "tenant", Map.of());
         var session = query.session("bound", "db");
         registry.beginQuery(query.authority());
-        var manager = new PaimonSplitManager(catalog, registry);
+        var manager = new PaimonSplitManager(metadata.getCatalogName(), catalog, registry);
         List<org.pangrova.protocol.v2.DataSplit> result = new ArrayList<>();
         try {
             var source = manager.getBoundSplits(ConnectorTransactionHandle.empty(), session, metadata, binding,

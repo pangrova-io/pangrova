@@ -579,6 +579,7 @@ public final class LanceManagedSourceFixture {
             case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
             case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
             case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
+            case DELETE -> throw new IllegalArgumentException("Row deletion has no distributed write binding");
         };
     }
 

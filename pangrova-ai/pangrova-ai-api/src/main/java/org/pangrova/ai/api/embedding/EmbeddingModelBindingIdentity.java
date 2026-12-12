@@ -24,8 +24,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Locale;
-
-import org.pangrova.ai.api.model.AiModelDescriptor;
+import java.util.Map;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
 
@@ -51,21 +50,27 @@ public final class EmbeddingModelBindingIdentity {
                         model.queryPrefix(), model.documentPrefix()));
     }
 
-    /** Computes the Worker-side identity from one canonical configured model. */
-    public static byte[] sha256(AiModelDescriptor model) {
-        if (model == null) {
-            throw new IllegalArgumentException("model must not be null");
+    /**
+     * Computes the Worker-side identity from one configured model deployment.
+     *
+     * <p>Accepts the deployment's own declaration fields rather than a model descriptor type so the embedding
+     * contract stays the single owner of the serving property names. The bytes match
+     * {@link #sha256(EmbeddingModelDescriptor)} for the same logical deployment, which is what lets the
+     * catalog persist this digest as an execution fence.</p>
+     */
+    public static byte[] sha256(String provider, String endpoint, String secretReference,
+            Map<String, String> modelProperties) {
+        if (modelProperties == null) {
+            throw new IllegalArgumentException("modelProperties must not be null");
         }
         return sha256(
-                new ModelRoute(
-                        model.provider(), model.endpoint().toString(),
-                        model.secretReference()),
+                new ModelRoute(provider, endpoint, secretReference),
                 new EmbeddingServingContract(
-                        positiveInt(model, "embedding-dimension"),
-                        positiveInt(model, "max-batch-size"),
-                        required(model, "max-requests-per-second"),
-                        model.properties().getOrDefault("query-prefix", ""),
-                        model.properties().getOrDefault("document-prefix", "")));
+                        positiveInt(modelProperties, "embedding-dimension"),
+                        positiveInt(modelProperties, "max-batch-size"),
+                        required(modelProperties, "max-requests-per-second"),
+                        modelProperties.getOrDefault("query-prefix", ""),
+                        modelProperties.getOrDefault("document-prefix", "")));
     }
 
     private static byte[] sha256(
@@ -108,17 +113,17 @@ public final class EmbeddingModelBindingIdentity {
         return HexFormat.of().formatHex(digest.digest());
     }
 
-    private static int positiveInt(AiModelDescriptor model, String property) {
+    private static int positiveInt(Map<String, String> properties, String property) {
         try {
-            return requirePositive(Integer.parseInt(required(model, property)), property);
+            return requirePositive(Integer.parseInt(required(properties, property)), property);
         } catch (NumberFormatException failure) {
             throw new IllegalArgumentException(
                     "model property must be an integer: " + property, failure);
         }
     }
 
-    private static String required(AiModelDescriptor model, String property) {
-        return requireText(model.properties().get(property), property);
+    private static String required(Map<String, String> properties, String property) {
+        return requireText(properties.get(property), property);
     }
 
     private static String canonicalPositiveDecimal(String value) {

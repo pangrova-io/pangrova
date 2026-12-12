@@ -19,6 +19,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TaskStatusWireTest {
+    @org.junit.jupiter.api.Test
+    void everyCanonicalTaskKindHasAnHttpDeliveryRole() {
+        for (var kind : org.pangrova.protocol.v2.TaskKind.values()) {
+            if (kind == org.pangrova.protocol.v2.TaskKind.TASK_KIND_UNSPECIFIED
+                    || kind == org.pangrova.protocol.v2.TaskKind.UNRECOGNIZED) {
+                continue;
+            }
+            var task = SubmitTaskRequest.from(org.pangrova.protocol.v2.TaskRequest.newBuilder()
+                    .setTaskKind(kind).build());
+            org.junit.jupiter.api.Assertions.assertDoesNotThrow(() ->
+                    org.pangrova.protocol.http.TaskRole.valueOf("TASK_ROLE_" + task.taskType()), kind.name());
+        }
+    }
+
     private static final TaskAttemptId ATTEMPT = TaskAttemptId.newBuilder().setTaskId("task")
             .setQueryOrJobId("query").setPlanEpoch(1).setFencingToken(2).setControlEpoch(3).build();
 
@@ -56,7 +70,7 @@ class TaskStatusWireTest {
     void writeDeliveryPreservesOpaqueCommitEvidenceAndSupplementalStats() throws Exception {
         var terminal = TaskReport.newBuilder().setAttempt(ATTEMPT)
                 .setState(TaskState.TASK_STATE_FINISHED).build();
-        var write = new WriteResultDescriptor(List.of(), 80, 512, new byte[]{1, 2},
+        var write = new WriteResultDescriptor(new byte[]{1, 2},
                 List.of(new byte[]{5, (byte) 0x80}, new byte[]{7}));
         var stats = NativeTaskStats.newBuilder().setRowsWritten(80).build();
         var report = TaskStatusReport.fromAttempt(ATTEMPT, "WRITE", "worker", "FINISHED",

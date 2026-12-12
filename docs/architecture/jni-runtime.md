@@ -44,6 +44,26 @@ parsed by C++ classes generated from the exact same canonical descriptor. There
 is no v1 fallback, version negotiation, dual parser or compatibility shim.
 Manual cross-file alignment is not an accepted mechanism.
 
+Native schema fingerprinting validates the installed catalog revision, its tenant
+and principal, then passes only catalog and tenant identity to JNI. The Worker
+computes Arrow and managed Blob input schemas in memory. Storage operations
+acquire their own operation-specific provider leases. A Worker with the Native
+OSS reader checks for an OSS warehouse with a bucket, exclusive OSS settings,
+an HTTPS endpoint and a region before granting storage access. The exact read
+then validates the versioned object against the admitted warehouse and root.
+For a managed Blob copy, the Worker reserves the full payload before opening
+the object. It separately accounts for the exact-version HEAD that verifies
+the size and encryption policy before the first range GET.
+
+For an original Arrow write, the Worker obtains nested field names from the
+Substrait DML root. It binds the computed Velox batch to those names before
+checking the connector's frozen Arrow layout and writing the retained segments.
+The binding preserves the original buffers and validates scalar representations.
+For every Lance sink the Java Worker compares the requested schema profile
+and the presence of an ordinary file plan with the decoded connector allocation
+before admitting Native work. This check also applies to original Arrow writes
+and realtime CREATE.
+
 ### 1.3 Messages That Cross the JNI Boundary
 
 | Message family | Direction | Contract |

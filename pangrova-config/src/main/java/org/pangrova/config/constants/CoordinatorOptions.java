@@ -88,6 +88,13 @@ public final class CoordinatorOptions {
                     .withDescription("Coordinator-only signing key for query owner forwarding")
                     .build();
 
+    /** Optional trusted deployment enrollment for the existing ordinary task receipt endpoint. */
+    public static final ConfigOption<String> ORDINARY_FILE_PEER_ROSTER =
+            ConfigOptions.key("coordinator.task.file-custody.peer-roster")
+                    .stringType().defaultValue("")
+                    .withDescription("Absolute path to the ordinary task mTLS port and pinned Worker incarnations")
+                    .build();
+
     public static final ConfigOption<Boolean> TRANSPORT_TLS_ENABLED =
             ConfigOptions.key("coordinator.transport.tls.enabled")
                     .booleanType()
@@ -240,10 +247,25 @@ public final class CoordinatorOptions {
             .withDescription("Installed worker placement strategy used to rank eligible workers")
             .build();
 
+    public static final ConfigOption<String> COMPACTION_DEPLOYMENT_PROVIDER = ConfigOptions.key(
+            "coordinator.compaction.deployment-provider")
+            .stringType()
+            .defaultValue("disabled")
+            .withDescription("Explicit installed provider for qualified distributed compaction deployment")
+            .build();
+
     public static final ConfigOption<Duration> QUERY_TIMEOUT = ConfigOptions.key("coordinator.query.timeout")
             .durationType()
             .defaultValue(Duration.ofMinutes(5))
             .withDescription("Maximum query execution time before timeout")
+            .build();
+
+    public static final ConfigOption<Boolean> QUERY_ADAPTIVE_ENABLED =
+            ConfigOptions.key("coordinator.query.adaptive.enabled")
+            .booleanType()
+            .defaultValue(true)
+            .withDescription("Enable adaptive query execution: partition coalescing, skew handling "
+                    + "and broadcast switching")
             .build();
 
     public static final ConfigOption<Integer> QUERY_MAX_CONCURRENT =
@@ -260,6 +282,27 @@ public final class CoordinatorOptions {
                     .defaultValue(8L * 1024 * 1024 * 1024)
                     .withDescription("Maximum spill bytes per task; zero disables task spilling. "
                             + "Requires worker.spill.directory and is bounded by Worker-local policy.")
+                    .build();
+
+    /** Explicit I/O grant for each retained Dataset compute task, independent of its memory allowance. */
+    public static final ConfigOption<Long> REALTIME_EVENT_READ_BYTES_PER_TASK =
+            ConfigOptions.key("coordinator.cdc.event-stage.read.max-bytes-per-task")
+                    .longType().defaultValue(0L)
+                    .withDescription("Exact original event staging version readback bytes per task; zero disables.")
+                    .build();
+
+    public static final ConfigOption<Long> REALTIME_EVENT_WRITE_BYTES_PER_TASK =
+            ConfigOptions.key("coordinator.cdc.event-stage.write.max-bytes-per-task")
+                    .longType().defaultValue(0L)
+                    .withDescription("Exact original event staging write bytes per task; zero disables.")
+                    .build();
+
+    public static final ConfigOption<Long> TRAINING_DATASET_SOURCE_READ_BYTES_PER_TASK =
+            ConfigOptions.key("coordinator.training-dataset.source-read.max-bytes-per-task")
+                    .longType()
+                    .defaultValue(0L)
+                    .withDescription("Exact retained source read bytes per compute task; zero is unavailable. "
+                            + "Requires independent same-release Native qualification.")
                     .build();
 
     // ---- Worker Management ----

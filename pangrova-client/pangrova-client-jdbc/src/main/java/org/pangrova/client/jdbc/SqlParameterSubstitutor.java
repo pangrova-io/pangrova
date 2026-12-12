@@ -8,7 +8,16 @@ import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
 import java.sql.Timestamp;
+import java.time.Instant;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.OffsetDateTime;
+import java.time.OffsetTime;
+import java.time.ZonedDateTime;
+import java.util.HexFormat;
 import java.util.Map;
+import java.util.UUID;
 
 /**
  * Inlines bound parameter values into SQL text with SQL-safe escaping.
@@ -73,13 +82,26 @@ final class SqlParameterSubstitutor {
             return "NULL";
         }
         String typed = toTypedLiteral(value);
-        if (typed != null) {
-            return typed;
+        if (typed == null) {
+            // Rendering toString() as a string literal would send a value the caller never chose a type for,
+            // and the engine would either reject it or coerce it into a column of a different domain.
+            throw new SQLException("A parameter of class " + value.getClass().getName()
+                    + " has no SQL literal form in this driver; bind a value of an admitted class, or"
+                    + " convert it to String, byte[] or a temporal type first", "07006");
         }
-        return "'" + value.toString().replace("'", "''") + "'";
+        return typed;
     }
 
     private static String toTypedLiteral(Object value) throws SQLException {
+        if (value instanceof JdbcArrayParameter array) {
+            return array.render(SqlParameterSubstitutor::toLiteral);
+        }
+        if (value instanceof byte[] bytes) {
+            return "X'" + HexFormat.of().formatHex(bytes) + "'";
+        }
+        if (value instanceof UUID uuid) {
+            return "UUID '" + uuid + "'";
+        }
         if (value instanceof Boolean b) {
             return b ? "TRUE" : "FALSE";
         }
@@ -127,14 +149,37 @@ final class SqlParameterSubstitutor {
 
     private static String toTemporalLiteral(Object value) throws SQLException {
         try {
+            if (value instanceof LocalDate date) {
+                return "DATE '" + date + "'";
+            }
+            if (value instanceof LocalDateTime timestamp) {
+                return JdbcTemporalLiterals.timestamp(timestamp);
+            }
             if (value instanceof Date d) {
                 return "DATE '" + Date.valueOf(d.toLocalDate()) + "'";
             }
             if (value instanceof Timestamp ts) {
-                return "TIMESTAMP '" + Timestamp.valueOf(ts.toLocalDateTime()) + "'";
+                return JdbcTemporalLiterals.timestamp(ts.toLocalDateTime());
             }
             if (value instanceof Time t) {
-                return "TIME '" + Time.valueOf(t.toLocalTime()) + "'";
+                return JdbcTemporalLiterals.time(t.toLocalTime());
+            }
+            if (value instanceof LocalTime time) {
+                return JdbcTemporalLiterals.time(time);
+            }
+            if (value instanceof OffsetDateTime zoned) {
+                return JdbcTemporalLiterals.timestampTz(zoned);
+            }
+            if (value instanceof ZonedDateTime zoned) {
+                return JdbcTemporalLiterals.timestampTz(zoned.toInstant());
+            }
+            if (value instanceof Instant instant) {
+                return JdbcTemporalLiterals.timestampTz(instant);
+            }
+            if (value instanceof OffsetTime) {
+                // The engine stores time of day without a zone, so a zone-bearing time has no target type
+                // and cannot be projected into SQL text without silently dropping its offset.
+                throw new SQLException("TIME WITH TIME ZONE parameters have no SQL literal form", "07006");
             }
         } catch (RuntimeException failure) {
             throw new SQLException("Invalid temporal parameter", "07006", failure);

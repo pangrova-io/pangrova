@@ -1,0 +1,593 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="2060" height="3930" viewBox="0 0 2060 3930" role="img" aria-labelledby="t d">
+<title id="t">Pangrova system panorama</title>
+<desc id="d">Runtime processes, Maven module layering, statement lifecycle, native targets, and external state ownership on one canvas.</desc>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#F7F5FF"/><stop offset="55%" stop-color="#F8FAFC"/><stop offset="100%" stop-color="#F1F7FB"/></linearGradient>
+<filter id="shadow" x="-10%" y="-10%" width="120%" height="130%"><feDropShadow dx="0" dy="6" stdDeviation="9" flood-color="#1E1B4B" flood-opacity="0.10"/></filter>
+<marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#7C3AED"/></marker>
+<marker id="arrowAmber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#D97706"/></marker>
+<marker id="arrowGreen" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#34D399"/></marker>
+<marker id="arrowRose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#E11D48"/></marker>
+<marker id="arrowTeal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#0D9488"/></marker>
+</defs>
+<rect width="2060" height="3930" fill="url(#bg)"/>
+<g font-family="ui-sans-serif, -apple-system, 'Segoe UI', Roboto, Arial, sans-serif">
+<text x="60" y="74" font-size="34" font-weight="800" fill="#111827">Pangrova system panorama</text>
+<text x="60" y="104" font-size="16" fill="#64748B">Runtime topology · Maven module layering (131 artifacts) · statement lifecycle · Java/Native and external-state boundary</text>
+<rect x="60" y="150" width="48" height="31" rx="9" fill="#1E1B4B"/>
+<text x="84" y="171" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">1</text>
+<text x="124" y="173" font-size="22" font-weight="800" fill="#111827">Runtime topology</text>
+<text x="124" y="193" font-size="13.5" fill="#64748B">Four deployable JVM processes. Only standalone hosts two roles in one JVM; the Coordinator production classpath excludes Worker and JNI.</text>
+<rect x="60" y="212" width="1940" height="168" rx="16" fill="#FAFCFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="239" font-size="16" font-weight="800" fill="#2563EB">CLIENTS AND INGRESS</text>
+<rect x="68" y="274" width="305" height="92" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="274" width="4" height="92" rx="2" fill="#2563EB"/>
+<text x="84" y="298" font-size="14.5" font-weight="700" fill="#111827">JDBC driver</text>
+<text x="84" y="318" font-size="12.5" fill="#64748B">client-jdbc · java.sql</text>
+<text x="84" y="336" font-size="12.5" fill="#64748B">REST submit + Flight read</text>
+<rect x="392" y="274" width="305" height="92" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="392" y="274" width="4" height="92" rx="2" fill="#2563EB"/>
+<text x="408" y="298" font-size="14.5" font-weight="700" fill="#111827">HTTP REST SDK</text>
+<text x="408" y="318" font-size="12.5" fill="#64748B">client-http · PangrovaRestClient</text>
+<text x="408" y="336" font-size="12.5" fill="#64748B">/v1/sql-sessions · /v1/query/submit</text>
+<rect x="716" y="274" width="305" height="92" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="716" y="274" width="4" height="92" rx="2" fill="#2563EB"/>
+<text x="732" y="298" font-size="14.5" font-weight="700" fill="#111827">CLI</text>
+<text x="732" y="318" font-size="12.5" fill="#64748B">client-cli REPL</text>
+<text x="732" y="336" font-size="12.5" fill="#64748B">interactive + scripted</text>
+<rect x="1040" y="274" width="305" height="92" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.4" stroke-dasharray="8 6"/>
+<rect x="1040" y="274" width="4" height="92" rx="2" fill="#2563EB"/>
+<text x="1056" y="298" font-size="14.5" font-weight="700" fill="#111827">Python / REST clients</text>
+<text x="1056" y="318" font-size="12.5" fill="#64748B">documented SDK</text>
+<text x="1056" y="336" font-size="12.5" fill="#64748B">outside the Maven reactor</text>
+<rect x="1364" y="274" width="305" height="92" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1364" y="274" width="4" height="92" rx="2" fill="#D97706"/>
+<text x="1380" y="298" font-size="14.5" font-weight="700" fill="#111827">Kafka CDC ingress</text>
+<text x="1380" y="318" font-size="12.5" fill="#64748B">streaming-source-kafka</text>
+<text x="1380" y="336" font-size="12.5" fill="#64748B">Debezium · Canal · Maxwell</text>
+<rect x="1688" y="274" width="305" height="92" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1688" y="274" width="4" height="92" rx="2" fill="#0D9488"/>
+<text x="1704" y="298" font-size="14.5" font-weight="700" fill="#111827">Model providers</text>
+<text x="1704" y="318" font-size="12.5" fill="#64748B">ai-openai · ai-qwen (SPI)</text>
+<text x="1704" y="336" font-size="12.5" fill="#64748B">governed calls from Worker JVM</text>
+<line x1="520" y1="380" x2="520" y2="408" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrow)"/>
+<text x="532.0" y="398.0" font-size="12.5" font-weight="700" fill="#2563EB">HTTP :8080</text>
+<rect x="60" y="412" width="1940" height="424" rx="16" fill="#FBFAFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="439" font-size="16" font-weight="800" fill="#7C3AED">COORDINATOR PROCESS — Java control plane</text>
+<text x="82" y="458" font-size="12.5" fill="#64748B">PangrovaCoordinatorMain · server-coordinator · HTTP :8080 · bounded ack Flight :0 · role = QUERY | MAINTENANCE | COMBINED</text>
+<rect x="68" y="474" width="618" height="118" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="474" width="4" height="118" rx="2" fill="#7C3AED"/>
+<text x="84" y="498" font-size="15" font-weight="700" fill="#111827">Parse and dispatch</text>
+<text x="84" y="518" font-size="12.5" fill="#64748B">parser (ANTLR) · AST · recovery · format</text>
+<text x="84" y="538" font-size="12.5" fill="#64748B">StatementDispatcher routes DDL / DML / query</text>
+<rect x="706" y="474" width="618" height="118" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="706" y="474" width="4" height="118" rx="2" fill="#7C3AED"/>
+<text x="722" y="498" font-size="15" font-weight="700" fill="#111827">Plan and optimize</text>
+<text x="722" y="518" font-size="12.5" fill="#64748B">planner · SqlCompiler + PangrovaPlanner</text>
+<text x="722" y="538" font-size="12.5" fill="#64748B">Calcite rules/cost · AQE · Substrait emit</text>
+<rect x="1344" y="474" width="618" height="118" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1344" y="474" width="4" height="118" rx="2" fill="#7C3AED"/>
+<text x="1360" y="498" font-size="15" font-weight="700" fill="#111827">Metadata and catalogs</text>
+<text x="1360" y="518" font-size="12.5" fill="#64748B">metadata-catalog + metadata-api</text>
+<text x="1360" y="538" font-size="12.5" fill="#64748B">DDL · projections · revision fencing</text>
+<rect x="68" y="604" width="618" height="118" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="604" width="4" height="118" rx="2" fill="#7C3AED"/>
+<text x="84" y="628" font-size="15" font-weight="700" fill="#111827">Admit and place</text>
+<text x="84" y="648" font-size="12.5" fill="#64748B">scheduler-policy · TenantQuotaAdmission · FairScheduler</text>
+<text x="84" y="668" font-size="12.5" fill="#64748B">WorkerSelectionStrategy · locality · speculation</text>
+<rect x="706" y="604" width="618" height="118" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="706" y="604" width="4" height="118" rx="2" fill="#7C3AED"/>
+<text x="722" y="628" font-size="15" font-weight="700" fill="#111827">Dispatch and fence</text>
+<text x="722" y="648" font-size="12.5" fill="#64748B">coordination-control · QueryDispatcher / DAGDispatchEngine</text>
+<text x="722" y="668" font-size="12.5" fill="#64748B">RemoteTaskDispatcher · WriteCommitFencer + Journal</text>
+<rect x="1344" y="604" width="618" height="118" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1344" y="604" width="4" height="118" rx="2" fill="#7C3AED"/>
+<text x="1360" y="628" font-size="15" font-weight="700" fill="#111827">Query services</text>
+<text x="1360" y="648" font-size="12.5" fill="#64748B">query · QueryManager / QueryStateMachine</text>
+<text x="1360" y="668" font-size="12.5" fill="#64748B">sessions · stage state · audit · retention · recovery</text>
+<rect x="68" y="736" width="1210" height="94" rx="16" fill="#FFF7F8" stroke="#E11D48" stroke-opacity="0.5" stroke-width="1.7" stroke-dasharray="9 7"/>
+<text x="90" y="763" font-size="16" font-weight="800" fill="#E11D48"></text>
+<text x="86" y="760" font-size="14" font-weight="800" fill="#E11D48">Hard boundary</text>
+<text x="86" y="781" font-size="12.5" fill="#7F1D1D">Java validates, authorizes, admits, schedules, fences, and commits metadata.</text>
+<text x="86" y="800" font-size="12.5" fill="#7F1D1D">It never builds a Page, opens a ConnectorPageSink, or retains DML rows.</text>
+<text x="86" y="819" font-size="12.5" fill="#7F1D1D">Workers return finishWithMetadata(); the Coordinator performs one finishDistributedWrite().</text>
+<rect x="1240" y="742" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1266.125" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">parse</text>
+<rect x="1300.25" y="742" width="81.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1340.875" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">authorize</text>
+<rect x="1389.5" y="742" width="45.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1412.0" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">plan</text>
+<rect x="1442.5" y="742" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1468.625" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">admit</text>
+<rect x="1502.75" y="742" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1539.75" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">schedule</text>
+<rect x="1584.75" y="742" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1610.875" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">fence</text>
+<rect x="1645.0" y="742" width="59.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1674.75" y="758" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">commit</text>
+<line x1="520" y1="836" x2="520" y2="864" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
+<text x="532.0" y="854.0" font-size="12.5" font-weight="700" fill="#7C3AED">POST /v1/task · protobuf v2</text>
+<rect x="60" y="868" width="1940" height="300" rx="16" fill="#FFFCF6" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="895" font-size="16" font-weight="800" fill="#D97706">WORKER PROCESSES — Java shell + C++20 / Velox data plane</text>
+<text x="82" y="914" font-size="12.5" fill="#64748B">PangrovaWorkerMain · server-worker · HTTP :8081 task control · Arrow Flight :9090 exchange and results</text>
+<rect x="68" y="930" width="465" height="222" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="930" width="4" height="222" rx="2" fill="#D97706"/>
+<text x="84" y="954" font-size="15" font-weight="700" fill="#111827">Worker-0</text>
+<text x="84" y="974" font-size="12.5" fill="#64748B">JVM · pangrova-worker</text>
+<text x="84" y="995" font-size="12.5" fill="#64748B">TaskResource /v1/task · TaskManager</text>
+<text x="84" y="1016" font-size="12.5" fill="#64748B">NativeRuntime JNI · secrets · provider callbacks</text>
+<text x="84" y="1037" font-size="12.5" fill="#64748B">registration + heartbeat → Coordinator</text>
+<text x="84" y="1058" font-size="12.5" fill="#64748B">──────────────────────────────</text>
+<text x="84" y="1079" font-size="12.5" fill="#64748B">Native · libpangrova_native (one library)</text>
+<text x="84" y="1100" font-size="12.5" fill="#64748B">Velox scan · join · agg · shuffle · write</text>
+<text x="84" y="1121" font-size="12.5" fill="#64748B">vector ANN · BM25 · spatial · UDF</text>
+<rect x="553" y="930" width="465" height="222" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="553" y="930" width="4" height="222" rx="2" fill="#D97706"/>
+<text x="569" y="954" font-size="15" font-weight="700" fill="#111827">Worker-1</text>
+<text x="569" y="974" font-size="12.5" fill="#64748B">JVM · pangrova-worker</text>
+<text x="569" y="995" font-size="12.5" fill="#64748B">TaskResource /v1/task · TaskManager</text>
+<text x="569" y="1016" font-size="12.5" fill="#64748B">NativeRuntime JNI · secrets · provider callbacks</text>
+<text x="569" y="1037" font-size="12.5" fill="#64748B">registration + heartbeat → Coordinator</text>
+<text x="569" y="1058" font-size="12.5" fill="#64748B">──────────────────────────────</text>
+<text x="569" y="1079" font-size="12.5" fill="#64748B">Native · libpangrova_native (one library)</text>
+<text x="569" y="1100" font-size="12.5" fill="#64748B">Velox scan · join · agg · shuffle · write</text>
+<text x="569" y="1121" font-size="12.5" fill="#64748B">vector ANN · BM25 · spatial · UDF</text>
+<rect x="1038" y="930" width="465" height="222" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1038" y="930" width="4" height="222" rx="2" fill="#D97706"/>
+<text x="1054" y="954" font-size="15" font-weight="700" fill="#111827">Worker-2</text>
+<text x="1054" y="974" font-size="12.5" fill="#64748B">JVM · pangrova-worker</text>
+<text x="1054" y="995" font-size="12.5" fill="#64748B">TaskResource /v1/task · TaskManager</text>
+<text x="1054" y="1016" font-size="12.5" fill="#64748B">NativeRuntime JNI · secrets · provider callbacks</text>
+<text x="1054" y="1037" font-size="12.5" fill="#64748B">registration + heartbeat → Coordinator</text>
+<text x="1054" y="1058" font-size="12.5" fill="#64748B">──────────────────────────────</text>
+<text x="1054" y="1079" font-size="12.5" fill="#64748B">Native · libpangrova_native (one library)</text>
+<text x="1054" y="1100" font-size="12.5" fill="#64748B">Velox scan · join · agg · shuffle · write</text>
+<text x="1054" y="1121" font-size="12.5" fill="#64748B">vector ANN · BM25 · spatial · UDF</text>
+<rect x="1523" y="930" width="465" height="222" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4" stroke-dasharray="8 6"/>
+<rect x="1523" y="930" width="4" height="222" rx="2" fill="#0D9488"/>
+<text x="1539" y="954" font-size="15" font-weight="700" fill="#111827">Shuffle service</text>
+<text x="1539" y="974" font-size="12.5" fill="#64748B">shuffle-service · PangrovaShuffleServer</text>
+<text x="1539" y="995" font-size="12.5" fill="#64748B">separate JVM · gRPC :9090 mTLS</text>
+<text x="1539" y="1016" font-size="12.5" fill="#64748B">own Flyway schema (17 migrations)</text>
+<text x="1539" y="1037" font-size="12.5" fill="#64748B">──────────────────────────────</text>
+<text x="1539" y="1058" font-size="12.5" fill="#64748B">only when coordinator.shuffle.mode=REMOTE</text>
+<text x="1539" y="1079" font-size="12.5" fill="#64748B">default mode = NATIVE (worker-local Flight)</text>
+<text x="1539" y="1100" font-size="12.5" fill="#64748B">shipped by Helm, not by docker-compose</text>
+<rect x="1863.1" y="939" width="112.89999999999999" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
+<text x="1919.55" y="955" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">optional path</text>
+<rect x="60" y="1184" width="1940" height="178" rx="16" fill="#F7FCFB" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="1211" font-size="16" font-weight="800" fill="#0D9488">PROVIDER SEAMS — ServiceLoader + plugin classloaders</text>
+<rect x="68" y="1242" width="700" height="100" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="1242" width="4" height="100" rx="2" fill="#0D9488"/>
+<text x="84" y="1266" font-size="14.5" font-weight="700" fill="#111827">Connector SPI</text>
+<text x="84" y="1286" font-size="12.5" fill="#64748B">connector-api · ConnectorFactory</text>
+<text x="84" y="1304" font-size="12.5" fill="#64748B">iceberg · paimon · lance · custom</text>
+<text x="84" y="1322" font-size="12.5" fill="#64748B">table metadata · split planning · page sinks</text>
+<rect x="786" y="1242" width="590" height="100" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="786" y="1242" width="4" height="100" rx="2" fill="#0D9488"/>
+<text x="802" y="1266" font-size="14.5" font-weight="700" fill="#111827">Filesystem SPI</text>
+<text x="802" y="1286" font-size="12.5" fill="#64748B">filesystem-api only in Worker compile</text>
+<text x="802" y="1304" font-size="12.5" fill="#64748B">ObjectStoreAccessorProvider · BlobStorageFactory</text>
+<text x="802" y="1322" font-size="12.5" fill="#64748B">local · s3 · oss peer runtime providers</text>
+<rect x="1394" y="1242" width="600" height="100" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1394" y="1242" width="4" height="100" rx="2" fill="#0D9488"/>
+<text x="1410" y="1266" font-size="14.5" font-weight="700" fill="#111827">Strategy and function SPI</text>
+<text x="1410" y="1286" font-size="12.5" fill="#64748B">scheduler · indexing · materialization · governance</text>
+<text x="1410" y="1304" font-size="12.5" fill="#64748B">security authn · cache · coordination · streaming</text>
+<text x="1410" y="1322" font-size="12.5" fill="#64748B">shuffle · function · connector factories</text>
+<rect x="60" y="1410" width="1940" height="224" rx="16" fill="#FFF9FA" stroke="#E11D48" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="1437" font-size="16" font-weight="800" fill="#E11D48">EXTERNAL DEPENDENCIES AND DURABLE STATE</text>
+<rect x="68" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
+<text x="84" y="1496" font-size="14.5" font-weight="700" fill="#111827">PostgreSQL</text>
+<text x="84" y="1516" font-size="12.5" fill="#64748B">MANDATORY control state</text>
+<text x="84" y="1534" font-size="12.5" fill="#64748B">14 domain postgresql backends</text>
+<text x="84" y="1552" font-size="12.5" fill="#64748B">278 canonical Flyway migrations</text>
+<text x="84" y="1570" font-size="12.5" fill="#64748B">journal · leases · catalog · quotas</text>
+<rect x="284.6" y="1481" width="76.4" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
+<text x="322.8" y="1497" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">required</text>
+<rect x="392" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="392" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
+<text x="408" y="1496" font-size="14.5" font-weight="700" fill="#111827">ZooKeeper</text>
+<text x="408" y="1516" font-size="12.5" fill="#64748B">optional HA quorum</text>
+<text x="408" y="1534" font-size="12.5" fill="#64748B">coordination-zookeeper</text>
+<text x="408" y="1552" font-size="12.5" fill="#64748B">lease backend default = jdbc</text>
+<rect x="608.6" y="1481" width="76.4" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
+<text x="646.8" y="1497" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">optional</text>
+<rect x="716" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="716" y="1472" width="4" height="148" rx="2" fill="#0D9488"/>
+<text x="732" y="1496" font-size="14.5" font-weight="700" fill="#111827">Redis</text>
+<text x="732" y="1516" font-size="12.5" fill="#64748B">metadata L2 cache tier</text>
+<text x="732" y="1534" font-size="12.5" fill="#64748B">cache-redis provider</text>
+<text x="732" y="1552" font-size="12.5" fill="#64748B">default l2-provider = disabled</text>
+<rect x="932.6" y="1481" width="76.4" height="23" rx="11.5" fill="#0D9488" fill-opacity="0.10" stroke="#0D9488" stroke-opacity="0.35"/>
+<text x="970.8" y="1497" font-size="12.5" font-weight="700" fill="#0D9488" text-anchor="middle">optional</text>
+<rect x="1040" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1040" y="1472" width="4" height="148" rx="2" fill="#2563EB"/>
+<text x="1056" y="1496" font-size="14.5" font-weight="700" fill="#111827">Kafka</text>
+<text x="1056" y="1516" font-size="12.5" fill="#64748B">CDC source</text>
+<text x="1056" y="1534" font-size="12.5" fill="#64748B">unconfigured → no CDC backend</text>
+<text x="1056" y="1552" font-size="12.5" fill="#64748B">offsets journaled in Postgres</text>
+<rect x="1256.6" y="1481" width="76.4" height="23" rx="11.5" fill="#2563EB" fill-opacity="0.10" stroke="#2563EB" stroke-opacity="0.35"/>
+<text x="1294.8" y="1497" font-size="12.5" font-weight="700" fill="#2563EB" text-anchor="middle">optional</text>
+<rect x="1364" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1364" y="1472" width="4" height="148" rx="2" fill="#D97706"/>
+<text x="1380" y="1496" font-size="14.5" font-weight="700" fill="#111827">Object storage</text>
+<text x="1380" y="1516" font-size="12.5" fill="#64748B">local · s3 · oss providers</text>
+<text x="1380" y="1534" font-size="12.5" fill="#64748B">Iceberg / Paimon tables</text>
+<text x="1380" y="1552" font-size="12.5" fill="#64748B">Lance datasets · governed FILE</text>
+<rect x="1566.0" y="1481" width="91.0" height="23" rx="11.5" fill="#D97706" fill-opacity="0.10" stroke="#D97706" stroke-opacity="0.35"/>
+<text x="1611.5" y="1497" font-size="12.5" font-weight="700" fill="#D97706" text-anchor="middle">data plane</text>
+<rect x="1688" y="1472" width="305" height="148" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1688" y="1472" width="4" height="148" rx="2" fill="#D97706"/>
+<text x="1704" y="1496" font-size="14.5" font-weight="700" fill="#111827">External catalogs</text>
+<text x="1704" y="1516" font-size="12.5" fill="#64748B">Iceberg: hadoop (default) · jdbc</text>
+<text x="1704" y="1534" font-size="12.5" fill="#64748B">rest · catalog-impl · no Hive type</text>
+<text x="1704" y="1552" font-size="12.5" fill="#64748B">REST FileIO limited to local/HDFS</text>
+<rect x="1904.6" y="1481" width="76.4" height="23" rx="11.5" fill="#D97706" fill-opacity="0.10" stroke="#D97706" stroke-opacity="0.35"/>
+<text x="1942.8" y="1497" font-size="12.5" font-weight="700" fill="#D97706" text-anchor="middle">metadata</text>
+<line x1="220" y1="1362" x2="220" y2="1410" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arrowTeal)"/>
+<text x="232.0" y="1390.0" font-size="12.5" font-weight="700" fill="#0D9488">Coordinator JDBC · caller-owned tx</text>
+<line x1="1192" y1="1362" x2="1192" y2="1410" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrow)"/>
+<text x="1204.0" y="1390.0" font-size="12.5" font-weight="700" fill="#2563EB">Worker CDC consume</text>
+<line x1="1516" y1="1362" x2="1516" y2="1410" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+<text x="1528.0" y="1390.0" font-size="12.5" font-weight="700" fill="#D97706">Worker native table + file IO</text>
+<line x1="1840" y1="1362" x2="1840" y2="1410" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
+<text x="1852.0" y="1390.0" font-size="12.5" font-weight="700" fill="#7C3AED">catalog resolution</text>
+<polyline points="1996,988 2030,988 2030,312 1996,312" fill="none" stroke="#D97706" stroke-width="2.2" stroke-dasharray="8 6" marker-end="url(#arrowAmber)"/>
+<text transform="translate(2046,540.0) rotate(-90)" font-size="12.5" font-weight="700" fill="#D97706" text-anchor="middle">Arrow Flight results: output Worker → client</text>
+<rect x="60" y="1654" width="48" height="31" rx="9" fill="#1E1B4B"/>
+<text x="84" y="1675" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">2</text>
+<text x="124" y="1677" font-size="22" font-weight="800" fill="#111827">Maven module layering</text>
+<text x="124" y="1697" font-size="13.5" fill="#64748B">131 artifacts in 37 families. Cross-module imports are default-deny: POM edge ∧ allowedImports ∧ exports.</text>
+<rect x="60" y="1716" width="330" height="58" rx="10" fill="#7C3AED"/>
+<text x="76" y="1741" font-size="14.5" font-weight="800" fill="#FFFFFF">L0 · Foundation contracts</text>
+<text x="76" y="1761" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">wire-free values, types, config, canonical protocol</text>
+<text x="376" y="1741" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">7</text>
+<rect x="416" y="1720" width="59.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="445.75" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">common</text>
+<rect x="483.5" y="1720" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="509.625" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">types</text>
+<rect x="543.75" y="1720" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="569.875" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">batch</text>
+<rect x="604.0" y="1720" width="59.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="633.75" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">config</text>
+<rect x="671.5" y="1720" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="723.0" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">function-api</text>
+<rect x="782.5" y="1720" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="837.625" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">execution-api</text>
+<rect x="900.75" y="1720" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="937.75" y="1736" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">protocol</text>
+<rect x="60" y="1784" width="330" height="58" rx="10" fill="#7C3AED"/>
+<text x="76" y="1809" font-size="14.5" font-weight="800" fill="#FFFFFF">L1 · Language and planning</text>
+<text x="76" y="1829" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">SQL text to canonical v2 plan</text>
+<text x="376" y="1809" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">2</text>
+<rect x="416" y="1788" width="59.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="445.75" y="1804" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">parser</text>
+<rect x="483.5" y="1788" width="66.75" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="516.875" y="1804" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">planner</text>
+<rect x="60" y="1852" width="330" height="58" rx="10" fill="#7C3AED"/>
+<text x="76" y="1877" font-size="14.5" font-weight="800" fill="#FFFFFF">L2 · Coordination</text>
+<text x="76" y="1897" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">session, admission, placement, leases, operations</text>
+<text x="376" y="1877" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">9</text>
+<rect x="416" y="1856" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="442.125" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">query</text>
+<rect x="476.25" y="1856" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="531.375" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">scheduler-api</text>
+<rect x="594.5" y="1856" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="660.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">scheduler-policy</text>
+<rect x="734.5" y="1856" width="218.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="844.0" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">scheduler-strategies-builtin</text>
+<rect x="961.5" y="1856" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1027.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-api</text>
+<rect x="1101.5" y="1856" width="160.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1182.0" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-control</text>
+<rect x="1270.5" y="1856" width="175.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1358.25" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">coordination-zookeeper</text>
+<rect x="1454.0" y="1856" width="139.25" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1523.625" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">execution-context</text>
+<rect x="1601.25" y="1856" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.4"/>
+<text x="1645.5" y="1872" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">operations</text>
+<rect x="60" y="1920" width="330" height="58" rx="10" fill="#0D9488"/>
+<text x="76" y="1945" font-size="14.5" font-weight="800" fill="#FFFFFF">L3 · Data domain and lifecycles</text>
+<text x="76" y="1965" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">identity, versions, retrieval, generation, CDC</text>
+<text x="376" y="1945" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">21</text>
+<rect x="416" y="1924" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="467.5" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">metadata-api</text>
+<rect x="527.0" y="1924" width="117.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="585.75" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">metadata-codec</text>
+<rect x="652.5" y="1924" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="718.5" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">metadata-catalog</text>
+<rect x="792.5" y="1924" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="818.625" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">table</text>
+<rect x="852.75" y="1924" width="45.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="875.25" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">file</text>
+<rect x="905.75" y="1924" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="942.75" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">semantic</text>
+<rect x="987.75" y="1924" width="153.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1064.625" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">materialization-api</text>
+<rect x="1149.5" y="1924" width="197.24999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1248.125" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">materialization-lifecycle</text>
+<rect x="1354.75" y="1924" width="262.5" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1486.0" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">materialization-strategies-builtin</text>
+<rect x="1625.25" y="1924" width="95.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1673.125" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">indexing ×4</text>
+<rect x="1729.0" y="1924" width="117.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1787.75" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">generation-api</text>
+<rect x="1854.5" y="1924" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1920.5" y="1940" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">generation-codec</text>
+<rect x="416" y="1954" width="153.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="492.875" y="1970" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">generation-workflow</text>
+<rect x="577.75" y="1954" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="629.25" y="1970" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">streaming ×5</text>
+<rect x="60" y="1988" width="330" height="58" rx="10" fill="#0D9488"/>
+<text x="76" y="2013" font-size="14.5" font-weight="800" fill="#FFFFFF">L4 · Storage-facing SPI</text>
+<text x="76" y="2033" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">provider contracts and plugin implementations</text>
+<text x="376" y="2013" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">9</text>
+<rect x="416" y="1992" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="467.5" y="2008" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">connector ×5</text>
+<rect x="527.0" y="1992" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="582.125" y="2008" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">filesystem ×4</text>
+<rect x="60" y="2056" width="330" height="58" rx="10" fill="#D97706"/>
+<text x="76" y="2081" font-size="14.5" font-weight="800" fill="#FFFFFF">L5 · Execution plane</text>
+<text x="76" y="2101" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">task runtime, exchange, and transport</text>
+<text x="376" y="2081" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">10</text>
+<rect x="416" y="2060" width="59.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="445.75" y="2076" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">worker</text>
+<rect x="483.5" y="2060" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="527.75" y="2076" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">shuffle ×6</text>
+<rect x="580.0" y="2060" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="646.0" y="2076" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">transport-client</text>
+<rect x="720.0" y="2060" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="786.0" y="2076" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">transport-flight</text>
+<rect x="860.0" y="2060" width="117.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="918.75" y="2076" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">transport-http</text>
+<rect x="60" y="2124" width="330" height="58" rx="10" fill="#0D9488"/>
+<text x="76" y="2149" font-size="14.5" font-weight="800" fill="#FFFFFF">L6 · Platform services</text>
+<text x="76" y="2169" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">security, AI, governance, telemetry, cache</text>
+<text x="376" y="2149" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">30</text>
+<rect x="416" y="2128" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="467.5" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">security ×11</text>
+<rect x="527.0" y="2128" width="52.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="553.125" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">ai ×7</text>
+<rect x="587.25" y="2128" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="642.375" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">governance ×5</text>
+<rect x="705.5" y="2128" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="771.5" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">observability ×4</text>
+<rect x="845.5" y="2128" width="81.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="886.125" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-api</text>
+<rect x="934.75" y="2128" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="986.25" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-memory</text>
+<rect x="1045.75" y="2128" width="95.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.4"/>
+<text x="1093.625" y="2144" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">cache-redis</text>
+<rect x="60" y="2192" width="330" height="58" rx="10" fill="#E11D48"/>
+<text x="76" y="2217" font-size="14.5" font-weight="800" fill="#FFFFFF">L7 · Persistence ports and backends</text>
+<text x="76" y="2237" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">domain storage seams + canonical schema</text>
+<text x="376" y="2217" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">32</text>
+<rect x="416" y="2196" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="482.0" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-api ×10</text>
+<rect x="556.0" y="2196" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="593.0" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-api</text>
+<rect x="638.0" y="2196" width="182.74999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="729.375" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-postgresql ×14</text>
+<rect x="828.75" y="2196" width="146.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="902.0" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">&lt;domain&gt;-memory ×5</text>
+<rect x="983.25" y="2196" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="1034.75" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">jdbc-support</text>
+<rect x="1094.25" y="2196" width="255.24999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.4"/>
+<text x="1221.875" y="2212" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">schema-migrations (resource-only)</text>
+<rect x="60" y="2260" width="330" height="58" rx="10" fill="#1E1B4B"/>
+<text x="76" y="2285" font-size="14.5" font-weight="800" fill="#FFFFFF">L8 · Process assembly</text>
+<text x="76" y="2305" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">role composition and packaged artifacts</text>
+<text x="376" y="2285" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">4</text>
+<rect x="416" y="2264" width="132.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
+<text x="482.0" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server-bootstrap</text>
+<rect x="556.0" y="2264" width="146.49999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
+<text x="629.25" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server-coordinator</text>
+<rect x="710.5" y="2264" width="110.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
+<text x="765.625" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">server-worker</text>
+<rect x="828.75" y="2264" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.4"/>
+<text x="873.0" y="2280" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">standalone</text>
+<rect x="60" y="2328" width="330" height="58" rx="10" fill="#2563EB"/>
+<text x="76" y="2353" font-size="14.5" font-weight="800" fill="#FFFFFF">L9 · Client SDKs</text>
+<text x="76" y="2373" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">external access paths</text>
+<text x="376" y="2353" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">3</text>
+<rect x="416" y="2332" width="95.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.4"/>
+<text x="463.875" y="2348" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">client-http</text>
+<rect x="519.75" y="2332" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.4"/>
+<text x="564.0" y="2348" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">client-cli</text>
+<rect x="616.25" y="2332" width="95.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.4"/>
+<text x="664.125" y="2348" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">client-jdbc</text>
+<rect x="60" y="2396" width="330" height="58" rx="10" fill="#64748B"/>
+<text x="76" y="2421" font-size="14.5" font-weight="800" fill="#FFFFFF">L10 · Validation</text>
+<text x="76" y="2441" font-size="11.5" fill="#FFFFFF" fill-opacity="0.85">test infrastructure, suites, benchmarks</text>
+<text x="376" y="2421" font-size="13" font-weight="800" fill="#FFFFFF" text-anchor="end">4</text>
+<rect x="416" y="2400" width="88.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#64748B" stroke-opacity="0.4"/>
+<text x="460.25" y="2416" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">testing ×4</text>
+<rect x="60" y="2470" width="1940" height="136" rx="16" fill="#F8FAFC" stroke="#0F172A" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="2497" font-size="16" font-weight="800" fill="#0F172A">NON-MAVEN COMPONENTS</text>
+<rect x="68" y="2516" width="620" height="76" rx="12" fill="#FFFFFF" stroke="#0F172A" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="2516" width="4" height="76" rx="2" fill="#0F172A"/>
+<text x="84" y="2540" font-size="14" font-weight="700" fill="#111827">pangrova-worker-native (CMake)</text>
+<text x="84" y="2560" font-size="12.5" fill="#64748B">9 OBJECT targets → one shared library</text>
+<text x="84" y="2577" font-size="12.5" fill="#64748B">tests mirror the layout under test/</text>
+<rect x="700" y="2516" width="620" height="76" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="700" y="2516" width="4" height="76" rx="2" fill="#0D9488"/>
+<text x="716" y="2540" font-size="14" font-weight="700" fill="#111827">lance-ffi (Rust staticlib)</text>
+<text x="716" y="2560" font-size="12.5" fill="#64748B">lance-c-ffi C ABI consumed by C++</text>
+<text x="716" y="2577" font-size="12.5" fill="#64748B">sdk-tests/modern-catalog = qualification only</text>
+<rect x="1392" y="2516" width="600" height="76" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1392" y="2516" width="4" height="76" rx="2" fill="#0D9488"/>
+<text x="1408" y="2540" font-size="14" font-weight="700" fill="#111827">filesystem-transport (Rust)</text>
+<text x="1408" y="2560" font-size="12.5" fill="#64748B">second native crate in the same tree</text>
+<text x="1408" y="2577" font-size="12.5" fill="#64748B">staged into the Worker by package-native-lib.sh</text>
+<rect x="60" y="2626" width="48" height="31" rx="9" fill="#1E1B4B"/>
+<text x="84" y="2647" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">3</text>
+<text x="124" y="2649" font-size="22" font-weight="800" fill="#111827">Statement lifecycle — one SELECT</text>
+<text x="124" y="2669" font-size="13.5" fill="#64748B">Every hop below is wired in the production assembly; the canonical v2 descriptor hash and execution epoch must match on both sides.</text>
+<rect x="68" y="2688" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="2688" width="4" height="104" rx="2" fill="#2563EB"/>
+<text x="84" y="2712" font-size="14.5" font-weight="700" fill="#111827">1 · Submit</text>
+<text x="84" y="2732" font-size="12.5" fill="#64748B">client-http · PangrovaRestClient</text>
+<text x="84" y="2750" font-size="12.5" fill="#64748B">POST /v1/sql-sessions → /v1/query/submit</text>
+<rect x="425.0" y="2697" width="91.0" height="23" rx="11.5" fill="#2563EB" fill-opacity="0.10" stroke="#2563EB" stroke-opacity="0.35"/>
+<text x="470.5" y="2713" font-size="12.5" font-weight="700" fill="#2563EB" text-anchor="middle">HTTP :8080</text>
+<line x1="528" y1="2740" x2="548" y2="2740" stroke="#2563EB" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="548" y="2688" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="548" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>
+<text x="564" y="2712" font-size="14.5" font-weight="700" fill="#111827">2 · Session and state</text>
+<text x="564" y="2732" font-size="12.5" fill="#64748B">QueryManager · QueryStateMachine</text>
+<text x="564" y="2750" font-size="12.5" fill="#64748B">durable journal via QueryStateJournalFactory</text>
+<line x1="1008" y1="2740" x2="1028" y2="2740" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="1028" y="2688" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1028" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>
+<text x="1044" y="2712" font-size="14.5" font-weight="700" fill="#111827">3 · Authorize</text>
+<text x="1044" y="2732" font-size="12.5" fill="#64748B">security-access · DynamicRbacAccessControl</text>
+<text x="1044" y="2750" font-size="12.5" fill="#64748B">row policy + mask compiled into the plan</text>
+<line x1="1488" y1="2740" x2="1508" y2="2740" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="1508" y="2688" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1508" y="2688" width="4" height="104" rx="2" fill="#7C3AED"/>
+<text x="1524" y="2712" font-size="14.5" font-weight="700" fill="#111827">4 · Plan</text>
+<text x="1524" y="2732" font-size="12.5" fill="#64748B">SqlCompiler · PangrovaPlanner (Calcite)</text>
+<text x="1524" y="2750" font-size="12.5" fill="#64748B">statistics · cost · rules · dynamic filters</text>
+<polyline points="1738.0,2792 1738.0,2800 298.0,2800 298.0,2804" fill="none" stroke="#7C3AED" stroke-width="2.2" stroke-dasharray="8 6" marker-end="url(#arrow)"/>
+<rect x="68" y="2804" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#1E1B4B" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="2804" width="4" height="104" rx="2" fill="#1E1B4B"/>
+<text x="84" y="2828" font-size="14.5" font-weight="700" fill="#111827">5 · Canonical task</text>
+<text x="84" y="2848" font-size="12.5" fill="#64748B">protocol v2 TaskRequest + Substrait</text>
+<text x="84" y="2866" font-size="12.5" fill="#64748B">SubmitTaskRequest · application/x-protobuf</text>
+<line x1="528" y1="2856" x2="548" y2="2856" stroke="#1E1B4B" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="548" y="2804" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="548" y="2804" width="4" height="104" rx="2" fill="#7C3AED"/>
+<text x="564" y="2828" font-size="14.5" font-weight="700" fill="#111827">6 · Admit</text>
+<text x="564" y="2848" font-size="12.5" fill="#64748B">ClusterAdmissionController · TenantQuota</text>
+<text x="564" y="2866" font-size="12.5" fill="#64748B">FairScheduler · StageScheduler · event loop</text>
+<line x1="1008" y1="2856" x2="1028" y2="2856" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="1028" y="2804" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1028" y="2804" width="4" height="104" rx="2" fill="#7C3AED"/>
+<text x="1044" y="2828" font-size="14.5" font-weight="700" fill="#111827">7 · Place and dispatch</text>
+<text x="1044" y="2848" font-size="12.5" fill="#64748B">QueryPlacementFactory · WorkerSelection</text>
+<text x="1044" y="2866" font-size="12.5" fill="#64748B">RemoteTaskDispatcher → POST /v1/task</text>
+<rect x="1385.0" y="2813" width="91.0" height="23" rx="11.5" fill="#7C3AED" fill-opacity="0.10" stroke="#7C3AED" stroke-opacity="0.35"/>
+<text x="1430.5" y="2829" font-size="12.5" font-weight="700" fill="#7C3AED" text-anchor="middle">HTTP :8081</text>
+<line x1="1488" y1="2856" x2="1508" y2="2856" stroke="#7C3AED" stroke-width="2.2" marker-end="url(#arrow)"/>
+<rect x="1508" y="2804" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1508" y="2804" width="4" height="104" rx="2" fill="#D97706"/>
+<text x="1524" y="2828" font-size="14.5" font-weight="700" fill="#111827">8 · Worker accept</text>
+<text x="1524" y="2848" font-size="12.5" fill="#64748B">TaskResource → TaskManager</text>
+<text x="1524" y="2866" font-size="12.5" fill="#64748B">submitValidatedTask · admission lease</text>
+<polyline points="1738.0,2908 1738.0,2916 298.0,2916 298.0,2920" fill="none" stroke="#7C3AED" stroke-width="2.2" stroke-dasharray="8 6" marker-end="url(#arrow)"/>
+<rect x="68" y="2920" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="68" y="2920" width="4" height="104" rx="2" fill="#D97706"/>
+<text x="84" y="2944" font-size="14.5" font-weight="700" fill="#111827">9 · JNI handoff</text>
+<text x="84" y="2964" font-size="12.5" fill="#64748B">NativeRuntime.nativeCreateTaskExecutor</text>
+<text x="84" y="2982" font-size="12.5" fill="#64748B">JniEntryPoints.cpp · RuntimeInitializer</text>
+<line x1="528" y1="2972" x2="548" y2="2972" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+<rect x="548" y="2920" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="548" y="2920" width="4" height="104" rx="2" fill="#D97706"/>
+<text x="564" y="2944" font-size="14.5" font-weight="700" fill="#111827">10 · Velox execution</text>
+<text x="564" y="2964" font-size="12.5" fill="#64748B">plan → drivers → vectorized operators</text>
+<text x="564" y="2982" font-size="12.5" fill="#64748B">scan · join · agg · ANN/BM25 · write</text>
+<line x1="1008" y1="2972" x2="1028" y2="2972" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+<rect x="1028" y="2920" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1028" y="2920" width="4" height="104" rx="2" fill="#D97706"/>
+<text x="1044" y="2944" font-size="14.5" font-weight="700" fill="#111827">11 · Exchange</text>
+<text x="1044" y="2964" font-size="12.5" fill="#64748B">Arrow Flight native shuffle</text>
+<text x="1044" y="2982" font-size="12.5" fill="#64748B">or gRPC → shuffle service (REMOTE)</text>
+<line x1="1488" y1="2972" x2="1508" y2="2972" stroke="#D97706" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+<rect x="1508" y="2920" width="460" height="104" rx="12" fill="#FFFFFF" stroke="#0D9488" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1508" y="2920" width="4" height="104" rx="2" fill="#0D9488"/>
+<text x="1524" y="2944" font-size="14.5" font-weight="700" fill="#111827">12 · Result and commit</text>
+<text x="1524" y="2964" font-size="12.5" fill="#64748B">NativeResultServer streams to client</text>
+<text x="1524" y="2982" font-size="12.5" fill="#64748B">one fenced finishDistributedWrite() commit</text>
+<rect x="60" y="3044" width="1940" height="250" rx="16" fill="#FBFAFF" stroke="#7C3AED" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="3071" font-size="16" font-weight="800" fill="#7C3AED">DML ROUTING — planner → v2 task → Worker/Native</text>
+<text x="82" y="3090" font-size="12.5" fill="#64748B">PlanExecutionFactory.executeDml() is the single relational path; the Coordinator never executes rows.</text>
+<text x="84" y="3112" font-size="13.5" font-weight="700" fill="#111827">SELECT</text>
+<text x="530" y="3112" font-size="13.5" fill="#64748B">native scan / filter / project through stage and task dispatch</text>
+<text x="84" y="3139" font-size="13.5" font-weight="700" fill="#111827">INSERT VALUES · static OVERWRITE</text>
+<text x="530" y="3139" font-size="13.5" fill="#64748B">native typed ValuesRel → Worker write → fenced Coordinator commit</text>
+<text x="84" y="3166" font-size="13.5" font-weight="700" fill="#111827">INSERT SELECT</text>
+<text x="530" y="3166" font-size="13.5" fill="#64748B">native read → Worker write → fenced Coordinator commit</text>
+<text x="84" y="3193" font-size="13.5" font-weight="700" fill="#111827">DELETE · DELETE WHERE</text>
+<text x="530" y="3193" font-size="13.5" fill="#64748B">native protected mutation predicate → surviving rows → fenced overwrite</text>
+<text x="84" y="3220" font-size="13.5" font-weight="700" fill="#111827">UPDATE · MERGE</text>
+<text x="530" y="3220" font-size="13.5" fill="#64748B">NativeDmlCompileFunction distributed transform → atomic commit</text>
+<text x="84" y="3247" font-size="13.5" font-weight="700" fill="#111827">DDL</text>
+<text x="530" y="3247" font-size="13.5" fill="#64748B">Java metadata API (DdlExecutor) — no native path exists</text>
+<rect x="60" y="3312" width="48" height="31" rx="9" fill="#1E1B4B"/>
+<text x="84" y="3333" font-size="15" font-weight="800" fill="#FFFFFF" text-anchor="middle">4</text>
+<text x="124" y="3335" font-size="22" font-weight="800" fill="#111827">Native runtime and wiring status</text>
+<text x="124" y="3355" font-size="13.5" fill="#64748B">Native code never imports Java-side services; the Worker JVM supplies lifecycle, policy, secrets, and governed provider networking.</text>
+<rect x="60" y="3374" width="1000" height="372" rx="16" fill="#FFFCF6" stroke="#D97706" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="3401" font-size="16" font-weight="800" fill="#D97706">NATIVE TARGETS — pangrova-worker-native/src</text>
+<text x="86" y="3436" font-size="13.5" font-weight="700" fill="#D97706">jni/</text>
+<text x="250" y="3436" font-size="13.5" fill="#64748B">entry points, reference ownership, runtime init</text>
+<text x="86" y="3460" font-size="13.5" font-weight="700" fill="#D97706">command/</text>
+<text x="250" y="3460" font-size="13.5" fill="#64748B">typed command dispatch, handles, Flight services</text>
+<text x="86" y="3484" font-size="13.5" font-weight="700" fill="#D97706">engine/</text>
+<text x="250" y="3484" font-size="13.5" fill="#64748B">Velox plan/executor/shuffle/memory/columnar/result/write</text>
+<text x="86" y="3508" font-size="13.5" font-weight="700" fill="#D97706">capabilities/</text>
+<text x="250" y="3508" font-size="13.5" fill="#64748B">capability catalog, function registry, artifacts</text>
+<text x="86" y="3532" font-size="13.5" font-weight="700" fill="#D97706">indexing/</text>
+<text x="250" y="3532" font-size="13.5" fill="#64748B">bloom/hint pruning, BM25, retrieval fusion</text>
+<text x="86" y="3556" font-size="13.5" font-weight="700" fill="#D97706">vector/</text>
+<text x="250" y="3556" font-size="13.5" fill="#64748B">distance fns, HNSW · IVF-PQ · DiskANN</text>
+<text x="86" y="3580" font-size="13.5" font-weight="700" fill="#D97706">udf/</text>
+<text x="250" y="3580" font-size="13.5" fill="#64748B">native UDF registry, JVM scalar callbacks</text>
+<text x="86" y="3604" font-size="13.5" font-weight="700" fill="#D97706">lance/</text>
+<text x="250" y="3604" font-size="13.5" fill="#64748B">Lance batch reader/writer over lance-ffi</text>
+<text x="86" y="3628" font-size="13.5" font-weight="700" fill="#D97706">spatial/</text>
+<text x="250" y="3628" font-size="13.5" fill="#64748B">spatial functions (absent from the rules table)</text>
+<rect x="84" y="3656" width="160.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="164.5" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">Velox v2026.04.17.00</text>
+<rect x="252.99999999999997" y="3656" width="124.74999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="315.37499999999994" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">Arrow + Parquet</text>
+<rect x="385.74999999999994" y="3656" width="102.99999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="437.24999999999994" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">Arrow Flight</text>
+<rect x="496.74999999999994" y="3656" width="74.0" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="533.75" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">protobuf</text>
+<rect x="578.75" y="3656" width="189.99999999999997" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="673.75" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">OpenTelemetry C++ 1.17.0</text>
+<rect x="776.75" y="3656" width="117.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="835.5" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">CRoaring 4.1.7</text>
+<rect x="902.25" y="3656" width="117.49999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="961.0" y="3672" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">simdjson 4.1.0</text>
+<rect x="84" y="3686" width="81.24999999999999" height="23" rx="11.5" fill="#FFFFFF" stroke="#D97706" stroke-opacity="0.4"/>
+<text x="124.625" y="3702" font-size="12.5" font-weight="600" fill="#475569" text-anchor="middle">OpenSSL 3</text>
+<rect x="1090" y="3374" width="910" height="178" rx="16" fill="#F8FAFC" stroke="#0F172A" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="1112" y="3401" font-size="16" font-weight="800" fill="#0F172A">JAVA / NATIVE DATA CONTRACT</text>
+<rect x="1098" y="3432" width="894" height="112" rx="12" fill="#FFFFFF" stroke="#0F172A" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1098" y="3432" width="4" height="112" rx="2" fill="#0F172A"/>
+<text x="1114" y="3456" font-size="14" font-weight="700" fill="#111827">Ownership and copy cost</text>
+<text x="1114" y="3476" font-size="12.5" fill="#64748B">Velox vectors are the only task-local representation; Arrow is interop + wire.</text>
+<text x="1114" y="3495" font-size="12.5" fill="#64748B">Buffers share only at explicit ownership boundaries.</text>
+<text x="1114" y="3514" font-size="12.5" fill="#64748B">IPC encoding, compression, TLS, and network transfer are not zero-copy.</text>
+<text x="1114" y="3533" font-size="12.5" fill="#64748B">Measured copy bytes/CPU per boundary are required before any speed claim.</text>
+<rect x="1090" y="3568" width="910" height="204" rx="16" fill="#FFF7F8" stroke="#E11D48" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="1112" y="3595" font-size="16" font-weight="800" fill="#E11D48">WIRING STATUS — verify before advertising</text>
+<rect x="1098" y="3626" width="894" height="136" rx="12" fill="#FFFFFF" stroke="#E11D48" stroke-opacity="0.5" stroke-width="1.4"/>
+<rect x="1098" y="3626" width="4" height="136" rx="2" fill="#E11D48"/>
+<text x="1114" y="3650" font-size="14" font-weight="700" fill="#111827">Config that does not mean what it looks like</text>
+<text x="1114" y="3670" font-size="12.5" fill="#64748B">indexing: shipped, but enabled=false in the sample Coordinator config.</text>
+<text x="1114" y="3689" font-size="12.5" fill="#64748B">AI embedding feature flag is a literal false in PangrovaCoordinatorMain.</text>
+<text x="1114" y="3708" font-size="12.5" fill="#64748B">coordinator.ha.enabled and ha.ddl-leader-routing are not read by bootstrap.</text>
+<text x="1114" y="3727" font-size="12.5" fill="#64748B">operations DDL/DR/scaling/upgrade/diagnostics have no production call sites.</text>
+<text x="1114" y="3746" font-size="12.5" fill="#64748B">observability and authorization are directly constructed, not ServiceLoader.</text>
+<rect x="60" y="3792" width="1940" height="118" rx="16" fill="#F8FAFC" stroke="#0F172A" stroke-opacity="0.5" stroke-width="1.7"/>
+<text x="82" y="3819" font-size="16" font-weight="800" fill="#0F172A">HOW TO READ THIS MAP</text>
+<line x1="84" y1="3858" x2="110" y2="3858" stroke="#2563EB" stroke-width="3.4"/>
+<text x="118" y="3862" font-size="13" font-weight="600" fill="#111827">client / ingress</text>
+<line x1="277.6" y1="3858" x2="303.6" y2="3858" stroke="#7C3AED" stroke-width="3.4"/>
+<text x="311.6" y="3862" font-size="13" font-weight="600" fill="#111827">control plane (Java)</text>
+<line x1="499.6" y1="3858" x2="525.6" y2="3858" stroke="#D97706" stroke-width="3.4"/>
+<text x="533.6" y="3862" font-size="13" font-weight="600" fill="#111827">data plane (Native)</text>
+<line x1="714.5" y1="3858" x2="740.5" y2="3858" stroke="#0D9488" stroke-width="3.4"/>
+<text x="748.5" y="3862" font-size="13" font-weight="600" fill="#111827">durable state / providers</text>
+<line x1="972.0" y1="3858" x2="998.0" y2="3858" stroke="#1E1B4B" stroke-width="3.4"/>
+<text x="1006.0" y="3862" font-size="13" font-weight="600" fill="#111827">protocol + assembly</text>
+<line x1="1186.9" y1="3858" x2="1212.9" y2="3858" stroke="#E11D48" stroke-width="3.4"/>
+<text x="1220.9" y="3862" font-size="13" font-weight="600" fill="#111827">gap or optional path</text>
+<text x="84" y="3890" font-size="12" fill="#64748B">Solid border = wired in production assembly. Dashed = optional provider or target. Sources: .pangrova/modules.yaml, pangrova-server mains, protocol/v2, pangrova-worker-native/CMakeLists.txt, etc/*.yml.</text>
+</g>
+</svg>

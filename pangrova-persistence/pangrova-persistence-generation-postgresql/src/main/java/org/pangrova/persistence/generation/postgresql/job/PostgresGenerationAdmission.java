@@ -2,6 +2,7 @@ package org.pangrova.persistence.generation.postgresql.job;
 
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.generation.codec.execution.GenerationStageGraphCodec;
+import org.pangrova.generation.codec.execution.GenerationSourceAllocation;
 import org.pangrova.generation.api.job.GenerationJob;
 import org.pangrova.generation.api.page.GenerationPage;
 import org.pangrova.generation.api.enums.GenerationPageKind;
@@ -45,9 +46,9 @@ final class PostgresGenerationAdmission {
                 && (job.emptyPartitionPolicy()
                         != org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy
                                 .ALLOW_ZERO_ROWS
-                        || !org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats.require(
-                                job.formatId(), job.artifactType())
-                                .supportsEmptyPartitions())) {
+                        || !org.pangrova.generation.codec.format.BuiltInGenerationOutputFormats.supportsEmptyGeneration(
+                                job.formatId(), job.artifactType(), job.sourceId(), job.sourceSnapshot(),
+                                job.dependencySet()))) {
             throw new IllegalArgumentException(
                     "empty artifact generation is forbidden by job or format policy");
         }
@@ -60,7 +61,7 @@ final class PostgresGenerationAdmission {
                     "a new artifact job must start empty in " + requiredState);
         }
         List<GenerationPage> validated = validatePages(job, pages);
-        validateStageCohorts(dispatchSpec.stageGraph(), validated);
+        validateStageCohorts(job, dispatchSpec.stageGraph(), validated);
         if (org.pangrova.generation.codec.format.TabularOutputCohortContract.isTrainingArtifact(job.artifactId())) {
             for (var stage : dispatchSpec.stageGraph().stages()) {
                 org.pangrova.generation.codec.format.TabularOutputCohortContract.fromFrozenStage(stage,
@@ -72,7 +73,10 @@ final class PostgresGenerationAdmission {
     }
 
     private static void validateStageCohorts(
-            org.pangrova.generation.api.graph.GenerationStageGraph graph, List<GenerationPage> pages) {
+            GenerationJob job, org.pangrova.generation.api.graph.GenerationStageGraph graph,
+            List<GenerationPage> pages) {
+        var contract = GenerationSourceAllocation.of(job);
+        contract.requireVectorCoverage(graph);
         var stages = graph.stages().stream().collect(Collectors.toMap(stage -> stage.stageId(), stage -> stage));
         var consumers = graph.exchanges().stream().map(edge -> edge.downstreamStageId())
                 .collect(Collectors.toSet());
@@ -82,9 +86,7 @@ final class PostgresGenerationAdmission {
             if (stage == null || stage.pageKind() != page.kind() || page.partitionId() >= stage.parallelism()) {
                 throw new IllegalArgumentException("artifact page changes its persisted stage contract");
             }
-            if (page.kind().isRelational() && consumers.contains(page.stageId()) && !page.splits().isEmpty()) {
-                throw new IllegalArgumentException("relational exchange consumers cannot enumerate source splits");
-            }
+            validatePageAllocation(contract, page, stage, consumers.contains(page.stageId()));
             counts.merge(page.stageId(), 1, Integer::sum);
         }
         for (var stage : graph.stages()) {
@@ -102,6 +104,26 @@ final class PostgresGenerationAdmission {
                     .anyMatch(page -> !page.dependencyPageIds().containsAll(producers))) {
                 throw new IllegalArgumentException("durable exchange is missing a complete producer barrier");
             }
+        }
+    }
+
+    private static void validatePageAllocation(GenerationSourceAllocation contract, GenerationPage page,
+            org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan stage, boolean consumesExchange) {
+        if (!page.kind().isRelational()) {
+            return;
+        }
+        // Single-source pages retain physical-object uniqueness. A vector page checks the
+        // exact source-qualified object allocations in the codec.
+        if (!contract.isVector() && new HashSet<>(page.sourceObjectIds()).size() != page.splits().size()) {
+            throw new IllegalArgumentException("Single-source artifact page repeats a physical object");
+        }
+        if (contract.isVector() || consumesExchange) {
+            // A stage can read local splits AND a remote exchange. Only its compiled
+            // local scans own those splits, never the exchange.
+            if (stage.sourceKeys().isEmpty() && !page.splits().isEmpty()) {
+                throw new IllegalArgumentException("Exchange-only stages cannot enumerate source splits");
+            }
+            contract.decode(page.splits(), stage.sourceKeys(), true);
         }
     }
 

@@ -623,6 +623,11 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
     static SnapshotAwareMetadata snapshotMetadata() {
         return new SnapshotAwareMetadata() {
             @Override
+            public boolean snapshotAppliesDeletes(String snapshotId) {
+                return true;
+            }
+
+            @Override
             public Optional<String> currentSnapshotId() {
                 return Optional.of(SNAPSHOT);
             }
@@ -667,6 +672,11 @@ class NativeIndexCoverageLifecycleIntegrationTest extends ContainerTestBase {
         }
         List<SnapshotDataFile> targetFiles = List.copyOf(target);
         return new SnapshotAwareMetadata() {
+            @Override
+            public boolean snapshotAppliesDeletes(String snapshotId) {
+                return true;
+            }
+
             @Override
             public Optional<String> currentSnapshotId() {
                 return Optional.of(NEXT_SNAPSHOT);

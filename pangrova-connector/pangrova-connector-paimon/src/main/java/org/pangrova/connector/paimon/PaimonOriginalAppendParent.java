@@ -18,6 +18,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
 import java.util.Optional;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 /**
  * Writer-only latest view of an already authorized original append parent, not a table history API. The SDK
@@ -43,10 +44,15 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
     private final long committedAt;
     private final long count;
     private final String membership;
+    private final PaimonAcceptedRequestKind kind;
+    private final boolean compactHistory;
 
     private PaimonOriginalAppendParent(PaimonSnapshotCommitPolicy.Head planned, String wire,
-            Root root, PaimonRetainedPublication accepted, long committedAt) {
+            Root root, PaimonRetainedPublication accepted, long committedAt, PaimonAcceptedRequestKind kind,
+            boolean compactHistory) {
         this.wire = wire;
+        this.kind = kind;
+        this.compactHistory = compactHistory;
         namespace = planned.namespaceId();
         tableRoot = planned.tableRoot();
         tableUuid = planned.tableId();
@@ -75,7 +81,8 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
             throw new IllegalArgumentException("Paimon append head differs from its original catalog root");
         }
         if (planned.snapshotId() == 0 && known.isEmpty()) {
-            return new PaimonOriginalAppendParent(planned, null, expected, null, 0);
+            return new PaimonOriginalAppendParent(planned, null, expected, null, 0,
+                    PaimonAcceptedRequestKind.APPEND, false);
         }
         var receipt = known.orElseThrow(() -> new IllegalArgumentException("Missing nonempty Paimon original parent"));
         var accepted = receipt.accepted();
@@ -85,26 +92,27 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
         }
         String json = new String(receipt.original().requestWire(), StandardCharsets.UTF_8);
         var request = decode(json);
-        if (!matchesSnapshot(planned, accepted, request) || !PaimonSnapshotCommitPolicy.attests(
+        if (!matchesSnapshot(planned, accepted, request, receipt.kind()) || !PaimonSnapshotCommitPolicy.attests(
                 PaimonSnapshotCommitPolicy.originalParent(receipt.original()), receipt.original(),
                 request.getSnapshot())) {
             throw new IllegalArgumentException("Paimon SDK parent disagrees with the exact accepted catalog decision");
         }
+        boolean markedHistory = PaimonSnapshotCommitPolicy.markedCompactionHistory(request.getSnapshot());
         return new PaimonOriginalAppendParent(planned, json, expected, accepted,
-                request.getSnapshot().timeMillis());
+                request.getSnapshot().timeMillis(), receipt.kind(),
+                receipt.kind() == PaimonAcceptedRequestKind.COMPACT || markedHistory);
     }
 
     private static boolean matchesSnapshot(PaimonSnapshotCommitPolicy.Head planned, PaimonRetainedPublication accepted,
-            CommitTableRequest request) {
+            CommitTableRequest request, PaimonAcceptedRequestKind kind) {
         var snapshot = request.getSnapshot();
         if (snapshot == null) return false;
-        PaimonSnapshotCommitPolicy.requireSdkIdentity(snapshot);
+        PaimonSnapshotCommitPolicy.requireAcceptedSdkIdentity(snapshot, kind);
         return planned.tableId().toString().equals(request.getTableId())
                 && Sha256Digests.equalSha256(PaimonSnapshotCommitPolicy.requestDigest(request),
                         accepted.requestSha256())
                 && snapshot.id() == planned.snapshotId()
                 && snapshot.schemaId() == accepted.root().schemaId()
-                && snapshot.commitKind() == Snapshot.CommitKind.APPEND
                 && accepted.fingerprint().equals(snapshot.commitUser());
     }
 
@@ -144,8 +152,11 @@ final class PaimonOriginalAppendParent implements SnapshotLoader {
 
     /** The SDK's actual base UUID (not our catalog revision); absence is allowed only for the empty head. */
     String snapshotUuid() {
-        return wire == null ? null : PaimonSnapshotCommitPolicy.requireSdkIdentity(decode(wire).getSnapshot());
+        return wire == null ? null : PaimonSnapshotCommitPolicy.requireAcceptedSdkIdentity(
+                decode(wire).getSnapshot(), kind);
     }
+
+    boolean compactionHistory() { return compactHistory; }
 
     @Override public Optional<Snapshot> load() throws IOException {
         if (wire == null) return Optional.empty();

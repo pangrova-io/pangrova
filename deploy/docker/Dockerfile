@@ -5,6 +5,7 @@ WORKDIR /workspace
 COPY pangrova-worker-native/ /expected/pangrova-worker-native/
 COPY pangrova-protocol/src/main/proto/ /expected/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /expected/pangrova-protocol/src/main/proto-imports/
+COPY .pangrova/scripts/proto-descriptors/ /expected/.pangrova/scripts/proto-descriptors/
 COPY pangrova-protocol/src/main/resources/function-contracts/ /expected/pangrova-protocol/src/main/resources/function-contracts/
 COPY pangrova-protocol/tools/function-contracts/ /expected/pangrova-protocol/tools/function-contracts/
 COPY deploy/docker/verify-native-source.sh /verify-native-source.sh
@@ -24,6 +25,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 \
 COPY . .
 COPY --from=native-release /workspace/pangrova-worker-native/build/libpangrova_native.so /native/libpangrova_native.so
 ARG MAVEN_ARGS
+ARG ISOLATED_CONNECTOR_CANDIDATE=false
 # Hadoop's Jersey 1 server contains shaded ASM classes also present in Jersey 4.
 # Keep its client/core dependencies, but omit the unused legacy server stack.
 RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
@@ -31,6 +33,10 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
         amd64) classifier=linux-x86_64; resource_arch=x86_64 ;; \
         arm64) classifier=linux-aarch_64; resource_arch=aarch64 ;; \
         *) echo "Unsupported Linux architecture: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    case "$ISOLATED_CONNECTOR_CANDIDATE" in \
+        true|false) ;; \
+        *) echo "ISOLATED_CONNECTOR_CANDIDATE must be true or false" >&2; exit 1 ;; \
     esac; \
     mvn -B -q -pl pangrova-native-bundle -am package -DskipTests \
         -Dnative.platform.classifier="$classifier" \
@@ -44,8 +50,13 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
     mvn -B -q -Pnative-runtime -DskipTests \
         -pl pangrova-standalone,pangrova-client/pangrova-client-cli,pangrova-shuffle/pangrova-shuffle-service,pangrova-connector/pangrova-connector-iceberg,pangrova-connector/pangrova-connector-paimon,pangrova-connector/pangrova-connector-lance,\!pangrova-native-bundle \
         -am install; \
-    mkdir -p /dist/lib /dist/cli /dist/shuffle /dist/bin /dist/config/catalog; \
-    python3 deploy/docker/stage-role-classpaths.py . /dist/lib; \
+    mkdir -p /dist/lib /dist/cli /dist/lib/shuffle /dist/bin /dist/config/catalog; \
+    if [[ "$ISOLATED_CONNECTOR_CANDIDATE" == true ]]; then \
+        cp -r etc/. /dist/config/; \
+        python3 deploy/release/package-release.py stage-docker-candidate --project . --distribution /dist; \
+    else \
+        python3 deploy/docker/stage-role-classpaths.py . /dist/lib; \
+    fi; \
     jersey_servers=(/dist/lib/jersey-server-*.jar); \
     test "${#jersey_servers[@]}" -eq 1; \
     jar tf "${jersey_servers[0]}" | grep -Fx \
@@ -83,17 +94,10 @@ RUN --mount=type=cache,target=/root/.m2 bash -euo pipefail -c '\
     cli_exec=(pangrova-client/pangrova-client-cli/target/pangrova-client-cli-*-exec.jar); \
     test "${#cli_exec[@]}" -eq 1; test -f "${cli_exec[0]}"; cp "${cli_exec[0]}" /dist/cli/; \
     shuffle_exec=(pangrova-shuffle/pangrova-shuffle-service/target/pangrova-shuffle-service-*-exec.jar); \
-    test "${#shuffle_exec[@]}" -eq 1; test -f "${shuffle_exec[0]}"; cp "${shuffle_exec[0]}" /dist/shuffle/; \
+    test "${#shuffle_exec[@]}" -eq 1; test -f "${shuffle_exec[0]}"; cp "${shuffle_exec[0]}" /dist/lib/shuffle/; \
     test -f "/dist/lib/$(basename "$bundle")"; \
-    lance_jars=(/dist/lib/pangrova-connector-lance-*.jar); \
-    test "${#lance_jars[@]}" -eq 1; \
-    provider_check="$(mktemp -d)"; \
-    (cd "$provider_check"; jar --extract --file "${lance_jars[0]}" \
-        META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory; \
-        grep -Fx org.pangrova.connector.lance.LanceConnectorFactory \
-            META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory); \
-    rm -r "$provider_check"; \
-    cp -r bin/. /dist/bin/; cp -r etc/. /dist/config/'
+    cp -r bin/. /dist/bin/; \
+    if [[ "$ISOLATED_CONNECTOR_CANDIDATE" == false ]]; then cp -r etc/. /dist/config/; fi'
 
 # The system ABI baseline matches the native Ubuntu 22.04 build.
 FROM eclipse-temurin:17-jre-jammy@sha256:b3054a20e1a851574cdb1692dd0db5310c647e62214a2a7abecbec1b9e3ae8f1
@@ -111,6 +115,8 @@ COPY --from=builder /dist/ /opt/pangrova/
 RUN chmod +x /opt/pangrova/bin/*.sh && chown -R pangrova:pangrova /opt/pangrova /mnt/spill/pangrova
 USER pangrova
 WORKDIR /opt/pangrova
+# Probe the shipped role launcher as its runtime user, not a source-tree launcher.
+RUN bin/pangrova-shuffle.sh --help > /dev/null
 EXPOSE 8080 8081
 HEALTHCHECK --interval=10s --timeout=5s --start-period=30s --retries=3 \
     CMD /opt/pangrova/bin/pangrova-container-health.sh

@@ -2,7 +2,6 @@ package org.pangrova.parser.syntax;
 
 import org.pangrova.parser.api.enums.BinaryExpressionOperator;
 
-
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Set;
@@ -54,7 +53,7 @@ class AstTypeCompletenessTest {
     private static final Query DUMMY_QUERY = new Query(
             false, List.of(new ExpressionItem(DUMMY_ID)), List.of(), List.of(),
             java.util.Optional.empty(), List.of(), java.util.Optional.empty(),
-            java.util.Optional.empty(), List.of(), java.util.Optional.empty(),
+            java.util.Optional.empty(), List.of(), List.of(), java.util.Optional.empty(),
             java.util.Optional.empty(), java.util.Optional.empty());
 
     @Test
@@ -68,25 +67,28 @@ class AstTypeCompletenessTest {
                 new BetweenExpression(DUMMY_LIT, DUMMY_LIT, DUMMY_LIT),
                 new BinaryExpression(DUMMY_LIT, BinaryExpressionOperator.ADD, DUMMY_LIT),
                 new CaseExpression(null, List.of(), java.util.Optional.empty()),
-                new CastExpression(DUMMY_LIT, "INT"),
+                new CastExpression(DUMMY_LIT, org.pangrova.parser.api.ast.type.DataTypeSpec.PrimitiveType.of(
+                        org.pangrova.parser.api.enums.BaseType.INTEGER)),
                 new ExistsExpression(DUMMY_QUERY),
                 new ExtractExpression("YEAR", DUMMY_LIT),
-                new FunctionCall(DUMMY_ID, List.of(), false),
+                new FunctionCall(DUMMY_ID, List.of(), false, java.util.Optional.empty()),
                 new InExpression(DUMMY_LIT, List.of()),
                 new InSubqueryExpression(DUMMY_LIT, DUMMY_QUERY),
                 new IsNullExpression(DUMMY_LIT, false),
                 new LikeExpression(DUMMY_LIT, DUMMY_LIT),
                 new org.pangrova.parser.api.ast.expression.TruthTestExpression(DUMMY_LIT,
-                        org.pangrova.parser.api.enums.TruthValue.TRUE, false),
+                        org.pangrova.parser.api.ast.expression.enums.TruthValue.TRUE, false),
                 new NotExpression(DUMMY_LIT),
                 new NotInExpression(DUMMY_LIT, List.of()),
                 new NotInSubqueryExpression(DUMMY_LIT, DUMMY_QUERY),
-                new StarFunctionCall(DUMMY_ID, java.util.Optional.empty()),
+                new StarFunctionCall(DUMMY_ID, java.util.Optional.empty(), java.util.Optional.empty()),
                 new SubqueryExpression(DUMMY_QUERY),
                 new SubstringExpression(DUMMY_LIT, DUMMY_LIT, DUMMY_LIT),
                 new UnaryMinusExpression(DUMMY_LIT),
-                new WindowedFunctionCall(DUMMY_ID, List.of(), false, new WindowSpec(List.of(), List.of(), null)),
+                new WindowedFunctionCall(DUMMY_ID, List.of(), false, new WindowSpec(java.util.Optional.empty(),
+                        List.of(), List.of(), java.util.Optional.empty())),
                 new org.pangrova.parser.api.ast.expression.ParameterMarker(),
+                new org.pangrova.parser.api.ast.expression.DefaultValueExpression(),
                 new org.pangrova.parser.api.ast.expression.SubscriptExpression(DUMMY_ID, DUMMY_LIT)
         );
 
@@ -138,6 +140,7 @@ class AstTypeCompletenessTest {
             case UNARY_MINUS -> "neg";
             case WINDOWED_FUNCTION_CALL -> "win";
             case PARAMETER_MARKER -> "param";
+            case DEFAULT_VALUE -> "default";
             case SUBSCRIPT -> "subscript";
         };
         assertEquals("lit", result);
@@ -201,6 +204,8 @@ class AstTypeCompletenessTest {
             case CREATE_VOLUME -> "cvol";
             case CREATE_TABLE -> "ct";
             case CREATE_TABLE_AS_SELECT -> "ctas";
+            case REGISTER_TABLE -> "rtab";
+            case UNREGISTER_TABLE -> "utab";
             case CREATE_TAG -> "ctag";
             case CREATE_VIEW -> "cv";
             case DESCRIBE_CATALOG -> "dc";

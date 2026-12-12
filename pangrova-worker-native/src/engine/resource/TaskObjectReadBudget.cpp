@@ -66,6 +66,14 @@ TaskObjectReadBudget::Attempt::~Attempt() {
   if (owner_->active_ == 0) owner_->drained_.notify_all();
 }
 
+void TaskObjectReadBudget::Attempt::requireUnusedPayloadReservation(
+    const TaskObjectReadBudget& owner, uint64_t bytes) const {
+  if (owner_.get() != &owner || operation_ != Operation::PAYLOAD ||
+      reserved_bytes_ != bytes || calls_ != 0 || returned_bytes_ != 0) {
+    throw std::logic_error("File verification requires its original unused whole-file reservation");
+  }
+}
+
 void TaskObjectReadBudget::Attempt::startCall() {
   if (!owner_) throw std::logic_error("Backend call lacks an active task read owner");
   std::lock_guard<std::mutex> lock(owner_->mutex_);

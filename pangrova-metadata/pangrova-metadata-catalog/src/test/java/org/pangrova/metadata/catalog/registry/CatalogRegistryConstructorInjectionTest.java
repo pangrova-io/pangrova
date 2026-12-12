@@ -6,6 +6,7 @@ import static org.pangrova.metadata.testinfra.TableStoreFixtures.memoryTableStor
 
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 
 import org.pangrova.metadata.api.event.MetadataEvent;
 import org.pangrova.metadata.event.MetadataEventDispatcher;
@@ -156,6 +157,14 @@ class CatalogRegistryConstructorInjectionTest {
 
     static final class NoOpMetadata implements ConnectorMetadata {
         @Override public List<String> listSchemaNames(ConnectorSession s) { return List.of(); }
+        @Override public void createSchema(ConnectorSession s, String schemaName, Map<String, String> properties) {
+            // This double has no schema registry at all, so no creation could ever be observed.
+            throw new UnsupportedOperationException("createSchema not supported");
+        }
+        @Override public Optional<Map<String, String>> schemaProperties(ConnectorSession s, String schemaName) {
+            // No schema is ever listed, so every name is provably absent.
+            throw new SchemaNotFoundException(schemaName);
+        }
         @Override public List<SchemaTableName> listTables(ConnectorSession s, Optional<String> schema) {
             return List.of();
         }

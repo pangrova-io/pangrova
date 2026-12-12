@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.execution.dispatch;
 
 import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate;
 
 import java.util.concurrent.CompletionStage;
 
@@ -34,11 +35,23 @@ public interface NativeDmlCompileFunction {
         throw new IllegalStateException("Internal materialization INSERT admission is unavailable");
     }
 
-    /** Composes the two internal dispatch entry points without exposing execution implementation types to Server. */
+    /** Only the private original CREATE route can dispatch its captured empty write. */
+    default CompletionStage<DispatchResult> applyRealtimeCreate(QueryStateMachine stateMachine, QuerySession session,
+            OriginalRealtimeEventCreate admission) {
+        throw new IllegalStateException("Original realtime empty-write admission is unavailable");
+    }
+
     static NativeDmlCompileFunction withMaterialization(NativeDmlCompileFunction ordinary,
             MaterializationDispatch qualified) {
+        return withInternalRoutes(ordinary, qualified, ordinary::applyRealtimeCreate);
+    }
+
+    /** Composes original coordinator routes without weakening ordinary DML. */
+    static NativeDmlCompileFunction withInternalRoutes(NativeDmlCompileFunction ordinary,
+            MaterializationDispatch qualified, RealtimeCreateDispatch realtime) {
         java.util.Objects.requireNonNull(ordinary, "ordinary");
         java.util.Objects.requireNonNull(qualified, "qualified");
+        java.util.Objects.requireNonNull(realtime, "realtime");
         return new NativeDmlCompileFunction() {
             @Override
             public CompletionStage<DispatchResult> apply(QueryStateMachine state, QuerySession session,
@@ -51,7 +64,19 @@ public interface NativeDmlCompileFunction {
                     Statement statement, MaterializationInsertAdmission admission) {
                 return qualified.apply(state, session, statement, admission);
             }
+
+            @Override
+            public CompletionStage<DispatchResult> applyRealtimeCreate(QueryStateMachine state, QuerySession session,
+                    OriginalRealtimeEventCreate admission) {
+                return realtime.apply(state, session, admission);
+            }
         };
+    }
+
+    @FunctionalInterface
+    interface RealtimeCreateDispatch {
+        CompletionStage<DispatchResult> apply(QueryStateMachine state, QuerySession session,
+                OriginalRealtimeEventCreate admission);
     }
 
     @FunctionalInterface

@@ -102,6 +102,27 @@ class PostgresMetadataProjectionTransactionsTest {
         assertThat(tables.loadTable("cat", "sch", "tbl")).contains(table("original"));
     }
 
+    @Test void allProjectionKindsShareOneRequestMappingAcrossIntentAndReceipt() throws SQLException {
+        var original = table("original");
+        var updated = table("updated");
+        var mutations = List.of(
+                new MetadataProjectionMutation.ObserveSchemas(UUID.randomUUID(), descriptor.identity(), List.of("s2")),
+                upsert(original), upsert(updated),
+                new MetadataProjectionMutation.DeleteTable(UUID.randomUUID(), descriptor.identity(),
+                        new QualifiedTableRef("cat", "sch", "tbl")));
+        var independentReader = new PostgresMetadataProjectionTransactions(source);
+        for (var mutation : mutations) {
+            var receipt = transactions.apply(epoch, mutation);
+            try (var connection = source.getConnection()) {
+                var intent = ProjectionIntentJournal.find(connection, mutation.operationId()).orElseThrow();
+                assertThat(intent.mutation()).isEqualTo(mutation);
+                assertThat(intent.state()).isEqualTo("APPLIED");
+            }
+            assertThat(independentReader.findReceipt(mutation.operationId())).contains(receipt);
+            assertThat(independentReader.apply(epoch, mutation)).isEqualTo(receipt);
+        }
+    }
+
     @Test void updateReceiptCapturesPreviousProjectionAndCurrentTenantScope() {
         var original = table("original");
         transactions.apply(epoch, upsert(original));

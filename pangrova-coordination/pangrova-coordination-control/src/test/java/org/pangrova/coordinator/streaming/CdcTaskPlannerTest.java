@@ -147,6 +147,31 @@ class CdcTaskPlannerTest {
     }
 
     @Test
+    void durableOldestPendingHintStartsNextCanonicalWindowWithoutChangingExactOffsets() {
+        var keys = java.util.stream.IntStream.range(0, 5)
+                .mapToObj(partition -> new TopicPartitionOffset("orders", partition)).toList();
+        var observed = new CdcTaskPlanner.SourceOffsets(new CdcSourceInventory(
+                stream().sourceProvider(), "local-source-fixture",
+                keys.stream().map(key -> new CdcSourceInventory.PartitionExtent(
+                        key.topic(), key.partition(), 0, 100)).toList()));
+        var starts = new HashMap<TopicPartitionOffset, Long>();
+        keys.forEach(key -> starts.put(key, 70L));
+        // The oldest partition is now idle. The next one is the oldest pending
+        // key; its persisted schedule selects the original exact checkpoint range.
+        starts.put(keys.get(1), 100L);
+        var order = List.of(keys.get(1), keys.get(4), keys.get(2), keys.get(0), keys.get(3));
+        var cursor = observed.startAfterOldestPending(starts, order);
+        assertThat(cursor).contains(keys.get(3));
+        var plan = planWindow(observed, starts, 10L, 10L, 1, new CdcTaskPlanner.BatchWindow(2, cursor));
+        assertThat(plan.endOffsets()).containsExactlyInAnyOrderEntriesOf(
+                Map.of(keys.get(4), 80L, keys.get(0), 80L));
+        assertThat(plan.sourceIdentity(stream()).ranges()).containsExactly(
+                new CdcSourceCommitIdentity.OffsetRange("orders", 0, 70, 80),
+                new CdcSourceCommitIdentity.OffsetRange("orders", 4, 70, 80));
+        assertThat(observed.startAfterOldestPending(starts, List.of(keys.get(0)))).contains(keys.get(4));
+    }
+
+    @Test
     void standardWindowBoundsTheEntirePublicationAtExistingTaskRangeWidth() {
         var partitions = java.util.stream.IntStream.range(0, 70)
                 .mapToObj(partition -> new CdcSourceInventory.PartitionExtent("orders", partition, 0, 2_000)).toList();

@@ -23,6 +23,19 @@ public final class TaskStateTransitions {
 
     /** Returns whether the next state is a legal transition from the current state. */
     public static boolean isAllowed(TaskState current, TaskState next) {
-        return TRANSITIONS.getOrDefault(current, Set.of()).contains(next);
+        return successors(current).contains(next);
+    }
+
+    /** Returns whether the state has no legal successor, so a task reaches it at most once. */
+    public static boolean isTerminal(TaskState state) {
+        return successors(state).isEmpty();
+    }
+
+    private static Set<TaskState> successors(TaskState state) {
+        Set<TaskState> declared = TRANSITIONS.get(state);
+        if (declared == null) {
+            throw new IllegalStateException("Task state declares no transitions: " + state);
+        }
+        return declared;
     }
 }

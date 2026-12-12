@@ -1,18 +1,14 @@
 package org.pangrova.coordinator.materialization;
 
 import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
 
-import java.sql.Connection;
-import java.sql.PreparedStatement;
-import java.sql.ResultSet;
-import java.sql.SQLException;
 import java.time.Instant;
-import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import java.util.Locale;
 import java.util.Map;
-import javax.sql.DataSource;
 import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.dispatch.StatementExecutionContext;
@@ -50,7 +46,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     private final StatementExecutionContext context;
     private final CatalogRegistry catalogs;
     private final CtasTask ctas;
-    private final DataSource metadataDataSource;
+    private final NativeMaterializationCommits commits;
     private final java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler;
     private final MaterializationRetainedAdmission.RuntimeAuthority admissionAuthority;
 
@@ -60,22 +56,22 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
      * @param context statement execution context
      * @param catalogs connector catalog registry
      * @param ctas native CTAS task
-     * @param metadataDataSource metadata data source
+     * @param commits original Native publication captures
      */
     public NativeCtasExecutionEngine(StatementExecutionContext context, CatalogRegistry catalogs,
-            CtasTask ctas, DataSource metadataDataSource,
+            CtasTask ctas, NativeMaterializationCommits commits,
             java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler) {
-        this(context, catalogs, ctas, metadataDataSource, compiler, null);
+        this(context, catalogs, ctas, commits, compiler, null);
     }
 
     NativeCtasExecutionEngine(StatementExecutionContext context, CatalogRegistry catalogs,
-            CtasTask ctas, DataSource metadataDataSource,
+            CtasTask ctas, NativeMaterializationCommits commits,
             java.util.function.Supplier<org.pangrova.planner.analysis.SqlCompiler> compiler,
             MaterializationRetainedAdmission.RuntimeAuthority admissionAuthority) {
         this.context = context;
         this.catalogs = catalogs;
         this.ctas = ctas;
-        this.metadataDataSource = metadataDataSource;
+        this.commits = commits;
         this.compiler = compiler;
         this.admissionAuthority = admissionAuthority;
     }
@@ -86,10 +82,14 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         request.capability().requireValidAt(now);
         request.capability().requireCandidate(request.attempt().candidateTable());
         // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
-        request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireNativeCtas);
+        request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireSource);
         String catalog = request.attempt().candidateTable().catalog();
-        var qualified = MaterializationRetainedAdmission.selectFull(
-                request, context.session(), catalogs, admissionAuthority);
+        var qualified = MaterializationRetainedAdmission.selectForCtas(
+                request, context.queryId(), context.session(), catalogs, admissionAuthority);
+        if (qualified.isEmpty()) {
+            request.attempt().sourceVector().snapshots()
+                    .forEach(MaterializationSourceReadAdmission::requireNumericCtas);
+        }
         StatementExecutionContext scoped = scopedContext(request, qualified);
         ensureInternalSchema(catalog);
         RefreshPlan plan = request.plan().orElseThrow(() -> MaterializationException.requestRejected(
@@ -132,19 +132,22 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
      * session properties can never reach these maps: the converter strips both
      * selector prefixes before binding.</p>
      */
-    private StatementExecutionContext scopedContext(ExecutionRequest request,
+    StatementExecutionContext scopedContext(ExecutionRequest request,
             java.util.Optional<MaterializationRetainedAdmission> qualified) {
         Map<SourceRef, ChangeSetPlan> changeSets = request.plan()
                 .map(RefreshPlan::changeSets).orElse(Map.of());
         requireQualifiedSelection(changeSets);
-        Map<String, Long> snapshots = qualified.map(MaterializationRetainedAdmission::selectors)
-                .orElseGet(() -> exactSnapshots(request, rangedSources(changeSets)));
-        Map<String, SnapshotRange> ranges = incrementalRanges(changeSets);
         UserIdentity definer = new UserIdentity(request.definition().definer().name(),
                 request.definition().definerGroups(), Map.of(), Instant.now());
-        org.pangrova.query.api.session.QuerySession session =
-                context.session().withUserIdentity(definer)
-                        .withInternalMaterializationExecution();
+        QuerySession session = CoordinatorMaterializationPlanner.withDefinitionProperties(
+                context.session().withUserIdentity(definer).withInternalMaterializationExecution(),
+                request.definition().sessionProperties());
+        if (qualified.isPresent()) {
+            return new StatementExecutionContext(context.stateMachine(), context.queryId(),
+                    qualified.orElseThrow().bindReadSession(session));
+        }
+        var snapshots = exactSnapshots(request, rangedSources(changeSets));
+        var ranges = incrementalRanges(changeSets);
         if (!snapshots.isEmpty()) {
             session = session.withSourceSnapshots(snapshots);
         }
@@ -158,18 +161,17 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     static boolean usesAppendRange(ChangeSetMode mode) {
         return switch (mode) {
             case APPEND_ONLY -> true;
-            case PARTITION_REPLACE, AFFECTED_KEY -> false;
-            case CDC -> throw MaterializationException.capabilityUnavailable(
-                    "CDC refresh requires its own qualified execution contract");
+            case PARTITION_REPLACE, AFFECTED_KEY, CDC -> false;
         };
     }
 
     private static void requireQualifiedSelection(Map<SourceRef, ChangeSetPlan> changeSets) {
-        if (changeSets.values().stream().anyMatch(plan -> plan.mode() == ChangeSetMode.AFFECTED_KEY)) {
+        if (changeSets.values().stream().anyMatch(plan -> plan.mode() == ChangeSetMode.AFFECTED_KEY
+                || plan.mode() == ChangeSetMode.CDC)) {
             // Existing Native selectors transport numeric snapshots only. Do not strip the
             // private exact physical token or substitute a latest/numeric source identity.
             throw MaterializationException.capabilityUnavailable(
-                    "Affected-key Native target snapshot authority is not qualified");
+                    "Keyed refresh Native target snapshot authority is not qualified");
         }
     }
 
@@ -193,7 +195,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             if (rangedSources.contains(source)) {
                 continue;
             }
-            long snapshot = snapshotId(source, entry.getValue().snapshotToken());
+            long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, entry.getValue());
             requireOwningProvider(source);
             String key = PlanningSnapshotSelectors.tableKey(
                     source.catalog(), source.schema(), source.table());
@@ -211,8 +213,8 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         for (Map.Entry<SourceRef, ChangeSetPlan> entry : changeSets.entrySet()) {
             SourceRef source = entry.getKey();
             ChangeSetPlan changeSet = entry.getValue();
-            MaterializationSourceReadAdmission.requireNativeCtas(source, changeSet.fromSnapshot());
-            MaterializationSourceReadAdmission.requireNativeCtas(source, changeSet.toSnapshot());
+            long from = MaterializationSourceReadAdmission.requireNumericCtas(source, changeSet.fromSnapshot());
+            long to = MaterializationSourceReadAdmission.requireNumericCtas(source, changeSet.toSnapshot());
             if (!changeSet.source().equals(source)) {
                 throw MaterializationException.capabilityUnavailable(
                         "change set does not belong to " + source.canonicalName());
@@ -223,8 +225,6 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
                 continue;
             }
             requireOwningProvider(source);
-            long from = snapshotId(source, changeSet.fromSnapshot().snapshotToken());
-            long to = snapshotId(source, changeSet.toSnapshot().snapshotToken());
             SnapshotRange range;
             try {
                 range = new SnapshotRange(from, to);
@@ -244,23 +244,6 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         return ranges;
     }
 
-    private long snapshotId(SourceRef source, String token) {
-        long snapshot;
-        try {
-            snapshot = Long.parseLong(token);
-        } catch (NumberFormatException invalid) {
-            throw MaterializationException.capabilityUnavailable(
-                    "source " + source.canonicalName()
-                            + " has no exact numeric snapshot for CTAS: " + token);
-        }
-        if (snapshot <= 0) {
-            throw MaterializationException.capabilityUnavailable(
-                    "source " + source.canonicalName()
-                            + " has no positive snapshot for CTAS: " + snapshot);
-        }
-        return snapshot;
-    }
-
     private void requireOwningProvider(SourceRef source) {
         String providerId = catalogs.getCatalog(source.catalog()).getDescriptor().provider()
                 .toLowerCase(Locale.ROOT);
@@ -276,7 +259,7 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
                 .toConnectorSession(context.session(), catalog, InternalNamespace.SCHEMA_NAME);
         var metadata = catalogs.getCatalog(catalog).getMetadata(session);
         if (!metadata.listSchemaNames(session).contains(InternalNamespace.SCHEMA_NAME)) {
-            metadata.createSchema(session, InternalNamespace.SCHEMA_NAME);
+            metadata.createSchema(session, InternalNamespace.SCHEMA_NAME, Map.of());
         }
     }
 
@@ -288,36 +271,12 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
     }
 
     private CommitEvidence readEvidence(ExecutionRequest request, String catalog) {
-        String candidate = request.attempt().candidateTable().catalog() + '.'
-                + request.attempt().candidateTable().schema() + '.'
-                + request.attempt().candidateTable().table();
-        try (Connection connection = metadataDataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement(
-                     "SELECT catalog_name, table_name, commit_fingerprint, manifest_sha256, committed_at "
-                             + "FROM materialization.native_commit_capture WHERE query_id=?")) {
-            statement.setString(1, context.queryId());
-            try (ResultSet result = statement.executeQuery()) {
-                if (!result.next()) {
-                    throw MaterializationException.evidenceMismatch(
-                            "native commit capture is missing for query " + context.queryId());
-                }
-                String committedCandidate = result.getString("catalog_name") + '.'
-                        + result.getString("table_name");
-                if (!candidate.equals(committedCandidate)) {
-                    throw MaterializationException.evidenceMismatch(
-                            "native commit targeted " + committedCandidate
-                                    + " instead of the reserved candidate " + candidate);
-                }
-                return new CommitEvidence(
-                        catalogProviderId(catalog),
-                        result.getString("commit_fingerprint"),
-                        HexFormat.of().formatHex(result.getBytes("manifest_sha256")),
-                        "native-commit-v1",
-                        result.getTimestamp("committed_at").toInstant());
-            }
-        } catch (SQLException failure) {
-            throw MaterializationException.repositoryFailure("native commit capture read failed", failure);
+        var capture = commits.capture(context.queryId()).orElseThrow(() -> MaterializationException.evidenceMismatch(
+                "native commit capture is missing for query " + context.queryId()));
+        if (!capture.belongsTo(request.attempt())) {
+            throw MaterializationException.evidenceMismatch("native commit does not match the reserved candidate");
         }
+        return capture.evidence(catalogProviderId(catalog));
     }
 
     private String catalogProviderId(String catalog) {

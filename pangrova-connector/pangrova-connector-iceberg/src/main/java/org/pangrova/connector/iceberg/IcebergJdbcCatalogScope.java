@@ -112,15 +112,17 @@ final class IcebergJdbcCatalogScope {
     }
 
     private static final class ScopedClientPool extends JdbcClientPool {
+        private final String uri;
         private Identity identity;
         private volatile boolean initializing = true;
 
         private ScopedClientPool(String uri, Map<String, String> properties) {
             super(uri, properties);
+            this.uri = uri;
         }
 
         @Override protected Connection newClient() {
-            Connection connection = super.newClient();
+            Connection connection = IcebergJdbcDriverScope.connect(uri, super::newClient);
             try {
                 requireIdentity(connection, connection.getMetaData());
                 return connection;

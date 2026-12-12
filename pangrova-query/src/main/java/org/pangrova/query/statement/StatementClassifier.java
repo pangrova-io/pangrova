@@ -15,14 +15,15 @@ public final class StatementClassifier {
     public static StatementCategory categorize(Statement statement) {
         return switch (statement.type()) {
             case CREATE_CATALOG, ALTER_CATALOG, DROP_CATALOG, CREATE_SCHEMA, CREATE_TABLE, CREATE_TABLE_AS_SELECT,
-                    DROP_TABLE, ALTER_TABLE, CREATE_BRANCH, DROP_BRANCH, CREATE_TAG, DROP_TAG,
+                    DROP_TABLE, ALTER_TABLE, REGISTER_TABLE, UNREGISTER_TABLE,
+                    CREATE_BRANCH, DROP_BRANCH, CREATE_TAG, DROP_TAG,
                     CREATE_VIEW, DROP_VIEW, CREATE_EMBEDDING_MODEL, ALTER_EMBEDDING_MODEL,
                     DROP_EMBEDDING_MODEL, CREATE_STORAGE_PROFILE, DROP_STORAGE_PROFILE,
                     CREATE_SEMANTIC_VIEW, PUBLISH_SEMANTIC_VIEW, CREATE_FEATURE_VIEW,
                     PUBLISH_FEATURE_VIEW, MATERIALIZE_FEATURE_VIEW, CREATE_TRAINING_DATASET,
                     PUBLISH_TRAINING_DATASET, RETIRE_TRAINING_DATASET, CREATE_STAGE, ALTER_STAGE,
                     DROP_STAGE, CREATE_VOLUME, ALTER_VOLUME, DROP_VOLUME,
-                    GRANT_PRIVILEGE, REVOKE_PRIVILEGE -> StatementCategory.DDL;
+                    GRANT_PRIVILEGE, REVOKE_PRIVILEGE, CANCEL_BACKFILL -> StatementCategory.DDL;
             case SET_SESSION -> StatementCategory.SESSION;
             case INSERT, INSERT_OVERWRITE, INSERT_SELECT, DELETE, UPDATE, MERGE -> StatementCategory.DML;
             case EXPLAIN -> StatementCategory.EXPLAIN;
@@ -46,7 +47,7 @@ public final class StatementClassifier {
             case CREATE_STREAM, ALTER_STREAM, DROP_STREAM, SHOW_STREAMS, DESCRIBE_STREAM -> StatementCategory.STREAM;
             case QUERY, SET_QUERY, CTE_QUERY, INCREMENTAL_READ -> StatementCategory.QUERY;
             // These parsed operations have no execution implementation. Never fall through to a query.
-            case BACKFILL_COLUMN, CANCEL_BACKFILL -> StatementCategory.UNKNOWN;
+            case BACKFILL_COLUMN -> StatementCategory.UNKNOWN;
         };
     }
 

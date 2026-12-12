@@ -12,8 +12,17 @@ commit identity. If that operation throws, the connector does not restart it
 based on words such as "conflict" in the exception message: a lost publication
 response may still represent a committed snapshot. Recovery must reconcile the
 durable commit fingerprint before replay; an exception alone does not prove
-that staged files are safe to delete.
+that staged files are safe to delete. During compaction, if PostgreSQL commits
+an object's acknowledgement but its response is lost, the coordinator checks
+the durable staging slot for that exact object version before continuing.
 
+For fixed-bucket merge-on-write compaction, Paimon 2.1.1 can replace a
+bucket’s deletion-vector index with a single `ADD` entry. This includes an
+index with no remaining deletion ranges. Pangrova verifies the complete
+bucket, the new index and the resulting rows before accepting the replacement.
+The previous snapshot keeps its original index for historical reads.
+
+A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
 
 ## Paimon Connector
 
@@ -384,6 +393,18 @@ inspection contracts, not activated SQL routes: full authority-backed history,
 branch/tag/consumer/audit state, external-catalog semantics, real cloud
 qualification, and public column/option visibility policies remain distinct
 acceptance work.
+
+### Retained scan statistics
+
+Schema discovery alone leaves statistics unknown for a published snapshot.
+After the reader holds the original publication and verifies its complete
+SDK plan, scan statistics count primary data bytes and independent work units.
+Append scans count rows and files. Merge-on-read scans count complete buckets
+and leave logical rows unknown until the merge. Merge-on-write scans count
+visible files and subtract the selected deletion vectors from physical rows.
+If any vector lacks a cardinality, the logical row count stays unknown.
+Index and sidecar bytes remain separate from primary data size and still
+consume the applicable read budgets.
 
 ### Stable retained whole-file checkpoints (internal)
 

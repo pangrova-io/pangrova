@@ -5,12 +5,14 @@ import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
 
 /**
- * Result of a write task, containing produced data files and totals.
+ * The commit evidence one write task produced for its own attempt.
+ *
+ * <p>Row and byte totals are absent by design. The number of rows a write changed belongs to the connector
+ * commit that publishes files, which is the only count a speculated, replayed, or abandoned attempt cannot
+ * falsify; a per-task total on this channel would either duplicate that commit count or report rows no storage
+ * operation ever observed.</p>
  */
 public record WriteResultDescriptor(
-    @JsonProperty("data_files") List<DataFile> dataFiles,
-    @JsonProperty("total_rows") long totalRows,
-    @JsonProperty("total_bytes") long totalBytes,
     @JsonProperty("commit_metadata") byte[] commitMetadata,
     @JsonProperty("commit_fragments") List<byte[]> commitFragments
 ) {
@@ -18,7 +20,6 @@ public record WriteResultDescriptor(
     private static final int HASH_MULTIPLIER = 31;
 
     public WriteResultDescriptor {
-        dataFiles = dataFiles == null ? List.of() : List.copyOf(dataFiles);
         commitMetadata = commitMetadata != null ? commitMetadata.clone() : new byte[0];
         commitFragments = commitFragments == null
                 ? List.of()
@@ -41,21 +42,14 @@ public record WriteResultDescriptor(
     public boolean equals(Object o) {
         if (this == o) return true;
         if (!(o instanceof WriteResultDescriptor that)) return false;
-        return totalRows == that.totalRows
-                && totalBytes == that.totalBytes
-                && dataFiles.equals(that.dataFiles)
-                && java.util.Arrays.equals(commitMetadata, that.commitMetadata)
+        return java.util.Arrays.equals(commitMetadata, that.commitMetadata)
                 && fragmentsEqual(commitFragments, that.commitFragments);
     }
 
     @Override
     public int hashCode() {
-        int result = dataFiles.hashCode();
-        result = 31 * result + Long.hashCode(totalRows);
-        result = 31 * result + Long.hashCode(totalBytes);
-        result = 31 * result + java.util.Arrays.hashCode(commitMetadata);
-        result = 31 * result + fragmentsHash(commitFragments);
-        return result;
+        int result = java.util.Arrays.hashCode(commitMetadata);
+        return HASH_MULTIPLIER * result + fragmentsHash(commitFragments);
     }
 
     private static boolean fragmentsEqual(List<byte[]> left, List<byte[]> right) {

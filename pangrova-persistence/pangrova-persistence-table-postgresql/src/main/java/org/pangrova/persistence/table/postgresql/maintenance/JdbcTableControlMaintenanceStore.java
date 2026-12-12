@@ -8,9 +8,11 @@ import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.maintenance.TableControlMaintenanceStore;
 import org.pangrova.table.api.maintenance.TableMaintenancePolicy;
 import org.pangrova.table.api.maintenance.TableMaintenanceRun;
+import org.pangrova.table.api.maintenance.WorkerCompactionStatus;
 import org.pangrova.table.api.maintenance.MaintenanceRunTransition;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 
 import javax.sql.DataSource;
 import java.sql.Connection;
@@ -18,8 +20,10 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumSet;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -38,11 +42,13 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setJson;
 @ThreadSafe
 public final class JdbcTableControlMaintenanceStore implements TableControlMaintenanceStore {
 
-    private static final String FIND_POLICY =
+    private static final String SELECT_POLICIES =
             "SELECT table_id, enabled_operations, retain_last, orphan_file_age_seconds, "
                     + "snapshot_retention_seconds, require_stable_external_version, "
                     + "updated_by, updated_at FROM table_control_maintenance_policy "
-                    + "WHERE table_id=?";
+                    + "WHERE ";
+    private static final String FIND_POLICY = SELECT_POLICIES + "table_id=?";
+    private static final String FIND_POLICIES = SELECT_POLICIES + "table_id = ANY (?)";
 
     private static final String UPSERT_POLICY =
             "INSERT INTO table_control_maintenance_policy (table_id, enabled_operations, "
@@ -91,6 +97,52 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             ORDER BY started_at DESC, run_id DESC LIMIT 1
             """;
 
+    // A bounded exact-operation index seek for each requested enum member. Do not
+    // scan an arbitrary recent global history page or deserialize full run details.
+    private static final String LATEST_TERMINAL_ATTEMPTS = """
+            SELECT requested.operation,latest.finished_at
+            FROM unnest(?::varchar[]) AS requested(operation)
+            CROSS JOIN LATERAL (
+                SELECT finished_at FROM table_control_maintenance_run
+                WHERE table_id=? AND operation=requested.operation
+                  AND state<>'RUNNING' AND finished_at IS NOT NULL
+                ORDER BY finished_at DESC,run_id DESC LIMIT 1
+            ) latest
+            """;
+
+    private static final String PENDING_WORKER_COMPACTION = """
+            SELECT run_id, table_id, operation, mode, state, version_before, version_after,
+                   details, actor, started_at, finished_at
+            FROM table_control_maintenance_run
+            WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE') AND state='RUNNING'
+              AND details->>'compaction_execution'='WORKER'
+            """;
+
+    // The exact run row is locked before this statement; the page authority takes the
+    // same lock before issuance. The original lease row is also locked before sampling
+    // database time. Retired execution is the same predicate as the execution backend.
+    private static final String UNISSUED_RECOVERY_TIME = """
+            SELECT clock_timestamp() AS recovered_at,
+                EXISTS(SELECT 1 FROM compaction_pages WHERE run_id=?) AS planned
+            WHERE NOT EXISTS (SELECT 1 FROM distributed_lease
+                WHERE lease_key=? AND holder_id=? AND epoch=? AND expires_at>clock_timestamp())
+              AND unstarted_worker_compaction_evidence(?)
+            """;
+
+    private static final String LATEST_WORKER_COMPACTION = """
+            SELECT run_id, table_id, operation, mode, state, version_before, version_after,
+                   details, actor, started_at, finished_at
+            FROM table_control_maintenance_run
+            WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE')
+              AND details->>'compaction_execution'='WORKER' AND details->>'maintenance_tenant'=?
+            ORDER BY started_at DESC, run_id DESC LIMIT 1
+            """;
+
+    private static final String EXACT_WORKER_COMPACTION = FIND_RUN + """
+             AND table_id=? AND operation IN ('COMPACT','OPTIMIZE')
+             AND details->>'compaction_execution'='WORKER' AND details->>'maintenance_tenant'=?
+            """;
+
     private final DataSource dataSource;
 
     public JdbcTableControlMaintenanceStore(DataSource dataSource) {
@@ -108,6 +160,31 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
         } catch (SQLException e) {
             throw new TableControlException(
                     "Failed to load maintenance policy for tableId=" + tableId, e);
+        }
+    }
+
+    @Override
+    public Map<UUID, TableMaintenancePolicy> findPolicies(Set<UUID> tableIds) {
+        if (tableIds.isEmpty()) return Map.of();
+        org.pangrova.table.api.ownership.TableControlStore.requirePageLimit(tableIds.size());
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(FIND_POLICIES)) {
+            var ids = conn.createArrayOf("uuid", tableIds.toArray(UUID[]::new));
+            try {
+                ps.setArray(1, ids);
+                try (ResultSet rs = ps.executeQuery()) {
+                    Map<UUID, TableMaintenancePolicy> policies = new LinkedHashMap<>();
+                    while (rs.next()) {
+                        TableMaintenancePolicy policy = mapPolicy(rs);
+                        policies.put(policy.tableId(), policy);
+                    }
+                    return Map.copyOf(policies);
+                }
+            } finally {
+                ids.free();
+            }
+        } catch (SQLException e) {
+            throw new TableControlException("Failed to load maintenance policies for a catalog page", e);
         }
     }
 
@@ -251,6 +328,162 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     }
 
     @Override
+    public Optional<TableMaintenanceRun> findRun(UUID runId) {
+        try (Connection conn = dataSource.getConnection()) {
+            return findRun(conn, runId);
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to read original maintenance run " + runId, failure);
+        }
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findPendingWorkerCompaction(UUID tableId) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(PENDING_WORKER_COMPACTION)) {
+            ps.setObject(1, tableId);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRun(rs)) : Optional.empty();
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to reopen pending compaction for tableId=" + tableId, failure);
+        }
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> recoverUnissuedWorkerCompaction(TableMaintenanceRun original) {
+        if (!original.isWorkerCompaction() || original.state() != MaintenanceRunState.RUNNING) {
+            throw new IllegalArgumentException("Expected an original running Worker compaction");
+        }
+        String holder = original.details().get("lease_holder");
+        String epochText = original.details().get("lease_epoch");
+        String leaseKey = "table-maintenance:" + original.tableId();
+        if (holder == null || holder.isBlank() || epochText == null) return Optional.empty();
+        long epoch = Long.parseLong(epochText);
+        if (epoch <= 0) return Optional.empty();
+        try (Connection conn = dataSource.getConnection()) {
+            // The next statement must observe any owner that finished while we waited for its lock.
+            conn.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED);
+            conn.setAutoCommit(false);
+            try {
+                JdbcExecutionIdentityLock.lock(conn, original.runId().toString());
+                if (!lockOriginalRun(conn, original)
+                        || !JdbcExecutionIdentityLock.isRetired(conn, original.runId().toString())) {
+                    conn.commit();
+                    return Optional.empty();
+                }
+                lockLease(conn, leaseKey);
+                var recoveredAt = recoveryTime(conn, original, leaseKey, holder, epoch);
+                if (recoveredAt.isEmpty()) {
+                    conn.commit();
+                    return Optional.empty();
+                }
+                var terminal = original.finished(MaintenanceRunState.FAILED, "",
+                        Map.of("compaction_recovery", recoveredAt.orElseThrow().disposition()),
+                        recoveredAt.orElseThrow().instant());
+                var result = applyTerminal(conn, new MaintenanceRunTransition(original, terminal));
+                if (result.filter(terminal::equals).isEmpty()) {
+                    throw TableControlException.staleWrite("Original compaction changed during retirement");
+                }
+                conn.commit();
+                return result;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            // Do not admit a replacement if the original decision has an uncertain acknowledgement.
+            throw new TableControlException("Failed to confirm unissued compaction recovery", failure);
+        }
+    }
+
+    private static boolean lockOriginalRun(Connection conn, TableMaintenanceRun original) throws SQLException {
+        try (var lock = conn.prepareStatement(FIND_RUN + " FOR UPDATE")) {
+            lock.setObject(1, original.runId());
+            try (var rows = lock.executeQuery()) {
+                return rows.next() && original.equals(mapRun(rows));
+            }
+        }
+    }
+
+    private static void lockLease(Connection conn, String key) throws SQLException {
+        try (var lock = conn.prepareStatement("SELECT lease_key FROM distributed_lease WHERE lease_key=? FOR UPDATE")) {
+            lock.setString(1, key);
+            lock.execute(); // An existing lease row remains locked until transaction completion.
+        }
+    }
+
+    private record UnstartedRecovery(java.time.Instant instant, boolean planned) {
+        private String disposition() {
+            return planned ? "RETIRED_BEFORE_FIRST_WORKER" : "RETIRED_BEFORE_FIRST_PAGE";
+        }
+    }
+
+    private static Optional<UnstartedRecovery> recoveryTime(Connection conn, TableMaintenanceRun original,
+            String key, String holder, long epoch) throws SQLException {
+        try (var test = conn.prepareStatement(UNISSUED_RECOVERY_TIME)) {
+            test.setObject(1, original.runId());
+            test.setString(2, key);
+            test.setString(3, holder);
+            test.setLong(4, epoch);
+            test.setObject(5, original.runId());
+            try (var rows = test.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var recovered = JdbcOperations.getInstant(rows, "recovered_at");
+                return recovered.isBefore(original.startedAt()) ? Optional.empty()
+                        : Optional.of(new UnstartedRecovery(recovered, rows.getBoolean("planned")));
+            }
+        }
+    }
+
+    @Override
+    public Optional<TableMaintenanceRun> findLatestWorkerCompaction(UUID tableId, String tenant) {
+        try (Connection conn = dataSource.getConnection();
+             PreparedStatement ps = conn.prepareStatement(LATEST_WORKER_COMPACTION)) {
+            ps.setObject(1, tableId);
+            ps.setString(2, tenant);
+            try (ResultSet rs = ps.executeQuery()) {
+                return rs.next() ? Optional.of(mapRun(rs)) : Optional.empty();
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to read Worker compaction history for tableId=" + tableId, failure);
+        }
+    }
+
+    @Override
+    public Optional<WorkerCompactionStatus> findWorkerCompactionStatus(
+            UUID tableId, String tenant, Optional<UUID> runId) {
+        try (Connection conn = dataSource.getConnection()) {
+            conn.setReadOnly(true);
+            conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            conn.setAutoCommit(false);
+            try (var select = conn.prepareStatement(runId.isPresent()
+                    ? EXACT_WORKER_COMPACTION : LATEST_WORKER_COMPACTION)) {
+                int parameter = 1;
+                if (runId.isPresent()) select.setObject(parameter++, runId.orElseThrow());
+                select.setObject(parameter++, tableId);
+                select.setString(parameter, tenant);
+                Optional<WorkerCompactionStatus> status;
+                try (var rows = select.executeQuery()) {
+                    if (rows.next()) {
+                        var run = mapRun(rows);
+                        status = Optional.of(new WorkerCompactionStatus(run,
+                                Optional.of(JdbcWorkerCompactionObservation.read(conn, run))));
+                    } else {
+                        status = Optional.empty();
+                    }
+                }
+                conn.commit();
+                return status;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to observe original compaction progress", failure);
+        }
+    }
+
+    @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(LATEST_OPERATION_RUN)) {
@@ -261,6 +494,34 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             }
         } catch (SQLException e) {
             throw new TableControlException("Failed to load latest maintenance run for tableId=" + tableId, e);
+        }
+    }
+
+    @Override
+    public Map<MaintenanceOperation, Instant> latestTerminalAttempts(UUID tableId,
+            Set<MaintenanceOperation> operations) {
+        if (operations.isEmpty()) return Map.of();
+        var names = operations.stream().map(MaintenanceOperation::name).toArray(String[]::new);
+        try (Connection conn = dataSource.getConnection();
+                var query = conn.prepareStatement(LATEST_TERMINAL_ATTEMPTS)) {
+            var requested = conn.createArrayOf("varchar", names);
+            try {
+                query.setArray(1, requested);
+                query.setObject(2, tableId);
+                var completed = new EnumMap<MaintenanceOperation, Instant>(MaintenanceOperation.class);
+                try (var rows = query.executeQuery()) {
+                    while (rows.next()) {
+                        completed.put(MaintenanceOperation.valueOf(rows.getString("operation")),
+                                JdbcOperations.getInstant(rows, "finished_at"));
+                    }
+                }
+                return Map.copyOf(completed);
+            } finally {
+                requested.free();
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to read terminal maintenance attempts for tableId=" + tableId,
+                    failure);
         }
     }
 

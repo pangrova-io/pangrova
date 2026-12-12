@@ -93,7 +93,7 @@ class WorkerBootstrapPrestartOwnershipTest {
     void shutdownBeforeStartClosesThePendingWorkerBackendExactlyOnce() throws Exception {
         var bootstrap = new WorkerBootstrap(WorkerBootstrapConfig.withDefaults("pending-backend"), event -> {});
         var closes = new AtomicInteger();
-        bootstrap.setWorkerExecutedTaskBackend(new CloseOnlyBackend(closes::incrementAndGet));
+        bootstrap.registerWorkerExecutedTaskBackend(new CloseOnlyBackend(closes::incrementAndGet));
 
         bootstrap.shutdown();
         assertShutdownCompleted(bootstrap);
@@ -108,7 +108,7 @@ class WorkerBootstrapPrestartOwnershipTest {
         var bootstrap = new WorkerBootstrap(WorkerBootstrapConfig.withDefaults("pending-backend-retry"), event -> {});
         var failing = new AtomicBoolean(true);
         var closes = new AtomicInteger();
-        bootstrap.setWorkerExecutedTaskBackend(new CloseOnlyBackend(() -> {
+        bootstrap.registerWorkerExecutedTaskBackend(new CloseOnlyBackend(() -> {
             closes.incrementAndGet();
             if (failing.get()) {
                 throw new IllegalStateException("backend has not drained");
@@ -124,10 +124,58 @@ class WorkerBootstrapPrestartOwnershipTest {
         assertThat(closes).hasValue(2);
     }
 
-    record CloseOnlyBackend(Runnable onClose) implements WorkerExecutedTaskBackend {
+    @Test
+    void pendingDistinctBackendsDrainIndependentlyAndRetryOnlyTheFailedOwner() throws Exception {
+        var bootstrap = new WorkerBootstrap(WorkerBootstrapConfig.withDefaults("pending-backends"), event -> {});
+        var failFirst = new AtomicBoolean(true);
+        var firstCloses = new AtomicInteger();
+        var secondCloses = new AtomicInteger();
+        bootstrap.registerWorkerExecutedTaskBackend(new CloseOnlyBackend(TaskKind.TASK_KIND_CDC_INGEST, () -> {
+            firstCloses.incrementAndGet();
+            if (failFirst.get()) {
+                throw new IllegalStateException("first backend has not drained");
+            }
+        }));
+        bootstrap.registerWorkerExecutedTaskBackend(new CloseOnlyBackend(
+                TaskKind.TASK_KIND_BACKGROUND_VALIDATE, secondCloses::incrementAndGet));
+
+        assertThatThrownBy(bootstrap::shutdown).hasMessageContaining("first backend has not drained");
+        assertThat(firstCloses).hasValue(1);
+        assertThat(secondCloses).hasValue(1);
+
+        failFirst.set(false);
+        bootstrap.shutdown();
+        assertShutdownCompleted(bootstrap);
+        assertThat(firstCloses).hasValue(2);
+        assertThat(secondCloses).hasValue(1);
+    }
+
+    @Test
+    void overlappingBackendIsRejectedBeforeItsOwnershipTransfers() throws Exception {
+        var bootstrap = new WorkerBootstrap(WorkerBootstrapConfig.withDefaults("overlapping-backends"), event -> {});
+        var acceptedCloses = new AtomicInteger();
+        var declinedCloses = new AtomicInteger();
+        bootstrap.registerWorkerExecutedTaskBackend(new CloseOnlyBackend(acceptedCloses::incrementAndGet));
+        var declined = new CloseOnlyBackend(declinedCloses::incrementAndGet);
+
+        assertThatThrownBy(() -> bootstrap.registerWorkerExecutedTaskBackend(declined))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Multiple Worker backends claim task kind");
+        bootstrap.shutdown();
+        assertThat(acceptedCloses).hasValue(1);
+        assertThat(declinedCloses).hasValue(0);
+        declined.close();
+        assertThat(declinedCloses).hasValue(1);
+    }
+
+    record CloseOnlyBackend(TaskKind taskKind, Runnable onClose) implements WorkerExecutedTaskBackend {
+        CloseOnlyBackend(Runnable onClose) {
+            this(TaskKind.TASK_KIND_CDC_INGEST, onClose);
+        }
+
         @Override
         public boolean supports(TaskKind kind) {
-            return kind == TaskKind.TASK_KIND_CDC_INGEST;
+            return kind == taskKind;
         }
 
         @Override

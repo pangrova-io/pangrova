@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.connector.api.enums.NativeWriteCommitOutcome;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
@@ -12,25 +13,27 @@ import org.pangrova.persistence.query.api.commit.WriteCommitJournal;
 final class RequiredWritePublication {
     private RequiredWritePublication() {}
 
-    static void commit(WriteCommitJournal journal, ConnectorMetadata metadata, ConnectorSession session,
+    static CommittedWrite commit(WriteCommitJournal journal, ConnectorMetadata metadata, ConnectorSession session,
             ConnectorOutputTableHandle handle, WriteCommitEntry intent, long currentToken, boolean required) {
         var context = metadata.requiresPublicationClaim() ? journal.publicationContext(intent, currentToken)
                 : intent.commitContext();
         if (required && metadata instanceof DistributedWritePublicationMetadata publisher) {
-            var receipt = publisher.finishDistributedWriteWithPublication(
+            var publication = publisher.finishDistributedWriteWithPublication(
                     session, handle, intent.fragments(), context);
+            var receipt = publication.finalization();
             if (receipt.outcome() != NativeWriteCommitOutcome.COMMITTED) {
                 throw new IllegalStateException("Required write publication has not been confirmed");
             }
             journal.recordPublication(intent.queryId(), intent.commitFingerprint(), receipt);
-            return;
+            return publication.committed();
         }
         if (required && handle.nativeWriteAllocation().isEmpty()) {
             throw new UnsupportedOperationException("Connector cannot confirm the required write publication");
         }
-        metadata.finishDistributedWrite(session, handle, intent.fragments(), context);
+        var committed = metadata.finishDistributedWrite(session, handle, intent.fragments(), context);
         if (required && journal.getEntry(intent.queryId()).orElseThrow().publication() == null) {
             throw new IllegalStateException("Required write commit lost its exact publication receipt");
         }
+        return committed;
     }
 }

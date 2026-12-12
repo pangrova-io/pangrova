@@ -4,6 +4,42 @@ import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
+import org.pangrova.connector.api.enums.NativeWriteOperation;
+import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
+import org.pangrova.protocol.write.OriginalArrowInputReceiptCodec;
+import org.pangrova.protocol.v2.ArtifactObject;
+import org.pangrova.protocol.v2.ArtifactObjectScope;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.v2.ExactObjectRevisionRef;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.LanceOriginalArrowInputFragment;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
+import org.pangrova.protocol.v2.StageResourceGrant;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskExecutionOptions;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.WriteTaskOptions;
+import org.pangrova.query.api.journal.JournalEventContext;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
+import org.pangrova.query.api.journal.TaskIssuance;
+import org.pangrova.query.api.journal.TaskStateEvent;
+
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.FieldType;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -22,6 +58,14 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTrans
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 import org.pangrova.persistence.security.postgresql.tenant.JdbcTenantStore;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
+import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
+import org.pangrova.protocol.catalog.LanceBlobStageAuthority;
+import org.pangrova.protocol.v2.LanceBlobCandidateObserveResult;
+import org.pangrova.protocol.v2.LanceBlobStageInventory;
+import org.pangrova.protocol.v2.LanceBlobStageInventory.Member;
+import org.pangrova.protocol.v2.LanceWriteOperation;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -42,6 +86,9 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
 import java.time.Duration;
 import java.time.Instant;
@@ -50,6 +97,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -63,7 +111,8 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     private static final String TENANT = "tenant";
     private static final String PRINCIPAL = "fixture-operator";
     private static final String EXECUTION = "fixture-execution";
-    private static final SourceCatalogDeployment DEPLOYMENT = new SourceCatalogDeployment("source-scope", "instance", 1);
+    private static final SourceCatalogDeployment DEPLOYMENT =
+            new SourceCatalogDeployment("source-scope", "instance", 1);
     private static final SourceTableKey KEY = new SourceTableKey(TENANT, new SchemaTableName("db", "records"));
     private static final String SCHEMA = "ab".repeat(32);
     private static final byte[] SCHEMA_BYTES = HexFormat.of().parseHex(SCHEMA);
@@ -121,9 +170,631 @@ class JdbcSourceJoinedPreparationIntegrationTest {
         assertThat(authority.load(KEY).orElseThrow().version()).isZero();
     }
 
+    @Test
+    void originalManagedBlobStageUsesTheExistingOwnerAndCatalogTransaction() throws Exception {
+        exerciseOriginalManagedBlob(false);
+    }
+
+    @Test
+    void originalManagedBlobCandidateReopensAndPublishesWithItsExactJournal() throws Exception {
+        exerciseOriginalManagedBlob(true);
+    }
+
+    @Test
+    void originalInitialOssManagedBlobUsesSeparateAcceptedSealAndOriginalCas() throws Exception {
+        var fixture = exerciseOriginalManagedBlob(true, true);
+        assertThat(fixture.reservation().base().datasetUri()).startsWith("oss://");
+        assertThat(fixture.reservation().exactRevisionScopeSha256()).hasSize(64);
+    }
+
+    @Test
+    void originalOssBlobAppendInheritsOnlyAcceptedExactMembersAndPublishesSecondGeneration() throws Exception {
+        exerciseOriginalOssAppend(false);
+    }
+
+    @Test
+    void originalOssRetainedMediaKeepsItsRawReadHoldThroughIndependentCandidateAndCas() throws Exception {
+        exerciseOriginalOssAppend(true);
+    }
+
+    private static void exerciseOriginalOssAppend(boolean heldMedia) throws Exception {
+        var prior = exerciseOriginalManagedBlob(true, true);
+        var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
+        String execution = heldMedia ? "fixture-original-oss-held-append" : "fixture-original-oss-append";
+        var owner = new JdbcExecutionAnchorStore(prior.source()).tryAcquire(execution, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
+        var permissions = new java.util.ArrayList<DeferredAuthorizationScope.TablePermission>();
+        permissions.add(new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
+                AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()));
+        if (heldMedia) {
+            permissions.add(new DeferredAuthorizationScope.TablePermission(name, Set.of("payload"),
+                    Privilege.SELECT, AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty()));
+        }
+        var authorization = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
+                permissions, Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var authority = new JdbcManagedSourceCatalog(prior.source(), DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) { return List.of(); }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) { assertThat(expected).isEmpty(); }
+                }, (connection, principal, scope) -> {
+                    assertThat(principal).isEqualTo(PRINCIPAL);
+                    assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
+                    return Set.of("fixture-writer");
+                });
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(execution, TENANT, name);
+        var parent = authority.loadOriginalOssBlobAppendDefinition(scope).orElseThrow();
+        assertThat(parent.reference().version()).isOne();
+        var inherited = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(parent.reference(), inherited::add);
+        assertThat(inherited).hasSize(2);
+        var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
+        var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(parent.reference());
+        var media = heldMedia ? Optional.of(heldOriginalOssMedia(authority, parent.reference(), prior.catalog(),
+                execution, pin, inherited)) : Optional.<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput>empty();
+        var input = originalFixture(prior.source(), owner, prior.catalog(), parent.table().datasetUri(), execution,
+                Optional.of(parent.reference()), media);
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                execution, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT", 1, input.allocation(),
+                PRINCIPAL, authorization, null), input.fragments());
+        var entry = new WriteCommitEntry(execution, DEPLOYMENT.catalog(), KEY.table().toString(),
+                WriteCommitState.PENDING, System.currentTimeMillis(), input.fragments(), "INSERT", fingerprint,
+                TENANT, PRINCIPAL, authorization, 1, input.allocation(), fingerprint, owner.ownerId(),
+                owner.ownerIncarnation(), owner.fencingToken(), null, null, null);
+        var journal = new JdbcWriteCommitJournal(prior.source());
+        journal.recordIntent(entry);
+        var reservation = authority.reserve(parent.table(), input.fragments(), entry.commitContext());
+        var fixture = new Fixture(prior.source(), authority, reservation, prior.catalog(), owner);
+        var grant = new LanceBlobStageEvidence.Expected(UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f002"),
+                100L, 65536, 65536);
+        var original = authority.originalBlobInputRequest(reservation, grant);
+        var base = original.appendParent().orElseThrow();
+        assertThat(base.snapshot().membershipId()).isEqualTo(parent.reference().membershipId());
+        assertThat(base.members()).containsExactlyElementsOf(inherited);
+        assertThat(original.wireRequest().getRows()).isEqualTo(heldMedia ? 1 : 2);
+        if (heldMedia) {
+            assertThat(original.wireRequest().getAllocation().getRetainedMedia()).isEqualTo(media.orElseThrow());
+            authority.validateOriginalOssBlobMedia(scope, identity);
+        }
+        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", original.sha256());
+        var evidence = authority.observeBlobStage(reservation, issued.invocation(),
+                stageInventory(reservation, grant.transaction(), heldMedia ? 1 : 2));
+        for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+            authority.startBlobMember(reservation, ordinal);
+            var revision = evidence.target(ordinal).acknowledged("fixture-append-original-" + ordinal);
+            authority.acknowledgeBlobMember(reservation, ordinal, revision);
+            authority.confirmBlobMember(reservation, ordinal, revision, HexFormat.of().formatHex(
+                    evidence.inventory().getMembers(ordinal).getSha256().toByteArray()));
+        }
+        var receipts = authority.verifiedBlobStage(reservation);
+        var retirement = org.pangrova.protocol.v2.LanceBlobStageControlResult.newBuilder()
+                .setInvocationId(issued.invocation().invocationId())
+                .setRequestSha256(ByteString.copyFrom(issued.invocation().requestSha256()))
+                .setState(org.pangrova.protocol.v2.LanceBlobStageControlResult.State.RETIRED).build().toByteArray();
+        authority.retireBlobStage(reservation, issued.invocation(), retirement);
+        observeRetiredCandidate(fixture, evidence, issued, receipts, retirement, Optional.of(base), media);
+        var prepared = authority.prepareBlobPublication(reservation);
+        assertThat(prepared.rows()).isEqualTo(heldMedia ? 3 : 4);
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isOne();
+        assertThat(authority.acceptedExactClosure(prepared.candidate())).isEmpty();
+        var next = new org.pangrova.connector.api.metadata.SourceTableState(parent.table().key(),
+                parent.table().tableId(), parent.table().datasetUri(), parent.table().generation(),
+                parent.table().revision() + 1, 2, prepared.rows(), parent.table().schemaSha256(), parent.table().payload());
+        var accepted = authority.accept(reservation, prepared, next);
+        var replay = authority.accept(reservation, prepared, next);
+        assertThat(org.pangrova.protocol.source.SourceSnapshotCodec.encode(replay.reference(), prior.catalog()))
+                .isEqualTo(org.pangrova.protocol.source.SourceSnapshotCodec.encode(accepted.reference(), prior.catalog()));
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isEqualTo(2);
+        assertThat(fixtureHeadNumber(fixture, "row_count")).isEqualTo(heldMedia ? 3 : 4);
+        assertThat(journal.getEntry(execution).orElseThrow().state()).isEqualTo(WriteCommitState.COMMITTED);
+        var history = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(parent.reference(), history::add);
+        assertThat(history).containsExactlyElementsOf(inherited);
+        var complete = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(accepted.reference(), complete::add);
+        assertThat(complete).hasSize(4).containsAll(inherited).containsAll(receipts.dataAndMedia());
+        assertThat(authority.acceptedExactClosure(accepted.reference()).orElseThrow().dataObjects()).isEqualTo(4);
+        if (heldMedia) assertReleasedOriginalMediaPin(prior.source(), pin);
+    }
+
+    private static org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput heldOriginalOssMedia(
+            JdbcManagedSourceCatalog authority, AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
+            String execution, org.pangrova.connector.api.index.SnapshotPinOwner pin,
+            List<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt> objects) {
+        var closure = authority.acceptedExactClosure(snapshot).orElseThrow();
+        var carrier = objects.stream().filter(member -> member.uri().endsWith("/data/chunk.lance"))
+                .findFirst().orElseThrow();
+        var payload = objects.stream().filter(member -> member.uri().endsWith("/_blobs/media"))
+                .findFirst().orElseThrow();
+        var selected = authority.selectAcceptedExactMembers(snapshot,
+                List.of(new org.pangrova.protocol.catalog.CatalogObjectMembership.Required(
+                        carrier.uri(), carrier.revision().sizeBytes())));
+        var selection = org.pangrova.protocol.v2.LanceBlobSelection.newBuilder()
+                .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalog))
+                .setManifest(wireReceipt(snapshot.datasetUri(), closure.manifest()))
+                .setFieldId(0).setFieldName("payload").setSemanticSchemaSha256(checksum(SCHEMA_BYTES))
+                .addDescriptorObjects(wireReceipt(snapshot.datasetUri(), carrier))
+                .setCompleteDataObjects(closure.dataObjects())
+                .setCompleteMembershipSha256(checksum(HexFormat.of().parseHex(closure.dataMembershipSha256())))
+                .setSelectedMembershipSha256(checksum(HexFormat.of().parseHex(selected.selectedMembershipSha256())))
+                .setMetadataBudgetBytes(65536).setDecodedByteBudget(65536).setObjectReadBudgetBytes(65536).build();
+        var plan = org.pangrova.protocol.v2.LanceBlobPlanResult.newBuilder().setSdkJoined(true)
+                .setFieldName("payload").setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))
+                .setBlobDescriptor(org.pangrova.protocol.v2.LanceBlobDescriptor.newBuilder()
+                        .setPlacement(org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED)
+                        .setRelativePath("_blobs/media").setLength(payload.revision().sizeBytes())).build();
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(execution, TENANT,
+                new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table()));
+        authority.pinOriginalOssBlobMedia(scope, org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(snapshot));
+        return org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder().setSelection(selection)
+                .setOriginalPlan(plan).setPayload(wireReceipt(snapshot.datasetUri(), payload))
+                .setDestinationColumn("payload").setExecutionId(execution).setSourceHoldId(pin.id())
+                .setRangeLength(payload.revision().sizeBytes()).setRangeSha256(
+                        checksum(HexFormat.of().parseHex(payload.sha256()))).build();
+    }
+
+    private static void assertReleasedOriginalMediaPin(DataSource source,
+            org.pangrova.connector.api.index.SnapshotPinOwner pin) throws Exception {
+        try (var c = source.getConnection(); var check = c.prepareStatement("""
+                SELECT released_at IS NOT NULL AS released
+                FROM managed_source_retained_snapshot_pins WHERE owner_namespace=? AND owner_attempt=?
+                """)) {
+            check.setString(1, pin.indexId());
+            check.setString(2, pin.attemptId());
+            try (var row = check.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean("released")).isTrue();
+                assertThat(row.next()).isFalse();
+            }
+        }
+    }
+
+    private static Fixture exerciseOriginalManagedBlob(boolean publish) throws Exception {
+        return exerciseOriginalManagedBlob(publish, false);
+    }
+
+    private static Fixture exerciseOriginalManagedBlob(boolean publish, boolean oss) throws Exception {
+        var fixture = fixture(true, oss);
+        var reservation = fixture.reservation();
+        var authority = fixture.authority();
+        var transaction = UUID.fromString("10203040-5060-7080-90a0-b0c0d0e0f001");
+        var grant = new LanceBlobStageEvidence.Expected(transaction, 100L, 65536, 65536);
+        var request = authority.originalBlobInputRequest(reservation, grant);
+        assertThat(request.rows()).isEqualTo(2);
+        assertThat(request.wireRequest().getWinnersList())
+                .extracting(winner -> winner.getTaskAttempt().getPartitionId())
+                .containsExactly(0, 1);
+        assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
+        // Normal journal history retirement retains the exact original physical issuance.
+        try (var connection = fixture.source().getConnection(); var delete = connection.prepareStatement(
+                "DELETE FROM task_state_journal WHERE query_id=?")) {
+            delete.setString(1, EXECUTION);
+            assertThat(delete.executeUpdate()).isEqualTo(4);
+        }
+        assertThat(count(fixture.source(), "retired_physical_write_issuance")).isEqualTo(2);
+        assertThat(authority.originalBlobInputRequest(reservation, grant)).isEqualTo(request);
+        var requestDigest = request.sha256();
+        var issued = authority.issueBlobStage(reservation, grant, "https://worker.invalid", requestDigest);
+        assertThat(issued.firstDispatch()).isTrue();
+        assertThat(authority.reopenBlobStage(reservation).orElseThrow().firstDispatch()).isFalse();
+        assertThat(authority.reopenBlobInventory(reservation)).isEmpty();
+
+        var evidence = authority.observeBlobStage(reservation, issued.invocation(),
+                stageInventory(reservation, transaction));
+        for (int ordinal = 0; ordinal < evidence.inventory().getMembersCount(); ordinal++) {
+            assertThat(authority.reopenBlobMember(reservation, ordinal).state())
+                    .isEqualTo(org.pangrova.protocol.catalog.enums.CatalogWriteObjectState.RESERVED);
+            authority.startBlobMember(reservation, ordinal);
+            var revision = evidence.target(ordinal).acknowledged("fixture-original-" + ordinal);
+            authority.acknowledgeBlobMember(reservation, ordinal, revision);
+            var recorded = authority.acknowledgedBlobMember(reservation, ordinal).orElseThrow();
+            assertThat(recorded).isEqualTo(revision);
+            authority.confirmBlobMember(reservation, ordinal, recorded, HexFormat.of().formatHex(
+                    evidence.inventory().getMembers(ordinal).getSha256().toByteArray()));
+        }
+        var receipts = authority.verifiedBlobStage(reservation);
+        assertThat(receipts.dataAndMedia()).hasSize(2);
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
+        assertThat(count(fixture.source(), "managed_lance_blob_stage_members")).isEqualTo(4);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
+        var retirement = org.pangrova.protocol.v2.LanceBlobStageControlResult.newBuilder()
+                .setInvocationId(issued.invocation().invocationId())
+                .setRequestSha256(com.google.protobuf.ByteString.copyFrom(issued.invocation().requestSha256()))
+                .setState(org.pangrova.protocol.v2.LanceBlobStageControlResult.State.RETIRED).build().toByteArray();
+        assertThat(authority.retireBlobStage(reservation, issued.invocation(), retirement)).isEqualTo(retirement);
+        assertThat(authority.reopenBlobRetirement(reservation).orElseThrow()).isEqualTo(retirement);
+        var observed = observeRetiredCandidate(fixture, evidence, issued, receipts, retirement);
+        if (publish) {
+            assertOriginalBlobPublication(fixture, receipts, observed);
+            return fixture;
+        }
+        // A normal abort still retains every managed Blob output; cleanup remains closed.
+        authority.abort(reservation);
+        assertThat(authority.reserveCleanup(reservation)).isEmpty();
+        assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
+        assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isZero();
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
+        return fixture;
+    }
+
+    @Test
+    void originalRetainedMediaBeforeStageAbortReleasesOnlyItsExactParentHold() throws Exception {
+        var prior = exerciseOriginalManagedBlob(true);
+        var base = prior.authority().load(KEY).orElseThrow();
+        var snapshot = prior.authority().snapshot(base).reference();
+        var closure = prior.authority().acceptedExactClosure(snapshot).orElseThrow();
+        var objects = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        prior.authority().visitAcceptedExactMembers(snapshot, objects::add);
+        var carrier = objects.stream().filter(member -> member.uri().endsWith("/data/chunk.lance"))
+                .findFirst().orElseThrow();
+        var payload = objects.stream().filter(member -> member.uri().endsWith("/_blobs/media"))
+                .findFirst().orElseThrow();
+        var selected = prior.authority().selectAcceptedExactMembers(snapshot,
+                List.of(new org.pangrova.protocol.catalog.CatalogObjectMembership.Required(
+                        carrier.uri(), carrier.revision().sizeBytes())));
+        var snapshotRef = org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, prior.catalog());
+        var selection = org.pangrova.protocol.v2.LanceBlobSelection.newBuilder()
+                .setAcceptedSnapshot(snapshotRef).setManifest(wireReceipt(closure.manifest()))
+                .setFieldId(0).setFieldName("payload").setSemanticSchemaSha256(checksum(SCHEMA_BYTES))
+                .addDescriptorObjects(wireReceipt(carrier)).setCompleteDataObjects(closure.dataObjects())
+                .setCompleteMembershipSha256(checksum(HexFormat.of().parseHex(closure.dataMembershipSha256())))
+                .setSelectedMembershipSha256(checksum(HexFormat.of().parseHex(selected.selectedMembershipSha256())))
+                .setMetadataBudgetBytes(65536).setDecodedByteBudget(65536).setObjectReadBudgetBytes(65536)
+                .build();
+        var plan = org.pangrova.protocol.v2.LanceBlobPlanResult.newBuilder().setSdkJoined(true)
+                .setFieldName("payload").setSelectionSha256(ProtocolChecksums.sha256(selection.toByteArray()))
+                .setBlobDescriptor(org.pangrova.protocol.v2.LanceBlobDescriptor.newBuilder()
+                        .setPlacement(org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED)
+                        .setRelativePath("_blobs/media").setLength(payload.revision().sizeBytes())).build();
+        String write = "original-retained-media-cancel";
+        var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(write);
+        var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(snapshot);
+        prior.authority().pinRetainedSnapshot(KEY, identity, pin);
+        var media = org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput.newBuilder()
+                .setSelection(selection).setOriginalPlan(plan).setPayload(wireReceipt(payload))
+                .setDestinationColumn("payload").setExecutionId(write).setSourceHoldId(pin.id())
+                .setRangeLength(payload.revision().sizeBytes()).setRangeSha256(
+                        checksum(HexFormat.of().parseHex(payload.sha256()))).build();
+        var original = WriteOutputBinding.parseFrom(new JdbcWriteCommitJournal(prior.source())
+                .getEntry(EXECUTION).orElseThrow().writeOutputBinding());
+        var originalAllocation = original.getLance().getOriginalInputAllocation();
+        var output = original.toBuilder().setLance(original.getLance().toBuilder()
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND).setExpectedReadVersion(1)
+                .setBaseSnapshot(snapshotRef).setOriginalInputAllocation(originalAllocation.toBuilder()
+                        .setMaximumRows(1))).build();
+        var bound = OriginalArrowInputAllocationCodec.attachRetainedMedia(output, media).toByteArray();
+        var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
+        var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
+        var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(List.of(
+                new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
+                        AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty()),
+                new DeferredAuthorizationScope.TablePermission(name, Set.of("payload"), Privilege.SELECT,
+                        AuthorizedReadMode.RAW_READ, DeferredAuthorizationScope.PolicySnapshot.empty())),
+                Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
+        var owner = new JdbcExecutionAnchorStore(prior.source()).tryAcquire(write, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var fragments = List.of(new byte[] {1});
+        String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
+                write, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT", 1, bound,
+                PRINCIPAL, receipt, null), fragments);
+        var entry = new WriteCommitEntry(write, DEPLOYMENT.catalog(), KEY.table().toString(),
+                WriteCommitState.PENDING, System.currentTimeMillis(), fragments, "INSERT", fingerprint, TENANT,
+                PRINCIPAL, receipt, 1, bound, fingerprint, owner.ownerId(), owner.ownerIncarnation(),
+                owner.fencingToken(), null, null, null);
+        new JdbcWriteCommitJournal(prior.source()).recordIntent(entry);
+        var authority = new JdbcManagedSourceCatalog(prior.source(), DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) {
+                        return List.of();
+                    }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) {
+                        assertThat(expected).isEmpty();
+                    }
+                }, (connection, principal, scope) -> {
+                    assertThat(principal).isEqualTo(PRINCIPAL);
+                    assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
+                    return Set.of("fixture-writer");
+                });
+        var reservation = authority.reserve(base, fragments, entry.commitContext());
+        assertThat(authority.reopenBlobStage(reservation)).isEmpty();
+        authority.validateRetainedSnapshot(KEY, identity, pin);
+        authority.abort(reservation);
+        authority.abort(reservation);
+        assertThat(authority.reopenBlobStage(reservation)).isEmpty();
+        assertThat(new JdbcWriteCommitJournal(prior.source()).getEntry(write).orElseThrow().state())
+                .isEqualTo(WriteCommitState.ABORTED);
+        try (var c = prior.source().getConnection(); var check = c.prepareStatement("""
+                SELECT released_at IS NOT NULL AS released
+                FROM managed_source_retained_snapshot_pins WHERE owner_namespace=? AND owner_attempt=?
+                """)) {
+            check.setString(1, pin.indexId());
+            check.setString(2, pin.attemptId());
+            try (var row = check.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean("released")).isTrue();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        assertThat(authority.load(KEY).orElseThrow().version()).isOne();
+    }
+
+    @Test
+    void joinedSourceReadBeforeDurableWorkReleasesOnlyAfterActualQueryTerminal() throws Exception {
+        exerciseJoinedSourceReadBeforeDurableWork(false);
+    }
+
+    @Test
+    void joinedOriginalOssMediaBeforeDurableWorkReleasesOnlyAfterActualQueryTerminal() throws Exception {
+        exerciseJoinedSourceReadBeforeDurableWork(true);
+    }
+
+    private static void exerciseJoinedSourceReadBeforeDurableWork(boolean oss) throws Exception {
+        var prior = exerciseOriginalManagedBlob(true, oss);
+        String execution = oss ? "original-oss-retained-media-before-work" : "original-retained-media-before-work";
+        var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
+        var owner = new JdbcExecutionAnchorStore(prior.source()).tryAcquire(execution, "coordinator", "process",
+                Duration.ofMinutes(10)).orElseThrow();
+        var authority = new JdbcManagedSourceCatalog(prior.source(), DEPLOYMENT, ignored -> owner,
+                new JdbcExecutionTransactionFence(), new CurrentModelAuthority() {
+                    @Override public List<ModelSnapshot> observe(Connection connection, String principal,
+                            Set<String> names) {
+                        return List.of();
+                    }
+                    @Override public void requireCurrent(Connection connection, String principal,
+                            List<ModelSnapshot> expected) {
+                        assertThat(expected).isEmpty();
+                    }
+                }, (connection, principal, scope) -> Set.of("fixture-writer"));
+        var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(execution, TENANT,
+                new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table()));
+        var snapshot = oss ? authority.loadOriginalOssBlobAppendDefinition(scope).orElseThrow().reference()
+                : prior.authority().snapshot(prior.authority().load(KEY).orElseThrow()).reference();
+        var identity = org.pangrova.connector.api.metadata.SourceRetentionIdentity.from(snapshot);
+        if (oss) authority.pinOriginalOssBlobMedia(scope, identity);
+        else prior.authority().pinRetainedSnapshot(KEY, identity, pin);
+        var config = new org.pangrova.persistence.query.api.state.StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
+        try (var journal = new JdbcQueryStateJournal(prior.source(), config)) {
+            journal.appendFencedAdmissionSync(new org.pangrova.query.api.journal.QueryStateEvent(
+                    JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
+                    "INSERT INTO media SELECT payload", "{}", "QUEUED"), owner);
+            // Ordinary early cancellation, before the query ever creates any Worker or write intent.
+            journal.appendOwnedTerminalSync(new org.pangrova.query.api.journal.QueryStateEvent(
+                    JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
+                    null, null, "CANCELLED", null, null,
+                    new org.pangrova.query.api.journal.QueryTerminalOutcome(
+                            org.pangrova.common.enums.ResultDisposition.NONE, null, null)), owner);
+            assertThat(authority.releaseOriginalMediaBeforeWrite(KEY, identity, execution)).isTrue();
+            assertThat(authority.releaseOriginalMediaBeforeWrite(KEY, identity, execution)).isTrue();
+        }
+        try (var c = prior.source().getConnection(); var check = c.prepareStatement("""
+                SELECT released_at IS NOT NULL AS released
+                FROM managed_source_retained_snapshot_pins WHERE owner_namespace=? AND owner_attempt=?
+                """)) {
+            check.setString(1, pin.indexId());
+            check.setString(2, pin.attemptId());
+            try (var row = check.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean("released")).isTrue();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        if (oss) assertThat(authority.loadOriginalOssBlobAppendDefinition(scope).orElseThrow().reference().version()).isOne();
+        else assertThat(authority.load(KEY).orElseThrow().version()).isOne();
+    }
+
+    private static org.pangrova.protocol.v2.LanceReadObjectReceipt wireReceipt(
+            org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt receipt) {
+        return wireReceipt(ROOT, receipt);
+    }
+
+    private static org.pangrova.protocol.v2.LanceReadObjectReceipt wireReceipt(String root,
+            org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt receipt) {
+        return org.pangrova.protocol.v2.LanceReadObjectReceipt.newBuilder()
+                .setRelativePath(receipt.uri().substring(root.length() + 1))
+                .setRevision(org.pangrova.protocol.storage.ObjectRevisionCodec.encode(receipt.revision()))
+                .setContentSha256(checksum(HexFormat.of().parseHex(receipt.sha256()))).build();
+    }
+
+    private static void assertOriginalBlobPublication(Fixture fixture,
+            LanceBlobStageEvidence.StageReceipts receipts, LanceBlobStageAuthority.ObservedCandidate observed)
+            throws Exception {
+        var reservation = fixture.reservation();
+        var authority = fixture.authority();
+        var prepared = authority.prepareBlobPublication(reservation);
+        var replay = authority.prepareBlobPublication(reservation);
+        assertThat(prepared.rows()).isEqualTo(2);
+        assertThat(prepared.candidate().manifestSha256())
+                .isEqualTo(HexFormat.of().parseHex(receipts.manifest().sha256()));
+        assertThat(replay.objectsSha256()).isEqualTo(prepared.objectsSha256());
+        assertThat(count(fixture.source(), "managed_source_objects")).isEqualTo(4);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_receipts")).isEqualTo(3);
+        assertThat(count(fixture.source(), "managed_source_exact_closure_seals")).isOne();
+        assertThat(authority.acceptedExactClosure(prepared.candidate())).isEmpty();
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isZero();
+        var journal = new JdbcWriteCommitJournal(fixture.source());
+        assertThat(journal.getEntry(EXECUTION).orElseThrow().state()).isEqualTo(WriteCommitState.PENDING);
+
+        var base = reservation.base();
+        var next = new org.pangrova.connector.api.metadata.SourceTableState(base.key(), base.tableId(),
+                base.datasetUri(), base.generation(), base.revision() + 1, 1, prepared.rows(),
+                base.schemaSha256(), base.payload());
+        var accepted = authority.accept(reservation, prepared, next);
+        var acceptedReplay = authority.accept(reservation, prepared, next);
+        assertThat(acceptedReplay.reference().membershipId()).isEqualTo(accepted.reference().membershipId());
+        assertThat(fixtureHeadNumber(fixture, "visible_version")).isOne();
+        assertThat(fixtureHeadNumber(fixture, "row_count")).isEqualTo(2);
+        var entry = journal.getEntry(EXECUTION).orElseThrow();
+        assertThat(entry.state()).isEqualTo(WriteCommitState.COMMITTED);
+        assertThat(entry.publication().publishedVersion()).isOne();
+        var closure = authority.acceptedExactClosure(accepted.reference()).orElseThrow();
+        assertThat(closure.manifest()).isEqualTo(receipts.manifest());
+        assertThat(closure.dataObjects()).isEqualTo(2);
+        assertThat(closure.dataMembershipSha256()).isEqualTo(observed.candidate().membershipSha256());
+        var retained = new java.util.ArrayList<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt>();
+        authority.visitAcceptedExactMembers(accepted.reference(), retained::add);
+        assertThat(retained).containsExactlyElementsOf(receipts.dataAndMedia());
+        // Publication is not permission to reclaim the V269/V281 source owners.
+        assertThat(authority.reserveCleanup(reservation)).isEmpty();
+        assertThat(authority.verifiedBlobStage(reservation).transaction()).isEqualTo(receipts.transaction());
+    }
+
+    private static long fixtureHeadNumber(Fixture fixture, String column) throws Exception {
+        if (!fixture.reservation().base().datasetUri().startsWith("oss://")) {
+            var head = fixture.authority().load(KEY).orElseThrow();
+            return "visible_version".equals(column) ? head.version() : head.rows();
+        }
+        // Fixture-only assertion of original CAS, not a new connector lookup or storage right.
+        try (var connection = fixture.source().getConnection(); var statement = connection.prepareStatement(
+                "SELECT visible_version,row_count FROM managed_source_heads WHERE tenant_id=? AND table_id=?")) {
+            statement.setString(1, TENANT);
+            statement.setString(2, fixture.reservation().base().tableId());
+            try (var row = statement.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original fixture source head absent");
+                return row.getLong(column);
+            }
+        }
+    }
+
+    private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(
+            Fixture fixture, LanceBlobStageEvidence evidence, LanceBlobStageAuthority.StageGrant grant,
+            LanceBlobStageEvidence.StageReceipts receipts, byte[] retirement) throws Exception {
+        return observeRetiredCandidate(fixture, evidence, grant, receipts, retirement, Optional.empty());
+    }
+
+    private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(
+            Fixture fixture, LanceBlobStageEvidence evidence, LanceBlobStageAuthority.StageGrant grant,
+            LanceBlobStageEvidence.StageReceipts receipts, byte[] retirement,
+            Optional<org.pangrova.protocol.catalog.LanceBlobAppendParent> parent) throws Exception {
+        return observeRetiredCandidate(fixture, evidence, grant, receipts, retirement, parent, Optional.empty());
+    }
+
+    private static LanceBlobStageAuthority.ObservedCandidate observeRetiredCandidate(
+            Fixture fixture, LanceBlobStageEvidence evidence, LanceBlobStageAuthority.StageGrant grant,
+            LanceBlobStageEvidence.StageReceipts receipts, byte[] retirement,
+            Optional<org.pangrova.protocol.catalog.LanceBlobAppendParent> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media) throws Exception {
+        var reservation = fixture.reservation();
+        var authority = fixture.authority();
+        assertThat(authority.reopenBlobCandidate(reservation)).isEmpty();
+        var candidate = evidence.candidate(receipts);
+        var selection = LanceBlobCandidateCodec.selection(candidate, grant.expected(), retirement, parent, media);
+        var inventory = candidate.inventory();
+        var stage = org.pangrova.protocol.v2.LanceBlobStageControlRequest.newBuilder().setCatalog(fixture.catalog())
+                .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
+                .setExecutionId(reservation.executionId())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(fixture.owner().ownerId())
+                        .setOwnerIncarnation(fixture.owner().ownerIncarnation())
+                        .setFencingToken(fixture.owner().fencingToken()))
+                .setControlEpoch(1).setDeadlineEpochMs(System.currentTimeMillis() + 60000)
+                .setInvocationId(grant.invocation().invocationId())
+                .setRequestSha256(ByteString.copyFrom(grant.invocation().requestSha256()))
+                .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
+                .setDatasetUri(reservation.base().datasetUri()).setExactRevisionScopeSha256(
+                        ByteString.copyFrom(HexFormat.of().parseHex(reservation.exactRevisionScopeSha256())))
+                .build();
+        var request = org.pangrova.protocol.v2.LanceBlobCandidateObserveRequest.newBuilder().setStage(stage)
+                .setSelection(selection.wireSelection()).build();
+        var target = WorkerExecutionIdentity.newBuilder()
+                .setAdmissionDomainId("00000000-0000-0000-0000-000000000005")
+                .setIncarnationId("00000000-0000-0000-0000-000000000006").build();
+        var original = LanceBlobCandidateCodec.observerCall(request, target);
+        assertThat(authority.reopenBlobCandidateObserver(reservation)).isEmpty();
+        try (var connection = fixture.source().getConnection()) {
+            assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+        }
+        var observer = authority.issueBlobCandidateObserver(reservation, original, "https://observer.invalid");
+        assertThat(observer.firstDispatch()).isTrue();
+        assertThat(observer.invocation().invocationId()).isNotEqualTo(grant.invocation().invocationId());
+        assertThat(authority.issueBlobCandidateObserver(reservation, original, "https://observer.invalid")
+                .firstDispatch()).isFalse();
+        try (var connection = fixture.source().getConnection()) {
+            assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isFalse();
+        }
+        var actual = LanceBlobCandidateObserveResult.newBuilder().setSdkJoined(true)
+                .setOriginalObserver(original.issue(observer.invocation()).getOriginalObserver())
+                .setSelectionSha256(ProtocolChecksums.sha256(selection.wireSelection().toByteArray()).getDigest())
+                .setInventorySha256(inventory.getInventorySha256())
+                .setPhysicalSchemaSha256(inventory.getPhysicalSchemaSha256())
+                .setSemanticSchemaSha256(inventory.getSemanticSchemaSha256())
+                .setRows(inventory.getRows()).addFieldRows(LanceBlobCandidateObserveResult.FieldRows.newBuilder()
+                        .setFieldId(0).setRowsSha256(ByteString.copyFrom(SCHEMA_BYTES))).build();
+        var observed = authority.observeBlobCandidate(reservation, observer.invocation(),
+                original, actual.toByteArray());
+        assertThat(observed.candidate()).isEqualTo(candidate);
+        assertThat(observed.observation()).isEqualTo(actual);
+        assertThat(observed.observerEndpoint()).isEqualTo("https://observer.invalid");
+        assertThat(authority.reopenBlobCandidate(reservation)).contains(observed);
+        try (var connection = fixture.source().getConnection()) {
+            assertThat(JdbcLanceBlobStages.originalReadersJoined(connection, reservation)).isTrue();
+        }
+        // Exact original joined replay returns the immutable receipt without a new observer dispatch.
+        assertThat(authority.observeBlobCandidate(reservation, observer.invocation(),
+                original, actual.toByteArray())).isEqualTo(observed);
+        return observed;
+    }
+
+    private static byte[] stageInventory(SourcePublicationReservation reservation, UUID transaction) {
+        return stageInventory(reservation, transaction, 2);
+    }
+
+    private static byte[] stageInventory(SourcePublicationReservation reservation, UUID transaction, long rows) {
+        boolean append = reservation.base().version() > 0;
+        var members = List.of(
+                stageMember(Member.Role.MEDIA, append ? "_blobs/media-v2" : "_blobs/media", "media"),
+                stageMember(Member.Role.MANIFEST, reservation.manifestRelativePath(), "manifest"),
+                stageMember(Member.Role.TRANSACTION, "_transactions/" + reservation.base().version()
+                        + "-" + transaction + ".txn", "transaction"),
+                stageMember(Member.Role.DATA, append ? "data/chunk-v2.lance" : "data/chunk.lance", "data"));
+        var digest = Sha256Digests.sha256();
+        digest.update("pangrova.lance.managed-blob.members.v1\0".getBytes(StandardCharsets.UTF_8));
+        digest.update(ByteBuffer.allocate(4).putInt(members.size()).array());
+        for (var member : members) {
+            var bytes = member.getRelativePathBytes();
+            digest.update(ByteBuffer.allocate(8).putInt(member.getRoleValue()).putInt(bytes.size()).array());
+            digest.update(bytes.asReadOnlyByteBuffer());
+            digest.update(ByteBuffer.allocate(8).putLong(member.getSizeBytes()).array());
+            digest.update(member.getSha256().asReadOnlyByteBuffer());
+        }
+        return LanceBlobStageInventory.newBuilder()
+                .setPublicationIntentSha256(ByteString.copyFrom(HexFormat.of().parseHex(reservation.fingerprint())))
+                .setTransactionUuid(ByteString.copyFrom(ByteBuffer.allocate(16)
+                        .putLong(transaction.getMostSignificantBits()).putLong(transaction.getLeastSignificantBits())
+                        .array()))
+                .setTimestampNanos(100L).setVersion(reservation.base().version() + 1)
+                .setRows(reservation.base().rows() + rows).addBlobFieldIds(0)
+                .setTotalBytes(members.stream().mapToLong(Member::getSizeBytes).sum())
+                .setInventorySha256(ByteString.copyFrom(digest.digest()))
+                .setPhysicalSchemaSha256(ByteString.copyFrom(reservation.base().schemaSha256()))
+                .setSemanticSchemaSha256(ByteString.copyFrom(SCHEMA_BYTES))
+                .addAllMembers(members).build().toByteArray();
+    }
+
+    private static Member stageMember(Member.Role role, String path, String text) {
+        var bytes = text.getBytes(StandardCharsets.UTF_8);
+        return Member.newBuilder().setRole(role).setRelativePath(path).setSizeBytes(bytes.length)
+                .setSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(bytes))).build();
+    }
+
     private static Fixture fixture() throws Exception {
+        return fixture(false);
+    }
+
+    private record OriginalFixture(byte[] allocation, List<byte[]> fragments,
+            org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation original) { }
+
+    private static Fixture fixture(boolean originalBlob) throws Exception {
+        return fixture(originalBlob, false);
+    }
+
+    private static Fixture fixture(boolean originalBlob, boolean oss) throws Exception {
         var source = MigratedPostgres.create();
-        provision(source);
+        provision(source, oss);
+        String dataset = oss ? ROOT.replace("s3://", "oss://") : ROOT;
         var owner = new JdbcExecutionAnchorStore(source).tryAcquire(EXECUTION, "coordinator", "process",
                 Duration.ofMinutes(10)).orElseThrow();
         var catalog = CatalogExecutionBinding.newBuilder().setCatalogName(DEPLOYMENT.catalog())
@@ -131,15 +802,23 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                 .setCatalogRevision(DEPLOYMENT.revision())
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
         byte[] output = WriteOutputBinding.newBuilder().setLance(LanceWriteBinding.newBuilder()
-                .setCatalog(catalog).setDatasetUri(ROOT)).build().toByteArray();
+                .setCatalog(catalog).setDatasetUri(dataset)
+                .setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE)
+                .setSchemaFenceSha256(checksum(SCHEMA_BYTES))).build().toByteArray();
         var name = new QualifiedTableName(DEPLOYMENT.catalog(), KEY.table().schema(), KEY.table().table());
         var declaration = new WriteDeclarationSnapshot(name, SCHEMA, SCHEMA, false);
         var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(List.of(
                 new DeferredAuthorizationScope.TablePermission(name, Set.of(), Privilege.INSERT,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
                 Optional.of(new DeferredAuthorizationScope.DefinitionSnapshot(declaration, List.of()))));
-        // Durable fixture intent, not SDK write fragment qualification.
+        // The Blob fixture uses the real task issuance and write journals.
         var fragments = List.of(new byte[]{1});
+        OriginalFixture original = null;
+        if (originalBlob) {
+            original = originalFixture(source, owner, catalog, dataset);
+            output = original.allocation();
+            fragments = original.fragments();
+        }
         String fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(
                 EXECUTION, TENANT, DEPLOYMENT.catalog(), KEY.table().toString(), "INSERT", 0, output,
                 PRINCIPAL, receipt, null), fragments);
@@ -164,25 +843,179 @@ class JdbcSourceJoinedPreparationIntegrationTest {
                     assertThat(scope.definitionSnapshot().orElseThrow().declaration()).isEqualTo(declaration);
                     return Set.of("fixture-writer");
                 });
-        var base = authority.load(KEY).orElseThrow();
+        org.pangrova.connector.api.metadata.SourceTableState base;
+        if (oss) {
+            var scope = new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(EXECUTION, TENANT, name);
+            var table = new org.pangrova.connector.api.metadata.SourceTableState(KEY, "table-id", dataset,
+                    1, 1, 0, 0, SCHEMA_BYTES, new byte[]{1});
+            authority.createInitialOssBlobDefinition(
+                    scope, table, java.util.Objects.requireNonNull(original).original());
+            base = authority.loadInitialOssBlobDefinition(scope).orElseThrow();
+            assertThat(base.tableId()).isEqualTo(table.tableId());
+            assertThat(base.schemaSha256()).isEqualTo(table.schemaSha256());
+        } else {
+            base = authority.load(KEY).orElseThrow();
+        }
         var reservation = authority.reserve(base, entry.fragments(), entry.commitContext());
-        return new Fixture(source, authority, reservation, catalog);
+        return new Fixture(source, authority, reservation, catalog, owner);
+    }
+
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog, String dataset) {
+        return originalFixture(source, owner, catalog, dataset, EXECUTION, Optional.empty());
+    }
+
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog, String dataset, String execution,
+            Optional<AcceptedSourceSnapshot> parent) {
+        return originalFixture(source, owner, catalog, dataset, execution, parent, Optional.empty());
+    }
+
+    private static OriginalFixture originalFixture(DataSource source, ExecutionAnchor owner,
+            CatalogExecutionBinding catalog, String dataset, String execution,
+            Optional<AcceptedSourceSnapshot> parent,
+            Optional<org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput> media) {
+        boolean oss = dataset.startsWith("oss://");
+        long version = parent.map(AcceptedSourceSnapshot::version).orElse(0L);
+        String suffix = parent.isPresent() ? "-append" : "";
+        var output = new NativeWriteAllocation(dataset, parent.isPresent() ? NativeWriteOperation.APPEND
+                : NativeWriteOperation.CREATE, version, SCHEMA_BYTES,
+                "blob-write" + suffix, "_pangrova/write-staging/blob-write" + suffix,
+                "blob-generation" + suffix, List.of("payload"));
+        var logicalSchema = new Schema(List.of(
+                new Field("payload", new FieldType(true, new ArrowType.Struct(), null,
+                        Map.of("ARROW:extension:name", "lance.blob.v2")), List.of(
+                            new Field("data", FieldType.nullable(new ArrowType.LargeBinary()), List.of()),
+                            new Field("uri", FieldType.nullable(new ArrowType.Utf8()), List.of())))),
+                Map.of("lance.blob.managed", "true"));
+        var originalInput = OriginalArrowInputAllocationCodec.freeze(output, logicalSchema, media.isPresent() ? 1 : 2, 4096, 8192, 2);
+        var allocation = OriginalArrowInputAllocationCodec.encode(originalInput);
+        var encoded = SerializedConnectorOutputHandle.newBuilder().setPayload(ByteString.copyFromUtf8("fixture output"))
+                .addAllWriteColumnNames(output.writeColumnNames());
+        encoded.setPayloadChecksum(ProtocolChecksums.sha256(encoded.getPayload()));
+        var lance = LanceWriteBinding.newBuilder().setCatalog(catalog).setOutputHandle(encoded)
+                .setDatasetUri(dataset).setWriteId(output.writeId()).setGeneration(output.generation())
+                .setOperation(parent.isPresent() ? LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                        : LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE).setExpectedReadVersion(version)
+                .setSchemaFenceSha256(checksum(SCHEMA_BYTES)).setAllocationStagingPrefix(output.stagingPrefix())
+                .setTransactionStagingPrefix(output.stagingPrefix()).addAllWriteColumnNames(output.writeColumnNames())
+                .setOriginalInputAllocation(allocation);
+        parent.ifPresent(value -> lance.setBaseSnapshot(
+                org.pangrova.protocol.source.SourceSnapshotCodec.encode(value, catalog)));
+        var template = WriteOutputBinding.newBuilder().setLance(lance).build();
+        if (media.isPresent()) {
+            template = OriginalArrowInputAllocationCodec.attachRetainedMedia(template, media.orElseThrow());
+            allocation = template.getLance().getOriginalInputAllocation();
+        }
+        var fragments = new java.util.ArrayList<byte[]>();
+        var config = new StateJournalConfig("JDBC", null, 100, 16, 24, 1024);
+        try (var journal = new JdbcQueryStateJournal(source, config)) {
+            // Reverse arrival order, so deterministic cohort order must come from the elected partitions.
+            for (int partition : media.isPresent() ? List.of(0) : List.of(1, 0)) {
+                var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(execution).setTaskId("blob-" + partition + suffix)
+                        .setStageId(1).setPartitionId(partition).setPlanEpoch(1).setControlEpoch(1).setFencingToken(1)
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                                .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
+                        .setWorkerExecutionIdentity(WorkerExecutionIdentity.newBuilder()
+                                .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
+                                .setIncarnationId("00000000-0000-0000-0000-000000000002")).build();
+                var initial = TaskRequest.newBuilder().setAttempt(attempt).setTaskKind(TaskKind.TASK_KIND_WRITE)
+                        .setProtocol(CanonicalProtocolIdentity.current())
+                        .setDeadlineEpochMs(System.currentTimeMillis() + 300_000)
+                        .setSecurity(SecurityContext.newBuilder().setTenantId(TENANT).setPrincipal(PRINCIPAL))
+                        .setResourceGrant(StageResourceGrant.newBuilder().setSpillBytes(8192)
+                                .setObjectStoreWriteBytes(8192))
+                        .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
+                                .setTargetTable(DEPLOYMENT.catalog() + "." + KEY.table()).setOutputBinding(template)))
+                        .build();
+                String root = dataset + "/" + NativeWriteBinder.attemptPrefix(output.stagingPrefix(), attempt)
+                        + "/original-arrow";
+                var scope = oss ? ByteString.copyFrom(HexFormat.of().parseHex(
+                        org.pangrova.filesystem.api.object.ObjectLocation.forRoot(
+                                org.pangrova.protocol.storage.ArtifactStorageAuthorityContract.REVISION_PROFILE,
+                                org.pangrova.common.enums.StorageType.OSS, root,
+                                "https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", Map.of(),
+                                Map.of("path-style-access", "true", "sse-type", "AES256", "sse-kms-key-id", ""))
+                                .revisionScopeSha256()))
+                        : ProtocolChecksums.sha256(root.getBytes(StandardCharsets.UTF_8)).getDigest();
+                var provider = oss ? ExactObjectRevisionRef.Provider.PROVIDER_OSS
+                        : ExactObjectRevisionRef.Provider.PROVIDER_S3;
+                var storageBuilder = ArtifactStorageAuthority.newBuilder().setCatalog(catalog).setRootUri(root)
+                        .setRequireS3Version(!oss).setExactRevisionScopeSha256(scope);
+                if (oss) storageBuilder.setExactRevisionProvider(provider);
+                var storage = storageBuilder.build();
+                var request = OriginalArrowInputTaskPlan.bind(initial, allocation, storage);
+                var issued = OriginalArrowInputTaskPlan.require(request);
+                var allocationDigest = ProtocolChecksums.sha256(issued.toByteArray());
+                var physical = new PhysicalWriteIssuance(TENANT, "lance", DEPLOYMENT.catalog(),
+                        DEPLOYMENT.incarnation(), DEPLOYMENT.revision(), DEPLOYMENT.catalog() + "." + KEY.table(),
+                        HexFormat.of().formatHex(encoded.getPayloadChecksum().getDigest().toByteArray()), version,
+                        output.writeId(), output.generation(), issued.getObjectUris(0),
+                        HexFormat.of().formatHex(allocationDigest.getDigest().toByteArray()),
+                        issued.getObjectUrisList());
+                var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(request.getProtocol()).setAttempt(attempt)
+                        .setDeadlineEpochMs(request.getDeadlineEpochMs())
+                        .setCanonicalRequestChecksum(checksum(CanonicalTaskAdmissionSeals.digest(request))).build();
+                var issuance = new TaskIssuance("localhost", 8081, owner.ownerIncarnation(), owner.fencingToken(),
+                        seal.toByteArray(), physical);
+                journal.appendTaskIssuancesSync(List.of(new TaskStateEvent(
+                        JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
+                        attempt.getTaskId(), "worker", "SCHEDULED", 1, 0, issuance)));
+                journal.appendTaskEventSync(new TaskStateEvent(
+                        JournalEventContext.create(System.currentTimeMillis(), owner.ownerId()), execution,
+                        attempt.getTaskId(), "worker", "FINISHED", 1, 1, null,
+                        new TaskStateEvent.ReportAuthority(owner.ownerIncarnation(), owner.fencingToken())));
+                String uri = issued.getObjectUris(0);
+                var retained = ArtifactObject.newBuilder().setObjectId("original-" + partition).setOpaqueUri(uri)
+                        .setChecksum(checksum(SCHEMA_BYTES)).setRowCount(1).setSizeBytes(2048)
+                        .setScope(ArtifactObjectScope.ARTIFACT_OBJECT_SCOPE_WORK_UNIT).setObjectRole("TABULAR_DATA")
+                        .setSourceObjectId(attempt.getTaskId())
+                        .setExactRevision(ExactObjectRevisionRef.newBuilder().setProvider(provider)
+                                .setScopeSha256(scope)
+                                .setObjectKey(URI.create(uri).getPath().substring(1))
+                                .setVersionId("fixture-input-" + partition).setSizeBytes(2048));
+                if (!oss) retained.setS3VersionId("fixture-input-" + partition);
+                var fragment = LanceOriginalArrowInputFragment.newBuilder().setContractVersion(1)
+                        .setTaskAttempt(attempt).setAllocationSha256(allocationDigest).setIssuedTask(issued)
+                        .addObjects(retained).setRowsWritten(1).setInputBytes(2048).build();
+                fragments.add(OriginalArrowInputReceiptCodec.require(request, fragment).toByteArray());
+            }
+        }
+        return new OriginalFixture(template.toByteArray(), List.copyOf(fragments), originalInput);
     }
 
     private static void provision(DataSource source) throws Exception {
+        provision(source, false);
+    }
+
+    private static void provision(DataSource source, boolean oss) throws Exception {
         try (var connection = source.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("""
+            if (oss) {
+                statement.execute("""
+                        INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
+                        VALUES('source-scope','CONNECTOR','lance','ACTIVE',
+                        '{"warehouse":"oss://bucket/warehouse","native.storage.oss.endpoint":
+                          "https://oss-cn-hangzhou.aliyuncs.com","native.storage.oss.region":"cn-hangzhou",
+                          "native.storage.oss.path-style-access":"true","native.storage.oss.tls-enabled":"true",
+                          "native.storage.oss.sse-type":"AES256"}','instance',1)
+                        """);
+            } else {
+                statement.execute("""
                     INSERT INTO catalog_definitions(name,type,provider,state,properties,incarnation_id,revision)
                     VALUES('source-scope','CONNECTOR','lance','ACTIVE',
                     '{"warehouse":"s3://bucket/warehouse","native.storage.s3.endpoint":"https://localhost:9000",
                       "native.storage.s3.region":"us-east-1","native.storage.s3.path-style-access":"true",
                       "native.storage.s3.tls-enabled":"true"}','instance',1)
                     """);
+            }
             statement.execute("INSERT INTO managed_source_schemas VALUES ('source-scope','instance','tenant','db')");
-            statement.execute("""
-                    INSERT INTO managed_source_heads VALUES('source-scope','instance','tenant','db','records',
-                    'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,decode(repeat('ab',32),'hex'),decode('01','hex'))
-                    """);
+            if (!oss) {
+                statement.execute("""
+                        INSERT INTO managed_source_heads VALUES('source-scope','instance','tenant','db','records',
+                        'table-id','s3://bucket/warehouse/table.lance',1,1,0,0,
+                            decode(repeat('ab',32),'hex'),decode('01','hex'))
+                        """);
+            }
         }
         var tenants = new JdbcTenantStore(source);
         tenants.createTenant(new Tenant(TENANT, TENANT, TenantStatus.ACTIVE, null, List.of(), List.of(), null,
@@ -239,5 +1072,5 @@ class JdbcSourceJoinedPreparationIntegrationTest {
     }
 
     private record Fixture(DataSource source, JdbcManagedSourceCatalog authority,
-            SourcePublicationReservation reservation, CatalogExecutionBinding catalog) { }
+            SourcePublicationReservation reservation, CatalogExecutionBinding catalog, ExecutionAnchor owner) { }
 }

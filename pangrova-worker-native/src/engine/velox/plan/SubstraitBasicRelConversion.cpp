@@ -189,11 +189,46 @@ core::PlanNodePtr topNInput(const core::RowNumberNode& rowNumber,
 
 }  // namespace
 
+std::optional<std::string> VeloxPlanConverter::selectedNamedSource(const substrait::ReadRel& read) const {
+  if (selected_source_names_.empty() || !read.has_named_table() || read.named_table().names_size() != 3) {
+    return std::nullopt;
+  }
+  const auto& names = read.named_table().names();
+  auto qualified = names.Get(0) + "." + names.Get(1) + "." + names.Get(2);
+  if (!selected_source_names_.contains(qualified)) return std::nullopt;
+  return qualified;
+}
+
 std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
     const substrait::ReadRel& read,
-    const std::vector<split::SplitConfig>& /*splits*/) {
+    const std::vector<split::SplitConfig>& splits) {
   if (!read.has_base_schema() || !read.base_schema().has_struct_()) {
     throw std::runtime_error("ReadRel requires an explicit base_schema struct");
+  }
+  // This exact semantic enhancement is not an advisory index hint. It may
+  // only consume its one originally qualified whole-snapshot read owner.
+  const auto& enhancement = read.advanced_extension().enhancement();
+  constexpr auto kOfficialReadIntent = "type.googleapis.com/pangrova.protocol.v2.LanceOfficialIndexReadIntent";
+  const auto& typeUrl = enhancement.type_url();
+  const bool recognizedOfficial = typeUrl.ends_with("/pangrova.protocol.v2.LanceOfficialIndexReadIntent");
+  const bool official = typeUrl == kOfficialReadIntent;
+  if (recognizedOfficial && !official) {
+    throw std::invalid_argument("Original official ranked ReadRel enhancement is not canonical");
+  }
+  const auto named = selectedNamedSource(read);
+  size_t matchingOfficial = 0;
+  for (const auto& split : splits) {
+    if (!split.selected_official_index_qualified) continue;
+    if (!official || !named || split.table_name != *named || !split.selected_lance ||
+        split.official_read_intent != enhancement.value()) {
+      throw std::invalid_argument("Official ranked ReadRel differs from its original exact selected owner");
+    }
+    ++matchingOfficial;
+  }
+  if (official && (matchingOfficial != 1 || splits.size() != 1 || read.has_filter() ||
+      read.has_best_effort_filter() || read.has_projection() || read.common().has_emit() ||
+      read.advanced_extension().optimization_size() != 0 || read.named_table().has_advanced_extension())) {
+    throw std::invalid_argument("Original official ranked ReadRel has no exact independently qualified scan");
   }
   const auto logicalType = convertNamedStruct(read.base_schema());
   const auto physicalType = physicalRowType(logicalType);
@@ -215,6 +250,23 @@ std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertReadRel(
     source = convertVirtualTable(read, physicalType);
   } else {
     source = namedTableScan(read, logicalType, logicalType, physicalType, filter);
+    // The existing retrieval split override transports exact per-node
+    // assignments. For private retained sources, match the original full
+    // three-part ReadRel identity here; do not use runner suffix/broadcast.
+    if (const auto qualified = selectedNamedSource(read)) {
+      std::vector<split::SplitConfig> selected;
+      for (const auto& candidate : splits) {
+        if (candidate.table_name != *qualified) continue;
+        if (!candidate.selected_lance) {
+          throw std::invalid_argument("Selected Lance occurrence cannot mix ordinary path inputs");
+        }
+        selected.push_back(candidate);
+      }
+      if (selected.empty() ||
+          !scan_node_split_overrides_.emplace(source->id(), std::move(selected)).second) {
+        throw std::invalid_argument("Selected Lance occurrence requires one exact source assignment");
+      }
+    }
   }
   if (filter) {
     source = std::make_shared<core::FilterNode>(nextNodeId(), filter, source);
@@ -236,7 +288,14 @@ std::shared_ptr<const core::PlanNode> VeloxPlanConverter::namedTableScan(
   }
   std::string tableName = "default_table";
   if (read.has_named_table() && read.named_table().names_size() > 0) {
-    tableName = read.named_table().names(read.named_table().names_size() - 1);
+    // The TaskRequest source_id is the complete named table, not its final component.
+    // Preserve it through ordinary scans and the distinct-field emit fast path.
+    const auto& names = read.named_table().names();
+    tableName = names.Get(0);
+    for (int i = 1; i < names.size(); ++i) {
+      tableName += ".";
+      tableName += names.Get(i);
+    }
   }
   const auto scanId = nextNodeId();
   auto handle = std::make_shared<const PangrovaTableHandle>(

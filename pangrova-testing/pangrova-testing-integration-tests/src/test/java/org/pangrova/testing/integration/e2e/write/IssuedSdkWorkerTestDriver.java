@@ -26,6 +26,12 @@ public final class IssuedSdkWorkerTestDriver {
     /** The actual Arrow IPC batch and actual Worker session publish only the opaque sink-produced receipt. */
     public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle,
             Supplier<ConnectorPageSink> open, long value) throws IOException {
+        return produce(request, handle, open, new Long[] {value});
+    }
+
+    /** One original allocation may have a complete zero-row input or multiple typed rows. */
+    public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle,
+            Supplier<ConnectorPageSink> open, Long[] values) throws IOException {
         String task = request.getAttempt().getTaskId();
         var session = TaskConnectorSession.from(request.getSecurity(), request.getAttempt(), "lake", Map.of());
         ConnectorPageSinkProvider sinkProvider = new ConnectorPageSinkProvider() {
@@ -69,24 +75,80 @@ public final class IssuedSdkWorkerTestDriver {
                 bound = false;
             }
         };
-        return produce(request, handle, resolver, value, () -> {});
+        return values.length == 0 ? produceBatches(request, handle, resolver, () -> {})
+                : produceBatches(request, handle, resolver, () -> {}, values);
     }
 
     /** Uses the actual private Worker catalog runtime and its genuine task lease. */
     public static byte[] produce(TaskRequest request, ConnectorOutputTableHandle handle, CatalogResourceResolver resolver,
             long value, Runnable afterBind) throws IOException {
+        return produceBatches(request, handle, resolver, afterBind, new Long[] {value});
+    }
+
+    /** Actual typed ordinary Native write input; MERGE control is an extra canonical INTEGER vector. */
+    public static byte[] produceKeyPayload(TaskRequest request, ConnectorOutputTableHandle handle,
+            CatalogResourceResolver resolver, long[][]... pages) throws IOException {
+        var mode = DmlOperation.valueOf(handle.writeMode());
+        boolean mutation = mode == DmlOperation.MERGE;
+        String task = request.getAttempt().getTaskId();
+        var columns = new java.util.ArrayList<WriteDescriptor.ColumnSchema>();
+        columns.add(new WriteDescriptor.ColumnSchema(mutation ? physical(0) : "id", "BIGINT"));
+        columns.add(new WriteDescriptor.ColumnSchema(mutation ? physical(1) : "payload", "BIGINT"));
+        if (mutation) columns.add(new WriteDescriptor.ColumnSchema(physical(2), "INTEGER"));
+        try (var executor = new NativeWriteExecutor(resolver)) {
+            executor.bindTask(task, request);
+            try {
+                long write = executor.beginWrite(new WriteDescriptor(mode, columns,
+                        Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
+                long rows = 0;
+                for (long[][] page : pages) {
+                    byte[] arrow = NativeWriteBatchStreams.keyPayload(page, mutation);
+                    executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), page.length,
+                            columns.size());
+                    rows = Math.addExact(rows, page.length);
+                }
+                var result = executor.commitWrite(write);
+                assertThat(result.rowsWritten()).isEqualTo(rows);
+                var retained = new java.util.concurrent.atomic.AtomicReference<byte[]>();
+                executor.releaseTask(task, retained::set);
+                assertThat(retained.get()).containsExactly(result.commitMetadata());
+                assertThat(executor.drainCommitMetadataForTask(task)).isEmpty();
+                return retained.get();
+            } finally {
+                executor.releaseTask(task);
+            }
+        }
+    }
+
+    private static String physical(int ordinal) {
+        return org.pangrova.protocol.substrait.SubstraitRelationLayout.physicalAlias(ordinal);
+    }
+
+    /** All original pages share one Worker session and one original physical allocation. */
+    public static byte[] produceBatches(TaskRequest request, ConnectorOutputTableHandle handle,
+            CatalogResourceResolver resolver, Runnable afterBind, Long[]... pages) throws IOException {
+        return produceBatches(request, DmlOperation.valueOf(handle.writeMode()), resolver, afterBind, pages);
+    }
+
+    /** The same original Arrow adapter, using the shared DML mode for an installed private format handle. */
+    public static byte[] produceBatches(TaskRequest request, DmlOperation mode, CatalogResourceResolver resolver,
+            Runnable afterBind, Long[]... pages) throws IOException {
         String task = request.getAttempt().getTaskId();
         try (var executor = new NativeWriteExecutor(resolver)) {
             executor.bindTask(task, request);
             try {
                 afterBind.run();
-                long write = executor.beginWrite(new WriteDescriptor(DmlOperation.valueOf(handle.writeMode()),
+                long write = executor.beginWrite(new WriteDescriptor(mode,
                         List.of(new WriteDescriptor.ColumnSchema("id", "BIGINT")),
                         Map.of("taskId", task, WriteDescriptor.FILE_FORMAT_PROPERTY, "PARQUET")));
-                byte[] arrow = NativeWriteBatchStreams.integers("id", 1, value);
-                executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), 1, 1);
+                int rows = 0;
+                for (Long[] page : pages) {
+                    byte[] arrow = NativeWriteBatchStreams.integers("id", 1, page);
+                    executor.appendDirectBatch(write, NativeWriteBatchStreams.range(arrow, true), page.length, 1);
+                    rows = Math.addExact(rows, page.length);
+                }
                 var result = executor.commitWrite(write);
-                assertThat(result.rowsWritten()).isEqualTo(1);
+                assertThat(result.rowsWritten()).isEqualTo(rows);
                 var retained = new java.util.concurrent.atomic.AtomicReference<byte[]>();
                 executor.releaseTask(task, retained::set);
                 byte[] receipt = retained.get();

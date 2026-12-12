@@ -45,9 +45,9 @@ import org.pangrova.persistence.streaming.postgresql.JdbcCdcCommitStateStore;
 import org.pangrova.persistence.streaming.postgresql.JdbcWatermarkPositionStore;
 import org.pangrova.persistence.workflow.api.projection.MetadataProjectionMutation;
 import org.pangrova.persistence.workflow.postgresql.projection.PostgresMetadataProjectionTransactions;
-import org.pangrova.shuffle.api.ShufflePartitionStats;
-import org.pangrova.shuffle.api.SkewDetector.SkewDetectionConfig;
-import org.pangrova.shuffle.api.SkewDetector.SkewedPartition;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.SkewDetector.SkewDetectionConfig;
+import org.pangrova.shuffle.api.statistics.SkewDetector.SkewedPartition;
 import org.pangrova.shuffle.skew.MedianSkewDetector;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.commit.CdcBatchCheckpoint;
@@ -289,7 +289,7 @@ class SpiReachabilityTest {
         var events = new CopyOnWriteArrayList<LineageEvent>();
         var id = UUID.randomUUID().toString();
         var terminal = new QueryCompletedEvent(id, "SELECT 1", "alice", QueryState.FINISHED,
-                10, 15, new QueryStatistics(5, 3, 1, 8), java.util.Optional.empty());
+                10, 15, new QueryStatistics(5L, 3L, 1L, 8L), java.util.Optional.empty());
         try (var audit = new JdbcQueryEventListener(source);
              var emitter = new LineageEventEmitter(new LineageBackend() {
                  public void send(LineageEvent event) { events.add(event); }

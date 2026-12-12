@@ -11,8 +11,8 @@ S3-compatible storage, records publication evidence in PostgreSQL, serves partit
 over mutual TLS, and advertises half-open partition ranges to Coordinators and Workers.
 
 The service reads one strict YAML file (default `$PANGROVA_CONF_DIR/shuffle.yml`, overridable
-with `--config`). Unknown keys anywhere in the document fail startup; there is no implicit
-fallback section. Configuration is not merged with the Coordinator or Worker YAML, and the
+with `--config`). Unknown or repeated keys fail startup. For a repeated key the diagnostic
+reports the line and column of the second occurrence and omits the source values. Configuration is not merged with the Coordinator or Worker YAML, and the
 `PANGROVA_*` dot-path overrides used by those processes do not apply here.
 
 ```bash
@@ -150,6 +150,11 @@ Overlapping ranges are a deployment error even though each entry is individually
 
 The service shares the Coordinator's authority database. Apply the metadata
 migrations, including `V120__execution_read_windows.sql`, before starting it.
+The metadata chain must land in the `public` schema: the independently owned
+Shuffle migrations and the service's own statements reference the fixed
+identities `public.execution_anchor` and `public.execution_read_window`. The
+service checks both identities before it applies any of its own migrations and
+refuses to start, naming what is missing, when either is absent.
 This release initializes the Shuffle schema through `V12__uncertain_write_acknowledgements.sql`.
 Use an empty Shuffle schema and object prefix for the new deployment.
 Use the permissions required by the Shuffle schema and grant the service

@@ -7,7 +7,7 @@ import org.pangrova.streaming.api.cdc.CdcRecordConverter;
  * Factory discovery and decoder construction must not acquire external resources. */
 @Experimental
 public interface CdcFormatFactory {
-    int API_VERSION = 1;
+    int API_VERSION = 2;
 
     int apiVersion();
 

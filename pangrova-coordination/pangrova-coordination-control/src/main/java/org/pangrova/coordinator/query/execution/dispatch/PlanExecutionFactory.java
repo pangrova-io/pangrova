@@ -196,7 +196,10 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
         }
         GeneratedColumnWriteGuard.requireNativeMaterializationPlan(
                 table, connectorSession, ref, statement.getClass().getSimpleName(),
-                generatedValueMaterialization, querySession.userIdentity());
+                generatedValueMaterialization, querySession.userIdentity(),
+                (statement instanceof InsertStatement || statement instanceof InsertSelectStatement)
+                        && querySession.stageImportWrite().isEmpty()
+                        && !querySession.internalMaterializationExecution());
     }
 
     private StatementResult executeExplain(ExplainStatement stmt,

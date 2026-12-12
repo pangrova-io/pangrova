@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon.handle;
 
+import org.apache.paimon.schema.TableSchema;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
@@ -68,10 +69,16 @@ public record PaimonOutputTableHandle(
     private static void requireAuthoritativeAppend(String schemaName, String tableName, String tableLocation,
             String tableUuid, String schemaFingerprint, Layout layout, WriteSemantics write) {
         var selected = write.authoritativeAppend().orElseThrow();
-        if (write.physicalAllocation().isPresent() || !"INSERT".equals(write.mode())
-                || !write.overwritePartition().isEmpty() || !layout.primaryKeys().isEmpty()
+        if (write.physicalAllocation().isPresent() || !List.of("INSERT", "DELETE", "MERGE").contains(write.mode())
+                || (!"INSERT".equals(write.mode()) && (layout.primaryKeys().isEmpty() || selected.snapshot() <= 0))
+                || !write.overwritePartition().isEmpty()
                 || write.baseSnapshotId() != selected.workerBaseSnapshot()) {
             throw new IllegalArgumentException("Authoritative Paimon append requires the exclusive ordinary layout");
+        }
+        var schema = TableSchema.fromJson(selected.seed().json());
+        if (!schema.primaryKeys().equals(layout.primaryKeys())
+                || !schema.partitionKeys().equals(layout.partitionKeys())) {
+            throw new IllegalArgumentException("Authoritative Paimon output layout differs from its exact SDK seed");
         }
         var root = selected.root();
         if (!schemaName.equals(root.schema()) || !tableName.equals(root.table())
@@ -136,8 +143,22 @@ public record PaimonOutputTableHandle(
     }
 
     @Override
+    public boolean requiresOriginalSdkPublication() {
+        return authoritativeAppend().isPresent();
+    }
+
+    @Override
     public String writeMode() {
         return overwritePartition().isEmpty() ? mode() : "OVERWRITE_PARTITIONED";
+    }
+
+    /**
+     * Paimon allocates row sequences inside a writer. Independent writers prepared from
+     * the same snapshot cannot order repeated changes to one key across poll boundaries.
+     */
+    @Override
+    public boolean requiresSingleCdcRange() {
+        return "MERGE".equals(mode()) && authoritativeAppend().isEmpty();
     }
 
     @Override

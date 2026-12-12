@@ -1,6 +1,16 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
+import org.pangrova.common.enums.CdcTargetKind;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.enums.NativeWriteOperation;
+import org.pangrova.connector.api.metadata.NativeWriteAllocation;
+import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.query.dispatch.StatementExecutionContext;
 
 import org.pangrova.metadata.testinfra.TestCatalogRegistry;
 
@@ -36,6 +46,7 @@ import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.security.api.audit.AuditEventWriter;
 import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.api.ast.statement.CreateSchemaStatement;
 import org.pangrova.parser.api.ast.statement.DropTableStatement;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -43,6 +54,8 @@ import org.pangrova.connector.api.data.ConnectorPageSourceProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.ConnectorSplitManager;
+import org.pangrova.connector.api.exception.SchemaAlreadyExistsException;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -54,10 +67,12 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -102,6 +117,73 @@ class DdlExecutorOwnershipTest {
         if (auditEmitter != null) {
             auditEmitter.close();
         }
+    }
+
+    @Test
+    void realtimeCreateContinuationUsesNewlyReturnedIdentityAndExactVersionOne() {
+        var events = realtimeMetadata();
+        var parent = realtimeContext();
+        var continuation = ddlExecutor.executeRealtimeEventCreate(realtimeCreate(false), parent, Optional.empty());
+        assertThat(continuation).isPresent();
+        events.version = 1;
+
+        continuation.orElseThrow().run();
+
+        assertThat(events.initializations).hasValue(1);
+        assertThat(events.initializingOwner).hasValue(parent.queryId());
+    }
+
+    @Test
+    void realtimeCreateIfNotExistsDoesNotAdoptAnExistingDefinitionOrResumeIt() {
+        var events = realtimeMetadata();
+        var parent = realtimeContext();
+        assertThat(ddlExecutor.executeRealtimeEventCreate(realtimeCreate(false), parent, Optional.empty()))
+                .isPresent();
+        events.version = 1;
+
+        assertThat(ddlExecutor.executeRealtimeEventCreate(realtimeCreate(true), parent, Optional.empty())).isEmpty();
+
+        assertThat(events.declarations).hasValue(1);
+        assertThat(events.initializations).hasValue(0);
+    }
+
+    @Test
+    void realtimeCreateCannotContinueAgainstAnotherPhysicalTableWithTheSameName() {
+        var events = realtimeMetadata();
+        var continuation = ddlExecutor.executeRealtimeEventCreate(realtimeCreate(false), realtimeContext(),
+                Optional.empty()).orElseThrow();
+        events.version = 1;
+        events.identity = "different-physical-table";
+
+        assertThatThrownBy(continuation::run).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("original empty definition");
+        assertThat(events.initializations).hasValue(0);
+    }
+
+    private RealtimeMetadata realtimeMetadata() {
+        var events = new RealtimeMetadata();
+        registry.unregister("test_cat");
+        metadata = events;
+        registry.register(new CatalogDescriptor(
+                "test_cat", CatalogType.CONNECTOR, "test", CatalogState.ACTIVE, Map.of(), "", Set.of()));
+        return events;
+    }
+
+    private static StatementExecutionContext realtimeContext() {
+        var session = context();
+        var admitted = session.withQueryAuthority(new ConnectorQueryAuthority() {
+            @Override public String queryId() { return session.queryId(); }
+            @Override public boolean isClosed() { return false; }
+            @Override public void requireDrained() {}
+            @Override public ConnectorQueryOperation enterOperation() { return () -> {}; }
+        });
+        return new StatementExecutionContext(null, admitted.queryId(), admitted);
+    }
+
+    private CreateTableStatement realtimeCreate(boolean skip) {
+        var create = (CreateTableStatement) parser.parse("CREATE TABLE test_cat.default.events (event_id BIGINT)");
+        return new CreateTableStatement(create.tableName(), create.columns(), skip, List.of("event_id"),
+                List.of(), List.of(), false, Optional.empty(), Map.of(CdcTargetKind.PROPERTY, "EVENT_TABLE"));
     }
 
     @Test
@@ -264,9 +346,10 @@ class DdlExecutorOwnershipTest {
     @Test
     void createTableRegistersManagedOwnership() {
         CreateTableStatement stmt = (CreateTableStatement) parser.parse(
-                "CREATE TABLE test_cat.default.orders (id BIGINT)");
+                "CREATE TABLE IF NOT EXISTS test_cat.default.orders (id BIGINT)");
 
-        ddlExecutor.executeCreateTable(stmt, context());
+        assertThat(ddlExecutor.executeCreateTable(stmt, context())).isTrue();
+        assertThat(ddlExecutor.executeCreateTable(stmt, context())).isFalse();
 
         assertThat(registry.tableControl().find("test_cat", "default", "orders")).get()
                 .satisfies(record -> {
@@ -631,6 +714,72 @@ class DdlExecutorOwnershipTest {
                 "test_cat", "default", "users", "id", "classification", "sensitive", null, tableId));
     }
 
+    @Test
+    void createSchemaDelegatesANewSchemaToTheConnector() {
+        var invalidations = new AtomicInteger();
+        var executor = new DdlExecutor(registry, null, invalidations::incrementAndGet);
+        executor.executeCreateSchema(schema("CREATE SCHEMA test_cat.analytics"), context());
+
+        assertThat(metadata.schemas).containsExactly("analytics");
+        assertThat(metadata.schemaListedSession).isSameAs(metadata.schemaCreatedSession);
+        assertThat(metadata.schemaCreatedSession.getCatalog()).hasValue("test_cat");
+        assertThat(metadata.schemaCreatedSession.getSchema()).hasValue("analytics");
+        assertThat(invalidations).hasValue(1);
+        executor.executeCreateSchema(schema("CREATE SCHEMA IF NOT EXISTS test_cat.analytics"), context());
+        assertThat(invalidations).hasValue(1);
+    }
+
+    @Test
+    void createSchemaConfirmsTheActualNamespaceBeforeReportingSuccess() {
+        var invalidations = new AtomicInteger();
+        var executor = new DdlExecutor(registry, null, invalidations::incrementAndGet);
+        metadata.confirmSchemaCreation = false;
+
+        assertThatThrownBy(() -> executor.executeCreateSchema(
+                schema("CREATE SCHEMA test_cat.analytics"), context()))
+                .isInstanceOf(org.pangrova.metadata.api.exception.MetadataException.class)
+                .hasMessageContaining("Schema creation could not be confirmed");
+        assertThat(metadata.schemaListedSession).isSameAs(metadata.schemaCreatedSession);
+        assertThat(metadata.schemas).isEmpty();
+        // Acknowledged mutation invalidates old observations before read-back.
+        assertThat(invalidations).hasValue(1);
+    }
+
+    @Test
+    void createSchemaRejectsAnExistingSchemaWithoutIfNotExists() {
+        metadata.schemas.add("analytics");
+
+        assertThatThrownBy(() -> ddlExecutor.executeCreateSchema(
+                schema("CREATE SCHEMA test_cat.analytics"), context()))
+                .isInstanceOf(SchemaAlreadyExistsException.class);
+    }
+
+    @Test
+    void createSchemaIfNotExistsMakesAnExistingSchemaANoOp() {
+        metadata.schemas.add("analytics");
+
+        assertThatCode(() -> ddlExecutor.executeCreateSchema(
+                schema("CREATE SCHEMA IF NOT EXISTS test_cat.analytics"), context()))
+                .doesNotThrowAnyException();
+        assertThat(metadata.schemas).containsExactly("analytics");
+    }
+
+    @Test
+    void createSchemaIfNotExistsStillPropagatesARealCreationFailure() {
+        metadata.schemaFailure = new org.pangrova.connector.api.exception.ConnectorException(
+                org.pangrova.common.enums.PangrovaErrorCode.CONNECTOR_DDL_FAILED,
+                "schema creation outcome unknown");
+
+        assertThatThrownBy(() -> ddlExecutor.executeCreateSchema(
+                schema("CREATE SCHEMA IF NOT EXISTS test_cat.analytics"), context()))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("outcome unknown");
+    }
+
+    private static CreateSchemaStatement schema(String sql) {
+        return (CreateSchemaStatement) new AntlrSqlParser().parse(sql);
+    }
+
     private void registerManaged(String table) {
         registry.tableControl().registrations().registerCreatedFromConnector(metadata, null,
                 "test_cat", "default", table, "alice", registry.requireCurrentCatalogIdentity("test_cat"));
@@ -656,10 +805,15 @@ class DdlExecutorOwnershipTest {
         @Override public ConnectorPageSourceProvider getPageSourceProvider() { return null; }
     }
 
-    private static final class MutableMetadata implements ConnectorMetadata {
+    private static class MutableMetadata implements ConnectorMetadata {
 
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();
+        private final Set<String> schemas = new LinkedHashSet<>();
+        private RuntimeException schemaFailure;
+        private ConnectorSession schemaCreatedSession;
+        private ConnectorSession schemaListedSession;
+        private boolean confirmSchemaCreation = true;
         private boolean altered;
         private boolean identityAvailable = true;
         private boolean identityFailure;
@@ -739,12 +893,38 @@ class DdlExecutorOwnershipTest {
 
         @Override
         public List<String> listSchemaNames(ConnectorSession session) {
-            return List.of("default");
+            schemaListedSession = session;
+            var visible = new ArrayList<String>();
+            visible.add("default");
+            visible.addAll(schemas);
+            return List.copyOf(visible);
+        }
+
+        @Override
+        public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+            if (!schemas.contains(schemaName) && !"default".equals(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return Optional.empty();
         }
 
         @Override
         public List<SchemaTableName> listTables(ConnectorSession session, Optional<String> schema) {
             return tables.values().stream().map(ConnectorTableMetadata::table).toList();
+        }
+
+        @Override
+        public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+            if (schemaFailure != null) {
+                throw schemaFailure;
+            }
+            if (schemas.contains(schemaName)) {
+                throw new SchemaAlreadyExistsException(schemaName);
+            }
+            schemaCreatedSession = session;
+            if (confirmSchemaCreation) {
+                schemas.add(schemaName);
+            }
         }
 
         @Override
@@ -768,6 +948,60 @@ class DdlExecutorOwnershipTest {
                     ? Optional.of(TableVersionToken.of(
                             "ICEBERG", uuids.get(((Handle) handle).key), "snapshot-1"))
                     : Optional.empty();
+        }
+    }
+
+    /** Control-plane fixture only; no test Worker, remote storage or physical MemWAL is emulated. */
+    private static final class RealtimeMetadata extends MutableMetadata implements RealtimeCdcTableInitialization {
+        private static final byte[] SCHEMA = new byte[32];
+        private final AtomicInteger declarations = new AtomicInteger();
+        private final AtomicInteger initializations = new AtomicInteger();
+        private final java.util.concurrent.atomic.AtomicReference<String> initializingOwner =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        private String identity = "original-physical-table";
+        private long version;
+
+        @Override
+        public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata table) {
+            super.createTable(session, table);
+            declarations.incrementAndGet();
+            var source = new SourceTableState(new SourceTableKey("tenant-a", table.table()),
+                    identity, location(), 1, 1, 0, 0, SCHEMA, new byte[] {1});
+            return new ConnectorOutputTableHandle() {
+                @Override public NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
+                    return NativeDatasetSchemaProfile.REALTIME_EVENT;
+                }
+
+                @Override public Optional<SourceTableState> nativeDatasetFileSource() {
+                    return Optional.of(source);
+                }
+
+                @Override public Optional<NativeWriteAllocation> nativeWriteAllocation() {
+                    return Optional.of(new NativeWriteAllocation(source.datasetUri(), NativeWriteOperation.CREATE,
+                            0, SCHEMA, "write", "staging", "1", List.of("event_id")));
+                }
+            };
+        }
+
+        @Override public Optional<TableIdentity> getTableIdentity(ConnectorSession session,
+                ConnectorTableHandle table) {
+            return Optional.of(new TableIdentity("LANCE", identity, location(), "0".repeat(64)));
+        }
+
+        @Override public long realtimeEventBaseVersion(ConnectorSession session, ConnectorTableHandle table) {
+            return version;
+        }
+
+        @Override public void initializeRealtimeEventTable(ConnectorSession session, ConnectorTableHandle table,
+                byte[] originalAuthorizationScope) {
+            assertThat(originalAuthorizationScope).isNotEmpty();
+            assertThat(version).isEqualTo(1);
+            initializingOwner.set(session.getQueryAuthority().orElseThrow().queryId());
+            initializations.incrementAndGet();
+        }
+
+        private String location() {
+            return "s3://bucket/" + identity + ".lance";
         }
     }
 

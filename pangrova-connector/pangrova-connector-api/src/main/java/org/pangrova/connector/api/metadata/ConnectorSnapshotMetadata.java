@@ -1,15 +1,18 @@
 package org.pangrova.connector.api.metadata;
 
 import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
 
 import org.pangrova.common.api.annotation.Experimental;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 
 /**
  * Snapshot-related metadata operations for a connector.
@@ -20,6 +23,94 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
  */
 @Experimental
 public interface ConnectorSnapshotMetadata {
+
+    /**
+     * Positive connector declaration for an already selected immutable read. The default is empty.
+     * This is not snapshot ownership, a read fence, physical split qualification or dispatch authority.
+     * Callers must independently validate the read selection and the durable hold.
+     */
+    default Set<RetainedSnapshotUse> retainedSnapshotUses(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return Set.of();
+    }
+
+    /**
+     * Original accepted managed publication for an existing immutable read selection, when available.
+     * A metadata observation only; the caller still owns the retained read, storage and execution authorities.
+     */
+    default Optional<AcceptedSourceSnapshot> retainedPublication(
+            ConnectorSession session, ConnectorReadSelection selected) {
+        return Optional.empty();
+    }
+
+    /**
+     * The metadata-only accepted base for an explicitly selected retained event history.
+     * Its declaration is not a physical event scan or a proof of shard retention.
+     */
+    default Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.empty();
+    }
+
+    /**
+     * Original immutable declaration and publication; event rows and physical work units remain unknown
+     * until the separately retained history is frozen.
+     *
+     * @param selection original metadata-only immutable snapshot selection
+     * @param publication original accepted base publication
+     */
+    @Experimental
+    record RealtimeHistoryBase(ConnectorReadSelection selection, AcceptedSourceSnapshot publication) {
+        public RealtimeHistoryBase {
+            java.util.Objects.requireNonNull(selection, "selection");
+            java.util.Objects.requireNonNull(publication, "publication");
+            if (selection.state() != org.pangrova.connector.api.enums.ReadSnapshotState.SNAPSHOT
+                    || selection.snapshotId().orElseThrow() != publication.version()
+                    || !selection.statistics().equals(org.pangrova.connector.api.metadata.table.TableStatistics.UNKNOWN)
+                    || selection.statisticsVersion().isPresent()) {
+                throw new IllegalArgumentException("Original history base is metadata-only, not event cardinality");
+            }
+        }
+    }
+
+    /** Original admitted same-source held-media definition; this is metadata, not a public scan grant. */
+    default Optional<OriginalRetainedMediaSelection> originalRetainedMediaSelection(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.empty();
+    }
+
+    record OriginalRetainedMediaSelection(ConnectorReadSelection selection, AcceptedSourceSnapshot snapshot) {
+        public OriginalRetainedMediaSelection {
+            java.util.Objects.requireNonNull(selection);
+            java.util.Objects.requireNonNull(snapshot);
+            if (selection.snapshotId().orElseThrow() != snapshot.version()) {
+                throw new IllegalArgumentException("Retained media differs from its original accepted parent");
+            }
+        }
+    }
+
+    /** Qualified metadata-only external source registration; default is not available. */
+    default Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return Optional.empty();
+    }
+
+    /** Independent retained generation output contract, absent for unqualified connectors. */
+    default Optional<RetainedGenerationOutput> generationOutputRetention(ConnectorSession session) {
+        return Optional.empty();
+    }
+
+    /**
+     * Declares the positional argument semantics of governed snapshot expiration
+     * for this table. An empty result means that the connector has not qualified
+     * the operation under a retention policy.
+     *
+     * <p>The result does not authorize expiration; the coordinator still applies
+     * the table's retention policy, ownership and maintenance lease.</p>
+     */
+    default Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.empty();
+    }
 
     /**
      * Lists named references from catalog metadata for control-plane maintenance.

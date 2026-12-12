@@ -19,6 +19,7 @@ import org.pangrova.persistence.coordination.postgresql.admission.JdbcClusterCon
 import org.pangrova.scheduler.admission.TenantQuotaAdmissionController;
 import org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry;
 import org.pangrova.query.audit.QueryAuditService;
+import org.pangrova.query.profiling.OperatorStatsSource;
 import org.pangrova.security.audit.AuditEventEmitter;
 import org.pangrova.server.coordinator.enums.AuditWriterConfig;
 import org.pangrova.server.coordinator.assembly.security.audit.AuditWriterFactory;
@@ -38,9 +39,23 @@ final class QueryRuntimeFactory {
     private static final double DEFAULT_THROTTLE_BURST = 50.0;
 
     private final Dependencies dependencies;
+    private final org.pangrova.query.event.QueryEventDispatcher queryEvents;
 
     QueryRuntimeFactory(Dependencies dependencies) {
         this.dependencies = dependencies;
+        // Query history is durable only with a metadata database. Without one the bus keeps zero listeners, so
+        // the audit dispatcher skips event construction rather than buffering records nobody will read.
+        java.util.List<org.pangrova.query.api.event.QueryEventListener> historySinks =
+                dependencies.metadataDataSource() == null
+                        ? java.util.List.of()
+                        : java.util.List.of(new org.pangrova.persistence.query.postgresql.event
+                                .JdbcQueryEventListener(dependencies.metadataDataSource()));
+        this.queryEvents = new org.pangrova.query.event.QueryEventDispatcher(historySinks);
+        if (dependencies.metadataDataSource() != null) {
+            LOG.info("event=query_event_store_selected type=JDBC");
+        } else {
+            LOG.warn("event=query_event_store_selected type=none reason=no_datasource");
+        }
     }
 
     WorkerRegistry createWorkerRegistry() {
@@ -85,7 +100,7 @@ final class QueryRuntimeFactory {
             throw new IllegalStateException("embedding model catalog requires the durable metadata DataSource");
         }
         var registry = new org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry(
-                dependencies.metadataDataSource(), "admin", "users");
+                dependencies.metadataDataSource());
         registry.validateSchema();
         return registry;
     }
@@ -119,7 +134,8 @@ final class QueryRuntimeFactory {
             var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                     auditEmitter, dependencies.queryAuditService(),
                     dependencies.moduleBootstrap().getLineageEmitter(),
-                    queryDispatcher, null, stateJournal.commitsLineageFacts());
+                    queryDispatcher, queryEvents, stateJournal.commitsLineageFacts(),
+                    dependencies.operatorStats());
             QueryManagerContext context = new QueryManagerContext(
                     queryDispatcher, dependencies.tracingProvider(), dependencies.metricsProvider(),
                     org.pangrova.coordinator.query.QueryManagerCollaborators.tenant(
@@ -165,7 +181,8 @@ final class QueryRuntimeFactory {
             MetricsProvider metricsProvider,
             ModuleIntegrationBootstrap moduleBootstrap,
             DataSource metadataDataSource,
-            QueryAuditService queryAuditService) {
+            QueryAuditService queryAuditService,
+            OperatorStatsSource operatorStats) {
     }
 
     record QueryManagerResult(

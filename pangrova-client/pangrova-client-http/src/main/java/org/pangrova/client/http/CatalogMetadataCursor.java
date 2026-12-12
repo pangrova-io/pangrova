@@ -1,10 +1,11 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.QueryWaitTarget;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.ResultCursor;
 
 import java.util.List;
@@ -143,13 +144,13 @@ public final class CatalogMetadataCursor<T> implements AutoCloseable {
     }
 
     static void requireFinished(QueryStatusResponse status) {
-        if (!"FINISHED".equals(status.state())) throw queryFailure(status);
+        if (status.lifecycleState() != QueryLifecycleState.FINISHED) throw queryFailure(status);
     }
 
     static PangrovaClientException queryFailure(QueryStatusResponse status) {
         var error = status.error();
         return new PangrovaClientException(error != null && error.errorCode() != null ? error.errorCode()
-                : "CANCELLED".equals(status.state()) ? "QUERY_CANCELLED" : "QUERY_FAILED",
+                : status.lifecycleState() == QueryLifecycleState.CANCELLED ? "QUERY_CANCELLED" : "QUERY_FAILED",
                 error != null && error.message() != null ? error.message() : "Catalog metadata query did not finish",
                 null);
     }

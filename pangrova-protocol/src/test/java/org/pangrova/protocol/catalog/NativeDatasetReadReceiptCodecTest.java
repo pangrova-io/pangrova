@@ -137,6 +137,40 @@ class NativeDatasetReadReceiptCodecTest {
         assertThat(physical.requireSplit(second)).containsExactly("payload", "predicate", "$pangrova$row_position");
     }
 
+    @Test
+    void ordinaryExchangeConsumerUsesOnlyItsOwnNamedSourceProjection() {
+        var i64 = io.substrait.proto.Type.newBuilder().setI64(io.substrait.proto.Type.I64.newBuilder()
+                .setNullability(io.substrait.proto.Type.Nullability.NULLABILITY_REQUIRED)).build();
+        var schema = io.substrait.proto.NamedStruct.newBuilder()
+                .addAllNames(List.of("id", "payload"))
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(i64).addTypes(i64));
+        var read = io.substrait.proto.Rel.newBuilder().setRead(io.substrait.proto.ReadRel.newBuilder()
+                .setBaseSchema(schema).setNamedTable(io.substrait.proto.ReadRel.NamedTable.newBuilder()
+                        .addAllNames(List.of("lake", "data", "table")))).build();
+        var exchanged = io.substrait.proto.NamedStruct.newBuilder().addNames("upstream")
+                .setStruct(io.substrait.proto.Type.Struct.newBuilder().addTypes(i64));
+        var detail = org.pangrova.protocol.v2.RelationDetailEnvelope.newBuilder().setSchemaVersion(1)
+                .setExchangeInput(org.pangrova.protocol.v2.ExchangeInputDetail.newBuilder()
+                        .setPlanNodeId("exchange-input").setExchangeId("stage-0").setUpstreamStageId(0)
+                        .setDownstreamStageId(1).setPartitionCount(1).setOutputSchema(exchanged)).build();
+        var exchange = io.substrait.proto.Rel.newBuilder().setExtensionLeaf(
+                io.substrait.proto.ExtensionLeafRel.newBuilder().setDetail(com.google.protobuf.Any.pack(detail)));
+        var root = io.substrait.proto.Rel.newBuilder().setCross(
+                io.substrait.proto.CrossRel.newBuilder().setLeft(read).setRight(exchange));
+        var plan = io.substrait.proto.Plan.newBuilder()
+                .setVersion(org.pangrova.protocol.substrait.SubstraitProtocolVersion.build())
+                .addRelations(io.substrait.proto.PlanRel.newBuilder().setRoot(io.substrait.proto.RelRoot.newBuilder()
+                        .setInput(root).addAllNames(List.of("id", "payload", "upstream")))).build();
+        var split = org.pangrova.protocol.v2.DataSplit.newBuilder().setConnectorId("lance")
+                .setSourceId("lake.data.table").setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake"))
+                .setFileDetail(org.pangrova.protocol.v2.FileSplitDetail.newBuilder()
+                        .setFileFormat(org.pangrova.protocol.v2.FileFormat.FILE_FORMAT_LANCE)
+                        .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(
+                                AcceptedSourceSnapshotRef.newBuilder().setVersion(3)))).build();
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(plan).requireSplit(split))
+                .containsExactly("id", "payload");
+    }
+
     private static ScanPartitionDetail manifestPlan(AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition,
             AcceptedSourceClosure closure, CatalogObjectMembership.Scope scope, Requirements requirements) throws Exception {
         var empty = new Requirements(requirements.publication(), requirements.partitionId(),

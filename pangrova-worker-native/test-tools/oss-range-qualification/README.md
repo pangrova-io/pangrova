@@ -196,9 +196,14 @@ arguments after all existing qualification gates pass. It reuses the same
 pinned OSS SDK archive, canonical generated protobuf and scoped read owner;
 no production provider registration or new SDK graph is added. The existing
 modern SDK proof graph may use these link arguments for its explicit fixture
-feature. The test-only callback table returns actual historical metadata and
-bounded joined ranges through the ordinary Iceberg qualification owner, not
-a Lance-managed receipt or a Worker route.
+feature. The ordinary Iceberg callback returns actual historical metadata and
+bounded joined ranges under its original owner. The same opt-in archive
+also provides a selected Lance ABI23 fixture: its local SDK-file and isolated
+versioned-S3 variants use the actual original Worker StorageReadLease and
+retained scoped reader. The actual S3 variant shares one original storage
+context, checks the host lease before/after selected output, and joins
+the same SDK cursor. These are private qualifications, not a public Worker
+task or newly admitted catalog route.
 
 The same `stable_fixture.py` and `lifecycle_fixture.py` support an explicit
 `<test-executable> joined-owner <test arguments>` invocation. The first asserts

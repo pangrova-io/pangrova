@@ -30,8 +30,9 @@ public final class LanceSplitManager implements ConnectorSplitManager {
     }
     @Override public ConnectorSplitSource getSplits(ConnectorTransactionHandle transaction,
             ConnectorSession session, ConnectorTableHandle table, DynamicFilter dynamicFilter, Constraint constraint) {
-        var selected = snapshots.select(session, requireTable(session, table));
-        return new LancePartitionSplitSource(selected, session, controlPlane, null);
+        var budget = SplitPlanningBudget.standard();
+        var selected = snapshots.selectData(session, requireTable(session, table), budget);
+        return new LancePartitionSplitSource(selected, session, controlPlane, budget);
     }
 
     /** Validate and enumerate one authoritative observation, never two independent manifest probes. */
@@ -47,7 +48,7 @@ public final class LanceSplitManager implements ConnectorSplitManager {
             // A foreign metadata adapter must still honor its own explicit validation contract.
             metadata.validateReadBinding(session, binding);
         }
-        var selected = snapshots.select(session, handle);
+        var selected = snapshots.selectData(session, handle, budget);
         LanceReadSelection.requireSame(selected, binding);
         budget.check(selected.workUnits());
         return new LancePartitionSplitSource(selected, session, controlPlane, budget);

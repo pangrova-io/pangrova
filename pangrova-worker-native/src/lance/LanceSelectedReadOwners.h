@@ -1,0 +1,51 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "lance/LanceOriginalReadOwners.h"
+
+namespace pangrova::lance {
+
+// The existing selected read role still validates its exact partition and
+// scope before delegating only physical joined callback ownership.
+class LanceSelectedReadOwners final {
+ public:
+  using Lease = LanceOriginalReadOwners::Lease;
+  using Factory = LanceOriginalReadOwners::Factory;
+
+  LanceSelectedReadOwners(const protocol::v2::ScanPartitionDetail& partition,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& originalTenant,
+      std::shared_ptr<Lease> originalLease, uint64_t originalDeadlineEpochMs, Lease::Deadline until,
+      Factory originalFactory) {
+    if (!partition.has_accepted_snapshot() || !partition.has_exact_read_receipts()) {
+      throw std::invalid_argument("Selected Lance read requires its original admitted owner");
+    }
+    const auto& receipts = partition.exact_read_receipts();
+    if (!receipts.has_manifest() || receipts.objects_size() > 256 || receipts.physical_projection_size() == 0) {
+      throw std::invalid_argument("Selected Lance read requires its original partition receipt cohort");
+    }
+    std::vector<const protocol::v2::LanceReadObjectReceipt*> members{&receipts.manifest()};
+    members.reserve(static_cast<size_t>(receipts.objects_size()) + 1);
+    for (const auto& receipt : receipts.objects()) members.push_back(&receipt);
+    owners_ = std::make_unique<LanceOriginalReadOwners>(partition.accepted_snapshot(), members,
+        storage, originalTenant, std::move(originalLease), originalDeadlineEpochMs, until,
+        std::move(originalFactory));
+  }
+
+  LanceSelectedReadOwners(const LanceSelectedReadOwners&) = delete;
+  LanceSelectedReadOwners& operator=(const LanceSelectedReadOwners&) = delete;
+  std::span<LanceCJoinedReadOwner> slots() noexcept { return owners_->slots(); }
+ private:
+  std::unique_ptr<LanceOriginalReadOwners> owners_;
+};
+
+}  // namespace pangrova::lance

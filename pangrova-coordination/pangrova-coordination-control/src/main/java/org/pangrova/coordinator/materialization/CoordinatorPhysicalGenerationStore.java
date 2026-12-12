@@ -9,6 +9,9 @@ import java.util.UUID;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.materialization.api.domain.MaterializationId;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
+import java.util.Optional;
 import org.pangrova.materialization.api.domain.PhysicalTableRef;
 import org.pangrova.materialization.api.port.PhysicalGenerationStore;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
@@ -31,10 +34,33 @@ public final class CoordinatorPhysicalGenerationStore implements PhysicalGenerat
     private static final String PRINCIPAL = "system:materialization-gc";
 
     private final CatalogRegistry catalogs;
+    private final Optional<NativeMaterializationCommits> commits;
 
     public CoordinatorPhysicalGenerationStore(CatalogRegistry catalogs, ExecutionTraceContextFactory traceContexts) {
+        this(catalogs, traceContexts, Optional.empty());
+    }
+
+    /** Production GC uses the original committed generation evidence and exact connector owner. */
+    public CoordinatorPhysicalGenerationStore(CatalogRegistry catalogs, ExecutionTraceContextFactory traceContexts,
+            NativeMaterializationCommits commits) {
+        this(catalogs, traceContexts, Optional.of(commits));
+    }
+
+    private CoordinatorPhysicalGenerationStore(CatalogRegistry catalogs, ExecutionTraceContextFactory traceContexts,
+            Optional<NativeMaterializationCommits> commits) {
         this.traceContexts = java.util.Objects.requireNonNull(traceContexts, "traceContexts");
         this.catalogs = java.util.Objects.requireNonNull(catalogs, "catalogs");
+        this.commits = java.util.Objects.requireNonNull(commits, "commits");
+    }
+
+    @Override
+    public void drop(Generation generation) {
+        // The locked no-reader GC recheck precedes the existing connector retirement.
+        // Only after logical retirement succeeds may the immutable output owner release;
+        // failure of DROP must leave its existing retained publication held.
+        var output = commits.flatMap(store -> store.generationOutput(generation));
+        drop(generation.object(), generation.physicalTable());
+        output.ifPresent(receipt -> new CoordinatorGenerationOutputRetention(catalogs).release(generation, receipt));
     }
 
     @Override

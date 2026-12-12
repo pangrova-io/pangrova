@@ -16,6 +16,8 @@ commit may still finish. UNKNOWN commits retain their staged files and must be
 reconciled before retrying; they are not reported as retryable transient errors.
 
 
+Metadata scans use the full catalog, schema and metadata table name when assigning Native splits. Tables such as `$refs` and `$manifests` keep that identity through worker dispatch.
+
 ## Iceberg Connector
 
 Apache Iceberg provides ACID transactions, schema evolution, and time travel on data lakes.

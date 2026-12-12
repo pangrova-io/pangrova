@@ -69,8 +69,6 @@ COPY pangrova-protocol/tools/function-contracts/type_formula.py /workspace/pangr
 COPY pangrova-protocol/tools/function-contracts/registration_catalog.py /workspace/pangrova-protocol/tools/function-contracts/registration_catalog.py
 COPY pangrova-protocol/tools/function-contracts/scalar_implementations.py /workspace/pangrova-protocol/tools/function-contracts/scalar_implementations.py
 COPY pangrova-protocol/src/main/resources/function-contracts/execution-selection.json /workspace/pangrova-protocol/src/main/resources/function-contracts/execution-selection.json
-COPY pangrova-worker-native/bin/prepare-lance-sdk.sh /workspace/pangrova-worker-native/bin/prepare-lance-sdk.sh
-COPY pangrova-worker-native/patches/lance-writer-drain.patch pangrova-worker-native/patches/object-store-s3-delete-version.patch /workspace/pangrova-worker-native/patches/
 RUN --mount=type=cache,id=pangrova-native-deps-${TARGETARCH},target=/tmp/pangrova-native-build,sharing=locked \
     SKIP_VELOX=1 pangrova-worker-native/bin/setup-native-build-env.sh
 COPY deploy/docker/build-static-system-deps.sh /workspace/build-static-system-deps.sh
@@ -78,6 +76,9 @@ COPY pangrova-worker-native/jni_exported_symbols.map /workspace/pangrova-worker-
 RUN bash /workspace/build-static-system-deps.sh /workspace/pangrova-worker-native/jni_exported_symbols.map /opt/pangrova-system-sources
 COPY pangrova-worker-native/patches/velox-codeload-archives.patch /workspace/pangrova-worker-native/patches/velox-codeload-archives.patch
 COPY pangrova-worker-native/patches/velox-verified-dependency-archives.patch /workspace/pangrova-worker-native/patches/velox-verified-dependency-archives.patch
+COPY pangrova-worker-native/dependency-versions.txt /workspace/pangrova-worker-native/dependency-versions.txt
+COPY pangrova-worker-native/bin/prepare-boost-source.sh /workspace/pangrova-worker-native/bin/prepare-boost-source.sh
+COPY pangrova-worker-native/patches/velox-linux-boost-release-source.patch /workspace/pangrova-worker-native/patches/velox-linux-boost-release-source.patch
 COPY pangrova-worker-native/patches/velox-linux-production-pic-boost.patch /workspace/pangrova-worker-native/patches/velox-linux-production-pic-boost.patch
 COPY pangrova-worker-native/patches/velox-darwin-atomic-link.patch /workspace/pangrova-worker-native/patches/velox-darwin-atomic-link.patch
 COPY pangrova-worker-native/patches/velox-folly-common-build.patch \
@@ -170,11 +171,12 @@ ENV RUSTUP_TOOLCHAIN=1.98.1
 RUN rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
 WORKDIR /workspace/pangrova-worker-native
 COPY pangrova-worker-native/bin/build-lance-ffi.sh /workspace/pangrova-worker-native/bin/build-lance-ffi.sh
-COPY pangrova-worker-native/bin/lance-ffi-provenance.py pangrova-worker-native/bin/prepare-lance-sdk.sh /workspace/pangrova-worker-native/bin/
-COPY pangrova-worker-native/patches/lance-writer-drain.patch pangrova-worker-native/patches/object-store-s3-delete-version.patch /workspace/pangrova-worker-native/patches/
+COPY pangrova-worker-native/bin/lance-ffi-provenance.py /workspace/pangrova-worker-native/bin/
 COPY pangrova-worker-native/lance-ffi/ /workspace/pangrova-worker-native/lance-ffi/
+COPY pangrova-worker-native/filesystem-transport/ /workspace/pangrova-worker-native/filesystem-transport/
 COPY pangrova-protocol/src/main/proto/ /workspace/pangrova-protocol/src/main/proto/
 COPY pangrova-protocol/src/main/proto-imports/ /workspace/pangrova-protocol/src/main/proto-imports/
+COPY .pangrova/scripts/proto-descriptors/ /workspace/.pangrova/scripts/proto-descriptors/
 RUN awk -F '"' '/^channel = / { if ($2 == ENVIRON["RUSTUP_TOOLCHAIN"]) found=1 } END { exit !found }' \
     lance-ffi/rust-toolchain.toml
 RUN bash -c 'source /opt/pangrova-production/env.sh \

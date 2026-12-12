@@ -2,7 +2,6 @@ package org.pangrova.worker.task;
 
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.worker.task.report.RemoteTaskStatusReporter;
-import org.pangrova.worker.task.report.TaskStatusReporter;
 
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.Location;
@@ -94,7 +93,7 @@ class OutputTaskMemoryReleaseTest {
         await().atMost(Duration.ofSeconds(20)).until(() -> manager.tasks.get(info.taskId()) == null);
         assertThat(info.executorHandle()).isZero();
         assertThat(info.allocatedBufferMemory()).isZero();
-        assertThat(info.allocatedMemory()).isZero();
+        assertThat(info.memoryAccount().reservedJvmHeap()).isZero();
         assertThat(runtime.arbitrator().getAvailableMemory()).isEqualTo(availableBeforeTask);
         TaskReport receipt = info.executorReleaseReceipt().report();
         assertThat(receipt.getAttempt()).isEqualTo(request.getAttempt());
@@ -269,7 +268,7 @@ class OutputTaskMemoryReleaseTest {
     @Test
     void memoryReleaseIsIdempotent() {
         var arbitrator = new MemoryArbitrator(ActualNativeTaskFixture.TOTAL_MEMORY_BYTES, 0);
-        var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+        var requestor = new TaskMemoryRequestor(arbitrator, null);
         var request = ActualNativeTaskFixture.valuesTaskRequest(true);
         var info = new TaskInfo("idempotent-release", SubmitTaskRequest.from(request), Instant.now());
         requestor.requestMemoryForTask(info.memoryAccount());
@@ -326,7 +325,7 @@ class OutputTaskMemoryReleaseTest {
         TaskInfo info = submit(runtime.valuesRequest(false), observation);
         awaitFinishedReport();
         assertThat(info.executorHandle()).isZero();
-        assertThat(info.allocatedMemory()).isZero();
+        assertThat(info.memoryAccount().reservedJvmHeap()).isZero();
         assertThat(info.allocatedBufferMemory()).isZero();
         assertThat(memoryAtFinished.get()).isGreaterThanOrEqualTo(availableBeforeTask);
         assertThat(reports.reports().stream().filter(report -> "FINISHED".equals(report.state()))).hasSize(1);
@@ -361,7 +360,8 @@ class OutputTaskMemoryReleaseTest {
         var monitor = Executors.newSingleThreadExecutor(task -> new Thread(task, "unavailable-result-completion"));
         manager = new TaskManager(new TaskManagerContext(reports, runtime.executor(),
                 new MemoryRefs(resources, runtime.nodePool(), null), new TransportRefs(null, null, null), monitor),
-                "unavailable-result-worker", 0.0, runtime.admissionIncarnation());
+                "unavailable-result-worker", runtime.admissionIncarnation(),
+                TaskLifecycleMetrics.disabled());
         var request = runtime.valuesRequest(true);
         String id = manager.submitTask(SubmitTaskRequest.from(request));
         var info = manager.tasks.get(id);
@@ -372,8 +372,12 @@ class OutputTaskMemoryReleaseTest {
         assertThat(reports.reports()).noneMatch(report -> "FINISHED".equals(report.state()));
         var failed = reports.reports().stream().filter(report -> "FAILED".equals(report.state())).findFirst().orElseThrow();
         assertThat(failed.error().message()).contains("result transport is unavailable");
-        assertThat(TaskReport.parseFrom(failed.canonicalTaskReport()).getReportOrigin())
-                .isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED);
+        var published = TaskReport.parseFrom(failed.canonicalTaskReport());
+        assertThat(published.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED);
+        var seal = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.create(request);
+        var compact = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(published);
+        assertThat(manager.sealAdmission(seal)).contains(compact);
+        assertThat(manager.sealAdmission(seal)).contains(compact);
     }
 
     @Test
@@ -457,7 +461,7 @@ class OutputTaskMemoryReleaseTest {
         assertThat(actual.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
         assertThat(actual.getExecutionDrainState()).isEqualTo(org.pangrova.protocol.v2.ExecutionDrainState
                 .EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED);
-        assertThat(info.allocatedMemory()).isZero();
+        assertThat(info.memoryAccount().reservedJvmHeap()).isZero();
         assertThat(reports.reports()).noneMatch(report -> "FINISHED".equals(report.state()));
         assertThat(reports.reports().stream().filter(OutputTaskMemoryReleaseTest::isNativeReleased))
                 .singleElement().satisfies(report -> {
@@ -473,7 +477,7 @@ class OutputTaskMemoryReleaseTest {
         var monitor = Executors.newFixedThreadPool(2, task -> new Thread(task, "actual-native-completion"));
         manager = new TaskManager(new TaskManagerContext(reporter, runtime.executor(),
                 new MemoryRefs(resources, runtime.nodePool(), null), runtime.transports(), monitor),
-                "actual-native-budget-worker", 0.0, runtime.admissionIncarnation());
+                "actual-native-budget-worker", runtime.admissionIncarnation(), TaskLifecycleMetrics.disabled());
         String id = ActualNativeTaskFixture.submitReadable(manager, SubmitTaskRequest.from(request));
         return manager.tasks.get(id);
     }

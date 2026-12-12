@@ -11,6 +11,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
 import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
 import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -226,10 +227,10 @@ class S3ReservedMultipartTlsTest {
         S3Client client() {
             var profile = location.profile();
             var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
-            var builder = S3SdkClients.syncBuilder(profile.region(), URI.create(profile.endpoint()), true, credentials);
+            var builder = S3ClientRoutes.syncBuilder(profile.region(), URI.create(profile.endpoint()), true, credentials);
             ObjectStoreS3ClientPolicy.configure(builder);
             builder.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(protocol::trustManagers));
-            return S3SdkClients.openSync(builder, profile);
+            return S3ClientRoutes.openSync(builder, profile);
         }
 
         S3ObjectStoreAccessor store(S3Client client) {

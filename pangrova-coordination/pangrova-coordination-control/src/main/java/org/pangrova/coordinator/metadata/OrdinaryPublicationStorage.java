@@ -1,0 +1,199 @@
+package org.pangrova.coordinator.metadata;
+
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ExactObjectRangeTransfer;
+import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
+import org.pangrova.filesystem.api.object.ReservedObjectTransfer;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
+import org.pangrova.protocol.catalog.LanceOrdinaryFinalObjects;
+import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
+import org.pangrova.security.api.secret.SecretResolver;
+import org.pangrova.security.secret.resolution.SecretTemplates;
+
+import java.io.IOException;
+import java.util.HashMap;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.function.Supplier;
+import java.util.function.Function;
+
+/** The original Coordinator publication owner's bounded final ordinary metadata transfer. */
+public final class OrdinaryPublicationStorage {
+    private final SecretResolver secrets;
+    private final Function<StorageType, ObjectStoreAccessorProvider> providers;
+
+    public OrdinaryPublicationStorage(SecretResolver secrets) {
+        this(secrets, provider -> ObjectStoreProviders.open(provider,
+                OrdinaryPublicationStorage.class.getClassLoader()));
+    }
+
+    /** A deployment may supply its installed owner with its original trusted TLS configuration. */
+    public OrdinaryPublicationStorage(SecretResolver secrets, Supplier<ObjectStoreAccessorProvider> providers) {
+        this(secrets, provider -> Objects.requireNonNull(providers).get());
+    }
+
+    private OrdinaryPublicationStorage(SecretResolver secrets,
+            Function<StorageType, ObjectStoreAccessorProvider> providers) {
+        this.secrets = Objects.requireNonNull(secrets);
+        this.providers = Objects.requireNonNull(providers);
+    }
+
+    /** Transfer and independently verify the original bounded final owner metadata. */
+    public List<ExactReceipt> transfer(CatalogDescriptor catalog, LanceOrdinaryFinalObjects.Session session,
+            LanceOrdinaryFinalObjects.Candidate candidate) throws IOException {
+        var publication = session.original().publication();
+        var location = location(catalog, publication, session.deployment());
+        session.requireCurrent();
+        try (var provider = Objects.requireNonNull(providers.apply(location.profile().type()))) {
+            if (provider.storageType() != location.profile().type()) {
+                throw new IllegalStateException(
+                        "Original ordinary final owner requires its installed original provider");
+            }
+            var accessor = provider.accessor(location.profile());
+            if (!accessor.supportsExactVersionReads() || !accessor.supportsReservedPut(location)) {
+                throw new IllegalStateException("Ordinary final metadata requires its exact writable provider");
+            }
+            // Validate both declared outputs before creating a durable physical slot.
+            for (var output : candidate.outputs(publication)) {
+                ReservedObjectTransfer.preflight(accessor, location, output.relativePath(), output.bytes(),
+                        output.sha256());
+            }
+            for (var recorded : session.reserve()) {
+                transferOne(session, publication, candidate, accessor, location, recorded);
+            }
+            return session.verified();
+        }
+    }
+
+    /** Reopen both existing immutable versions, never issue a new write. The original joined bytes are checked. */
+    public org.pangrova.connector.api.metadata.PreparedSourcePublication recover(CatalogDescriptor catalog,
+            LanceOrdinaryFinalObjects.RecoverySession session) throws IOException {
+        var plan = session.plan();
+        var publication = plan.original().publication();
+        var location = location(catalog, publication, plan.deployment());
+        var observations = new ArrayList<ExactReceipt>(2);
+        var bytes = new ArrayList<byte[]>(2);
+        session.requireCurrent();
+        try (var provider = Objects.requireNonNull(providers.apply(location.profile().type()))) {
+            if (provider.storageType() != location.profile().type()) {
+                throw new IllegalStateException("Original ordinary recovery requires its installed original provider");
+            }
+            var accessor = provider.accessor(location.profile());
+            for (var recorded : plan.objects()) {
+                var slot = recorded.slot();
+                var revision = recorded.revision().orElseThrow();
+                session.requireCurrent();
+                // Preserve original write encryption identity in the same exact version's stat.
+                var stat = accessor.statReservedRevision(location, revision);
+                session.requireCurrent();
+                if (!stat.path().equals(slot.output().relativePath()) || stat.size() != revision.sizeBytes()
+                        || !revision.versionId().equals(stat.immutableVersionId())) {
+                    throw new IOException("Original ordinary recovery lacks its exact acknowledged version");
+                }
+                byte[] actual = ExactObjectRangeTransfer.readVerified(accessor, location, revision,
+                        slot.output().sha256(), OrdinaryPublicationWire.MAX_CANDIDATE_BYTES, session::requireCurrent);
+                bytes.add(actual);
+                observations.add(new ExactReceipt(publication.reservation().base().datasetUri() + "/"
+                        + slot.output().relativePath(), revision, slot.output().sha256()));
+            }
+        }
+        var candidate = LanceOrdinaryFinalObjects.Candidate.from(OrdinaryPublicationWire.encodeCandidate(
+                bytes.get(0), bytes.get(1), publication.rows()));
+        plan.requireCandidate(candidate);
+        session.requireCurrent();
+        return session.finish(candidate, observations);
+    }
+
+    private static void transferOne(LanceOrdinaryFinalObjects.Session session, LanceOrdinaryPublication publication,
+            LanceOrdinaryFinalObjects.Candidate candidate, ObjectStoreAccessor accessor, ObjectLocation location,
+            LanceOrdinaryFinalObjects.Recorded recorded) throws IOException {
+        var slot = recorded.slot();
+        String path = slot.output().relativePath();
+        var retained = new ReservedObjectTransfer.OriginalReservation() {
+            @Override public ReservedObjectTransfer.Intent intent() {
+                return new ReservedObjectTransfer.Intent(slot.target(), slot.output().sha256());
+            }
+            @Override public void requireCurrent() { session.requireCurrent(); }
+            @Override public void start() { session.start(slot); }
+            @Override public void acknowledge(ExactObjectRevision original) { session.acknowledge(slot, original); }
+            @Override public ExactObjectRevision acknowledged() { return session.acknowledged(slot); }
+            @Override public ReservedObjectTransfer.Verified confirm(ExactObjectRevision original, String digest) {
+                var receipt = session.confirm(slot, original, digest);
+                return new ReservedObjectTransfer.Verified(receipt.revision(), receipt.sha256());
+            }
+        };
+        switch (recorded.state()) {
+            case RESERVED -> {
+                try (var input = candidate.open(publication, slot.output())) {
+                    ReservedObjectTransfer.submit(accessor, location, path, retained, input,
+                            "application/octet-stream");
+                }
+            }
+            case ACKNOWLEDGED, VERIFIED -> ReservedObjectTransfer.recoverAcknowledged(accessor, location,
+                    path, retained);
+            case STARTED -> throw new IllegalStateException("Original final metadata submission remains unconfirmed");
+            default -> throw new IllegalStateException("Unexpected ordinary final metadata state");
+        }
+    }
+
+    private ObjectLocation location(CatalogDescriptor catalog, LanceOrdinaryPublication publication,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment) {
+        var reservation = publication.reservation();
+        var base = reservation.base();
+        return exactManagedLocation(catalog, deployment, base.key().tenant(), base.datasetUri(),
+                reservation.exactRevisionScopeSha256(), secrets);
+    }
+
+    /** Resolve an already admitted original exact metadata route for the same provider authority. */
+    static ObjectLocation exactManagedLocation(CatalogDescriptor catalog,
+            org.pangrova.connector.api.metadata.SourceCatalogDeployment deployment, String tenant, String datasetUri,
+            String exactScope, SecretResolver secrets) {
+        if (!catalog.name().equals(deployment.catalog()) || !catalog.incarnationId().equals(deployment.incarnation())
+                || catalog.revision() != deployment.revision()) {
+            throw new IllegalArgumentException("Ordinary final metadata differs from its original Catalog");
+        }
+        Map<String, String> properties = catalog.properties();
+        var provider = StorageObjectScope.requireRemoteProvider(datasetUri);
+        String scheme = provider.name().toLowerCase(java.util.Locale.ROOT);
+        String prefix = "native.storage." + scheme + ".";
+        Map<String, String> options;
+        if (provider == StorageType.S3) {
+            CatalogStorageRoutingContract.requireS3Routing(properties);
+            options = Map.of("path-style-access", properties.get(prefix + "path-style-access"));
+        } else {
+            options = CatalogStorageRoutingContract.ordinaryOssWriteOptions(properties);
+        }
+        StorageObjectScope.object(scheme, properties.get("warehouse"), datasetUri);
+        var credentials = new HashMap<String, String>();
+        credentials.put("access-key-id", secret(secrets, properties, prefix + "access-key", tenant));
+        credentials.put("secret-access-key", secret(secrets, properties, prefix + "secret-key", tenant));
+        String token = properties.getOrDefault(prefix + "security-token", "");
+        if (!token.isEmpty()) credentials.put("session-token", SecretTemplates.resolve(secrets, token, tenant));
+        var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, provider,
+                datasetUri, properties.get(prefix + "endpoint"), properties.get(prefix + "region"),
+                credentials, options);
+        if (!exactScope.equals(location.revisionScopeSha256())) {
+            throw new IllegalArgumentException("Ordinary final metadata differs from its original exact provider");
+        }
+        return location;
+    }
+
+    private static String secret(SecretResolver secrets, Map<String, String> properties, String key, String tenant) {
+        String value = SecretTemplates.resolve(secrets, properties.get(key), tenant);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Original ordinary write requires configured storage credentials");
+        }
+        return value;
+    }
+}

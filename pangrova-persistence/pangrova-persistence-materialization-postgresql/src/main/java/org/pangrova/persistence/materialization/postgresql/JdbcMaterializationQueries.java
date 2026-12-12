@@ -3,6 +3,8 @@ package org.pangrova.persistence.materialization.postgresql;
 import org.pangrova.materialization.api.enums.GcState;
 import org.pangrova.materialization.api.enums.GcDecision;
 
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
@@ -39,6 +41,27 @@ import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
  * consistent snapshot ask the repository for the specific aggregate they act on.</p>
  */
 final class JdbcMaterializationQueries {
+
+    static final String GENERATION_GC_ELIGIBILITY =
+                "WHERE ("
+                + "  (g.state='RETIRED' AND g.published_at<=?) "
+                + "  OR (g.state='CANDIDATE' AND a.state IN ('FAILED','ABANDONED') "
+                + "      AND g.created_at<=?) "
+                + "  OR (g.state='COMMITTED' AND a.state='SUPERSEDED' AND g.created_at<=?)"
+                + "  OR (g.state='QUARANTINED' AND a.state='ABANDONED' AND g.created_at<=?)"
+                + ") "
+                + "AND NOT EXISTS (SELECT 1 FROM materialization.reader_pins p "
+                + "  WHERE p.generation_id=g.generation_id AND (p.reader_kind='REFRESH_ATTEMPT' OR p.expires_at>?)) "
+                + "AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_holds h "
+                + "  WHERE h.base_generation_id=g.generation_id AND h.role='BASE_PHYSICAL' "
+                + "  AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c "
+                + "      WHERE c.attempt_id=h.attempt_id)) "
+                + "AND NOT EXISTS (SELECT 1 FROM materialization.generations d "
+                + "  WHERE d.base_generation_id=g.generation_id "
+                + "  AND d.state IN ('CANDIDATE','COMMITTED','PUBLISHED','QUARANTINED')) "
+                + "AND NOT EXISTS (SELECT 1 FROM materialization.objects o "
+                + "  WHERE o.tenant_id=g.tenant_id AND o.object_name=g.object_name "
+                + "  AND o.published_generation_id=g.generation_id) ";
 
     private final JdbcMaterializationSql jdbc;
 
@@ -232,18 +255,6 @@ final class JdbcMaterializationQueries {
                 statement.setObject(1, attempt.value()), JdbcMaterializationRows::mapGeneration);
     }
 
-    public List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore) {
-        String sql = "SELECT " + JdbcMaterializationRows.ATTEMPT_COLUMNS + " FROM materialization.attempts a "
-                + "LEFT JOIN materialization.commit_evidence e ON e.attempt_id=a.attempt_id "
-                + "WHERE a.state IN ('PREPARING','BUILDING','COMMITTED','QUARANTINED') "
-                + "AND (NOT EXISTS (SELECT 1 FROM execution_anchor x "
-                + "  WHERE x.execution_id=a.execution_anchor AND x.expires_at > clock_timestamp()) "
-                + "  OR (a.state='QUARANTINED' AND a.updated_at < ?)) "
-                + "ORDER BY a.updated_at, a.attempt_id";
-        return jdbc.queryList("findReconcilableAttempts", sql, statement ->
-                setInstant(statement, 1, observedBefore), JdbcMaterializationRows::mapAttempt);
-    }
-
     public Optional<Schedule> findSchedule(MaterializationId object) {
         String sql = "SELECT " + JdbcMaterializationRows.SCHEDULE_COLUMNS + " FROM materialization.schedules "
                 + "WHERE tenant_id=? AND object_name=?";
@@ -297,6 +308,15 @@ final class JdbcMaterializationQueries {
                         getInstant(result, "heartbeat_at")));
     }
 
+    static int bindGenerationGcEligibility(PreparedStatement statement, int parameter,
+            Instant now, Instant eligibleBefore) throws SQLException {
+        for (int i = 0; i < 4; i++) {
+            setInstant(statement, parameter++, eligibleBefore);
+        }
+        setInstant(statement, parameter++, now);
+        return parameter;
+    }
+
     public List<Generation> findCollectableGenerations(Instant now, Instant eligibleBefore,
             int limit) {
         if (limit < 1) {
@@ -305,33 +325,11 @@ final class JdbcMaterializationQueries {
         String sql = "SELECT " + JdbcMaterializationRows.GENERATION_COLUMNS + " FROM materialization.generations g "
                 + "JOIN materialization.attempts a ON a.attempt_id=g.producing_attempt_id "
                 + "LEFT JOIN materialization.commit_evidence e ON e.attempt_id=g.producing_attempt_id "
-                + "WHERE ("
-                + "  (g.state='RETIRED' AND g.published_at<=?) "
-                + "  OR (g.state='CANDIDATE' AND a.state IN ('FAILED','ABANDONED') "
-                + "      AND g.created_at<=?) "
-                + "  OR (g.state='COMMITTED' AND a.state='SUPERSEDED' AND g.created_at<=?)"
-                + "  OR (g.state='QUARANTINED' AND a.state='ABANDONED' AND g.created_at<=?)"
-                + ") "
-                + "AND NOT EXISTS (SELECT 1 FROM materialization.reader_pins p "
-                + "  WHERE p.generation_id=g.generation_id AND (p.reader_kind='REFRESH_ATTEMPT' OR p.expires_at>?)) "
-                + "AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_holds h "
-                + "  WHERE h.base_generation_id=g.generation_id AND h.role='BASE_PHYSICAL' "
-                + "  AND NOT EXISTS (SELECT 1 FROM materialization.retained_read_release_completions c "
-                + "      WHERE c.attempt_id=h.attempt_id)) "
-                + "AND NOT EXISTS (SELECT 1 FROM materialization.generations d "
-                + "  WHERE d.base_generation_id=g.generation_id "
-                + "  AND d.state IN ('CANDIDATE','COMMITTED','PUBLISHED','QUARANTINED')) "
-                + "AND NOT EXISTS (SELECT 1 FROM materialization.objects o "
-                + "  WHERE o.tenant_id=g.tenant_id AND o.object_name=g.object_name "
-                + "  AND o.published_generation_id=g.generation_id) "
+                + GENERATION_GC_ELIGIBILITY
                 + "ORDER BY COALESCE(g.published_at, g.created_at), g.generation_id LIMIT ?";
         return jdbc.queryList("findCollectableGenerations", sql, statement -> {
-            setInstant(statement, 1, eligibleBefore);
-            setInstant(statement, 2, eligibleBefore);
-            setInstant(statement, 3, eligibleBefore);
-            setInstant(statement, 4, eligibleBefore);
-            setInstant(statement, 5, now);
-            statement.setInt(6, limit);
+            int parameter = bindGenerationGcEligibility(statement, 1, now, eligibleBefore);
+            statement.setInt(parameter, limit);
         }, JdbcMaterializationRows::mapGeneration);
     }
 

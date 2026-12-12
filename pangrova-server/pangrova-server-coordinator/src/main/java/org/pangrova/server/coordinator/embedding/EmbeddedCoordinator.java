@@ -1,13 +1,21 @@
 package org.pangrova.server.coordinator.embedding;
 
+import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.security.api.authentication.AuthenticationRequest;
+import org.pangrova.server.coordinator.bootstrap.TrustedExactStageRelease;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.config.constants.CoordinatorOptions;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrap;
+import org.pangrova.server.coordinator.bootstrap.TrustedDatasetRelease;
+import org.pangrova.server.coordinator.bootstrap.TrustedCoordinatorRelease;
+import org.pangrova.server.coordinator.bootstrap.TrustedRealtimeEventRelease;
 import org.pangrova.server.coordinator.bootstrap.CoordinatorBootstrapConfig;
 import org.pangrova.server.coordinator.bootstrap.PangrovaCoordinatorMain;
+import org.pangrova.server.coordinator.bootstrap.PaimonOriginalSdkWriteDeployment;
+import org.pangrova.server.coordinator.bootstrap.IcebergOriginalSdkWriteDeployment;
 
-import java.nio.file.Path;
+import java.util.Optional;
 
 /**
  * Public entry point for running a Coordinator inside another JVM process.
@@ -30,8 +38,103 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     public static EmbeddedCoordinator start(PangrovaConfiguration configuration) {
         validator().validate(configuration);
         var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
-        var directory = Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY));
-        return start(config, new CoordinatorBootstrap(config, directory));
+        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config));
+    }
+
+    /**
+     * Trusted deployment entry for a qualified Worker compaction stage channel and placement policy.
+     * The supplied transport has its own authentication and shutdown ownership.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedCompaction(PangrovaConfiguration configuration,
+            org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeployment deployment) {
+        validator().validate(configuration);
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+        return start(config, PangrovaCoordinatorMain.qualifiedBootstrap(configuration, config, deployment));
+    }
+
+    /** Trusted embedding supplies its already verified role object, not an implicit data-source setting. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedPaimonWrites(PangrovaConfiguration configuration,
+            PaimonOriginalSdkWriteDeployment role) {
+        return startQualifiedOriginalSdkWrites(configuration, Optional.of(role), Optional.empty());
+    }
+
+    /** Independent original SDK role objects must already be verified by the trusted deployment. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedOriginalSdkWrites(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg) {
+        return startQualifiedRelease(configuration, paimon, iceberg, Optional.empty());
+    }
+
+    /** Explicit trusted release owner; the ordinary entry point and independent format roles are unchanged. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance) {
+        return startQualifiedRelease(configuration, paimon, iceberg, synchronousAcceptance,
+                TrustedDatasetRelease.unavailable());
+    }
+
+    /** The trusted deployment supplies the separately verified Dataset roles, not an ordinary setting. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance, TrustedDatasetRelease datasets) {
+        return startQualifiedRelease(configuration, paimon, iceberg, synchronousAcceptance, datasets,
+                Optional.empty());
+    }
+
+    /** The separately verified original history role remains an internal embedding operation only. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            Optional<TrustedReleaseEvidence.VerifiedRole> synchronousAcceptance, TrustedDatasetRelease datasets,
+            Optional<TrustedReleaseEvidence.VerifiedRole> retainedHistoryAcceptance) {
+        return startQualifiedRelease(configuration, paimon, iceberg,
+                new TrustedCoordinatorRelease(synchronousAcceptance, datasets, retainedHistoryAcceptance,
+                        TrustedRealtimeEventRelease.unavailable()));
+    }
+
+    /** Independently verified typed roles enter only the existing trusted deployment path. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedCoordinator startQualifiedRelease(PangrovaConfiguration configuration,
+            Optional<PaimonOriginalSdkWriteDeployment> paimon, Optional<IcebergOriginalSdkWriteDeployment> iceberg,
+            TrustedCoordinatorRelease release) {
+        validator().validate(configuration);
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+        return start(config, PangrovaCoordinatorMain.configuredBootstrap(configuration, config, paimon, iceberg,
+                release));
+    }
+
+    /** Only an installed independent history reader supplies this private original Dataset owner. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>
+            retainedRealtimeHistory() {
+        return bootstrap.retainedRealtimeHistory();
+    }
+
+    /**
+     * Trusted host explicitly installs an independently accepted retained OSS reader after
+     * the exact Worker has registered. The original registration owner rechecks the process.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOriginalOssBlobRead(TrustedReleaseEvidence.VerifiedRole verified,
+            org.pangrova.coordinator.worker.WorkerInfo registeredWorker) {
+        bootstrap.installVerifiedOriginalOssBlobRead(verified, registeredWorker);
+    }
+
+    /** Installs only a separately verified Paimon OSS role in the original Coordinator. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedPaimonOssLogicalRead(TrustedReleaseEvidence.VerifiedRole verified) {
+        bootstrap.installVerifiedPaimonOssLogicalRead(verified);
+    }
+
+    /** Explicit independent original index role installation after the exact Workers have registered. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOfficialIndexRoles(
+            org.pangrova.server.coordinator.bootstrap.TrustedOfficialIndexCoordinatorRelease release) {
+        bootstrap.installVerifiedOfficialIndexRoles(release);
     }
 
     /** Starts a coordinator from an already-built bootstrap configuration. */
@@ -56,6 +159,20 @@ public final class EmbeddedCoordinator implements AutoCloseable {
     /** Actual bound HTTP port, or {@code -1} when the server is not listening. */
     public int httpPort() {
         return bootstrap.getHttpPort();
+    }
+
+    /** The enrolling host can submit exact preparation only. Consumes and closes the authentication request. */
+    @org.pangrova.common.api.annotation.Internal
+    public void submitExactStagePreparation(TrustedExactStageRelease owner, AuthenticationRequest authentication,
+            StageImportRequest request) {
+        bootstrap.submitExactStagePreparation(owner, authentication, request);
+    }
+
+    /** Uses the same installed role and a fresh authentication request for cancellation. */
+    @org.pangrova.common.api.annotation.Internal
+    public void cancelExactStagePreparation(TrustedExactStageRelease owner, AuthenticationRequest authentication,
+            java.util.UUID importId) {
+        bootstrap.cancelExactStagePreparation(owner, authentication, importId);
     }
 
     public boolean isStarted() {

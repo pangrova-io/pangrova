@@ -2,9 +2,15 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.enums.StorageAddressingMode;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.ConnectorCatalogProperties;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
 import org.pangrova.protocol.v2.OssExecutionSettings;
 
 import java.net.URI;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -15,19 +21,92 @@ public final class CatalogStorageRoutingContract {
     private static final String S3_PREFIX = "native.storage.s3.";
     private static final String OSS_PREFIX = "native.storage.oss.";
     private static final List<String> ROUTING = List.of("endpoint", "region", "path-style-access", "tls-enabled");
-    private static final Set<String> NATIVE = Set.of("lance", "paimon");
+    // Historical unsealed descriptors still identify the v1 matrix. New sealed
+    // descriptors also match this qualified matrix; sealing is separate from
+    // expanding Native capabilities or introducing another routing policy.
+    private static final Map<String, ConnectorStorageContract> V1_CONTRACTS = Map.of(
+            ConnectorFormat.LANCE.connectorId(), requiredContract(ConnectorFormat.LANCE),
+            ConnectorFormat.PAIMON.connectorId(), requiredContract(ConnectorFormat.PAIMON),
+            ConnectorFormat.ICEBERG.connectorId(), new ConnectorStorageContract(
+                    ConnectorFormat.ICEBERG.connectorId(), 1, Map.of(
+                            WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                            WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                            WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY)));
 
     private CatalogStorageRoutingContract() {}
 
-    /** Before secret resolution: do not bind a mutable secret reference as a storage route. */
+    private static ConnectorStorageContract requiredContract(ConnectorFormat format) {
+        return new ConnectorStorageContract(format.connectorId(), 1, Map.of(
+                WarehouseRoute.S3, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OTHER, RoutePolicy.REQUIRE_STANDARD_BINDING));
+    }
+
+    private static ConnectorStorageContract v1Contract(String provider) {
+        var contract = V1_CONTRACTS.get(provider);
+        return contract == null ? ConnectorStorageContract.unscoped(provider) : contract;
+    }
+
+    /**
+     * Qualifies an installed declaration for the existing persisted and wire identities.
+     * This is not Native provider/backend qualification.
+     */
+    public static ConnectorStorageContract requireV1Compatible(ConnectorStorageContract installed) {
+        if (!v1Contract(installed.provider()).equals(installed)) {
+            throw new IllegalArgumentException(
+                    "Installed connector storage declaration is not qualified for catalog identity v1: "
+                            + installed.provider());
+        }
+        return installed;
+    }
+
+    /** Match a sealed deployment to the installed role without admitting a new Native route. */
+    public static ConnectorStorageContract requireInstalledIdentity(
+            ConnectorStorageContract installed, ConnectorStorageContract sealed) {
+        requireV1Compatible(installed);
+        if (sealed != null && !installed.equals(sealed)) {
+            throw new IllegalArgumentException("Installed connector storage identity differs from sealed deployment");
+        }
+        return installed;
+    }
+
+    /**
+     * Whether this immutable connector declaration requires a Native execution binding.
+     *
+     * <p>This is the shared Coordinator/Worker admission requirement, not proof that a provider
+     * implementation can execute. If a binding is required, the Worker must construct and validate
+     * it; an unsupported provider must never fall back merely because execution is not qualified.</p>
+     *
+     * @param provider the exact connector provider ID
+     * @param properties immutable catalog declaration, before credential resolution
+     * @return whether the current execution contract requires the binding
+     */
+    public static boolean requiresNativeExecutionBinding(String provider, Map<String, String> properties) {
+        return requiresNativeExecutionBinding(v1Contract(provider), properties);
+    }
+
+    /** Select the required binding from the exact installed and v1-qualified SPI declaration. */
+    public static boolean requiresNativeExecutionBinding(
+            ConnectorStorageContract installed, Map<String, String> properties) {
+        return requireV1Compatible(installed).policyFor(properties) == RoutePolicy.REQUIRE_STANDARD_BINDING;
+    }
+
+    /** Legacy immutable descriptor validation where a role inventory is not yet available. */
     public static void validateRaw(String provider, Map<String, String> raw) {
-        if (!NATIVE.contains(provider) && !"iceberg".equals(provider)) {
+        validateRaw(v1Contract(provider), raw);
+    }
+
+    /** Before secret resolution: do not bind a mutable secret reference as a storage route. */
+    public static void validateRaw(ConnectorStorageContract installed, Map<String, String> raw) {
+        var policy = requireV1Compatible(installed).policyFor(raw);
+        if (policy == RoutePolicy.OUTSIDE_STANDARD_ROUTING) {
             return;
         }
         String warehouse = raw.getOrDefault("warehouse", "");
         boolean s3 = warehouse.startsWith("s3://");
         boolean oss = warehouse.startsWith("oss://");
-        if (NATIVE.contains(provider) || s3 || oss || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
+        if (policy == RoutePolicy.REQUIRE_STANDARD_BINDING || oss
+                || hasSettings(raw, S3_PREFIX) || hasSettings(raw, OSS_PREFIX)) {
             requireLiteral(warehouse, "warehouse");
         }
         if (s3) {
@@ -39,10 +118,16 @@ public final class CatalogStorageRoutingContract {
         }
     }
 
-    /** Preserve legacy local Iceberg secret templates, but never allow resolution to create a hidden S3 route. */
+    /** Legacy immutable descriptor validation where a role inventory is not yet available. */
     public static void validateResolved(String provider, Map<String, String> raw, Map<String, String> resolved) {
-        validateRaw(provider, raw);
-        if (!NATIVE.contains(provider) && !"iceberg".equals(provider)) {
+        validateResolved(v1Contract(provider), raw, resolved);
+    }
+
+    /** Preserve legacy local Iceberg secret templates, but never allow resolution to create a hidden S3 route. */
+    public static void validateResolved(
+            ConnectorStorageContract installed, Map<String, String> raw, Map<String, String> resolved) {
+        validateRaw(installed, raw);
+        if (installed.policyFor(raw) == RoutePolicy.OUTSIDE_STANDARD_ROUTING) {
             return;
         }
         String warehouse = resolved.getOrDefault("warehouse", "");
@@ -89,6 +174,26 @@ public final class CatalogStorageRoutingContract {
         }
     }
 
+    /** Validate literal external OSS routing, independently of managed settings or credentials. */
+    public static ExternalOssMetadataRoute externalOssMetadataRoute(Map<String, String> catalog) {
+        var literals = new HashMap<String, String>();
+        for (String property : ROUTING) {
+            literals.put(OSS_PREFIX + property, catalog.get(ConnectorCatalogProperties.EXTERNAL_OSS_PREFIX + property));
+        }
+        String addressing = catalog.get(ConnectorCatalogProperties.EXTERNAL_OSS_PREFIX + StorageAddressingMode.OPTION);
+        if (addressing != null) literals.put(OSS_PREFIX + StorageAddressingMode.OPTION, addressing);
+        requireOssRouting(literals);
+        return new ExternalOssMetadataRoute(literals.get(OSS_PREFIX + "endpoint"),
+                literals.get(OSS_PREFIX + "region"), ossAddressing(literals));
+    }
+
+    public record ExternalOssMetadataRoute(String endpoint, String region, StorageAddressingMode addressing) {
+        public Map<String, String> options() {
+            return Map.of("path-style-access", Boolean.toString(addressing.pathStyle()),
+                    StorageAddressingMode.OPTION, addressing.literal());
+        }
+    }
+
     /** OSS is a distinct provider, not an alias for an S3 endpoint or credential namespace. */
     public static void requireOssRouting(Map<String, String> properties) {
         rejectSettings(properties, S3_PREFIX, "OSS");
@@ -114,6 +219,33 @@ public final class CatalogStorageRoutingContract {
             mode.requireOrigin(URI.create(endpoint));
         }
         return mode;
+    }
+
+    /** Canonical non-secret options for an ordinary file PUT, shared by Catalog and Worker. */
+    public static Map<String, String> ordinaryOssWriteOptions(Map<String, String> raw) {
+        return originalOssEncryptionOptions(raw);
+    }
+
+    /**
+     * Original immutable catalog encryption and addressing projection. It grants neither read nor write.
+     * Independent original provider owners must still establish their own scope and admission.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public static Map<String, String> originalOssEncryptionOptions(Map<String, String> raw) {
+        requireOssRouting(raw);
+        var mode = ossAddressing(raw);
+        String algorithm = raw.get(OSS_PREFIX + "sse-type");
+        String key = raw.getOrDefault(OSS_PREFIX + "sse-kms-key-id", "");
+        if ("KMS".equals(algorithm)) {
+            requireLiteral(key, "sse-kms-key-id");
+            if (key.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
+                throw new IllegalArgumentException("Invalid ordinary OSS KMS key identifier");
+            }
+        } else if (!"AES256".equals(algorithm) || !key.isEmpty()) {
+            throw new IllegalArgumentException("Ordinary OSS write requires the explicit original encryption policy");
+        }
+        return Map.of("path-style-access", Boolean.toString(mode.pathStyle()), StorageAddressingMode.OPTION,
+                mode.literal(), "sse-type", algorithm, "sse-kms-key-id", key);
     }
 
     /** Decode both old and explicit-mode authorities; inconsistent fields fail closed. */

@@ -23,6 +23,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Actual tracker/listener ownership contracts; generated receipts are not Native execution evidence. */
 class CoordinatorTaskTrackerDrainNotificationTest {
     @Test
+    void completingAWaiterViewCannotSettleTheTrackedWorkerDrain() {
+        var drain = new CoordinatorTaskTracker.RealtimeInitialWriteDrain(1000);
+        var observer = drain.completion();
+        drain.completion().complete(null);
+        assertThat(observer).isNotDone();
+        drain.abandon(new IllegalStateException("query closed"));
+        assertThat(observer).isCompletedExceptionally();
+    }
+
+    @Test
     void acceptedPublicationActuallyNotifiesBeforeReleasingItsScope() {
         var tracker = new CoordinatorTaskTracker();
         var request = issue(tracker);

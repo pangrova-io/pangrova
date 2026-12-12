@@ -9,6 +9,7 @@ import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.apache.calcite.rel.type.RelDataType;
 import org.apache.calcite.rel.type.RelDataTypeFactory;
 import org.apache.calcite.schema.impl.AbstractTable;
+import org.apache.calcite.sql2rel.InitializerExpressionFactory;
 
 import java.util.Objects;
 import java.util.function.Supplier;
@@ -28,6 +29,7 @@ public final class MetadataResolvedTable extends AbstractTable {
     private final Supplier<ConnectorReadSelection> selectedBinding;
     private final Supplier<ConnectorReadSelection> verifiedBinding;
     private final Supplier<TableStatistics> costingStatistics;
+    private final InitializerExpressionFactory columnInitializer = new MetadataColumnInitializer(this::declaration);
 
     /** Exposes a supplied declaration without a query-bound statistics source. */
     public MetadataResolvedTable(ConnectorTableMetadata metadata) {
@@ -38,10 +40,10 @@ public final class MetadataResolvedTable extends AbstractTable {
         this.costingStatistics = () -> TableStatistics.UNKNOWN;
     }
 
-    private MetadataResolvedTable(PlanningRelationAuthority relationAuthority,
+    private MetadataResolvedTable(ConnectorTableMetadata definition, PlanningRelationAuthority relationAuthority,
             Supplier<ConnectorReadSelection> selectedBinding, Supplier<ConnectorReadSelection> verifiedBinding,
             Supplier<TableStatistics> costingStatistics) {
-        this.metadata = null;
+        this.metadata = definition;
         this.relationAuthority = relationAuthority;
         this.selectedBinding = Objects.requireNonNull(selectedBinding, "binding");
         this.verifiedBinding = verifiedBinding;
@@ -50,13 +52,18 @@ public final class MetadataResolvedTable extends AbstractTable {
 
     /** Uses the authenticated binding as the only declaration for this table. */
     public static MetadataResolvedTable fromReadBinding(Supplier<ConnectorReadSelection> binding) {
-        return new MetadataResolvedTable(null, binding, binding, () -> binding.get().statistics());
+        return new MetadataResolvedTable(null, null, binding, binding, () -> binding.get().statistics());
     }
 
     static MetadataResolvedTable fromReadBinding(PlanningReadBindingResolver bindings,
             PlanningRelationAuthority relation, ConnectorReadDiscovery discovery) {
+        return fromDiscovery(bindings, relation, discovery, null);
+    }
+
+    static MetadataResolvedTable fromDiscovery(PlanningReadBindingResolver bindings,
+            PlanningRelationAuthority relation, ConnectorReadDiscovery discovery, ConnectorTableMetadata definition) {
         var table = relation.display();
-        return new MetadataResolvedTable(relation, () -> bindings.selectedRead(table, discovery),
+        return new MetadataResolvedTable(definition, relation, () -> bindings.selectedRead(table, discovery),
                 () -> bindings.resolve(table, discovery)
                         .orElseThrow(() -> new IllegalStateException("Selected table disappeared")),
                 () -> bindings.statistics(table));
@@ -74,7 +81,7 @@ public final class MetadataResolvedTable extends AbstractTable {
             requireDerivedMember(verifiedBinding.get(), input);
             return binding;
         };
-        return java.util.Optional.of(new MetadataResolvedTable(authority.orElseThrow(), () -> binding, verify,
+        return java.util.Optional.of(new MetadataResolvedTable(null, authority.orElseThrow(), () -> binding, verify,
                 binding::statistics));
     }
 
@@ -98,7 +105,7 @@ public final class MetadataResolvedTable extends AbstractTable {
 
     @Override
     public org.apache.calcite.schema.Statistic getStatistic() {
-        long rows = selectedBinding == null ? -1 : selectedBinding.get().statistics().rowCount();
+        long rows = metadata != null ? -1 : selectedBinding.get().statistics().rowCount();
         return rows < 0 ? org.apache.calcite.schema.Statistics.UNKNOWN
                 : org.apache.calcite.schema.Statistics.of((double) rows, java.util.List.of());
     }
@@ -119,15 +126,19 @@ public final class MetadataResolvedTable extends AbstractTable {
     }
 
     private ConnectorTableMetadata declaration() {
-        return selectedBinding == null ? metadata : selectedBinding.get().declaration().metadata();
+        return metadata != null ? metadata : selectedBinding.get().declaration().metadata();
     }
 
     @Override
     public <T> T unwrap(Class<T> type) {
+        if (type == InitializerExpressionFactory.class) {
+            return type.cast(columnInitializer);
+        }
         if (!type.isAssignableFrom(ConnectorTableMetadata.class)
                 && !type.isAssignableFrom(ConnectorReadSelection.class)) {
             return super.unwrap(type);
         }
+        if (type.isInstance(metadata)) return type.cast(metadata);
         ConnectorReadSelection selected = verifiedBinding == null ? null : verifiedBinding.get();
         var declaration = selected == null ? metadata : selected.declaration().metadata();
         if (type.isInstance(declaration)) return type.cast(declaration);

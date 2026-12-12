@@ -7,6 +7,8 @@ import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.protocol.rest.task.ExecutionOwnerIdentity;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.v2.TaskRequest;
+import org.pangrova.protocol.v2.ArtifactStorageAuthority;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.write.NativeWriteBinder;
 
 /** Seals task and shuffle execution identity together before transport or durable issuance. */
@@ -16,6 +18,13 @@ public final class TaskDispatchAuthority {
     /** Preserves an already issued task's authority. Only missing identity fields consult current authority. */
     public static SubmitTaskRequest bind(SubmitTaskRequest request, LongSupplier controlEpochSupplier,
             Function<String, ExecutionOwnerIdentity> executionOwnerResolver) {
+        return bind(request, controlEpochSupplier, executionOwnerResolver, null);
+    }
+
+    /** Resolve any explicitly issued original producer generation only after the final attempt is fenced. */
+    public static SubmitTaskRequest bind(SubmitTaskRequest request, LongSupplier controlEpochSupplier,
+            Function<String, ExecutionOwnerIdentity> executionOwnerResolver,
+            Function<TaskRequest, ArtifactStorageAuthority> originalInputResolver) {
         Objects.requireNonNull(request, "request");
         var canonical = request.taskRequest();
         var attempt = canonical.getAttempt();
@@ -30,7 +39,7 @@ public final class TaskDispatchAuthority {
             }
         }
         if (!requiresDispatchAuthority(canonical, controlEpochSupplier, executionOwnerResolver)) {
-            return request.withBoundTask(NativeWriteBinder.bindAttempt(canonical));
+            return request.withBoundTask(bindNativeOutput(canonical, originalInputResolver));
         }
         long controlEpoch = attempt.getControlEpoch() > 0
                 ? attempt.getControlEpoch()
@@ -54,7 +63,22 @@ public final class TaskDispatchAuthority {
                         .setControlEpoch(controlEpoch)
                         .setExecutionOwner(canonicalOwner));
         bindShuffleExecutionOwner(bound, canonical, canonicalOwner);
-        return request.withBoundTask(NativeWriteBinder.bindAttempt(bound.build()));
+        return request.withBoundTask(bindNativeOutput(bound.build(), originalInputResolver));
+    }
+
+    private static TaskRequest bindNativeOutput(TaskRequest request,
+            Function<TaskRequest, ArtifactStorageAuthority> resolver) {
+        var output = request.getExecutionOptions().getWrite().getOutputBinding();
+        if (output.hasLance() && output.getLance().hasOriginalInputAllocation()
+                && !output.getLance().hasOriginalInputTask()) {
+            if (resolver == null) {
+                throw new IllegalStateException("Private original Arrow task requires its exact catalog generation");
+            }
+            return OriginalArrowInputTaskPlan.bind(
+                    request, output.getLance().getOriginalInputAllocation(), resolver.apply(request));
+        }
+        // Already-issued attempts are checked, never assigned another root.
+        return NativeWriteBinder.bindAttempt(request);
     }
 
     /** Stamps the original admitted materialization owner and term before ordinary transport checks. */

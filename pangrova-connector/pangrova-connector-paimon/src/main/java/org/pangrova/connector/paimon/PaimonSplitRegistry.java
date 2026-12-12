@@ -11,6 +11,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.RowType;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -132,7 +133,9 @@ public final class PaimonSplitRegistry implements AutoCloseable {
                 requested.properties().get(PaimonTableHandle.SOURCE_IDENTITY_PROPERTY))
                 && requested.snapshotId().equals(((PaimonTableHandle) binding.handle()).snapshotId());
         PaimonTableHandle expected = sameBoundSource ? (PaimonTableHandle) binding.handle() : first;
-        if ((!sameSnapshot && !sameBoundSource) || !expected.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT)
+        if (!expected.retainedTag().equals(requested.retainedTag())
+                || (!sameSnapshot && !sameBoundSource)
+                || !expected.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT)
                 .equals(requested.withoutSnapshotId().withLimit(PaimonTableHandle.NO_LIMIT))) {
             throw new IllegalStateException("Paimon table read selector differs from its first-access binding");
         }
@@ -364,10 +367,13 @@ public final class PaimonSplitRegistry implements AutoCloseable {
         /** Borrows the retained SDK payload; this does not grant a new read or extend the lease. */
         public Split split() { return split; }
 
-        RecordReader<InternalRow> openReader() throws IOException {
+        record OpenedReader(RecordReader<InternalRow> reader, RowType rowType) {}
+
+        OpenedReader openReader(int[] projection) throws IOException {
             if (reader != null || closed) throw new IllegalStateException("Paimon reader already opened or closed");
-            reader = table.newReadBuilder().newRead().createReader(split);
-            return reader;
+            var builder = table.newReadBuilder().withProjection(projection);
+            reader = builder.newRead().createReader(split);
+            return new OpenedReader(reader, builder.readType());
         }
 
         /** Releases the SDK reader before releasing its query ownership. */

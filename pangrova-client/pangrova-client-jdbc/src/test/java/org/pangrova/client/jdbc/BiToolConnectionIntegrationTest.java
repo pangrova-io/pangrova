@@ -1,6 +1,6 @@
 package org.pangrova.client.jdbc;
 
-import org.pangrova.testing.testkit.enums.ResultScalarType;
+import org.pangrova.testing.testkit.result.enums.ResultScalarType;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;

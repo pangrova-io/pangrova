@@ -22,7 +22,7 @@ public final class CatalogControlLease implements AutoCloseable {
     }
 
     public void requireDatasetLocation(String location) {
-        NativeObjectStoreBindingFactory.requireLocation(storageBinding(), location);
+        NativeStorageScopeResolver.requireLocation(storageBinding(), location);
     }
 
     @Override

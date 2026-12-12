@@ -109,7 +109,10 @@ RowTypePtr VeloxPlanConverter::directLogicalType(
 
 std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertRel(
     const substrait::Rel& relation, const std::vector<split::SplitConfig>& splits) {
-  if (relation.has_read() && projectsDistinctNamedReadFields(relation.read())) {
+  // A selected source binds the original physical projection and split receipts.
+  // Lower that full scan first; the normal emit below still prunes its output.
+  if (relation.has_read() && projectsDistinctNamedReadFields(relation.read()) &&
+      !selectedNamedSource(relation.read())) {
     const auto& read = relation.read();
     auto base = schema::direct(relation, {});
     auto projected = schema::emit(base, read.common());

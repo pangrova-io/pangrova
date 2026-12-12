@@ -14,6 +14,8 @@
 #include <memory>
 #include <vector>
 
+#include "engine/merge/MergeCheckpoint.h"
+
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -72,7 +74,8 @@ class MergeReader {
 
   virtual facebook::velox::RowVectorPtr next(
       uint64_t size,
-      facebook::velox::memory::MemoryPool* pool) = 0;
+      facebook::velox::memory::MemoryPool* pool,
+      const MergeCheckpoint& checkpoint = [] {}) = 0;
 
   virtual bool hasNext() const = 0;
 

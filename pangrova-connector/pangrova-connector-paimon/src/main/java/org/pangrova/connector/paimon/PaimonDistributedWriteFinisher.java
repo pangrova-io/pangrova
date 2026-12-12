@@ -1,5 +1,6 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.connector.api.write.CommittedWrite;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.paimon.handle.PaimonOutputTableHandle;
 import org.pangrova.connector.api.exception.ConnectorException;
@@ -22,9 +23,12 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -50,7 +54,7 @@ final class PaimonDistributedWriteFinisher {
     record DeserializedFragments(List<CommitMessage> messages, CommitEventType eventType) {}
 
     /** Publishes validated SDK messages and reuses the exact snapshot observed during preparation. */
-    static void finish(FileStoreTable table, PaimonOutputTableHandle handle,
+    static CommittedWrite finish(FileStoreTable table, PaimonOutputTableHandle handle,
             DeserializedFragments parsed, DistributedWriteCommitContext context,
             Supplier<Optional<Snapshot>> existingPublication, CommitNotifier notifier) {
         List<CommitMessage> allMessages = parsed.messages();
@@ -59,13 +63,17 @@ final class PaimonDistributedWriteFinisher {
                 && context.cdcSource() == null) {
             LOG.debug("event=paimon_distributed_write_empty schema={} table={}",
                     handle.schemaName(), handle.tableName());
-            return;
+            return CommittedWrite.of(eventType == CommitEventType.APPEND, 0);
         }
 
         var existing = existingPublication.get();
         Snapshot publication = existing.isPresent() ? existing.orElseThrow()
                 : commitMessages(table, handle, allMessages, eventType, context);
-        notifyAfterCommit(publication, handle, allMessages, eventType, context.commitFingerprint(), notifier);
+        long rowsWritten = notifyAfterCommit(
+                publication, handle, allMessages, eventType, context.commitFingerprint(), notifier);
+        // An append publishes the statement's rows; overwrite, delete and merge rewrite rows, so their
+        // published file counts are not an affected count.
+        return CommittedWrite.of(eventType == CommitEventType.APPEND, rowsWritten);
     }
 
     static DeserializedFragments deserialize(
@@ -194,27 +202,51 @@ final class PaimonDistributedWriteFinisher {
         }
     }
 
-    private static void notifyAfterCommit(Snapshot publication, PaimonOutputTableHandle handle,
+    /** Returns the rows the net published files carry; a commit that published none reports zero. */
+    private static long notifyAfterCommit(Snapshot publication, PaimonOutputTableHandle handle,
                                           List<CommitMessage> allMessages,
                                           CommitEventType eventType, String commitFingerprint,
                                           CommitNotifier notifier) {
-        // Extract file names from commit messages for commit listener notification
-        List<String> addedFiles = new ArrayList<>();
-        List<String> removedFiles = new ArrayList<>();
+        // One SDK commit can publish an APPEND snapshot followed by a COMPACT
+        // snapshot with the same identity. Report the net change at the final
+        // publication, not transient append files retired by that compaction.
+        Set<String> addedFiles = new LinkedHashSet<>();
+        Set<String> removedFiles = new LinkedHashSet<>();
+        Map<String, Long> addedRows = new LinkedHashMap<>();
         for (CommitMessage msg : allMessages) {
             if (msg instanceof CommitMessageImpl impl) {
                 DataIncrement increment = impl.newFilesIncrement();
-                for (DataFileMeta fileMeta : increment.newFiles()) {
-                    addedFiles.add(fileMeta.fileName());
-                }
-                for (DataFileMeta fileMeta : increment.deletedFiles()) {
-                    removedFiles.add(fileMeta.fileName());
-                }
+                accumulateFileDelta(increment.newFiles(), increment.deletedFiles(),
+                        addedFiles, removedFiles, addedRows);
+            }
+        }
+        for (CommitMessage msg : allMessages) {
+            if (msg instanceof CommitMessageImpl impl) {
+                var increment = impl.compactIncrement();
+                accumulateFileDelta(increment.compactAfter(), increment.compactBefore(),
+                        addedFiles, removedFiles, addedRows);
             }
         }
 
         String snapshotId = String.valueOf(publication.id());
         notifier.notify(handle.schemaName(), handle.tableName(),
-                addedFiles, removedFiles, snapshotId, eventType, commitFingerprint);
+                List.copyOf(addedFiles), List.copyOf(removedFiles), snapshotId, eventType, commitFingerprint);
+        return addedRows.values().stream().mapToLong(Long::longValue).sum();
+    }
+
+    private static void accumulateFileDelta(List<DataFileMeta> additions, List<DataFileMeta> removals,
+            Set<String> addedFiles, Set<String> removedFiles, Map<String, Long> addedRows) {
+        for (DataFileMeta file : removals) {
+            if (!addedFiles.remove(file.fileName())) {
+                removedFiles.add(file.fileName());
+            }
+            addedRows.remove(file.fileName());
+        }
+        for (DataFileMeta file : additions) {
+            if (!removedFiles.remove(file.fileName())) {
+                addedFiles.add(file.fileName());
+                addedRows.put(file.fileName(), file.rowCount());
+            }
+        }
     }
 }

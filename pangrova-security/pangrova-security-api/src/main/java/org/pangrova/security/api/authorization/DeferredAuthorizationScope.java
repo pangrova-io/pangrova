@@ -17,14 +17,21 @@ import org.pangrova.security.api.enums.Privilege;
 /** Exact resources and observed transformations authorized for replayable background work. */
 @Experimental
 public record DeferredAuthorizationScope(
-        List<TablePermission> permissions, Optional<DefinitionSnapshot> definitionSnapshot) {
+        List<TablePermission> permissions, Optional<DefinitionSnapshot> definitionSnapshot,
+        Optional<OriginalRealtimeCreateWrite> originalRealtimeCreate) {
     /** Maximum exact read columns carried by one deferred table permission. */
     public static final int MAX_COLUMNS = 4096;
+
+    /** Ordinary scopes have no original realtime CREATE evidence. */
+    public DeferredAuthorizationScope(List<TablePermission> permissions, Optional<DefinitionSnapshot> definition) {
+        this(permissions, definition, Optional.empty());
+    }
 
     /** Rejects unscoped work and defensively copies all requirements. */
     public DeferredAuthorizationScope {
         permissions = List.copyOf(permissions);
         definitionSnapshot = Objects.requireNonNull(definitionSnapshot, "definitionSnapshot");
+        originalRealtimeCreate = Objects.requireNonNull(originalRealtimeCreate, "originalRealtimeCreate");
         if (permissions.isEmpty() || permissions.size() > 256) {
             throw new IllegalArgumentException("Deferred work requires exact resource permissions");
         }
@@ -35,6 +42,18 @@ public record DeferredAuthorizationScope(
         }
         if (definitionSnapshot.isPresent()) {
             validateWritePermissions(permissions, definitionSnapshot.orElseThrow());
+        }
+        if (originalRealtimeCreate.isPresent()) {
+            requireOriginalCreateScope(permissions, definitionSnapshot.orElseThrow(
+                    () -> new IllegalArgumentException("Original realtime CREATE requires its write declaration")));
+        }
+    }
+
+    private static void requireOriginalCreateScope(List<TablePermission> permissions, DefinitionSnapshot definition) {
+        if (definition.declaration().hasGeneratedColumns() || definition.synchronousWrite().isPresent()
+                || permissions.size() != 1 || permissions.get(0).privilege() != Privilege.INSERT
+                || !permissions.get(0).table().equals(definition.declaration().table())) {
+            throw new IllegalArgumentException("Original realtime CREATE requires the sole original INSERT permission");
         }
     }
 
@@ -64,7 +83,12 @@ public record DeferredAuthorizationScope(
 
     /** Actual connector definition and exact model deployments admitted before a write starts. */
     public record DefinitionSnapshot(
-            WriteDeclarationSnapshot declaration, List<ModelSnapshot> models) {
+            WriteDeclarationSnapshot declaration, List<ModelSnapshot> models,
+            Optional<SynchronousGeneratedWrite> synchronousWrite) {
+        public DefinitionSnapshot(WriteDeclarationSnapshot declaration, List<ModelSnapshot> models) {
+            this(declaration, models, Optional.empty());
+        }
+
         /** Validates content digests; no cached revision is treated as external connector authority. */
         public DefinitionSnapshot {
             Objects.requireNonNull(declaration, "declaration");
@@ -78,6 +102,17 @@ public record DeferredAuthorizationScope(
             }
             if (models.stream().map(ModelSnapshot::logicalName).distinct().count() != models.size()) {
                 throw new IllegalArgumentException("Model contracts require unique logical names");
+            }
+            synchronousWrite = Objects.requireNonNull(synchronousWrite, "synchronousWrite");
+            if (synchronousWrite.isPresent()) {
+                var targetNames = synchronousWrite.orElseThrow().plan().targets().stream()
+                        .map(SynchronousGeneratedWrite.Target::logicalModelName)
+                        .collect(java.util.stream.Collectors.toSet());
+                var modelNames = models.stream().map(ModelSnapshot::logicalName)
+                        .collect(java.util.stream.Collectors.toSet());
+                if (!declaration.hasGeneratedColumns() || !targetNames.equals(modelNames)) {
+                    throw new IllegalArgumentException("Synchronous generated write requires its exact model cohort");
+                }
             }
         }
     }

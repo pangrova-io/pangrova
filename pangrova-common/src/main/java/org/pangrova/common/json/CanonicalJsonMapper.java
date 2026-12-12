@@ -51,9 +51,45 @@ public final class CanonicalJsonMapper {
         return INSTANCE.readValue(bytes, type);
     }
 
+    /** Reads a typed value from a JSON string using the fixed configuration. */
+    public static <T> T readValue(String json, Class<T> type) throws JsonProcessingException {
+        return INSTANCE.readValue(json, type);
+    }
+
+    /**
+     * Reads a typed value without making the caller name Jackson's checked exception.
+     *
+     * <p>A contract module is allowed to serialize through this mapper without linking Jackson, and a checked
+     * catch clause breaks that even when no caller ever invokes the method: the JVM verifier resolves an
+     * exception handler's type while loading the class.</p>
+     */
+    public static <T> T readValueUnchecked(String json, Class<T> type) {
+        try {
+            return readValue(json, type);
+        } catch (JsonProcessingException failure) {
+            throw new IllegalArgumentException("Malformed canonical JSON", failure);
+        }
+    }
+
     /** Reads generic values using the fixed configuration. */
     public static <T> T readValue(String json, TypeReference<T> type) throws JsonProcessingException {
         return INSTANCE.readValue(json, type);
+    }
+
+    /** Validates one complete JSON document without allocating a materialized tree or rewriting its bytes. */
+    public static void requireJsonDocument(String json) {
+        if (json == null) throw new IllegalArgumentException("JSON document is absent");
+        try (var parser = INSTANCE.createParser(json)) {
+            if (parser.nextToken() == null) {
+                throw new IllegalArgumentException("JSON document is empty");
+            }
+            parser.skipChildren();
+            if (parser.nextToken() != null) {
+                throw new IllegalArgumentException("JSON document contains trailing values");
+            }
+        } catch (IOException malformed) {
+            throw new IllegalArgumentException("Malformed JSON document", malformed);
+        }
     }
 
     /** Reads an independently owned tree. */

@@ -13,7 +13,6 @@
  */
 package org.pangrova.ai.control.embedding;
 
-import org.pangrova.ai.control.exception.DimensionMismatchException;
 import org.pangrova.ai.control.exception.EmbeddingRegistryAccessDeniedException;
 import org.pangrova.ai.control.exception.ModelAlreadyExistsException;
 import org.pangrova.ai.control.exception.ModelDropUnavailableException;
@@ -21,12 +20,15 @@ import org.pangrova.ai.control.exception.ModelNotFoundException;
 import org.pangrova.ai.control.exception.VersionConflictException;
 
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
+import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.identity.UserIdentity;
+import org.pangrova.security.api.policy.PrivilegeGrant;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
@@ -35,9 +37,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class ConcurrentMapEmbeddingModelRegistryTest {
 
-    private static final String ADMIN_GROUP = "embedding_admin";
-    private static final String USAGE_GROUP = "embedding_user";
+    private static final String ADMIN_ROLE = "embedding_admin";
+    private static final String USAGE_ROLE = "embedding_user";
 
+    private final Map<String, List<PrivilegeGrant>> grants = new java.util.HashMap<>();
     private ConcurrentMapEmbeddingModelRegistry registry;
     private UserIdentity adminUser;
     private UserIdentity usageUser;
@@ -45,10 +48,21 @@ class ConcurrentMapEmbeddingModelRegistryTest {
 
     @BeforeEach
     void setUp() {
-        registry = new ConcurrentMapEmbeddingModelRegistry(ADMIN_GROUP, USAGE_GROUP);
-        adminUser = new UserIdentity("admin", Set.of(ADMIN_GROUP), null, Instant.now());
-        usageUser = new UserIdentity("reader", Set.of(USAGE_GROUP), null, Instant.now());
+        // Authority is the caller's MODEL grant set, exactly as the durable registry resolves it
+        // from security_grants; identity groups carry no authority here.
+        grants.put("admin", List.of(
+                modelGrant(ADMIN_ROLE, Privilege.MANAGE_MODEL, "*"),
+                modelGrant(ADMIN_ROLE, Privilege.USAGE_MODEL, "*")));
+        grants.put("reader", List.of(modelGrant(USAGE_ROLE, Privilege.USAGE_MODEL, "*")));
+        registry = new ConcurrentMapEmbeddingModelRegistry(user ->
+                grants.getOrDefault(user.principal(), List.of()));
+        adminUser = new UserIdentity("admin", Set.of(ADMIN_ROLE), null, Instant.now());
+        usageUser = new UserIdentity("reader", Set.of(USAGE_ROLE), null, Instant.now());
         unprivilegedUser = new UserIdentity("nobody", Set.of("other_group"), null, Instant.now());
+    }
+
+    private static PrivilegeGrant modelGrant(String role, Privilege privilege, String modelName) {
+        return PrivilegeGrant.of(role, privilege, "MODEL", modelName, null, null, null);
     }
 
     @Test
@@ -201,7 +215,10 @@ class ConcurrentMapEmbeddingModelRegistryTest {
     void findWithoutPrivilegeThrowsAccessDenied() {
         registry.create(testDescriptor("bge_m3", 1024), adminUser);
 
+        // Same failure for a registered and an absent name: the call cannot enumerate registrations.
         assertThatThrownBy(() -> registry.find("bge_m3", unprivilegedUser))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+        assertThatThrownBy(() -> registry.find("never-created", unprivilegedUser))
                 .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
     }
 
@@ -223,29 +240,20 @@ class ConcurrentMapEmbeddingModelRegistryTest {
     }
 
     @Test
-    void validateDimensionPassesWhenMatching() {
-        registry.create(testDescriptor("bge_m3", 1024), adminUser);
-        registry.validateDimension("bge_m3", 1024);
+    void managePrivilegeAloneCannotInvokeAModel() {
+        // Documented separation: administering a definition never grants invocation, so an
+        // administrator who also queries the model must hold USAGE_MODEL too.
+        grants.put("curator", List.of(modelGrant(ADMIN_ROLE, Privilege.MANAGE_MODEL, "*")));
+        var curator = new UserIdentity("curator", Set.of(ADMIN_ROLE), null, Instant.now());
+        registry.create(testDescriptor("bge_m3", 1024), curator);
+
+        assertThatThrownBy(() -> registry.find("bge_m3", curator))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+        assertThat(registry.listAll(curator)).isEmpty();
     }
 
     @Test
-    void validateDimensionThrowsMismatch() {
-        registry.create(testDescriptor("bge_m3", 1024), adminUser);
-
-        assertThatThrownBy(() -> registry.validateDimension("bge_m3", 768))
-                .isInstanceOf(DimensionMismatchException.class)
-                .hasMessageContaining("1024")
-                .hasMessageContaining("768");
-    }
-
-    @Test
-    void validateDimensionThrowsNotFoundForMissingModel() {
-        assertThatThrownBy(() -> registry.validateDimension("missing", 768))
-                .isInstanceOf(ModelNotFoundException.class);
-    }
-
-    @Test
-    void adminGroupImpliesUsagePrivilege() {
+    void manageAndUsagePrivilegesTogetherAllowAdministrationAndInvocation() {
         registry.create(testDescriptor("bge_m3", 1024), adminUser);
 
         Optional<EmbeddingModelDescriptor> found = registry.find("bge_m3", adminUser);
@@ -253,6 +261,31 @@ class ConcurrentMapEmbeddingModelRegistryTest {
 
         List<EmbeddingModelDescriptor> all = registry.listAll(adminUser);
         assertThat(all).hasSize(1);
+    }
+
+    @Test
+    void usageGrantNamingOneModelHidesTheOthers() {
+        registry.create(testDescriptor("model_a", 768), adminUser);
+        registry.create(testDescriptor("model_b", 1024), adminUser);
+        grants.put("scoped", List.of(modelGrant(USAGE_ROLE, Privilege.USAGE_MODEL, "model_a")));
+        var scopedUser = new UserIdentity("scoped", Set.of(USAGE_ROLE), null, Instant.now());
+
+        assertThat(registry.listAll(scopedUser)).extracting(EmbeddingModelDescriptor::name)
+                .containsExactly("model_a");
+        assertThatThrownBy(() -> registry.find("model_b", scopedUser))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+    }
+
+    @Test
+    void revokedGrantDeniesTheNextOperationWithoutRecreatingTheRegistry() {
+        registry.create(testDescriptor("bge_m3", 1024), adminUser);
+        assertThat(registry.find("bge_m3", usageUser)).isPresent();
+
+        grants.remove("reader");
+
+        assertThatThrownBy(() -> registry.find("bge_m3", usageUser))
+                .isInstanceOf(EmbeddingRegistryAccessDeniedException.class);
+        assertThat(registry.listAll(usageUser)).isEmpty();
     }
 
     private static EmbeddingModelDescriptor testDescriptor(String name, int dimension) {

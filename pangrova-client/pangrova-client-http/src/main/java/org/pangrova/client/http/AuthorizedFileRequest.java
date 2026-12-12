@@ -1,5 +1,7 @@
 package org.pangrova.client.http;
 
+import org.pangrova.client.http.enums.HttpExchangePurpose;
+
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
@@ -8,7 +10,7 @@ import java.time.Instant;
 record AuthorizedFileRequest(URI origin, String descriptor, String signature, Instant expiresAt) {
     Duration remaining(Duration timeout) {
         Duration left = Duration.between(Instant.now(), expiresAt);
-        if (left.isZero() || left.isNegative()) throw BoundedHttpExchange.timeout();
+        if (left.isZero() || left.isNegative()) throw BoundedHttpExchange.timeout(HttpExchangePurpose.FILE);
         return left.compareTo(timeout) < 0 ? left : timeout;
     }
 

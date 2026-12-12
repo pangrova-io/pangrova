@@ -15,6 +15,7 @@ package org.pangrova.coordinator.query.execution.dispatch.task.storage;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.PangrovaException;
@@ -32,6 +33,10 @@ import org.pangrova.common.enums.StorageType;
  * in the {@link StorageProfileRegistry}.
  */
 public final class CreateStorageProfileTask implements MetadataTask<CreateStorageProfileStatement> {
+
+    private static final Set<String> DEFINITION_FIELDS = Set.of("type", "bucket", "prefix", "endpoint", "region");
+    private static final Set<String> ARTIFACT_SETTINGS = Set.of(StorageProfile.ARTIFACT_WRITE_MODE,
+            StorageProfile.SSE_TYPE, StorageProfile.SSE_KEY, StorageProfile.EXPECTED_BUCKET_OWNER);
 
     private final StorageProfileRegistry registry;
 
@@ -86,11 +91,13 @@ public final class CreateStorageProfileTask implements MetadataTask<CreateStorag
                             "path-style-access must be true or false");
                 }
                 options.put(key, value.toLowerCase(java.util.Locale.ROOT));
+            } else if (props.containsKey(StorageProfile.ARTIFACT_WRITE_MODE) && ARTIFACT_SETTINGS.contains(key)) {
+                // The immutable definition owns these non-secret settings. A profile declaration
+                // neither selects a destination nor qualifies a task or provider to write it.
+                options.put(key, entry.getValue());
             } else if ("project".equals(key) && "GCS".equalsIgnoreCase(props.getOrDefault("type", "S3"))) {
                 options.put(key, entry.getValue());
-            } else if (!"type".equals(key) && !"bucket".equals(key)
-                    && !"prefix".equals(key) && !"endpoint".equals(key)
-                    && !"region".equals(key)) {
+            } else if (!DEFINITION_FIELDS.contains(key)) {
                 throw new PangrovaException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                         "Unsupported storage profile property: " + key);
             }

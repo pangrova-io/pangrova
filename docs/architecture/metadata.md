@@ -82,8 +82,8 @@ with the real `JdbcCurrentDirectRoleReader`, then explicitly passes it to
 the managed-source and generated-write consumers. The instance factory supplies that adapter to build, stage, exchange,
 publication and generated-submission stores; it has no static current-authority
 singleton, default model provider or mutable global injection point.
-AI Control's catalog-export adapter receives `GenerationJobSubmissionTransactions`
-explicitly from `ai.control.assembly.AiInfrastructureStores`, whose caller supplies
+The persistence catalog-export adapter receives `GenerationJobSubmissionTransactions`
+explicitly through `persistence.ai.postgresql.controlplane.DataCatalogStores`, whose caller supplies
 the real job store with its injected authority. AI Control no longer imports Metadata runtime or its test-jar;
 cross-domain authority tests belong to Testing Integration. Its build insertion and catalog association remain on
 one connection; an authority failure rolls back the whole export transaction.
@@ -334,6 +334,15 @@ shutdown succeeds. Provider retirement failures identify the exact incarnation
 and revision in logs; they never re-admit an obsolete handle or change durable
 catalog state.
 
+Every Coordinator polls the committed invalidation log, so the catalog entry
+written by a peer's CREATE, ALTER or DROP converges this Coordinator's local
+registry for exactly that catalog name, without leadership and without waiting
+for the periodic full reconcile. The scoped convergence reads the same stored
+descriptor and uses the same replacement and retirement path as the full
+reconcile, so it cannot admit a handle the full reconcile would reject. A failed
+convergence leaves the entry unacknowledged, so the next poll re-applies it
+instead of leaving a peer permanently stale.
+
 
 
 
@@ -447,10 +456,22 @@ A cache entry identifies the catalog, schema, table and deployment incarnation/r
 | `metadata.cache.l2.provider` | Configuration and ownership |
 |---|---|
 | `disabled` (default) | Uses only local L1. Provider settings must be absent. |
-| `memory` | In-process Caffeine store. Optional `metadata.cache.l2.properties.max-entries` defaults to 50000. Each serialized entry expires after five minutes. |
-| `redis` | Requires `metadata.cache.l2.properties.url` and `metadata.cache.l2.properties.namespace`. Use a unique namespace per independent cluster. A standalone Redis server supports `redis://` and TLS `rediss://`. Jedis is packaged with this provider. Startup checks connectivity. Redis errors propagate to the operation. |
+| `memory` | In-process Caffeine store. Optional `metadata.cache.l2.properties.max-entries` defaults to 50000 and `metadata.cache.l2.properties.max-payload-bytes` defaults to 67108864 (64 MiB). The weighted value cache conservatively charges two bytes per UTF-16 code unit, with a minimum weight to preserve the entry-count cap. Oversized values are not retained. These limits cover serialized payloads, not exact JVM heap usage or decoded L1 objects. Each serialized entry expires after five minutes. |
+| `redis` | Requires `metadata.cache.l2.properties.url` and `metadata.cache.l2.properties.namespace`. Use a unique namespace per independent cluster. A standalone Redis server supports `redis://` and TLS `rediss://`. Jedis is packaged with this provider. Startup checks connectivity. Redis errors propagate to the operation. The optional `metadata.cache.l2.properties.max-value-bytes` setting (default 67108864 bytes) bounds a single cached value, not the server memory limit. |
 
 The Java `getStats()` and `getCatalogIndexStats()` methods expose local Caffeine statistics. Redis hit/miss metric exports and a SQL cache statistics system table are pending.
+
+For Redis, `metadata.cache.l2.properties.max-inflight-value-bytes` optionally caps
+concurrent value transfers per Coordinator store. Each borrowed connection reserves room
+for one maximum-size value. With a 4 MiB value limit and a 10 MiB budget, at most two
+connections serve commands. The default uses the Jedis pool limit of eight connections.
+Set Redis `maxmemory` and its eviction policy separately on the server. Decoded objects
+retained by application callers and JVM overhead have separate lifetimes.
+
+The memory provider serializes a group's lookup, conditional fill and invalidation
+on one of 32 locks selected by group name. Different groups can proceed concurrently.
+The entry and payload limits apply to the entire store. Closing the store waits for
+active operations before discarding generations and values.
 
 A catalog or table invalidation changes its generation. Obsolete serialized values expire under their original TTL. The Metadata subsystem closes the selected store after catalog use and event dispatch have stopped. A Coordinator closes its own Redis client pool and leaves other Coordinators' entries intact.
 
@@ -739,6 +760,11 @@ ownership, statistics, governance binding and maintenance repositories together.
 scheduled maintenance share the same policy service and persisted run history.
 Tests select a fresh memory store set or provide a PostgreSQL authority explicitly.
 
+The Coordinator acquires the Paimon catalog format from the same artifact as
+the installed connector factory. It uses this service to observe, pin and
+restore Paimon sources for training datasets in both role layouts. The
+Coordinator holds the format lease until its consumers have drained.
+
 Catalog visibility is not ownership. The control plane adds the management state that a
 connector cannot answer: who owns a table, which format identity it has, and whether
 Pangrova may write, drop, or maintain it.
@@ -932,6 +958,18 @@ the current `catalog_definitions` row. Current-row compare-and-swap and historic
 insert commit in one metadata PostgreSQL transaction. V35 backfills the current row of
 every existing catalog; revisions overwritten before V35 cannot be reconstructed and
 exact requests for them fail closed.
+
+New connector catalog revisions seal the installed connector's typed storage-routing
+contract in the same current/historical transaction. Registration, a new startup
+seed and property alteration derive the seal from the Coordinator's installed
+plugin, never from a user property. The sealed deployment fingerprint commits
+the original declaration plus the provider, contract revision and complete
+warehouse route policies. The Worker receives the seal from the immutable
+deployment endpoint and requires it to match its installed role before using the
+connector. Older unsealed revisions preserve their original wire fingerprint and
+remain limited to the original qualified policy; the migration does not rewrite
+them. This identity seal does not itself enable a Native backend or storage
+operation.
 
 Catalog `DROP` deletes only the current row. `DROP`/re-`CREATE` gets a new incarnation,
 so old and new snapshots remain distinguishable. Historical rows are not deleted

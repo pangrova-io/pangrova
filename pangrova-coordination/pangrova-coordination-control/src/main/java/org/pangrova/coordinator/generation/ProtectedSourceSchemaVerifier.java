@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.util.Objects;
+import java.util.Set;
 
 /** Verifies exact historical source schema against the server-compiled scan, without reading rows. */
 public final class ProtectedSourceSchemaVerifier {
@@ -30,8 +31,11 @@ public final class ProtectedSourceSchemaVerifier {
         if (snapshot == null || snapshot.isBlank()) {
             throw invalid("Protected materialization requires one exact source snapshot token");
         }
-        byte[] expected = compiled.sourceSchemas().get(source.toString());
-        if (expected == null || expected.length == 0 || compiled.sourceSchemas().size() != 1) {
+        if (!compiled.sourceSchemaNames().equals(Set.of(source.toString()))) {
+            throw invalid("Authenticated compiler did not provide one exact source scan schema");
+        }
+        byte[] expected = compiled.requireSourceSchema(source.toString());
+        if (expected.length == 0) {
             throw invalid("Authenticated compiler did not provide one exact source scan schema");
         }
         var metadata = catalogRegistry.getCatalog(source.catalog()).getMetadata(session);
@@ -57,10 +61,10 @@ public final class ProtectedSourceSchemaVerifier {
     /** Verifies the exact historical declaration already bound by this protected compilation. */
     public static void verifySelected(QualifiedTableName source,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selection, AuthorizedRelation compiled) {
-        if (compiled.sourceSchemas().size() != 1) {
+        if (!compiled.sourceSchemaNames().equals(Set.of(source.toString()))) {
             throw invalid("Authenticated compiler did not provide one exact source scan schema");
         }
-        verifySelectedMember(source, selection, compiled.sourceSchemas().get(source.toString()));
+        verifySelectedMember(source, selection, compiled.requireSourceSchema(source.toString()));
     }
 
     /** Reuses the same exact declaration check for an independently enrolled member of a version vector. */

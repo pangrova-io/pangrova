@@ -1,5 +1,9 @@
 package org.pangrova.worker.task.report;
 
+import org.pangrova.worker.task.TaskStatusReporter;
+
+import org.pangrova.worker.jni.OrdinaryFileTransport;
+
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import java.io.IOException;
@@ -22,12 +26,18 @@ import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.concurrency.BackoffStrategy;
 import org.pangrova.common.concurrency.GuardedBy;
 import org.pangrova.protocol.constants.TerminalReportDeliveryPolicy;
+import org.pangrova.protocol.http.TaskFileCustodyReply;
+import org.pangrova.protocol.http.TaskFileCustodyRequest;
 import org.pangrova.protocol.http.TaskStatusAck;
+import org.pangrova.protocol.rest.task.TaskFileCustodyWire;
 import org.pangrova.protocol.rest.task.TaskStatusReport;
 import org.pangrova.protocol.rest.task.TaskStatusWire;
+import org.pangrova.worker.dataset.OrdinaryPublicationControl;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.TracingProvider;
@@ -50,7 +60,8 @@ import org.slf4j.LoggerFactory;
  * <p>HTTP 409 means the Coordinator has not registered this Worker. A terminal report remains
  * undelivered and is retried while registration can recover.</p>
  */
-public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseable {
+@Internal
+public final class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseable {
 
     private static final Logger LOG = LoggerFactory.getLogger(RemoteTaskStatusReporter.class);
 
@@ -77,6 +88,37 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     private final Semaphore progressSlots = new Semaphore(TerminalAttempts.MAX_ACTIVE);
     private final Set<CompletableFuture<HttpResponse<byte[]>>> progressRequests = ConcurrentHashMap.newKeySet();
     private volatile boolean progressClosed;
+    private volatile FileTransport fileTransport;
+
+    private record FileTransport(String origin, org.pangrova.transport.http.client.ManagedHttpClient client) {}
+
+    /** Borrows the live scoped custody transport without exposing the reporter's other operations. */
+    @Internal
+    public OrdinaryFileTransport ordinaryFileTransport() {
+        return new OrdinaryFileTransport() {
+            @Override public TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
+                    long deadlineEpochMs) {
+                return RemoteTaskStatusReporter.this.exchangeFile(file, request, deadlineEpochMs);
+            }
+
+            @Override public TaskFileCustodyReply retainFileAcknowledgement(TaskFileCustodyWire file,
+                    TaskFileCustodyRequest request) {
+                return RemoteTaskStatusReporter.this.retainFileAcknowledgement(file, request);
+            }
+        };
+    }
+
+    /** Separates the scoped mTLS client from ordinary reports, including across Coordinator failover. */
+    public synchronized void installFileTransport(String origin, javax.net.ssl.SSLContext tls) {
+        var uri = URI.create(origin);
+        if (progressClosed || fileTransport != null || !uri.isAbsolute() || !"https".equals(uri.getScheme())
+                || uri.getHost() == null || uri.getRawUserInfo() != null || uri.getRawQuery() != null
+                || uri.getRawFragment() != null || !uri.getRawPath().isEmpty()) {
+            throw new IllegalArgumentException("Expected the trusted ordinary file receipt origin");
+        }
+        fileTransport = new FileTransport(origin, org.pangrova.transport.http.client.HttpClientFactory.create(
+                org.pangrova.transport.http.client.HttpClientConfig.DEFAULT, java.util.Objects.requireNonNull(tls)));
+    }
 
     /**
      * Creates and owns the HTTP client and registers the terminal delivery failure counter.
@@ -87,13 +129,23 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
     public RemoteTaskStatusReporter(
             String coordinatorBaseUrl, TracingProvider tracingProvider,
             MetricsProvider metricsProvider, String internalAuthSecret) {
+        this(coordinatorBaseUrl, tracingProvider, metricsProvider, internalAuthSecret, null);
+    }
+
+    /** Uses the existing managed HTTP transport and the deployment's own mutually authenticated TLS context. */
+    public RemoteTaskStatusReporter(String coordinatorBaseUrl, TracingProvider tracingProvider,
+            MetricsProvider metricsProvider, String internalAuthSecret, javax.net.ssl.SSLContext tls) {
+        if (tls != null && !"https".equals(URI.create(coordinatorBaseUrl).getScheme())) {
+            throw new IllegalArgumentException("Mutually authenticated task reporting requires HTTPS");
+        }
         checkNotNull(coordinatorBaseUrl, "coordinatorBaseUrl must not be null");
         checkNotNull(tracingProvider, "tracingProvider must not be null");
         this.baseUrl = coordinatorBaseUrl;
         this.tracingProvider = tracingProvider;
         this.internalAuthSecret = normalizeSecret(internalAuthSecret);
         this.reportFailedCounter = deliveryFailures(metricsProvider);
-        this.managedClient = org.pangrova.transport.http.client.HttpClientFactory.createDefault();
+        this.managedClient = org.pangrova.transport.http.client.HttpClientFactory.create(
+                org.pangrova.transport.http.client.HttpClientConfig.DEFAULT, tls);
         this.httpClient = managedClient.httpClient();
     }
 
@@ -139,12 +191,18 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
      * An externally provided HttpClient remains open.
      */
     @Override
-    public void close() {
+    public synchronized void close() {
         progressClosed = true;
-        progressRequests.forEach(request -> request.cancel(true));
-        if (managedClient != null) {
-            managedClient.close();
-        }
+        var file = fileTransport;
+        org.pangrova.common.lifecycle.ResourceCloser.closeAll(null,
+                () -> progressRequests.forEach(request -> request.cancel(true)),
+                () -> {
+                    if (file != null) {
+                        file.client().close();
+                        fileTransport = null;
+                    }
+                },
+                () -> { if (managedClient != null) managedClient.close(); });
     }
 
     @Override
@@ -350,13 +408,202 @@ public class RemoteTaskStatusReporter implements TaskStatusReporter, AutoCloseab
         }
     }
 
+    /** Original-publication traffic must use the explicitly installed private origin and its existing mTLS client. */
+    public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new OrdinaryPublicationClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
+    /** Scalar proof uses only the already installed private mTLS process identity, never the status fallback. */
+    public java.util.Optional<org.pangrova.worker.dataset.NativeScalarIndexControl.OriginalProof> scalarIndexProof() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of((command, deadline) -> {
+            byte[] original = command.toByteArray();
+            byte[] confirmed = OriginalTaskControlExchange.exchange(file.client().httpClient(),
+                    () -> !progressClosed && fileTransport == file,
+                    (path, body) -> postRequest(file.origin() + path, body), "/v1/task/scalar-index/proof",
+                    original, org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES,
+                    original.length, deadline);
+            if (progressClosed || fileTransport != file
+                    || !java.security.MessageDigest.isEqual(original, confirmed)) {
+                throw new IllegalStateException("Original durable scalar proof did not confirm its exact command");
+            }
+        });
+    }
+
+    /** Official index proof uses the installed private mTLS process identity, never the status fallback. */
+    public java.util.Optional<org.pangrova.worker.dataset.NativeOfficialIndexControl.OriginalProof>
+            officialIndexProof() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of((command, deadline) -> {
+            byte[] original = command.toByteArray();
+            byte[] confirmed = OriginalTaskControlExchange.exchange(file.client().httpClient(),
+                    () -> !progressClosed && fileTransport == file,
+                    (path, body) -> postRequest(file.origin() + path, body), "/v1/task/official-index/proof",
+                    original, org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES,
+                    original.length, deadline);
+            if (progressClosed || fileTransport != file
+                    || !java.security.MessageDigest.isEqual(original, confirmed)) {
+                throw new IllegalStateException(
+                        "Original durable official index proof did not confirm its exact command");
+            }
+        });
+    }
+
+    /** The same registered transport, independent Iceberg original metadata port. */
+    public java.util.Optional<org.pangrova.protocol.catalog.IcebergTaskReadAccess> icebergOriginalReadAccess() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new IcebergOriginalReadClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
+    /** Original immutable Dataset owner, independently correlated over the enrolled read-only task channel. */
+    public java.util.Optional<org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification.OriginalReadOwner>
+            realtimeHistoryReadOwner() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new RealtimeHistoryReadClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
+    /** Separate read-only Paimon port on the established registered private task transport. */
+    public java.util.Optional<org.pangrova.protocol.catalog.PaimonTaskReadAccess> paimonOriginalReadAccess() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(new PaimonOriginalReadClient(file.client().httpClient(),
+                () -> !progressClosed && fileTransport == file,
+                (path, body) -> postRequest(file.origin() + path, body)));
+    }
+
+    /** Independent event proof uses the same enrolled real Worker certificate, not the scalar authority. */
+    public java.util.Optional<org.pangrova.worker.dataset.NativeRealtimeEventControl.OriginalProof>
+            realtimeEventProof() {
+        var file = fileTransport;
+        if (progressClosed || file == null || internalAuthSecret == null || internalAuthSecret.isBlank()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of((command, deadline) -> {
+            byte[] original = command.toByteArray();
+            byte[] confirmed = OriginalTaskControlExchange.exchange(file.client().httpClient(),
+                    () -> !progressClosed && fileTransport == file,
+                    (path, body) -> postRequest(file.origin() + path, body), "/v1/task/realtime-event/proof",
+                    original, org.pangrova.worker.dataset.NativeDatasetControlService.MAX_REQUEST_BYTES,
+                    original.length, deadline);
+            if (progressClosed || fileTransport != file
+                    || !java.security.MessageDigest.isEqual(original, confirmed)) {
+                throw new IllegalStateException("Original realtime event proof did not confirm its exact command");
+            }
+        });
+    }
+
+    /**
+     * One synchronous metadata exchange on the original task transport, without progress/terminal retries.
+     * The deployment must present its authenticated Worker peer identity; a shared service token is not one.
+     */
+    public TaskFileCustodyReply exchangeFile(TaskFileCustodyWire file, TaskFileCustodyRequest request,
+            long deadlineEpochMs) {
+        long remaining = Math.min(deadlineEpochMs - System.currentTimeMillis(),
+                TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
+        if (remaining <= 0) throw new IllegalStateException("Original file custody deadline expired");
+        return sendFileReceipt(file::requireReply, request, remaining, false, false);
+    }
+
+    /** One bounded original provider ACK delivery, not a renewed task/START/readback deadline. */
+    public TaskFileCustodyReply retainFileAcknowledgement(TaskFileCustodyWire file, TaskFileCustodyRequest request) {
+        if (!request.hasAcknowledge() || fileTransport == null) {
+            throw new IllegalArgumentException("Expected original acknowledgement on its installed task transport");
+        }
+        return sendFileReceipt(file::requireReply, request, TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis(),
+                true, false);
+    }
+
+    /** Reuse only the explicitly enrolled original mTLS custody endpoint for event metadata operations. */
+    public TaskFileCustodyReply exchangeEvent(org.pangrova.protocol.rest.task.RealtimeEventCustodyWire wire,
+            TaskFileCustodyRequest request, long deadlineEpochMs) {
+        boolean acknowledgement = request.hasAcknowledge();
+        long remaining = acknowledgement ? TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis()
+                : Math.min(deadlineEpochMs - System.currentTimeMillis(),
+                        TerminalReportDeliveryPolicy.REQUEST_TIMEOUT.toMillis());
+        if (remaining <= 0 || fileTransport == null
+                || request.getRole() != TaskFileCustodyRequest.Role.EVENT_FRAGMENT) {
+            throw new IllegalStateException("Original event custody transport or deadline unavailable");
+        }
+        return sendFileReceipt(wire::requireReply, request, remaining, acknowledgement, true);
+    }
+
+    private TaskFileCustodyReply sendFileReceipt(
+            java.util.function.BiFunction<TaskFileCustodyRequest, TaskFileCustodyReply, TaskFileCustodyReply> validator,
+            TaskFileCustodyRequest request, long remaining, boolean retainedAcknowledgement, boolean privateRequired) {
+        var fileClient = fileTransport;
+        String origin = fileClient != null ? fileClient.origin() : baseUrl;
+        var transportClient = fileClient != null ? fileClient.client().httpClient() : httpClient;
+        if (progressClosed || ((retainedAcknowledgement || privateRequired) && fileClient == null)
+                || internalAuthSecret == null || !"https".equals(URI.create(origin).getScheme())
+                || transportClient.followRedirects() != HttpClient.Redirect.NEVER
+                || request.getSerializedSize() > TaskFileCustodyWire.MAX_BODY_BYTES) {
+            throw new IllegalStateException("No qualified bounded task receipt transport");
+        }
+        var builder = postRequest(origin + "/v1/task/file-custody",
+                HttpRequest.BodyPublishers.ofByteArray(request.toByteArray())).timeout(Duration.ofMillis(remaining));
+        injectTraceContext(builder);
+        var bytes = new java.io.ByteArrayOutputStream();
+        var pending = transportClient.sendAsync(builder.build(), info -> {
+            if (info.statusCode() != HTTP_OK) return HttpResponse.BodySubscribers.discarding();
+            return HttpResponse.BodySubscribers.ofByteArrayConsumer(next -> next.ifPresent(chunk -> {
+                if (chunk.length > TaskFileCustodyWire.MAX_BODY_BYTES - bytes.size()) {
+                    throw new IllegalStateException("Oversized file custody reply");
+                }
+                bytes.writeBytes(chunk);
+            }));
+        });
+        try {
+            var response = pending.get(remaining, TimeUnit.MILLISECONDS);
+            if (response.statusCode() != HTTP_OK || response.headers().firstValue("Content-Type")
+                    .filter(TaskStatusWire.MEDIA_TYPE::equalsIgnoreCase).isEmpty()) {
+                throw new IllegalStateException("No original task file custody acknowledgement");
+            }
+            return validator.apply(request, TaskFileCustodyReply.parseFrom(bytes.toByteArray()));
+        } catch (InterruptedException interrupted) {
+            pending.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("File custody outcome unknown", interrupted);
+        } catch (IOException | ExecutionException | TimeoutException failure) {
+            pending.cancel(true);
+            throw new IllegalStateException("File custody outcome unknown", failure);
+        }
+    }
+
     private HttpRequest.Builder postRequest(HttpRequest.BodyPublisher body) {
-        String url = baseUrl + "/v1/task/status-report";
+        return postRequest(baseUrl + "/v1/task/status-report", body);
+    }
+
+    private HttpRequest.Builder postRequest(String url, HttpRequest.BodyPublisher body) {
         HttpRequest.Builder builder =
                 HttpRequest.newBuilder()
                         .uri(URI.create(url))
                         .header("Content-Type", TaskStatusWire.MEDIA_TYPE)
                         .header("Accept", TaskStatusWire.MEDIA_TYPE)
+                        .header(ApiVersion.HEADER_NAME, String.valueOf(ApiVersion.CURRENT))
                         .POST(body);
 
         if (internalAuthSecret != null) {

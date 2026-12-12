@@ -6,7 +6,6 @@ import org.pangrova.persistence.indexing.api.build.ScalarArtifactIntent;
 import org.pangrova.persistence.indexing.api.metadata.PublishedIndexCandidate;
 import org.pangrova.persistence.indexing.api.metadata.CommitEventRequest;
 import org.pangrova.persistence.indexing.api.metadata.IndexMetadataStore;
-import org.pangrova.persistence.indexing.api.metadata.BreakerState;
 import org.pangrova.persistence.indexing.api.metadata.CacheEvent;
 import org.pangrova.persistence.indexing.api.metadata.CommitLogEntry;
 import org.pangrova.persistence.indexing.api.metadata.IndexBuildGenerations.IndexBuildAbandonment;
@@ -407,13 +406,6 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
         return descriptorStore.findIndexesByTableForGlobalMaintenance(catalog, schema, table);
     }
 
-    @Override
-    public List<IndexDescriptor> findReadyIndexesForColumns(
-            String tenantId, String catalog, String schema, String table,
-            List<String> columns, boolean includeStale) {
-        return descriptorStore.findReadyIndexesForColumns(
-                tenantId, catalog, schema, table, columns, includeStale);
-    }
 
     @Override
     public List<PublishedIndexCandidate> findPublishedIndexCandidates(
@@ -429,8 +421,9 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
-        return descriptorStore.retireDroppedIndexMappings(indexId, expectedUpdatedAt, expectedGeneration);
+    public DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
+        return descriptorStore.retireDroppedIndexMappingPage(indexId, expectedUpdatedAt, expectedGeneration, limit);
     }
 
     @Override
@@ -589,13 +582,13 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     }
 
     @Override
-    public List<IndexFileMapping> listStaleFileMappings(long olderThanMillis) {
-        return gcStore.listStaleFileMappings(olderThanMillis);
+    public StaleMappingPage loadStaleMappingPage(long olderThanMillis, Instant createdBefore, int limit) {
+        return gcStore.loadStaleMappingPage(olderThanMillis, createdBefore, limit);
     }
 
     @Override
-    public List<IndexFileMapping> listStaleFileMappings(long olderThanMillis, Instant createdBefore) {
-        return gcStore.listStaleFileMappings(olderThanMillis, createdBefore);
+    public boolean completeStaleMappingPage(StaleMappingPage page) {
+        return gcStore.completeStaleMappingPage(page);
     }
 
     // --- Commit log (delegate to commitQueue) ---
@@ -626,19 +619,6 @@ public final class JdbcIndexMetadataStore implements IndexMetadataStore {
     @Override
     public List<CacheEvent> pollCacheEvents(long afterEventId, int limit) {
         return gcStore.pollCacheEvents(afterEventId, limit);
-    }
-
-    // --- Circuit breaker state (delegate to gcStore) ---
-
-    @Override
-    public Optional<BreakerState> getBreakerState(String indexId) {
-        return gcStore.getBreakerState(indexId);
-    }
-
-    @Override
-    public void updateBreakerState(String indexId, int failureCount,
-                                   Instant lastFailureAt, Instant lastSuccessAt, String state) {
-        gcStore.updateBreakerState(indexId, failureCount, lastFailureAt, lastSuccessAt, state);
     }
 
     @Override

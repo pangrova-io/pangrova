@@ -58,6 +58,9 @@ import org.pangrova.connector.api.materialization.CommitEvidence;
 @Experimental
 public interface MaterializationRepository {
 
+    /** Maximum active query identities in one durable lease renewal. */
+    int MAX_QUERY_RENEWAL_BATCH = 256;
+
     /**
      * Finds an object header.
      *
@@ -180,17 +183,14 @@ public interface MaterializationRepository {
     Optional<Generation> findGenerationByAttempt(AttemptId attempt);
 
     /**
-     * Lists attempts that may need reconciliation.
-     *
-     * <p>An attempt is reconcilable only when its execution anchor is no longer
-     * live, or when it is quarantined and has been observed for the full grace
-     * period. A live anchor means the owning coordinator may still be writing,
-     * so recovery must never race it.</p>
-     *
-     * @param observedBefore quarantine observation cutoff
-     * @return attempts safe to reconcile
+     * Visits at most {@code limit} potential recovery attempts in one durable sweep page.
+     * Only a dead-anchor attempt or an originally eligible quarantined attempt is returned as a
+     * candidate. This is a scheduling observation, not publication, physical drain or reclamation proof.
      */
-    List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore);
+    ReconciliationScanPage scanReconciliationPage(Instant observedBefore, int limit);
+
+    /** Advances the exact observed scheduling cursor once; an unacknowledged page can be visited again. */
+    boolean completeReconciliationPage(ReconciliationScanPage page);
 
     /**
      * Marks an attempt as executing in the data plane.
@@ -536,12 +536,24 @@ public interface MaterializationRepository {
     void renewReaderPins(ReaderId reader, Instant expiresAt, Instant heartbeatAt);
 
     /**
-     * Deletes expired query reader pins. Refresh-attempt pins require explicit release.
+     * Renews all existing QUERY pins for one nonempty bounded batch of query
+     * {@link ReaderId}s. Timestamps can only advance; no pin is created.
+     *
+     * @param readers query reader identities, each of {@code QUERY} kind
+     * @param expiresAt new expiry instant
+     * @param heartbeatAt heartbeat instant
+     */
+    void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt);
+
+    /**
+     * Deletes one bounded page of expired query reader pins.
+     * Refresh-attempt pins require explicit release.
      *
      * @param now current instant
+     * @param limit maximum pins removed in this invocation
      * @return number of deleted pins
      */
-    int purgeExpiredReaderPins(Instant now);
+    int purgeExpiredReaderPins(Instant now, int limit);
 
     /**
      * Lists reader pins of a generation.
@@ -568,11 +580,38 @@ public interface MaterializationRepository {
     List<Generation> findCollectableGenerations(Instant now, Instant eligibleBefore, int limit);
 
     /**
+     * Visits one bounded physical generation page in the current maintenance sweep.
+     * The same eligibility policy as {@link #findCollectableGenerations} is applied
+     * after limiting the keyset window, including pages with no eligible generation.
+     * This is a scheduling observation, not physical collection authority.
+     * @param now current instant used to evaluate reader pins
+     * @param eligibleBefore only generations settled before this instant
+     * @param limit maximum physical metadata rows visited
+     * @return candidate page and cursor position
+     */
+    GenerationGcPage scanGenerationGcPage(Instant now, Instant eligibleBefore, int limit);
+
+    /**
+     * Advances the durable sweep cursor after processing an observed page.
+     * Failed physical collections remain eligible for the next sweep.
+     * @param page processed page
+     * @return false when another maintenance caller already advanced the cursor
+     */
+    boolean completeGenerationGcPage(GenerationGcPage page);
+
+    /**
      * Records a GC decision before any physical change.
      *
      * @param entry pending ledger entry
      */
     void recordGcDecision(GcLedgerEntry entry);
+
+    /**
+     * Persists or reopens the original pending collection decision for the same
+     * observed generation and immutable evidence. A changed generation returns
+     * empty; a previous terminal failure remains history, not a new admission.
+     */
+    Optional<GcLedgerEntry> beginGcDecision(Generation generation, GcLedgerEntry proposed);
 
     /**
      * Collects one generation while holding its row lock.

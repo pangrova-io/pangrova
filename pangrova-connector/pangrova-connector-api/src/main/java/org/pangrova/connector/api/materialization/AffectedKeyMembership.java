@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.materialization;
 
 import org.pangrova.connector.api.enums.AffectedKeyScalarType;
+import org.pangrova.connector.api.enums.ChangeSetMode;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.crypto.Sha256Digests;
 
@@ -18,6 +19,7 @@ import java.util.Objects;
 public record AffectedKeyMembership(List<Field> fields, List<Key> keys) {
 
     public static final String PROOF_VERSION = "affected-key-membership-v1";
+    public static final String CDC_PROOF_VERSION = "cdc-snapshot-membership-v1";
     private static final int MAX_FIELDS = 16;
     private static final int MAX_KEYS = 16_384;
     private static final long MAX_CANONICAL_BYTES = 8L * 1024 * 1024;
@@ -105,8 +107,14 @@ public record AffectedKeyMembership(List<Field> fields, List<Key> keys) {
 
     /** Binds membership to tenant, source, both exact endpoints and their shape/policy. */
     public String fingerprint(SourceRef source, String tenant, SourceSnapshotRef from, SourceSnapshotRef to) {
+        return fingerprint(ChangeSetMode.AFFECTED_KEY, source, tenant, from, to);
+    }
+
+    /** A logical endpoint comparison and a snapshot CDC proof have distinct identities. */
+    public String fingerprint(ChangeSetMode mode, SourceRef source, String tenant,
+            SourceSnapshotRef from, SourceSnapshotRef to) {
         MessageDigest digest = Sha256Digests.sha256();
-        for (String frame : List.of(PROOF_VERSION, source.connectorId(), source.catalog(), source.schema(),
+        for (String frame : List.of(proofVersion(mode), source.connectorId(), source.catalog(), source.schema(),
                 source.table(), tenant, from.snapshotToken(), to.snapshotToken(),
                 from.schemaFingerprint(), to.schemaFingerprint(), from.policyFingerprint(), to.policyFingerprint(),
                 Integer.toString(fields.size()), Integer.toString(keys.size()))) {
@@ -127,12 +135,26 @@ public record AffectedKeyMembership(List<Field> fields, List<Key> keys) {
 
     /** Proof of complete re-evaluation must bind the exact membership plan. */
     public static String verificationFingerprint(String planFingerprint) {
+        return verificationFingerprint(ChangeSetMode.AFFECTED_KEY, planFingerprint);
+    }
+
+    /** Version-bound verification of the exact keyed membership plan. */
+    public static String verificationFingerprint(ChangeSetMode mode, String planFingerprint) {
         if (!Sha256Digests.isSha256Hex(planFingerprint)) {
-            throw new IllegalArgumentException("Affected-key plan fingerprint is invalid");
+            throw new IllegalArgumentException("Grouping-key plan fingerprint is invalid");
         }
         MessageDigest digest = Sha256Digests.sha256();
-        Sha256Digests.updateUtf8Frame(digest, PROOF_VERSION + ":verified");
+        Sha256Digests.updateUtf8Frame(digest, proofVersion(mode) + ":verified");
         Sha256Digests.updateUtf8Frame(digest, planFingerprint);
         return HexFormat.of().formatHex(digest.digest());
+    }
+
+    /** Returns the domain of the specific connector proof algorithm. */
+    public static String proofVersion(ChangeSetMode mode) {
+        return switch (mode) {
+            case AFFECTED_KEY -> PROOF_VERSION;
+            case CDC -> CDC_PROOF_VERSION;
+            default -> throw new IllegalArgumentException("Grouping membership requires a keyed change-set mode");
+        };
     }
 }

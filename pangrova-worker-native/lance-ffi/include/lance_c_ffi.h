@@ -13,6 +13,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "pangrova_fs_ffi.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -34,11 +35,119 @@ typedef struct LanceCReader LanceCReader;
 /** Opaque handle to a Lance dataset writer. */
 typedef struct LanceCWriter LanceCWriter;
 typedef struct LanceCStorage LanceCStorage;
-typedef struct LanceCVersionReader LanceCVersionReader;
+typedef PangrovaFsVersionReader LanceCVersionReader;
 typedef struct LanceCPhysicalWriter LanceCPhysicalWriter;
+/** Private ordinary initial V2.0 stage, no provider write or publication.
+ * All operations are serialized by its original task owner. */
+typedef struct LanceCOrdinaryFileStage LanceCOrdinaryFileStage;
+typedef struct LanceCOrdinaryFileOptions {
+  const uint8_t* binding;
+  size_t binding_len;
+  const uint8_t* task_attempt;
+  size_t task_attempt_len;
+  const char* spill_directory;
+  uint64_t spill_bytes;
+  uint64_t native_memory_bytes;
+  uint64_t object_read_bytes;
+  uint64_t object_write_bytes;
+  uint64_t deadline_epoch_ms;
+  const uint8_t* base_manifest;
+  size_t base_manifest_len;
+} LanceCOrdinaryFileOptions;
+typedef struct LanceCOrdinaryFileFacts {
+  uint64_t rows;
+  uint64_t bytes;
+  uint8_t sha256[32];
+  uint64_t columnar_conversion_copied_bytes;
+} LanceCOrdinaryFileFacts;
+typedef struct LanceCOrdinaryStageFacts {
+  uint64_t rows;
+  uint64_t bytes;
+  uint32_t file_count;
+  uint64_t columnar_conversion_copied_bytes;
+} LanceCOrdinaryStageFacts;
+typedef struct LanceCOrdinaryVerifiedData {
+  const uint8_t* exact_revision;
+  size_t revision_len;
+  const uint8_t* observed_sha256; /* exactly 32 bytes */
+} LanceCOrdinaryVerifiedData;
+#define PANGROVA_LANCE_ORDINARY_FILE_CHUNK_BYTES 65536u
+LanceCOrdinaryFileStage* lance_ffi_ordinary_file_open(
+    const LanceCOrdinaryFileOptions* options, const struct ArrowSchema* schema);
+/** Consumes the Arrow array, borrows schema. */
+int32_t lance_ffi_ordinary_file_write(LanceCOrdinaryFileStage* stage,
+    struct ArrowArray* array, const struct ArrowSchema* schema);
+int32_t lance_ffi_ordinary_file_finish(LanceCOrdinaryFileStage* stage, LanceCOrdinaryStageFacts* facts);
+int32_t lance_ffi_ordinary_file_facts(LanceCOrdinaryFileStage* stage, uint32_t ordinal,
+    LanceCOrdinaryFileFacts* facts);
+/** Same opened completed local file; at most one bounded synchronous window. */
+int32_t lance_ffi_ordinary_file_read(LanceCOrdinaryFileStage* stage, uint32_t ordinal,
+    uint64_t offset, uint8_t* output, size_t count);
+/** Successful local retirement consumes this pointer; failure retains it. */
+int32_t lance_ffi_ordinary_file_close(LanceCOrdinaryFileStage* stage);
+
+
+/* Private local stage of an already issued managed Blob CREATE. No storage
+ * write or publish is performed by these operations. All operations on a
+ * handle are serialized by the caller; close consumes it exactly once. */
+struct ArrowArrayStream;
+typedef struct LanceCBlobStage LanceCBlobStage;
+typedef struct LanceCBlobStageOptions {
+  const char* spill_directory;
+  uint8_t intent_sha256[32];
+  uint8_t transaction_uuid[16];
+  uint64_t timestamp_nanos;
+  uint64_t input_bytes;
+  uint64_t stage_bytes;
+  uint64_t metadata_bytes;
+} LanceCBlobStageOptions;
+typedef struct LanceCBlobStageInfo {
+  uint8_t inventory_sha256[32];
+  uint8_t physical_schema_sha256[32];
+  uint8_t semantic_schema_sha256[32];
+  uint32_t blob_field_count; /* stable SDK IDs via ordinal below */
+  uint32_t member_count;
+  uint64_t total_bytes;
+  uint64_t version;
+  uint64_t row_count;
+} LanceCBlobStageInfo;
+typedef struct LanceCBlobStageMember {
+  const uint8_t* path; /* borrowed until close, UTF-8, not NUL-terminated */
+  size_t path_len;
+  uint32_t role; /* 1 manifest, 2 transaction, 3 data, 4 media */
+  uint64_t size;
+  uint8_t sha256[32];
+} LanceCBlobStageMember;
+/* Consumes a valid non-null Arrow C stream on every outcome. Caller owns its
+ * slot, not its release callback after return. Returns NULL on failure. */
+LanceCBlobStage* lance_ffi_blob_stage_create(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, LanceCBlobStageInfo* info);
+LanceCBlobStage* lance_ffi_blob_stage_append(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, uint64_t deadline, LanceCBlobStageInfo* info);
+/* Original retained-media APPEND: same exact parent and a bounded held
+ * cell selection already frozen in the original task allocation. */
+LanceCBlobStage* lance_ffi_blob_stage_append_retained(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const LanceCStorage* storage,
+    const uint8_t* base, size_t base_len, const uint8_t* media, size_t media_len,
+    uint64_t deadline, LanceCBlobStageInfo* info);
+/* Read one stable SDK field ID from sealed schema order. No borrowed
+ * array or caller-supplied field name crosses the ABI. */
+int32_t lance_ffi_blob_stage_field_id(const LanceCBlobStage* stage, uint32_t ordinal, int32_t* field_id);
+int32_t lance_ffi_blob_stage_member(const LanceCBlobStage* stage, uint32_t ordinal,
+    LanceCBlobStageMember* member);
+/* Reads exactly 1..65536 bytes. No caller-supplied path is opened. */
+int32_t lance_ffi_blob_stage_read(const LanceCBlobStage* stage, uint32_t ordinal,
+    uint64_t offset, uint8_t* destination, size_t size);
+/* Stop local reads and confirm that the private spill was removed. Failure
+ * retains the handle for retry. This does not prove or authorize provider GC.
+ * Close always consumes the handle; closing without retire is best effort. */
+int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
+void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 17u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 40u
+#define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
 typedef enum LanceWriteOperation {
@@ -49,21 +158,101 @@ typedef enum LanceWriteOperation {
 } LanceWriteOperation;
 
 /** Owned bytes returned by the FFI. Release exactly once with buffer_free. */
-typedef struct LanceCBuffer {
-  uint8_t* data;
-  size_t len;
-  size_t capacity;
-} LanceCBuffer;
+typedef PangrovaFsBuffer LanceCBuffer;
 
-/** Exact Native pool allocation. Ownership transfers to publish on entry when
- * owner/release are valid, including failed calls. release must never throw and
- * must safely free the actual allocation/pool holder on any HTTP worker thread. */
-typedef struct LanceCNativePayload {
-  uint8_t* data;
-  size_t len;
-  void* owner;
-  void (*release)(void* owner);
-} LanceCNativePayload;
+/* Private original event-table authority. The accepted catalog manifest
+ * is frozen. All input rows come from one already journaled stage receipt;
+ * only the original current-owner Worker may enter this bridge. */
+typedef struct LanceCRealtimeEventOptions {
+  const uint8_t* accepted_base;
+  size_t accepted_base_len;
+  const char* event_store_incarnation;
+  uint8_t shard[16];
+  uint8_t fragment_sha256[32];
+  uint64_t native_memory_bytes;
+  uint64_t expected_rows;
+  int64_t first_offset;
+  int64_t last_offset_exclusive;
+  uint64_t retained_shard_version;
+  uint64_t retained_writer_epoch;
+} LanceCRealtimeEventOptions;
+typedef struct LanceCRealtimeEventReceipt {
+  uint64_t base_version;
+  uint64_t shard_version;
+  uint64_t writer_epoch;
+  uint64_t matched_rows;
+  uint64_t inserted_rows;
+  uint8_t fragment_sha256[32];
+} LanceCRealtimeEventReceipt;
+/* Borrows a standard ordered Arrow schema and transfers the official exact event schema. */
+int32_t lance_ffi_realtime_event_table_schema(const struct ArrowSchema* input,
+    struct ArrowSchema* output, uint8_t* output_sha256, size_t output_len);
+/* Output contains the actual observed official MemWAL directory identity. */
+int32_t lance_ffi_realtime_event_store_observe(const LanceCStorage* storage,
+    const uint8_t* accepted, size_t accepted_len, LanceCBuffer* output);
+/* Receives exactly one original bounded IPC batch. Retained version and epoch are both
+ * zero only for publication; otherwise the exact historical read cannot acquire a writer. */
+int32_t lance_ffi_realtime_events_publish(const LanceCStorage* storage,
+    const LanceCRealtimeEventOptions* options, const uint8_t* ipc, size_t ipc_len,
+    LanceCRealtimeEventReceipt* output);
+
+/** One official transaction from the original contiguous verified DATA receipts.
+ * Empty completed stages pass NULL and zero count; no DATA receipt exists.
+ * Does not write the sidecar or publish a Dataset. Caller owns the buffer. */
+int32_t lance_ffi_ordinary_file_prepare_transaction(LanceCOrdinaryFileStage* stage,
+    const LanceCOrdinaryVerifiedData* receipts, size_t receipt_count, LanceCBuffer* out);
+
+
+/** Exact Native pool allocation from the shared filesystem ABI. */
+typedef PangrovaFsNativePayload LanceCNativePayload;
+
+/** Private original scalar INDEX stage. No candidate or permission is
+ * published by prepare. The same original owner serializes every call. */
+typedef struct LanceCScalarIndexStage LanceCScalarIndexStage;
+typedef struct LanceCScalarIndexStageOptions {
+  const char* spill_directory;
+  uint64_t source_read_bytes;
+  uint64_t spill_bytes;
+  uint64_t decoded_bytes;
+} LanceCScalarIndexStageOptions;
+LanceCScalarIndexStage* lance_ffi_scalar_index_stage_prepare(
+    const LanceCStorage* storage, const uint8_t* request, size_t request_len,
+    const LanceCScalarIndexStageOptions* options, LanceCBuffer* result);
+/** Actual original V192 START or a separately confirmed durable ACK reopen.
+ * First START consumes the original Native allocation on entry. ACK reopen
+ * accepts only an empty payload and never performs another physical PUT. */
+int32_t lance_ffi_scalar_index_stage_member_put(
+    LanceCScalarIndexStage* stage, const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, LanceCNativePayload payload, LanceCBuffer* result);
+/** Independent joined exact retained candidate observation on the actual
+ * local read and decoded-byte grants. No stage pointer is used. */
+int32_t lance_ffi_scalar_index_observe(const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, uint64_t local_read_bytes,
+    uint64_t local_decoded_bytes, LanceCBuffer* result);
+/** Verify typed, already durable original observation against real stage
+ * version receipts. Does not itself clean spill or report retirement. */
+int32_t lance_ffi_scalar_index_stage_validate_retire(
+    const LanceCScalarIndexStage* stage, const uint8_t* request, size_t request_len);
+/** True local cleanup joins actual body owners before destroying the handle.
+ * Failure retains the original handle. No durable provider object is deleted. */
+int32_t lance_ffi_scalar_index_stage_close(LanceCScalarIndexStage* stage);
+
+/** Distinct original typed official IVF_FLAT/BM25 stage. The existing
+ * low-level stage options describe only the actual local resource grants. */
+typedef struct LanceCOfficialIndexStage LanceCOfficialIndexStage;
+LanceCOfficialIndexStage* lance_ffi_official_index_stage_prepare(
+    const LanceCStorage* storage, const uint8_t* request, size_t request_len,
+    const LanceCScalarIndexStageOptions* options, LanceCBuffer* result);
+int32_t lance_ffi_official_index_stage_member_put(
+    LanceCOfficialIndexStage* stage, const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, LanceCNativePayload payload, LanceCBuffer* result);
+int32_t lance_ffi_official_index_observe(const LanceCStorage* storage,
+    const uint8_t* request, size_t request_len, uint64_t local_read_bytes,
+    uint64_t local_decoded_bytes, LanceCBuffer* result);
+int32_t lance_ffi_official_index_stage_validate_retire(
+    const LanceCOfficialIndexStage* stage, const uint8_t* request, size_t request_len);
+int32_t lance_ffi_official_index_stage_close(LanceCOfficialIndexStage* stage);
+
 
 /** Canonical allocation/attempt are metadata only. Disk and object bytes come
  * from actual task grants; encoder TOTAL buffer hint is frozen in the binding. */
@@ -117,6 +306,10 @@ int32_t lance_ffi_physical_writer_destroy(LanceCPhysicalWriter* writer);
 
 /** Return the exact C ABI version implemented by the linked library. */
 uint32_t lance_ffi_abi_version(void);
+/* Pure bounded official SDK decoding of already observed external metadata.
+ * Returns only the original manifest facts, never a storage or publication handle. */
+int32_t lance_ffi_external_manifest_observe(
+    const uint8_t* request, size_t request_len, LanceCBuffer* result);
 
 /** Decode the canonical ObjectStoreExecutionBinding; never reads ambient AWS credentials. */
 LanceCStorage* lance_ffi_storage_open(const uint8_t* canonical_binding, size_t binding_len);
@@ -201,6 +394,13 @@ LanceCVersionReader* lance_ffi_iceberg_source_version_reader_open(const LanceCSt
 LanceCVersionReader* lance_ffi_paimon_source_version_reader_open(const LanceCStorage* storage,
     const char* uri, const char* version, uint64_t object_size, const uint8_t* scope_sha256,
     const uint8_t* canonical_catalog, size_t catalog_len, const char* tenant, const char* table_root);
+// Exact original managed Lance member, under the same Worker-local
+// original retained-source authority. The caller already owns the approved
+// selected receipt cohort and original StorageReadLease; this operation
+// grants no source membership, and performs no HEAD/range on open.
+LanceCVersionReader* lance_ffi_managed_source_version_reader_open(const LanceCStorage* storage,
+    const uint8_t* canonical_accepted_snapshot, size_t accepted_len,
+    const uint8_t* canonical_original_receipt, size_t receipt_len);
 int32_t lance_ffi_version_reader_read(const LanceCVersionReader* reader,
     uint64_t offset, uint8_t* destination, size_t count);
 // Joined GET under a remaining task deadline. Failure invalidates all output bytes.
@@ -214,19 +414,12 @@ int32_t lance_ffi_version_reader_read_with_timeout(const LanceCVersionReader* re
 // Actual positive version-bound HEAD, never inferred from an issued size.
 // Synchronous, no payload bytes or retained output allocation. On success
 // version_len > 0; etag_len == 0 means the provider supplied no ETag.
-#define PANGROVA_LANCE_STAT_MAX_VERSION_BYTES 1024u
-#define PANGROVA_LANCE_STAT_MAX_ETAG_BYTES 4096u
-typedef struct LanceCObjectStat {
-  uint64_t size;
-  int64_t last_modified_seconds;
-  uint32_t version_len;
-  uint32_t etag_len;
-  uint8_t version[PANGROVA_LANCE_STAT_MAX_VERSION_BYTES];
-  uint8_t etag[PANGROVA_LANCE_STAT_MAX_ETAG_BYTES];
-} LanceCObjectStat;
+#define PANGROVA_LANCE_STAT_MAX_VERSION_BYTES PANGROVA_FS_STAT_MAX_VERSION_BYTES
+#define PANGROVA_LANCE_STAT_MAX_ETAG_BYTES PANGROVA_FS_STAT_MAX_ETAG_BYTES
+typedef PangrovaFsObjectStat LanceCObjectStat;
 
-/** Private joined-read owner for the future single modern SDK Native cohort.
- * The existing ABI17 product reader does not accept this table. Each accepted
+/** Joined-read owner for the single official modern SDK Native cohort.
+ * The existing ordinary product reader does not accept this table. Each accepted
  * object transfers one already-admitted host context exactly once:
  *
  * - stat/read are synchronous, bounded and joined; output pointers are borrowed
@@ -245,6 +438,169 @@ typedef struct LanceCJoinedReadOwner {
   void (*cancel)(void*);
   void (*close)(void*);
 } LanceCJoinedReadOwner;
+
+/* Prepares the bounded official v1 -> v2 metadata candidate from two
+ * original exact joined read owners (manifest, transaction).
+ * Independently observes the original base and two acknowledged outputs.
+ * Neither command has credentials or provider mutation rights. */
+int32_t lance_ffi_prepare_realtime_event_initialization(const uint8_t* request, size_t length,
+    const char* spill_directory, LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* output);
+int32_t lance_ffi_observe_realtime_event_initialization(const uint8_t* request, size_t length,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* output);
+
+// Original ordinary candidate: ordered DATA slots then the one TRANSACTION.
+// Empty inputs have data=NULL/data_count=0, rows=0 and only EMPTY_TRANSACTION.
+// No provider write is performed here.
+typedef struct LanceCOrdinaryReceipt {
+  const uint8_t* bytes;
+  size_t len;
+} LanceCOrdinaryReceipt;
+typedef struct LanceCOrdinaryInitialInput {
+  const LanceCOrdinaryReceipt* data;
+  size_t data_count;
+  const uint8_t* transaction;
+  size_t transaction_len;
+  uint8_t attempt_sha256[32];
+  uint64_t rows;
+} LanceCOrdinaryInitialInput;
+
+int32_t lance_ffi_ordinary_initial_prepare(const char* dataset_uri,
+    const uint8_t* scope, const uint8_t* schema_fence, const char* fingerprint,
+    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget, uint32_t schema_profile,
+    const LanceCOrdinaryInitialInput* inputs, size_t count,
+    const uint8_t* base_reference, size_t base_reference_len,
+    const uint8_t* base_manifest, size_t base_manifest_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_transaction,
+    LanceCBuffer* out_manifest, uint64_t* out_rows);
+
+
+// Distinct selected cursor on the same pinned official SDK and ABI. It
+// consumes the original frozen ScanPartitionDetail and its host-owned
+// exact object contexts, not an ordinary reader or a new task admission.
+typedef struct LanceCSelectedReadTask LanceCSelectedReadTask;
+typedef struct LanceCSelectedPartition LanceCSelectedPartition;
+
+// Host supplies its existing deadline and admitted row/metadata/decode
+// bounds, retaining all provider byte/call grants, credential lease,
+// cancellation and transport retirement.
+LanceCSelectedReadTask* lance_ffi_selected_read_task_open(uint64_t deadline_epoch_ms,
+    uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+// Caller serializes task close against cursor calls; consumes the SDK
+// handle and joins its latch only, not the actual host task retirement.
+int32_t lance_ffi_selected_read_task_close(LanceCSelectedReadTask* task);
+
+// Frozen canonical partition and exact selected physical projection.
+// Owners ordered manifest first, then original data receipts in wire
+// order. Each transferred mutable slot is cleared, even on failed open;
+// caller releases only still-owned slots, under the original host lease.
+LanceCSelectedPartition* lance_ffi_selected_partition_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_partition, size_t partition_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+// Same original task and owner-slot contract, but a whole-snapshot typed
+// LanceScalarIndexReadSelection selected one official scalar segment. The
+// private manifest-only plan returns requirements only after joining its owner.
+LanceCSelectedPartition* lance_ffi_selected_scalar_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+int32_t lance_ffi_plan_scalar_index_read(const uint8_t* canonical_request,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
+// Original independently qualified typed official stable ranked selection.
+// The same original joined owner slots and retained byte grants apply.
+LanceCSelectedPartition* lance_ffi_selected_official_index_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
+int32_t lance_ffi_plan_official_index_read(const uint8_t* canonical_request,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_plan);
+
+// Private original immutable event stage. Same joined task/owner slots:
+// accepted manifest, original staged fragment, then sorted exact physical
+// history receipts. The ordinary selected cursor consumes bounded SDK rows.
+LanceCSelectedPartition* lance_ffi_selected_realtime_history_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_selection, size_t selection_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, uint64_t original_read_bytes);
+// Return the next fixed official dependencies, or the complete original SDK
+// history proof; only the existing read owner can freeze the returned roster.
+int32_t lance_ffi_realtime_history_observe(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_request, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+// Original full accepted base schema. Each next batch contains exactly
+// the frozen physical projection in its original order. Before and after
+// each schema/next, host checks its original lease active; cached Arrow
+// output alone is not evidence that the host task may still consume it.
+int32_t lance_ffi_selected_partition_schema(const LanceCSelectedPartition* reader,
+    struct ArrowSchema* out_schema);
+// 1=batch, 0=exhausted, -1=error. Cursor serialized by caller; successful
+// Arrow C Data output owns buffers independently of cursor lifetime.
+int32_t lance_ffi_selected_partition_next(LanceCSelectedPartition* reader,
+    uint64_t max_rows, struct ArrowArray* out_array, struct ArrowSchema* out_schema);
+// Release this cursor only, not the governing task or sibling cursor.
+void lance_ffi_selected_partition_close(LanceCSelectedPartition* reader);
+
+// Private ordinary maintenance role of the same official ABI34 candidate.
+// Host holds complete original accepted source receipts, canonical plan and
+// V249 attempt authority, resource grants and actual retirement. No public
+// COMPACT admission, provider mutation, publication or terminal receipt.
+typedef struct LanceCOrdinaryRewriteTask LanceCOrdinaryRewriteTask;
+typedef struct LanceCRewriteBytes {
+  const uint8_t* data;
+  size_t len;
+} LanceCRewriteBytes;
+typedef struct LanceCOrdinaryRewriteProfile {
+  uint64_t target_rows, rows_per_group, max_file_bytes, min_file_bytes, batch_rows;
+  uint64_t io_buffer_bytes, data_cache_bytes, max_source_fragments, max_source_rows, max_source_bytes;
+  uint32_t deletion_threshold_bits;
+} LanceCOrdinaryRewriteProfile;
+// Read-only actual official plan identity, including a valid zero-group plan.
+typedef struct LanceCOrdinaryRewriteSummary {
+  uint8_t plan_sha256[32];
+  uint64_t groups;
+} LanceCOrdinaryRewriteSummary;
+typedef struct LanceCOrdinaryRewriteGroup {
+  uint8_t plan_sha256[32], sdk_task_sha256[32], input_inventory_sha256[32];
+  uint64_t ordinal, input_files, input_bytes, physical_rows;
+} LanceCOrdinaryRewriteGroup;
+#define PANGROVA_LANCE_ORDINARY_REWRITE_MAX_PATH 2048
+#define PANGROVA_LANCE_ORDINARY_REWRITE_CHUNK_BYTES (64 * 1024)
+typedef struct LanceCOrdinaryRewriteOutput {
+  size_t path_len;
+  uint8_t path[PANGROVA_LANCE_ORDINARY_REWRITE_MAX_PATH];
+  uint64_t bytes;
+  uint8_t sha256[32];
+} LanceCOrdinaryRewriteOutput;
+// Canonical AcceptedSourceSnapshotRef + separate manifest-first original
+// LanceReadObjectReceipt array ordered by relative key; the complete data
+// membership digest is supplied by the existing original catalog authority.
+// Each transferred owner slot is cleared, even on failed open. Source and
+// options remain pinned for this handle. Calls serialized by the host.
+LanceCOrdinaryRewriteTask* lance_ffi_ordinary_rewrite_open(
+    const LanceCRewriteBytes* accepted, const LanceCRewriteBytes* receipts, size_t count,
+    const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
+    const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
+    uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+int32_t lance_ffi_ordinary_rewrite_summary(const LanceCOrdinaryRewriteTask* task,
+    LanceCOrdinaryRewriteSummary* output);
+int32_t lance_ffi_ordinary_rewrite_group_count(const LanceCOrdinaryRewriteTask* task, size_t* output);
+int32_t lance_ffi_ordinary_rewrite_group(const LanceCOrdinaryRewriteTask* task, size_t ordinal,
+    LanceCOrdinaryRewriteGroup* output);
+// The separately frozen original group and attempt UUID (16 bytes) must be
+// from the existing V249 task; spill directory is the original owned scope.
+// One stage per handle. No destination receipt is conveyed here.
+int32_t lance_ffi_ordinary_rewrite_stage(LanceCOrdinaryRewriteTask* task,
+    const LanceCOrdinaryRewriteGroup* original_group, const uint8_t* attempt,
+    const char* spill_root, size_t output_files, uint64_t output_bytes);
+int32_t lance_ffi_ordinary_rewrite_output_count(const LanceCOrdinaryRewriteTask* task, size_t* output);
+// Ordinal zero is portable official SDK metadata; remaining outputs are
+// actual generated data. All must be reserved and verified by original V306
+// before durable settlement. Path is a source-relative name, never a grant.
+int32_t lance_ffi_ordinary_rewrite_output(const LanceCOrdinaryRewriteTask* task, size_t index,
+    LanceCOrdinaryRewriteOutput* output);
+// Bounded synchronous read of closed stage output; caller discards all
+// output bytes on failure. No transfer may outlive the original handle.
+int32_t lance_ffi_ordinary_rewrite_read(const LanceCOrdinaryRewriteTask* task, size_t index,
+    uint64_t offset, uint8_t* destination, size_t count);
+// Failed close retains original handle for retry. Successful close is
+// SDK-local join only; outer host task must still retire actual resources.
+int32_t lance_ffi_ordinary_rewrite_close(LanceCOrdinaryRewriteTask* task);
 
 typedef enum LanceCStatStatus {
   LANCE_C_STAT_OK = 0,
@@ -266,12 +622,37 @@ int32_t lance_ffi_scan_partitions(const LanceCStorage* storage,
                                 LanceCBuffer* out_page);
 
 /**
+ * Returns canonical DatasetPlanPartitionReadResult metadata: the accepted
+ * manifest partition and final physical projection are echoed verbatim, and the
+ * SDK-selected physical objects are listed in strictly ascending relative-path
+ * order. A private Blob-field request instead observes the semantic V3 schema
+ * and descriptor dependencies from the same exact retained manifest; it does
+ * not open carriers or payloads. Neither variant issues provider receipts.
+ */
+int32_t lance_ffi_plan_partition_read(const LanceCStorage* storage,
+                                const uint8_t* canonical_request, size_t request_len,
+                                LanceCBuffer* out_result);
+
+/**
  * Compute the canonical Lance write schema fence. The contract is SHA-256 of
  * the Arrow IPC schema message after recursively removing non-semantic schema
  * and field metadata. The caller supplies exactly 32 writable output bytes.
  */
 int32_t lance_ffi_schema_fingerprint(
     const struct ArrowSchema* schema_ptr,
+    uint8_t* out_sha256,
+    size_t out_len);
+
+/**
+ * Private managed Blob schema observation. Borrows the ordinary Native input,
+ * transfers the official logical Arrow schema into an empty output slot, and
+ * returns its separate exact target manifest shape digest.
+ */
+int32_t lance_ffi_managed_blob_fields_input_schema(
+    const struct ArrowSchema* input,
+    const char* const* columns,
+    size_t column_count,
+    struct ArrowSchema* out_logical,
     uint8_t* out_sha256,
     size_t out_len);
 
@@ -424,6 +805,72 @@ int32_t lance_ffi_prepare_write(
  */
 int32_t lance_ffi_cleanup_objects(
     const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/**
+ * Prepare a bounded stable-row-ID deletion against the accepted manifest.
+ * Returns original transaction bytes and the candidate manifest digest for
+ * the catalog to persist and publish. No data object is allocated.
+ */
+int32_t lance_ffi_prepare_row_delete(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/**
+ * Prepares one bounded typed metadata-only rename or drop of a stable field
+ * in the exact retained manifest. Returns the original SDK transaction and
+ * candidate manifest bytes after the command's owned SDK runtime joins.
+ * The candidate is not published and no data file is rewritten here.
+ */
+int32_t lance_ffi_prepare_schema_evolution(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/** Independently reopen the exact previously written candidate and sidecar.
+ * No publication or mutation candidate regeneration occurs in this call. */
+int32_t lance_ffi_observe_schema_mutation(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/* Independently observe the original joined inline-row deletion. */
+int32_t lance_ffi_observe_row_deletion(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+
+/** Private bounded canonical Blob descriptor plan and exact range read.
+ * Each call returns only after its original selected provider task joins. */
+int32_t lance_ffi_blob_plan(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+int32_t lance_ffi_blob_read(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+/** Private read-only accepted OSS Blob. Native supplies its exact finite
+ * roster of already-admitted V4 joined member owners, never credentials or
+ * a write grant. Mutable slots are cleared as transferred. */
+int32_t lance_ffi_plan_oss_blob_manifest_from_joined(const uint8_t* request_bytes,
+    size_t request_len, LanceCJoinedReadOwner* manifest_owner, LanceCBuffer* out_result);
+int32_t lance_ffi_blob_plan_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+int32_t lance_ffi_blob_read_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+/** Independent read-only observation of a retired exact managed Blob candidate. */
+int32_t lance_ffi_blob_observe_candidate(
+    const LanceCStorage* storage, const uint8_t* request_bytes, size_t request_len, LanceCBuffer* out_result);
+/** Private read-only OSS original initial candidate with its finite verified V4 roster. */
+int32_t lance_ffi_oss_blob_observe_candidate_from_joined(const uint8_t* request_bytes,
+    size_t request_len, LanceCJoinedReadOwner* owners, size_t owner_count, LanceCBuffer* out_result);
+/** Private original OSS APPEND, with its already accepted exact parent readers only. */
+LanceCBlobStage* lance_ffi_blob_stage_append_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+/** Independent APPEND observation; two finite exact rosters share the original host read lease. */
+int32_t lance_ffi_oss_blob_observe_append_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count,
+    LanceCJoinedReadOwner* candidate_owners, size_t candidate_count, LanceCBuffer* out_result);
+LanceCBlobStage* lance_ffi_blob_stage_append_retained_from_joined(struct ArrowArrayStream* stream,
+    const LanceCBlobStageOptions* options, const uint8_t* parent_proof, size_t parent_len,
+    const uint8_t* media_proof, size_t media_len, LanceCJoinedReadOwner* parent_owners,
+    size_t parent_count, uint64_t deadline_epoch_ms, LanceCBlobStageInfo* info);
+int32_t lance_ffi_oss_blob_observe_retained_append_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* parent_owners, size_t parent_count,
+    LanceCJoinedReadOwner* candidate_owners, size_t candidate_count, LanceCBuffer* out_result);
+int32_t lance_ffi_scan_oss_blob_manifest_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owner, LanceCBuffer* out_result);
+
 
 /**
  * Stops new Dataset input and joins the retained writer thread, whose SDK

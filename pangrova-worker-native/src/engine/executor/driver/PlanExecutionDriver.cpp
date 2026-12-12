@@ -11,6 +11,7 @@
 #include "engine/executor/driver/PlanExecutionState.h"
 #include "engine/executor/driver/PlanExecutionWriteSinks.h"
 #include "engine/executor/driver/TaskExecutor.h"
+#include "lance/SelectedLanceTaskFactory.h"
 #include "engine/executor/NativeUnsupportedFeatureException.h"
 #include "engine/plan/SubstraitPlanParser.h"
 #include "jni/RuntimeInitializer.h"
@@ -26,6 +27,7 @@
 #include "engine/velox/plan/RetrievalCandidateMemory.h"
 #include "engine/velox/plan/TrainingReadTaskContext.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
+#include "engine/velox/serde/CanonicalResultNullability.h"
 
 namespace pangrova::executor {
 
@@ -78,6 +80,7 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   context->max_object_store_write_bytes = static_cast<uint64_t>(
       std::max<int64_t>(0, config_.resource_limit.max_object_store_write_bytes));
   context->report_state = config_.artifact_report_state;
+  context->multipart_journals = config_.multipart_journals;
   context->storage_binding = config_.artifact_output_storage_binding;
   context->deadline_epoch_ms = config_.deadline_epoch_ms;
   context->max_threads = static_cast<uint32_t>(std::max<int32_t>(1, config_.resource_limit.max_threads));
@@ -94,50 +97,49 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
           config_.substrait_plan.data(), config_.substrait_plan.size(), &substrait_plan)) {
     throw std::runtime_error("Native task received an invalid Substrait plan");
   }
-  {
-    // DiskANN candidate preparation precedes QueryCtx creation. It owns a
-    // temporary governed task pool, released before the execution pool is
-    // allocated. The factory is lazy: other query types create no extra pool.
-    std::shared_ptr<facebook::velox::memory::MemoryPool> scratchRoot;
-    std::shared_ptr<facebook::velox::memory::MemoryPool> scratchLeaf;
-    std::unique_ptr<velox::OperatorMemoryResource> scratchResource;
-    auto scratchOwner = [&]() -> resource::OwnerMemoryResource& {
-      if (!scratchResource) {
-        auto* governor = jni::globalVeloxMemoryGovernor();
-        if (!governor) {
-          throw std::runtime_error("DiskANN preparation requires the live memory governor");
-        }
-        // Match the runner's existing explicit grant / legacy node-cap policy.
-        const auto taskMaxBytes = config_.resource_limit.max_memory_bytes > 0
-            ? config_.resource_limit.max_memory_bytes : governor->totalMemory();
-        if (taskMaxBytes <= 0) {
-          throw std::runtime_error("DiskANN preparation has no memory grant");
-        }
-        scratchRoot = governor->createTaskPool(
-            config_.query_id, config_.task_id + ".retrieval-preparation", taskMaxBytes);
-        scratchLeaf = scratchRoot->addLeafChild("candidate-selection");
-        scratchResource = std::make_unique<velox::OperatorMemoryResource>(scratchLeaf.get());
+  // Immutable artifact preparation (retrieval and typed plan conversion)
+  // precedes QueryCtx creation. Both use the same lazy governed task pool,
+  // released before the execution pool is allocated.
+  std::shared_ptr<facebook::velox::memory::MemoryPool> scratchRoot;
+  std::shared_ptr<facebook::velox::memory::MemoryPool> scratchLeaf;
+  std::unique_ptr<velox::OperatorMemoryResource> scratchResource;
+  auto scratchOwner = [&]() -> resource::OwnerMemoryResource& {
+    if (!scratchResource) {
+      auto* governor = jni::globalVeloxMemoryGovernor();
+      if (!governor) {
+        throw std::runtime_error("Artifact preparation requires the live memory governor");
       }
-      return *scratchResource;
-    };
-    auto checkpoint = [&] {
-      if (cancelled_.load() || execution->artifactContext->read_budget->stopped()) {
-        throw std::runtime_error("DiskANN preparation cancelled");
+      // Match the runner's existing explicit grant / legacy node-cap policy.
+      const auto taskMaxBytes = config_.resource_limit.max_memory_bytes > 0
+          ? config_.resource_limit.max_memory_bytes : governor->totalMemory();
+      if (taskMaxBytes <= 0) {
+        throw std::runtime_error("Artifact preparation has no memory grant");
       }
-      if (config_.deadline_epoch_ms > 0 &&
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::system_clock::now().time_since_epoch()).count() >= config_.deadline_epoch_ms) {
-        throw std::runtime_error("DiskANN preparation deadline expired");
-      }
-    };
-    execution->retrieval = artifact::ArtifactRetrievalPlanner::prepare(
-        substrait_plan, config_.operator_bindings, config_.splits,
-        static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
-        execution->artifactContext->read_budget, scratchOwner, checkpoint);
-  }
+      scratchRoot = governor->createTaskPool(
+          config_.query_id, config_.task_id + ".artifact-preparation", taskMaxBytes);
+      scratchLeaf = scratchRoot->addLeafChild("artifact-preparation");
+      scratchResource = std::make_unique<velox::OperatorMemoryResource>(scratchLeaf.get());
+    }
+    return *scratchResource;
+  };
+  auto checkpoint = [&] {
+    if (cancelled_.load() || execution->artifactContext->read_budget->stopped()) {
+      throw std::runtime_error("Artifact preparation cancelled");
+    }
+    if (config_.deadline_epoch_ms > 0 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count() >= config_.deadline_epoch_ms) {
+      throw std::runtime_error("Artifact preparation deadline expired");
+    }
+  };
+  execution->retrieval = artifact::ArtifactRetrievalPlanner::prepare(
+      substrait_plan, config_.operator_bindings, config_.splits,
+      static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_object_store_read_bytes)),
+      execution->artifactContext->read_budget, scratchOwner, checkpoint);
   auto candidate_grant = std::make_shared<velox::RetrievalCandidateGrant>(
       static_cast<uint64_t>(std::max<int64_t>(0, config_.resource_limit.max_candidate_bytes)));
-  velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog, std::move(candidate_grant));
+  velox::VeloxPlanConverter converter(config_.function_registry, config_.function_catalog,
+      std::move(candidate_grant), scratchOwner);
   std::shared_ptr<velox::TrainingReadTaskContext> training_context;
   if (config_.training_read_admitted) {
     training_context = std::make_shared<velox::TrainingReadTaskContext>(
@@ -150,16 +152,45 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
       config_.operator_bindings,
       execution->artifactContext, execution->retrieval->split_overrides,
       config_.num_shuffle_partitions, std::move(training_context));
+  // The converter's scratch is synchronous and the plan retains only
+  // immutable cache leases. Return the existing task grant before the
+  // execution runner can allocate its own pool.
+  scratchResource.reset();
+  scratchLeaf.reset();
+  scratchRoot.reset();
   if (!plan) throw std::runtime_error("Failed to convert Substrait plan to Velox PlanNode");
   execution->writeOutputType = plan->outputType();
+  if (config_.write_config.lance_output && config_.write_config.lance_output->original_input) {
+    // RelRoot carries the DML target's DFS names. Computed ROW values use
+    // ordinal names inside Velox, even when SQL named every nested field.
+    auto declared = velox::admittedCanonicalResultType(converter.resultOutputSchema());
+    if (!declared->equivalent(*plan->outputType())) {
+      throw std::invalid_argument("Original Arrow input output differs from the planned target layout");
+    }
+    execution->writeOutputType = std::move(declared);
+  }
   execution->singleMatchRequirements = converter.singleMatchJoinRequirements();
   {
     std::lock_guard<std::mutex> lock(runner_mutex_);
     scan_node_output_types_ = converter.scanNodeOutputTypes();
   }
   if (cancelled_.load()) return nullptr;
+  auto runnerConfig = makeRunnerConfig(config_, converter, execution->spillPolicy);
+  if (std::any_of(config_.splits.begin(), config_.splits.end(),
+          [](const auto& split) { return static_cast<bool>(split.selected_lance); })) {
+    if (config_.deadline_epoch_ms <= 0 || config_.resource_limit.max_object_store_read_bytes <= 0 ||
+        config_.resource_limit.max_memory_bytes <= 0) {
+      throw std::invalid_argument("Qualified selected Lance task requires its original bounded resources");
+    }
+    runnerConfig.selected_lance_task = std::make_shared<lance::SelectedLanceTaskFactory>(
+        execution->artifactContext->read_budget, config_.tenant_id,
+        static_cast<uint64_t>(config_.deadline_epoch_ms), config_.resource_limit.max_memory_bytes,
+        static_cast<uint32_t>(runnerConfig.max_drivers));
+    // No speculative extra cursors beyond the original admitted driver grant.
+    runnerConfig.max_split_preload_per_driver = 0;
+  }
   execution->runner = std::make_shared<velox::VeloxTaskRunner>(
-      makeRunnerConfig(config_, converter, execution->spillPolicy), plan,
+      runnerConfig, plan,
       output_queue_, shuffle_queue_,
       converter.scanNodeSplitOverrides());
   return execution;
@@ -221,15 +252,28 @@ void PlanExecutionDriver::drainWriteOutput(const std::shared_ptr<Execution>& exe
     drainOutputToPhysicalWriter(output_queue_, config_, execution->writeOutputType,
         pool, execution->spillPolicy, write_producer_outcome_,
         PhysicalWriterOwner{metrics_, physical_writer_});
+  } else if (config_.write_config.lance_output && config_.write_config.lance_output->ordinary_file) {
+    drainOutputToOrdinaryLance(output_queue_, config_, execution->writeOutputType, pool,
+        execution->spillPolicy, execution->artifactContext->read_budget, write_producer_outcome_, ordinary_writer_);
+  } else if (config_.write_config.lance_output && config_.write_config.lance_output->original_input) {
+    drainOutputToRetainedLanceInput(output_queue_, config_, execution->writeOutputType,
+        pool, execution->spillPolicy, write_producer_outcome_);
   } else if (config_.write_config.file_format == split::FileFormatType::LANCE) {
     drainOutputToLance(output_queue_, config_.write_config, config_.task_id,
         config_.tenant_id, execution->writeOutputType, pool,
         write_producer_outcome_, dataset_writer_);
   } else {
-    drainOutputToWriter(output_queue_, config_.write_config, config_.task_id,
+    auto digest = drainOutputToWriter(output_queue_, config_.write_config, config_.task_id,
         execution->writeOutputType,
         pool, write_producer_outcome_);
+    std::lock_guard<std::mutex> lock(runner_mutex_);
+    write_output_metadata_digest_ = std::move(digest);
   }
+}
+
+std::optional<std::string> PlanExecutionDriver::writeOutputMetadataDigest() const {
+  std::lock_guard<std::mutex> lock(runner_mutex_);
+  return write_output_metadata_digest_;
 }
 
 bool PlanExecutionDriver::dispatchExecution(

@@ -18,7 +18,7 @@ import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.http.TaskSubmission;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.data.WriteResultDescriptor;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.protocol.v2.TaskExecutionOptions;
@@ -265,7 +265,7 @@ class SubmitTaskRequestSymmetryTest {
                 attempt.getTaskId(), attempt.getQueryOrJobId(),
                 attempt.getStageId(), attempt.getPartitionId(), "OUTPUT",
                 "worker-1", "FINISHED", stats, null,
-                new WriteResultDescriptor(List.of(), 5, 50, new byte[0], java.util.List.of()),
+                new WriteResultDescriptor(new byte[0], java.util.List.of()),
                 1L, System.currentTimeMillis(), null, null,
                 TaskAttemptDescriptor.from(attempt));
     }

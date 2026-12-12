@@ -121,6 +121,20 @@ final class IndependentStageStorage implements AutoCloseable {
                 "us-east-1", Map.of(), Map.of("path-style-access", "true"));
     }
 
+    void trustCoordinator(Path root) throws Exception {
+        var store = KeyStore.getInstance("PKCS12");
+        try (var input = Files.newInputStream(truststore)) {
+            store.load(input, trustPassword.toCharArray());
+        }
+        try (var input = Files.newInputStream(root)) {
+            store.setCertificateEntry("coordinator-ca", CertificateFactory.getInstance("X.509")
+                    .generateCertificate(input));
+        }
+        try (var output = Files.newOutputStream(truststore)) {
+            store.store(output, trustPassword.toCharArray());
+        }
+    }
+
     List<String> jvmOptions() {
         return List.of("-Djavax.net.ssl.trustStore=" + truststore,
                 "-Djavax.net.ssl.trustStoreType=PKCS12", "-Djavax.net.ssl.trustStorePassword=" + trustPassword);

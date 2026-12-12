@@ -1,5 +1,6 @@
 package org.pangrova.parser.api.ast;
 
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 import org.pangrova.parser.api.enums.StatementType;
 
 import org.pangrova.common.api.annotation.Experimental;

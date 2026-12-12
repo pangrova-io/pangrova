@@ -52,8 +52,14 @@ final class WriteCommitComponentFactory {
     static WriteCommitRecoveryService createRecoveryService(
             WriteCommitJournal journal, CatalogRegistry catalog,
             WriteCommitQuarantineStore quarantineStore) {
+        return createRecoveryService(journal, catalog, quarantineStore, java.util.Optional.empty());
+    }
+
+    static WriteCommitRecoveryService createRecoveryService(WriteCommitJournal journal, CatalogRegistry catalog,
+            WriteCommitQuarantineStore quarantineStore,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         WriteCommitReconciler reconciler = new DefaultWriteCommitReconciler(journal,
-                catalogName -> resolveCatalog(catalog, catalogName));
+                catalogName -> resolveCatalog(catalog, catalogName), originalSdkWrites);
         return new WriteCommitRecoveryService(journal, reconciler, quarantineStore);
     }
 

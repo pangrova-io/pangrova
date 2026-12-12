@@ -3,6 +3,7 @@ package org.pangrova.client.cli;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.client.http.QueryExecution;
 import org.pangrova.client.http.QueryObservation;
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.query.QueryStatusResponse;
@@ -132,10 +133,10 @@ sealed interface QueryJobCommand {
     }
 
     private static QueryStatusResponse requireFinished(QueryStatusResponse status) {
-        if ("FINISHED".equals(status.state())) return status;
+        if (status.lifecycleState() == QueryLifecycleState.FINISHED) return status;
         var error = status.error();
         throw new PangrovaClientException(error != null && error.errorCode() != null ? error.errorCode()
-                : "CANCELLED".equals(status.state()) ? "QUERY_CANCELLED" : "QUERY_FAILED",
+                : status.lifecycleState() == QueryLifecycleState.CANCELLED ? "QUERY_CANCELLED" : "QUERY_FAILED",
                 "Query did not finish successfully; no complete result is published", null);
     }
 
@@ -233,7 +234,7 @@ sealed interface QueryJobCommand {
                     LocalReceiptStore.requirePrivate(receipt);
                     return consumptionReceipt(terminal, completed.consumption());
                 }
-                if ("FAILED".equals(ready.state()) || "CANCELLED".equals(ready.state())) requireFinished(ready);
+                if (ready.lifecycleState().unsuccessful()) requireFinished(ready);
                 if (ready.resultDisposition() != ResultDisposition.STREAM || ready.resultEndpoint() == null) {
                     throw new PangrovaClientException("RESULT_UNAVAILABLE",
                             "Query has no available result stream", null);

@@ -106,6 +106,22 @@ public final class ConfiguredAiProviderRegistry implements AutoCloseable {
         return models.values();
     }
 
+    /**
+     * Computes the deployment digest this Worker currently binds one model
+     * operation to, from the same configuration it advertised at registration.
+     */
+    public byte[] bindingContract(String modelName, AiOperation operation) {
+        AiModelDescriptor model = requireModel(modelName);
+        AiCapabilityDescriptor capability = model.capabilities().stream()
+                .filter(value -> value.operation() == operation)
+                .findFirst()
+                .orElseThrow(() -> new AiInvocationException(
+                        AiFailureCategory.CAPABILITY_MISMATCH,
+                        false,
+                        "Model '" + modelName + "' no longer serves operation " + operation));
+        return org.pangrova.ai.api.model.AiModelBindingIdentity.sha256(model, capability);
+    }
+
     /** Resolves an inference provider by exact configured model name. */
     public InferenceProvider resolveInference(String modelName) {
         AiModelDescriptor model = requireModel(modelName);

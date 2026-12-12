@@ -38,7 +38,7 @@ public final class QueryOwnershipTracker {
     private static final Logger LOG = LoggerFactory.getLogger(QueryOwnershipTracker.class);
 
     private final CoordinatorTaskTracker taskTracker;
-    private final TaskCancelRetrier cancelRetrier;
+    private final TaskCancelRetrier.CancelTask cancelTask;
     private final AtomicReference<OwnershipSnapshot> ownershipSnapshot = new AtomicReference<>();
     private final ConcurrentHashMap<String, ConnectorMetadataScope> queryAuthorities =
             new ConcurrentHashMap<>();
@@ -54,10 +54,10 @@ public final class QueryOwnershipTracker {
     public QueryOwnershipTracker(CoordinatorTaskTracker taskTracker,
                                  WorkerManager workerManager,
                                  CatalogRegistry catalogRegistry,
-                                 TaskCancelRetrier cancelRetrier) {
+                                 TaskCancelRetrier.CancelTask cancelTask) {
         this.taskTracker = checkNotNull(taskTracker, "taskTracker must not be null");
         checkNotNull(workerManager, "workerManager must not be null");
-        this.cancelRetrier = checkNotNull(cancelRetrier, "cancelRetrier must not be null");
+        this.cancelTask = checkNotNull(cancelTask, "cancelTask must not be null");
     }
 
     /**
@@ -176,12 +176,8 @@ public final class QueryOwnershipTracker {
             if (issued.drainReceipt().isPresent()) continue;
             WorkerInfo worker = checkNotNull(issued.worker(), "Issued task has no exact dispatch target");
             String taskId = issued.request().taskRequest().getAttempt().getTaskId();
-            cancelRetrier.cancelWithRetry(queryId, taskId, worker.host(), worker.httpPort());
+            cancelTask.cancelWithRetry(queryId, taskId, worker.host(), worker.httpPort());
         }
-    }
-
-    public TaskCancelRetrier cancelRetrier() {
-        return cancelRetrier;
     }
 
     void registerConnectorAuthority(org.pangrova.connector.api.metadata.ConnectorMetadataScope authority) {

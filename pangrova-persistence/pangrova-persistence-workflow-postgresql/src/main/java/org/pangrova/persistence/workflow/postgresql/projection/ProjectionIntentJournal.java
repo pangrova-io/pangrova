@@ -1,6 +1,5 @@
 package org.pangrova.persistence.workflow.postgresql.projection;
 
-import org.pangrova.metadata.api.catalog.CatalogDeploymentIdentity;
 import org.pangrova.persistence.workflow.api.exception.MetadataProjectionConflictException;
 import org.pangrova.persistence.workflow.api.projection.MetadataProjectionMutation;
 import java.sql.Connection;
@@ -49,11 +48,7 @@ final class ProjectionIntentJournal {
                 "INSERT INTO metadata_projection_intents"
                         + "(operation_id,catalog_name,incarnation_id,revision,request_json,state) "
                         + "VALUES (?,?,?,?,?::jsonb,'PENDING')")) {
-            statement.setObject(1, mutation.operationId());
-            statement.setString(2, mutation.deployment().catalogName());
-            statement.setString(3, mutation.deployment().incarnationId());
-            statement.setLong(4, mutation.deployment().revision());
-            statement.setString(5, ProjectionReceiptCodec.request(mutation));
+            ProjectionRequestRow.bind(statement, mutation);
             statement.executeUpdate();
         }
     }
@@ -71,7 +66,6 @@ final class ProjectionIntentJournal {
 
     private static Intent decode(ResultSet rows) throws SQLException {
         UUID id = rows.getObject(1, UUID.class);
-        var scope = new CatalogDeploymentIdentity(rows.getString(2), rows.getString(3), rows.getLong(4));
-        return new Intent(ProjectionReceiptCodec.decodeRequest(id, scope, rows.getString(5)), rows.getString(6));
+        return new Intent(ProjectionRequestRow.read(rows, id).mutation(), rows.getString(6));
     }
 }

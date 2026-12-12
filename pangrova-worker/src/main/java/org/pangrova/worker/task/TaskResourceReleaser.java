@@ -106,6 +106,14 @@ final class TaskResourceReleaser {
             }
             long handle = info.executorHandle();
             if (handle == 0) {
+                // The owner can already have joined on an earlier release whose Java-side
+                // reconciliation failed. Always reconcile its exact retained return before
+                // treating an absent handle as evidence that no executor was created.
+                byte[] staged = info.stagedExecutorReleaseReceipt();
+                if (staged != null) {
+                    completeExecutorRelease(info, staged, release);
+                    return;
+                }
                 if (!workerExecuted) {
                     throw new IllegalStateException("Actual Native owner has no release receipt");
                 }
@@ -113,16 +121,14 @@ final class TaskResourceReleaser {
                 return;
             }
             byte[] receipt = releaseActualExecutor(info, handle);
-            var evidence = validateFinalReceipt(info, receipt);
-            var report = evidence.report();
-            info.setReleasedTaskStats(
-                    report.hasNativeTaskStats() ? report.getNativeTaskStats() : null);
+            // The Native owner stops being tracked the instant the release returns, so retire the
+            // cached handle before validating its receipt. A rejected receipt must not leave a
+            // cancellation path pointing at a handle that JNI no longer tracks.
             if (!info.compareAndSetExecutorHandle(handle, 0)) {
                 throw new IllegalStateException(
                         "Executor handle changed during release: task=" + info.taskId());
             }
-            release.complete(evidence);
-            info.stageExecutorReleaseReceipt(null);
+            completeExecutorRelease(info, receipt, release);
             LOG.debug("event=executor_released taskId={} handle={}", info.taskId(), handle);
         } catch (RuntimeException | Error failure) {
             release.completeExceptionally(failure);
@@ -135,6 +141,17 @@ final class TaskResourceReleaser {
         }
     }
 
+    private static void completeExecutorRelease(
+            TaskInfo info, byte[] receipt,
+            java.util.concurrent.CompletableFuture<TaskReportEvidence> release) {
+        var evidence = validateFinalReceipt(info, receipt);
+        var report = evidence.report();
+        info.setReleasedTaskStats(
+                report.hasNativeTaskStats() ? report.getNativeTaskStats() : null);
+        release.complete(evidence);
+        info.stageExecutorReleaseReceipt(null);
+    }
+
     private byte[] releaseActualExecutor(TaskInfo info, long handle) {
         byte[] receipt = info.stagedExecutorReleaseReceipt();
         if (receipt != null) return receipt;
@@ -143,6 +160,18 @@ final class TaskResourceReleaser {
         }
         if (!info.isWorkerExecuted() && deps.exchangeTransport() != null) {
             deps.exchangeTransport().releaseInputs(handle);
+        }
+        // A successful COMPACT stage has a separate exact inventory report. Explicit
+        // retirement may own release before the completion monitor captures that report.
+        // Read the actual joined backend status while its original handle still exists;
+        // a compact release receipt by itself cannot reconstruct a stage inventory.
+        if (info.request() != null && TaskCompletionMonitor.isCompactionStage(info.request().taskRequest())
+                && info.initialTerminalTaskEvidence() == null) {
+            var observed = TaskCompletionMonitor.validateTerminalEvidence(
+                    info.request().taskRequest(), deps.taskExecutor().getTaskStatus(handle));
+            if (observed.report().hasCompactionStageReceipt()) {
+                info.setTerminalTaskEvidence(observed);
+            }
         }
         receipt = deps.taskExecutor().releaseTask(handle)
                 .orElseThrow(() -> new IllegalStateException(

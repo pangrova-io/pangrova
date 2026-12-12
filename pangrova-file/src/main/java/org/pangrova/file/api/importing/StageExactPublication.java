@@ -1,6 +1,6 @@
 package org.pangrova.file.api.importing;
 
-import org.pangrova.file.api.enums.StageTransferKind;
+import org.pangrova.file.api.importing.enums.StageTransferKind;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;

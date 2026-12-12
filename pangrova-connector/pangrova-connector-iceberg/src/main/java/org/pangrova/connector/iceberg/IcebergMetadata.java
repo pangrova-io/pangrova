@@ -1,5 +1,6 @@
 package org.pangrova.connector.iceberg;
 
+import org.pangrova.connector.iceberg.enums.IcebergOriginalWriteMode;
 import org.pangrova.connector.iceberg.manifest.IcebergManifestCompatibility;
 import org.pangrova.connector.iceberg.enums.IcebergCommitCompletion;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
@@ -7,8 +8,12 @@ import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandleFactory;
 import org.pangrova.connector.iceberg.schema.IcebergSchemaBuilder;
 import org.pangrova.connector.iceberg.write.IcebergCompactionExecutor;
+import org.pangrova.connector.iceberg.write.IcebergCompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionMaintenanceProvider;
 import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy;
 import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.index.CommitListener;
 import org.pangrova.connector.api.index.ConnectorIndexCapabilities;
@@ -19,8 +24,12 @@ import org.pangrova.connector.api.index.SnapshotAwareMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.DeleteFilter;
 import org.pangrova.connector.api.enums.DeletionMode;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.RetainedSnapshotUse;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.CopyFilePublicationMetadata;
+import org.pangrova.connector.api.metadata.SchemaPropertyMutation;
 import org.pangrova.connector.api.enums.ConditionalBranchDropResult;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -46,7 +55,8 @@ import java.util.function.Consumer;
  * Acts as anti-corruption layer: Iceberg SDK types stay within this module.
  */
 public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePublicationMetadata,
-        org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata {
+        org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata,
+        CompactionMaintenanceProvider {
 
     static final long DEFAULT_PIN_TTL_MS = 1_800_000L; // 30 minutes
     static final long DEFAULT_COMMIT_TIMEOUT_MS = 30_000L; // 30 seconds
@@ -59,6 +69,9 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     private final IcebergWriteCommitter writeCommitter;
     private final IcebergIndexAccessors indexAccessors;
     private final IcebergViewStore viewStore;
+    private final Optional<ExternalSourceRegistrationService> externalRegistration;
+
+    record HostPorts(IcebergAcceptedReads reads, Optional<ExternalSourceRegistrationService> externalRegistration) {}
 
     public IcebergMetadata(Catalog catalog, String catalogName) {
         this(catalog, catalogName, DEFAULT_PIN_TTL_MS, DEFAULT_COMMIT_TIMEOUT_MS, Set.of(), null);
@@ -91,22 +104,27 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                     long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
                     org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup) {
         this(catalog, catalogName, pinTtlMs, commitTimeoutMs, accessibleEncryptionKeys, fileIO,
-                exactTableNameLookup, IcebergAcceptedReads.NONE);
+                exactTableNameLookup, new HostPorts(IcebergAcceptedReads.NONE, Optional.empty()));
     }
 
     IcebergMetadata(Catalog catalog, String catalogName, long pinTtlMs,
                     long commitTimeoutMs, Set<String> accessibleEncryptionKeys,
-                    org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup, IcebergAcceptedReads reads) {
-        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup, reads);
+                    org.apache.iceberg.io.FileIO fileIO, boolean exactTableNameLookup, HostPorts ports) {
+        super(catalog, catalogName, pinTtlMs, accessibleEncryptionKeys, exactTableNameLookup, ports.reads());
+        this.externalRegistration = java.util.Objects.requireNonNull(ports.externalRegistration());
         this.catalog = catalog;
         this.catalogName = catalogName;
         this.maintenanceProcedures = new IcebergMaintenanceProcedures(catalog);
-        this.acceptedPublications = reads;
+        this.acceptedPublications = ports.reads();
         this.notifier = new IcebergCommitNotifier(catalogName);
         this.writeCommitter = new IcebergWriteCommitter(catalog, catalogName, commitTimeoutMs, notifier);
         this.indexAccessors = new IcebergIndexAccessors(
-                catalog, fileIO, nativeIndexEvaluator, notifier, reads);
+                catalog, fileIO, nativeIndexEvaluator, notifier, ports.reads());
         this.viewStore = new IcebergViewStore(catalogName);
+    }
+
+    @Override public Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return externalRegistration;
     }
 
     @Override
@@ -130,9 +148,85 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Optional<org.pangrova.connector.api.enums.ConnectorFormat> synchronousGeneratedWriteFormat(
+            ConnectorSession session, Optional<ConnectorTableHandle> existingTable) {
+        if (existingTable.isPresent()) {
+            // The actual table must use the original declaration-fenced ordinary SDK commit.
+            writeTable(session, (IcebergTableHandle) existingTable.orElseThrow());
+        } else if (catalog.getClass() != org.apache.iceberg.jdbc.JdbcCatalog.class) {
+            // CREATE cannot claim a future table's local-Hadoop CAS or a custom SDK implementation.
+            return Optional.empty();
+        }
+        return Optional.of(org.pangrova.connector.api.enums.ConnectorFormat.ICEBERG);
+    }
+
+    @Override
+    public boolean supportsOriginalSdkInsert(ConnectorSession session, ConnectorTableHandle table) {
+        return originalOutput(session, (IcebergTableHandle) table, IcebergOriginalWriteMode.APPEND).isPresent();
+    }
+
+    @Override
     public ConnectorOutputTableHandle beginInsert(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forInsert(handle, writeTable(session, handle));
+        return originalOutput(session, handle, IcebergOriginalWriteMode.APPEND).orElseGet(
+                () -> (IcebergOutputTableHandle) IcebergOutputHandles.forInsert(handle, writeTable(session, handle)));
+    }
+
+    private Optional<IcebergOutputTableHandle> originalOutput(
+            ConnectorSession session, IcebergTableHandle handle, IcebergOriginalWriteMode mode) {
+        var selected = acceptedPublications.lookup(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()), java.util.OptionalLong.empty());
+        if (selected.isEmpty()) return originalInitialOutput(session, handle, mode);
+        var parent = selected.orElseThrow();
+        if (!handle.snapshotId().equals(Optional.of(parent.snapshot()))
+                || !parent.tableRoot().equals(handle.tableLocation())
+                || !parent.metadataUri().equals(handle.metadataFileLocation())
+                || !IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())) {
+            throw new IllegalArgumentException(
+                    "Original Iceberg write must target its exact current accepted snapshot");
+        }
+        if (mode == IcebergOriginalWriteMode.CDC && parent.members().size()
+                > org.pangrova.protocol.catalog.IcebergCdcReadParent.MAX_MEMBERS) {
+            return Optional.empty();
+        }
+        return acceptedPublications.withTable(parent, table -> {
+            var metadata = table.operations().current();
+            if (metadata.formatVersion() != 2 || metadata.spec().isPartitioned()
+                    || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
+            IcebergReadBinder.validateSelected(table, handle);
+            IcebergManifestCompatibility.requireWrite(table, parent.snapshot());
+            var result = (IcebergOutputTableHandle) switch (mode) {
+                case APPEND -> IcebergOutputHandles.forInsert(handle, table);
+                case OVERWRITE -> IcebergOutputHandles.forOverwrite(handle, table);
+                case CDC -> IcebergOutputHandles.forMerge(handle, table);
+            };
+            if (mode == IcebergOriginalWriteMode.CDC) {
+                org.pangrova.connector.iceberg.write.IcebergCdcPageSink.requireSupported(table, result);
+            }
+            return Optional.of(result.asOriginalPublication());
+        });
+    }
+
+    private Optional<IcebergOutputTableHandle> originalInitialOutput(
+            ConnectorSession session, IcebergTableHandle handle, IcebergOriginalWriteMode mode) {
+        if (mode != IcebergOriginalWriteMode.APPEND) return Optional.empty();
+        var selected = acceptedPublications.initialWriteSeed(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()));
+        if (selected.isEmpty()) return Optional.empty();
+        var seed = selected.orElseThrow();
+        if (handle.snapshotId().isPresent() || !seed.tableRoot().equals(handle.tableLocation())
+                || !seed.metadataUri().equals(handle.metadataFileLocation())
+                || !IcebergTableHandle.READ_MODE_FULL.equals(handle.readMode())) {
+            throw new IllegalArgumentException("First original Iceberg write must target its exact empty CREATE seed");
+        }
+        return acceptedPublications.withInitialTable(seed, table -> {
+            var metadata = table.operations().current();
+            if (metadata.spec().isPartitioned() || !metadata.sortOrder().isUnsorted()
+                    || !metadata.encryptionKeys().isEmpty()) return Optional.empty();
+            IcebergReadBinder.validateSelected(table, handle);
+            var result = (IcebergOutputTableHandle) IcebergOutputHandles.forInsert(handle, table);
+            return Optional.of(result.asOriginalPublication());
+        });
     }
 
     @Override
@@ -149,6 +243,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     @Override
     public ConnectorOutputTableHandle beginCdcMerge(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
+        var original = originalOutput(session, handle, IcebergOriginalWriteMode.CDC);
+        if (original.isPresent()) return original.orElseThrow();
         Table target = writeTable(session, handle);
         IcebergOutputTableHandle output = (IcebergOutputTableHandle) IcebergOutputHandles.forMerge(handle, target);
         org.pangrova.connector.iceberg.write.IcebergCdcPageSink.requireSupported(target, output);
@@ -156,9 +252,16 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public boolean supportsOriginalSdkOverwrite(ConnectorSession session, ConnectorTableHandle table) {
+        return originalOutput(session, (IcebergTableHandle) table, IcebergOriginalWriteMode.OVERWRITE).isPresent();
+    }
+
+    @Override
     public ConnectorOutputTableHandle beginOverwrite(ConnectorSession session, ConnectorTableHandle table) {
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        return IcebergOutputHandles.forOverwrite(handle, writeTable(session, handle));
+        return originalOutput(session, handle, IcebergOriginalWriteMode.OVERWRITE).orElseGet(
+                () -> (IcebergOutputTableHandle) IcebergOutputHandles.forOverwrite(
+                        handle, writeTable(session, handle)));
     }
 
     @Override
@@ -200,20 +303,43 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                 session, acceptedPublications));
     }
 
+    /** The exact accepted publication can use the original recorded Worker planner if provisioned. */
+    @Override
+    public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        return table instanceof IcebergTableHandle handle && acceptedPublications.lookup(session,
+                new SchemaTableName(handle.schemaName(), handle.tableName()), java.util.OptionalLong.empty())
+                .isPresent();
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.compaction.CompactionMaintenance> compactionMaintenance(
+            ConnectorSession session, ConnectorTableHandle table, ConnectorMaintenanceRun run) {
+        IcebergTableHandle handle = (IcebergTableHandle) table;
+        if (acceptedPublications.lookup(session, new SchemaTableName(handle.schemaName(), handle.tableName()),
+                java.util.OptionalLong.empty()).isPresent()) {
+            return Optional.empty();
+        }
+        // Use the same official table policy as ordinary SDK COMPACT. The
+        // effective policy is part of the immutable distributed plan identity.
+        var selected = writeTable(session, handle);
+        return Optional.of(IcebergCompactionMaintenance.configuredOrdinary(selected,
+                () -> writeTable(session, handle), () -> {}));
+    }
+
     @Override
     public DeletionMode deletionMode(ConnectorSession session, ConnectorTableHandle table) {
         return IcebergFormatVersions.deletionMode(catalogTables.resolveTable((IcebergTableHandle) table));
     }
 
     @Override
-    public void finishDistributedWrite(ConnectorSession session,
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(ConnectorSession session,
                                        ConnectorOutputTableHandle outputHandle,
                                        List<byte[]> fragments) {
-        finishDistributedWrite(session, outputHandle, fragments, null);
+        return finishDistributedWrite(session, outputHandle, fragments, null);
     }
 
     @Override
-    public void finishDistributedWrite(
+    public org.pangrova.connector.api.write.CommittedWrite finishDistributedWrite(
             ConnectorSession session,
             ConnectorOutputTableHandle outputHandle,
             List<byte[]> fragments,
@@ -223,7 +349,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         acceptedPublications.requireOrdinaryMutation(session,
                 new SchemaTableName(handle.schemaName(), handle.tableName()));
         var table = requireDistributedWriteTarget(tenant, handle, fragments, context);
-        writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context);
+        return writeCommitter.finishDistributedWrite(table, handle, fragments, tenant, context).committed();
     }
 
     private Table requireDistributedWriteTarget(String tenantId, IcebergOutputTableHandle handle,
@@ -272,7 +398,7 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public org.pangrova.connector.api.commit.NativeWriteFinalization finishDistributedWriteWithPublication(
+    public org.pangrova.connector.api.commit.NativeWritePublication finishDistributedWriteWithPublication(
             ConnectorSession session, ConnectorOutputTableHandle outputHandle,
             List<byte[]> fragments, DistributedWriteCommitContext context) {
         java.util.Objects.requireNonNull(context, "Required publication needs its exact commit context");
@@ -298,9 +424,11 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         var manifest = table.io().newInputFile(snapshot.manifestListLocation());
         byte[] checksum = java.util.HexFormat.of().parseHex(
                 IcebergManifestReadSelector.digest(manifest, manifest.getLength()));
-        return new org.pangrova.connector.api.commit.NativeWriteFinalization(
-                org.pangrova.connector.api.enums.NativeWriteCommitOutcome.COMMITTED,
-                snapshot.snapshotId(), checksum);
+        return new org.pangrova.connector.api.commit.NativeWritePublication(
+                new org.pangrova.connector.api.commit.NativeWriteFinalization(
+                        org.pangrova.connector.api.enums.NativeWriteCommitOutcome.COMMITTED,
+                        snapshot.snapshotId(), checksum),
+                completion.committed());
     }
 
     @Override
@@ -342,8 +470,25 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
-    public void createSchema(ConnectorSession session, String schemaName) {
-        IcebergDdlOperations.createSchema(catalog, schemaName);
+    public void createSchema(ConnectorSession session, String schemaName, Map<String, String> properties) {
+        IcebergDdlOperations.createSchema(catalog, schemaName, properties);
+    }
+
+    @Override
+    public void dropSchema(ConnectorSession session, String schemaName) {
+        IcebergDdlOperations.dropSchema(catalog, schemaName);
+    }
+
+    @Override
+    public Optional<Map<String, String>> schemaProperties(ConnectorSession session, String schemaName) {
+        return IcebergDdlOperations.schemaProperties(catalog, schemaName);
+    }
+
+    @Override
+    public SchemaPropertyMutation alterSchemaProperties(
+            ConnectorSession session, String schemaName,
+            Map<String, String> updates, List<String> removals) {
+        return IcebergDdlOperations.alterSchemaProperties(catalog, schemaName, updates, removals);
     }
 
     @Override
@@ -359,6 +504,14 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
         requireOrdinaryMutation(session, table);
         IcebergDdlOperations.addColumn(
                 catalog, (IcebergTableHandle) table, columnName, columnType, defaultValue);
+    }
+
+    @Override
+    public void addColumn(ConnectorSession session, ConnectorTableHandle table,
+            ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
+        requireOrdinaryMutation(session, table);
+        IcebergDdlOperations.addDeclaredColumn(
+                catalog, (IcebergTableHandle) table, column, structuralProperties, defaultValue);
     }
 
     @Override
@@ -471,6 +624,15 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
+        if (selected.handle() instanceof IcebergTableHandle && selected.state() == ReadSnapshotState.SNAPSHOT
+                && selected.handle().incrementalRange().isEmpty()) {
+            return Set.of(RetainedSnapshotUse.DIRECT_READ, RetainedSnapshotUse.MATERIALIZATION_INPUT);
+        }
+        return Set.of();
+    }
+
+    @Override
     public Optional<org.pangrova.connector.api.index.SnapshotPinProvider> getRetainedSnapshotPinProvider(
             ConnectorSession session) {
         return Optional.of(indexAccessors.retainedSnapshotPinProvider(session));
@@ -478,8 +640,8 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
 
     @Override
     public Optional<org.pangrova.connector.api.index.SnapshotPinProvider>
-            getRetainedSnapshotQualificationPinProvider(ConnectorSession session) {
-        return Optional.of(indexAccessors.qualificationSnapshotPinProvider(session));
+            getDatasetSourceHoldPinProvider(ConnectorSession session) {
+        return Optional.of(indexAccessors.datasetSourceHoldPinProvider(session));
     }
 
     @Override
@@ -582,6 +744,12 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
     }
 
     @Override
+    public Optional<SnapshotExpirationArgumentPolicy> snapshotExpirationArgumentPolicy(
+            ConnectorSession session, ConnectorTableHandle table) {
+        return Optional.of(SnapshotExpirationArgumentPolicy.countAndCutoff());
+    }
+
+    @Override
     public List<org.pangrova.types.value.TypedRow> executeProcedure(
             ConnectorSession session, String procedureName,
             Map<String, String> arguments) {
@@ -611,8 +779,9 @@ public class IcebergMetadata extends IcebergReadMetadata implements CopyFilePubl
                             return IcebergMaintenanceProcedures.compactResult(target, empty,
                                     java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start));
                         }
-                        throw new UnsupportedOperationException(
-                                "Iceberg rewrite requires receipt-backed publication for an accepted table");
+                        throw new UnsupportedOperationException(procedureName
+                                + " is not supported for an accepted Iceberg table; only compact has a "
+                                + "receipt-backed publication path");
                     });
         }
         return maintenanceProcedures.execute(procedureName, arguments);

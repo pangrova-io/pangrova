@@ -5,6 +5,7 @@ import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJour
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.coordination.ExecutionAnchorStore;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -34,10 +35,6 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
     private static final String SELECT_FOR_UPDATE =
             "SELECT owner_id, owner_incarnation, fencing_token, acquired_at, expires_at, version "
                     + "FROM execution_anchor WHERE execution_id = ? FOR UPDATE";
-    private static final String QUERY_RETIRED = """
-            SELECT NOT EXISTS (SELECT 1 FROM execution_anchor WHERE execution_id=?)
-                AND NOT EXISTS (SELECT 1 FROM tenant_concurrency_queries WHERE query_id=? AND execution_bound)
-            """;
     private static final String SELECT_CURRENT =
             "SELECT owner_id, owner_incarnation, fencing_token, acquired_at, expires_at, version "
                     + "FROM execution_anchor WHERE execution_id = ? AND expires_at > clock_timestamp()";
@@ -431,14 +428,8 @@ public final class JdbcExecutionAnchorStore implements ExecutionAnchorStore {
     @Override
     public boolean isQueryRetired(String executionId) {
         requireText(executionId, "executionId");
-        try (var connection = dataSource.getConnection();
-             var statement = connection.prepareStatement(QUERY_RETIRED)) {
-            statement.setString(1, executionId);
-            statement.setString(2, executionId);
-            try (var result = statement.executeQuery()) {
-                if (!result.next()) throw new SQLException("Missing query retirement result");
-                return result.getBoolean(1);
-            }
+        try (var connection = dataSource.getConnection()) {
+            return JdbcExecutionIdentityLock.isRetired(connection, executionId);
         } catch (SQLException failure) {
             throw storeFailure("check query retirement", executionId, failure);
         }

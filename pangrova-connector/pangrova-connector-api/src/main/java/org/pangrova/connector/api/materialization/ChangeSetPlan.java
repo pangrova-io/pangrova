@@ -25,7 +25,7 @@ import org.pangrova.common.api.annotation.Stable;
  * @param plannedAt instant at which the plan was produced
  * @param changedPartitions partitions with changed rows; empty unless the mode is
  *         {@link ChangeSetMode#PARTITION_REPLACE}
- * @param affectedKeys typed grouping-key membership, only for AFFECTED_KEY; absent legacy plans are unqualified
+ * @param affectedKeys typed grouping-key membership for AFFECTED_KEY or private snapshot CDC
  */
 @Stable(since = "1.0")
 public record ChangeSetPlan(
@@ -80,8 +80,8 @@ public record ChangeSetPlan(
         }
         // The old constructor could represent unsupported AFFECTED_KEY plans.
         // Retain that representation, but no strategy can admit it as complete.
-        if (mode != ChangeSetMode.AFFECTED_KEY && keys.isPresent()) {
-            throw new IllegalArgumentException("only affected-key mode may carry typed membership");
+        if (mode != ChangeSetMode.AFFECTED_KEY && mode != ChangeSetMode.CDC && keys.isPresent()) {
+            throw new IllegalArgumentException("only affected-key mode or snapshot CDC may carry typed membership");
         }
     }
     /** Requires the real two held endpoints to be the exact ones admitted by this plan. */

@@ -41,6 +41,6 @@ struct Predicate {
 std::u16string readUtf8(std::string_view bytes);
 std::optional<CompositeComponent> compositeComponent(const Key& key);
 bool sameKeyType(const Key& left, const Key& right);
-BTreeIndexReader::Result evaluatePayload(const std::string& payload, const Predicate& predicate);
+BTreeIndexReader::Result evaluatePayload(std::string_view payload, Predicate predicate);
 
 }  // namespace pangrova::index::btree

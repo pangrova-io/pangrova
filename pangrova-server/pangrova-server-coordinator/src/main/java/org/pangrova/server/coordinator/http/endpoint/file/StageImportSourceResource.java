@@ -1,7 +1,5 @@
 package org.pangrova.server.coordinator.http.endpoint.file;
 
-import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
-import org.pangrova.filesystem.api.enums.ManagedMultipartDisposition;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.POST;
 import jakarta.ws.rs.Path;
@@ -11,13 +9,15 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.coordinator.file.importing.StageImportCurrentAuthority;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.file.api.importing.StageImportAccess;
 import org.pangrova.file.api.importing.StageImportManifest;
 import org.pangrova.file.api.profile.StorageProfileRevision;
-import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.blob.BlobObjectId;
 import org.pangrova.filesystem.api.blob.ManagedBlobStorage;
+import org.pangrova.filesystem.api.blob.enums.ManagedMultipartDisposition;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.persistence.file.api.importing.StageImportStore;
 import org.pangrova.protocol.rest.file.StageImportSourceHttp;
 import org.pangrova.security.api.identity.UserIdentity;
@@ -46,6 +46,13 @@ public final class StageImportSourceResource {
         this.store = Objects.requireNonNull(store);
         this.authority = Objects.requireNonNull(authority);
         this.currentAnchor = Objects.requireNonNull(coordination)::requireExecutionAnchor;
+    }
+
+    /** The companion endpoint shares this exact store and live execution anchor, never a public route. */
+    public java.util.Optional<StageExactPublicationResource> exactPublication() {
+        return authority.publicationMode() == org.pangrova.common.enums.StagePublicationMode.EXACT_VERSIONED
+                ? java.util.Optional.of(new StageExactPublicationResource(store, currentAnchor))
+                : java.util.Optional.empty();
     }
 
     /** Redeems one exact private ticket for its admitted Worker. */

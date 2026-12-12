@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Record feature-level independent-process evidence from one immutable role cohort."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import subprocess
+import xml.etree.ElementTree as ET
+
+
+PACKAGE = "org.pangrova.testing.integration.e2e.speculation."
+# Each row describes what the named client scenario actually asserts.
+FEATURES = (
+    ("Iceberg on S3", "MinIO", "IndependentPhysicalDatasetE2ETest",
+     "exactPhysicalPagesResumeAcrossIndependentCoordinatorAndWorkerRestart", "Pinned physical pages survive role restarts"),
+    ("Paimon on S3", "MinIO", "IndependentMixedPhysicalDatasetE2ETest",
+     "exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses", "Fixed Paimon and Lance members reopen"),
+    ("Lance on S3", "MinIO", "IndependentLancePartitionDatasetE2ETest",
+     "retainedManifestPartitionPagesReplayAndDrainAcrossIndependentProcesses", "Retained manifest pages replay and drain"),
+    ("Iceberg and Lance on S3", "MinIO", "IndependentMixedPhysicalDatasetE2ETest",
+     "exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses", "Fixed Iceberg and Lance members reopen"),
+    ("Materialized Dataset", "local", "IndependentMaterializedDatasetE2ETest",
+     "retainedMaterializedVectorPublishesAndReplaysBoundedNativeOutput", "Retained output pages reopen"),
+    ("Materialized Dataset on OSS", "OSS wire fixture", "IndependentOssMaterializedDatasetE2ETest",
+     "isolatedRetainedSourceVectorExportsToExactOssAndReadsOriginalThroughFlight",
+     "Flight reads the original output after replacement"),
+    ("Lance managed Blob on S3", "MinIO", "IndependentManagedBlobPublicationE2ETest",
+     "actualOriginalArrowProducerAndOfficialSdkPublishAndReopenRetainedMediaVersions",
+     "Native producer, SDK publication and retained media read"),
+    ("Lance managed Blob on OSS", "OSS wire fixture", "IndependentOssManagedBlobPublicationE2ETest",
+     "privateOriginalOssHeldMediaUsesOriginalReadOwnerAndPublishesThirdGeneration",
+     "Held media preserves the original read owner through three private generations"),
+    ("Iceberg on OSS", "OSS", None, None, "Client reads a pinned Iceberg source through independent roles"),
+    ("Paimon on OSS", "OSS", None, None, "Client reads a pinned Paimon source through independent roles"),
+    ("SQL COMPACT", None, None, None, "Normal role deployment rewrites data and preserves held readers"),
+    ("Connector hot stop and start", None, None, None, "Drain and reinstall a connector in a running role"),
+)
+ROLE_EVENT = re.compile(r"^\d{2}:\d{2}:\d{2}\.\d+ \[[^\r\n]+?\] INFO\s+"
+                        r"(?:org\.pangrova\.testing\.integration\.e2e\.speculation|o\.p\.t\.i\.e\.s)"
+                        r"\.IndependentLocalProcesses -- event=local_process_spawn role=([\w-]+) pid=([1-9]\d*) manifest=[^\r\n]+? "
+                        r"manifestSha256=([0-9a-f]{64}) nativeSha256=([0-9a-f]{64})(?:\s|$)", re.MULTILINE)
+ROLES = {"coordinator", "local-worker-1", "local-worker-2", "cli"}
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def load_suite(path):
+    name = path.name[5:-4]
+    report = path.read_bytes()
+    root = ET.fromstring(report)
+    if root.tag != "testsuite" or root.get("name") != name:
+        raise ValueError(f"Unexpected test suite in {path.name}")
+    cases = root.findall("testcase")
+    counts = {"tests": len(cases), "failures": sum(c.find("failure") is not None for c in cases),
+              "errors": sum(c.find("error") is not None for c in cases),
+              "skipped": sum(c.find("skipped") is not None for c in cases)}
+    if any(root.get(key) != str(value) for key, value in counts.items()):
+        raise ValueError(f"Inconsistent test counts in {path.name}")
+    return name, path.name, hashlib.sha256(report).hexdigest(), root
+
+
+def case_observation(case, filename, checksum, manifest_hash, native_hash, origin):
+    raw_name = case.attrib["name"]
+    method = re.match(r"[A-Za-z_$][A-Za-z0-9_$]*", raw_name)
+    evidence = {"testReport": filename, "testReportSha256": checksum,
+                "method": method[0] if method else None, "seconds": float(case.attrib["time"])}
+    if not math.isfinite(evidence["seconds"]) or evidence["seconds"] < 0:
+        raise ValueError(f"Invalid duration in {filename}")
+    if sum(case.find(tag) is not None for tag in ("error", "failure", "skipped")) > 1:
+        raise ValueError(f"Conflicting outcomes in {filename}")
+    if case.find("skipped") is not None:
+        return {**evidence, "status": "skipped"}
+    roles = {}
+    for role, pid, manifest, native in ROLE_EVENT.findall(case.findtext("system-out", "")):
+        if manifest != manifest_hash or native != native_hash:
+            return {**evidence, "status": "different-runtime"}
+        roles.setdefault(role, set()).add(int(pid))
+    evidence["processes"] = {role: sorted(pids) for role, pids in sorted(roles.items())}
+    failed = case.find("failure") is not None or case.find("error") is not None
+    if failed:
+        return {**evidence, "status": "failed" if ROLES.issubset(roles) else "failed-before-topology"}
+    distinct = {pid for role in ROLES for pid in roles.get(role, ())}
+    if not ROLES.issubset(roles) or len(distinct) != sum(len(roles[r]) for r in ROLES):
+        return {**evidence, "status": "unverified-topology"}
+    return {**evidence, "status": {"local": "observed-local", "linked": "observed-linked",
+                                   "image": "passed-image"}[origin]}
+
+
+def matrix(args):
+    manifest, native = digest(args.manifest), digest(args.native_library)
+    result = {"schemaVersion": 1, "cohort": args.origin, "runtimeManifestSha256": manifest,
+              "nativeLibrarySha256": native}
+    attempt = None
+    if args.origin != "local":
+        run, retry = os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"]
+        source = os.environ["GITHUB_SHA"]
+        if not all(re.fullmatch(r"[1-9]\d*", n) for n in (run, retry)) or not re.fullmatch(r"[a-f0-9]{40}", source):
+            raise ValueError("Invalid CI run identity")
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+        if head != source:
+            raise ValueError("CI source differs from checkout")
+        entries = [line.split("=", 1) for line in args.provenance.read_text().splitlines() if line.strip()]
+        values = dict(entries)
+        if len(values) != len(entries) or any(not re.fullmatch(r"[0-9a-f]{64}", values[key])
+                                               for key in ("manifest.sha256", "native.sha256")):
+            raise ValueError("Invalid or duplicate image provenance")
+        if (values["source.commit"] != source or values.get("classifier") != "linux-x86_64"
+                or not re.fullmatch(r"[a-f0-9]{64}", values.get("bundle.sha256", ""))
+                or not re.fullmatch(r"sha256:[a-f0-9]{64}", values["image.id"])
+                or values["image.id"] != os.environ["PANGROVA_E2E_IMAGE_ID"]):
+            raise ValueError("Image provenance differs from CI source")
+        same = (values["manifest.sha256"] == manifest, values["native.sha256"] == native)
+        if same != ((True, True) if args.origin == "image" else (False, False)):
+            raise ValueError("Image and linked qualification cohorts require their own artifact identities")
+        if args.origin == "linked":
+            if args.linked_artifact.joinpath("source.commit").read_text().strip() != source:
+                raise ValueError("Linked artifact source differs from CI source")
+            if digest(args.linked_artifact / "libpangrova_native.so") != native:
+                raise ValueError("Tested library differs from linked artifact")
+        attempt = f"{run}-{retry}-{args.origin}"
+        result.update(sourceRevision=source, runId=run, runAttempt=retry,
+                      imageProvenanceSha256=digest(args.provenance),
+                      reportsUrl=f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{run}/attempts/{retry}",
+                      **{"imageId" if args.origin == "image" else "parentImageId": values["image.id"]})
+    # These versions are read from the observed inventory. Native SDK identity is bound by the library digest.
+    jars = set()
+    for line in args.manifest.read_text().splitlines():
+        entry = re.fullmatch(r"[0-9a-f]{64}  ([^\r\n]+)", line)
+        if not entry:
+            raise ValueError("Malformed runtime manifest")
+        jars.add(Path(entry[1]).name)
+    if not jars:
+        raise ValueError("Empty runtime manifest")
+    result["sdkJars"] = sorted(jar for jar in jars if re.fullmatch(
+        r"(iceberg-core|paimon-(core|bundle)|aliyun-sdk-oss|oss-java-sdk-v2|s3)-[0-9].*\.jar", jar))
+    selected = {(PACKAGE + suite, method): {"status": "not-run"}
+                for _, _, suite, method, _ in FEATURES if suite}
+    inventory = []
+    for path in sorted(args.reports.glob("TEST-*.xml")):
+        name, filename, checksum, root = load_suite(path)
+        tokens = [p.get("value") for p in root.findall("properties/property")
+                  if p.get("name") == "pangrova.acceptance.run"]
+        if attempt and tokens != [attempt]:
+            for key in selected:
+                if key[0] == name:
+                    selected[key] = {"status": "unverified-run"}
+            continue
+        for ordinal, case in enumerate(root.findall("testcase"), 1):
+            observation = case_observation(case, filename, checksum, manifest, native, args.origin)
+            outcome = next((tag for tag in ("failure", "error", "skipped") if case.find(tag) is not None), "passed")
+            inventory.append({"suite": name, "case": ordinal, "testOutcome": outcome, **observation})
+            key = (case.get("classname"), observation["method"])
+            if key in selected and name == key[0] and case.get("name") in (key[1], key[1] + "(Path)"):
+                if selected[key]["status"] != "not-run":
+                    raise ValueError(f"Ambiguous method in {filename}")
+                selected[key] = observation
+    result["methods"] = inventory
+    rows = []
+    for feature, storage, suite, method, assertion in FEATURES:
+        observation = selected[(PACKAGE + suite, method)] if suite else {"status": "no-mapped-client-test"}
+        rows.append({"feature": feature, "storage": storage, "assertion": assertion, **observation})
+    result["features"] = rows
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reports", required=True, type=Path)
+    parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument("--native-library", required=True, type=Path)
+    parser.add_argument("--origin", required=True, choices=("local", "image", "linked"))
+    parser.add_argument("--provenance", type=Path)
+    parser.add_argument("--linked-artifact", type=Path)
+    parser.add_argument("--output", required=True, type=Path)
+    args = parser.parse_args()
+    if (args.origin == "local") != (args.provenance is None):
+        parser.error("Image and linked CI captures require canonical image provenance")
+    if (args.origin == "linked") != (args.linked_artifact is not None):
+        parser.error("Linked CI captures require their independently built Native artifact")
+    report = matrix(args)
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(report, output, indent=2, sort_keys=True, allow_nan=False)
+        output.write("\n")
+
+
+if __name__ == "__main__":
+    main()

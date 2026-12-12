@@ -18,6 +18,7 @@ import org.pangrova.ai.api.enums.AiOperation;
 import org.pangrova.ai.api.capability.AiRequestConstraints;
 import org.junit.jupiter.api.Test;
 import org.pangrova.ai.api.capability.AiCapabilityDescriptor;
+import org.pangrova.ai.api.model.AiModelBindingIdentity;
 import org.pangrova.ai.api.model.AiModelDescriptor;
 import org.pangrova.ai.api.enums.Modality;
 
@@ -35,7 +36,7 @@ class EmbeddingModelBindingIdentityTest {
     @Test
     void catalogAndWorkerDescriptorsProduceSameIdentity() {
         assertThat(EmbeddingModelBindingIdentity.sha256(catalog("vault://key")))
-                .isEqualTo(EmbeddingModelBindingIdentity.sha256(worker("vault://key")));
+                .isEqualTo(workerIdentity(worker("vault://key")));
     }
 
     @Test
@@ -45,7 +46,7 @@ class EmbeddingModelBindingIdentityTest {
         assertThat(baseline).isNotEqualTo(
                 EmbeddingModelBindingIdentity.sha256(catalog("vault://rotated")));
         assertThat(baseline).isNotEqualTo(
-                EmbeddingModelBindingIdentity.sha256(workerWithPrefix("query-v2: ")));
+                workerIdentity(workerWithPrefix("query-v2: ")));
     }
 
     @Test
@@ -59,10 +60,10 @@ class EmbeddingModelBindingIdentityTest {
                 bearer.endpoint(), "", bearer.capabilities(), bearer.enabled(),
                 noAuthProperties);
 
-        assertThat(EmbeddingModelBindingIdentity.sha256(noAuth))
+        assertThat(workerIdentity(noAuth))
                 .hasSize(32)
-                .isEqualTo(EmbeddingModelBindingIdentity.sha256(noAuth))
-                .isNotEqualTo(EmbeddingModelBindingIdentity.sha256(bearer));
+                .isEqualTo(workerIdentity(noAuth))
+                .isNotEqualTo(workerIdentity(bearer));
         assertThatThrownBy(() -> new AiModelDescriptor(
                 bearer.name(), bearer.version(), bearer.provider(),
                 bearer.endpoint(), "vault://key", bearer.capabilities(),
@@ -76,6 +77,24 @@ class EmbeddingModelBindingIdentityTest {
                 bearer.enabled(), noAuthProperties))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("authentication must be canonical");
+    }
+
+    /** The identity a Worker actually advertises, computed through the runtime entry point. */
+    private static byte[] workerIdentity(AiModelDescriptor model) {
+        return AiModelBindingIdentity.sha256(model, model.capabilities().get(0));
+    }
+
+    @Test
+    void configuredDeploymentRequiresTheServingContract() {
+        AiModelDescriptor model = worker("vault://key");
+        Map<String, String> stripped = new java.util.HashMap<>(model.properties());
+        stripped.remove("embedding-dimension");
+
+        assertThatThrownBy(() -> EmbeddingModelBindingIdentity.sha256(
+                model.provider(), model.endpoint().toString(),
+                model.secretReference(), stripped))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("embedding-dimension");
     }
 
     private static EmbeddingModelDescriptor catalog(String secretReference) {

@@ -9,7 +9,7 @@ import socket
 import ssl
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, BinaryIO
 from threading import Lock
 from time import monotonic, sleep
 from uuid import uuid4
@@ -17,13 +17,17 @@ from urllib.parse import quote, urlencode
 from urllib.error import URLError
 
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
-from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, DEFAULT_COLLECTION_LIMITS,
-                      MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES, collect, remaining, require_schema_bounds, sorted_unique)
+from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
+                      DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
+                      collect, remaining, require_schema_bounds, sorted_unique)
 from ._http import RestTransport
+from ._arrow_ipc import require_ipc_output, write_ipc_batches
+from .lineage import QueryLineage
 from ._sql import bind_parameters
 from .errors import ConnectionError, PangrovaError, ProtocolError, RequestError, QueryError, _close_preserving
 from .sql_session import SqlSessionSelection, SqlSessionRevision, canonical_id, session_key, session_properties as _sql_properties
-from .models import BranchSelection, ExtendedColumnDescription, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint, authority, integer, object_value, text
+from .models import (BranchSelection, QueryHistoryStatus, QueryOwner, QueryStatus, ResultEndpoint,
+                     authority, integer, object_value, text)
 
 if TYPE_CHECKING:
     from pyarrow import RecordBatch
@@ -135,9 +139,12 @@ class Client:
                  max_batch_rows: int = 65_536,
                  catalog: str | None = None, schema: str | None = None,
                  session_properties: Mapping[str, str] | None = None,
-                 failover_urls: Sequence[str] = ()):
+                 failover_urls: Sequence[str] = (),
+                 max_retries: int = 3):
         self.timeout = _positive(timeout, "timeout")
         self.query_timeout = _positive(query_timeout, "query_timeout")
+        if type(max_retries) is not int or max_retries < 0:
+            raise ValueError("max_retries must be a non-negative integer")
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be a positive integer")
         for name, value in (("max_flight_message_bytes", max_flight_message_bytes),
@@ -152,13 +159,13 @@ class Client:
         if (flight_certificate_file is None) != (flight_key_file is None):
             raise ValueError("Flight mutual TLS requires both certificate and private key")
         self._rest = RestTransport(coordinator_url, token, username, password,
-                                   ca_file, allow_insecure, max_response_bytes)
+                                   ca_file, allow_insecure, max_response_bytes, max_retries)
         if isinstance(failover_urls, (str, bytes)) or not isinstance(failover_urls, Sequence) or len(failover_urls) > 16:
             raise ValueError("Configure at most 16 explicit Coordinator alternate origins")
         transports = [self._rest]
         for alternate in failover_urls:
             transport = RestTransport(alternate, token, username, password, ca_file,
-                                      allow_insecure, max_response_bytes)
+                                      allow_insecure, max_response_bytes, max_retries)
             if (transport.origin.split("://", 1)[0] != self._rest.origin.split("://", 1)[0]
                     or any(transport.origin == current.origin for current in transports)):
                 raise ValueError("Coordinator alternates must be distinct and use the primary transport scheme")
@@ -284,6 +291,42 @@ class Client:
             raise ProtocolError("Query history identity changed")
         return status
 
+    def lineage_by_query(self, query_id: str) -> QueryLineage:
+        """Read the own durable terminal lineage fact for an exact query ID."""
+        if not isinstance(query_id, str) or not query_id.strip():
+            raise ValueError("Lineage query ID must be nonempty text")
+        path = "/v1/lineage/query?" + urlencode({"query_id": query_id}, quote_via=quote)
+        _, payload = self._request_json("GET", path)
+        fact = QueryLineage.from_wire(payload)
+        if fact.query_id != query_id:
+            raise ProtocolError("Lineage query identity changed")
+        return fact
+
+    def lineage_by_source(self, dataset: str, *, limit: int = 20) -> tuple[QueryLineage, ...]:
+        """Read up to limit own terminal facts for an exact logical input dataset."""
+        return self._lineage_by_dataset(dataset, limit, "source")
+
+    def lineage_by_target(self, dataset: str, *, limit: int = 20) -> tuple[QueryLineage, ...]:
+        """Read up to limit own terminal facts for an exact logical output dataset."""
+        return self._lineage_by_dataset(dataset, limit, "target")
+
+    def _lineage_by_dataset(self, dataset: str, limit: int, role: str) -> tuple[QueryLineage, ...]:
+        if not isinstance(dataset, str) or not dataset.strip():
+            raise ValueError("Lineage dataset name must be nonempty text")
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Lineage query limit must be within [1, 100]")
+        path = "/v1/lineage/" + role + "?" + urlencode({"dataset": dataset, "limit": limit}, quote_via=quote)
+        _, payload = self._request_json("GET", path)
+        results = _array(payload, "results")
+        if len(results) > limit:
+            raise ProtocolError("Lineage response exceeded requested row limit")
+        facts = tuple(QueryLineage.from_wire(result) for result in results)
+        for fact in facts:
+            members = fact.inputs if role == "source" else fact.outputs
+            if not any(member.name == dataset for member in members):
+                raise ProtocolError("Lineage dataset identity changed")
+        return facts
+
     def cancel_query(self, query_id: str) -> str:
         """Cancel an own query by ID on this ingress; not physical drain."""
         status, payload = self._request_json("POST", _query_path(query_id) + "/cancel", accepted=(200, 202, 404))
@@ -405,6 +448,11 @@ class Client:
         """Resume a saved acceptance receipt without resubmitting SQL."""
         self._require_open()
         return Query(self, receipt)
+
+    def _resume_dataset_query(self, read_id: str, endpoint_wire: dict) -> Query:
+        self._require_open()
+        return _DatasetQuery(self, {"query_id": read_id, "state": "RUNNING",
+            "result_disposition": "STREAM", "result_endpoint": endpoint_wire})
 
     def open_result(self, endpoint: ResultEndpoint, *, timeout: float | None = None) -> FlightBatchStream:
         """Open one authorized Flight ticket. EOF is transport-only, not query success."""
@@ -584,11 +632,15 @@ class Client:
             storage = row["file_storage"]
             if storage is not None and data_type != "STRUCT":
                 raise ProtocolError("FILE storage declaration requires a STRUCT column")
+            write_default = row["write_default"]
+            if write_default is not None and not isinstance(write_default, str):
+                raise ProtocolError("Expected write default text")
             return ExtendedColumnDescription(column_name=text(row["column_name"], "column name"),
-                data_type=data_type, file_storage=storage)
+                data_type=data_type, file_storage=storage, write_default=write_default)
 
         return self._metadata_cursor("DESCRIBE TABLE " + _qualified_name((*namespace, table)) + " EXTENDED",
-            expected_columns=("column_name", "data_type", "file_storage"), decode=column, timeout=timeout)
+            expected_columns=("column_name", "data_type", "file_storage", "write_default"),
+            decode=column, timeout=timeout)
 
     def describe_table_extended(self, namespace: Sequence[str], table: str, *,
                                 limits: CatalogCollectionLimits = DEFAULT_COLLECTION_LIMITS,
@@ -992,7 +1044,14 @@ class Query:
             raise ProtocolError("Resultless statement changed disposition")
         if terminal.stats is None:
             return None
-        count = integer(terminal.stats.get("rows_returned"), "affected row count")
+        # rows_returned counts what a result stream delivered and says nothing about a resultless DML;
+        # only the commit's affected count answers how many rows the statement changed. A rewrite-shaped
+        # commit publishes rows without proving that number, so it is reported as unknown rather than
+        # guessed from the rows the write happened to touch.
+        count = terminal.stats.get("affected_rows")
+        if count is None:
+            return None
+        count = integer(count, "affected row count")
         if count < 0:
             raise ProtocolError("Invalid affected row count")
         return count
@@ -1004,6 +1063,33 @@ class Query:
         """Open a query's one-shot result; exhaust it to establish terminal success."""
         deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
         return self._batches_deadline(deadline)
+
+    def export_arrow_ipc(self, output: BinaryIO, *, timeout: float | None = None) -> int:
+        """Consume this one-shot result into a caller-owned Arrow IPC draft.
+
+        Returns observed rows only after Flight EOF, terminal FINISHED and
+        closure of the IPC writer. An empty result set retains its schema;
+        a resultless successful statement writes nothing and returns zero.
+        The caller publishes or discards the still-open output. On failure
+        release the entered result and request the original logical query
+        cancellation when necessary; physical drain remains independent.
+        """
+        require_ipc_output(output)
+        if self._closed or self._opened:
+            raise PangrovaError("Query handle is closed or its result has already been opened")
+        deadline = monotonic() + (self._client.query_timeout if timeout is None else _positive(timeout, "timeout"))
+        try:
+            with self._batches_deadline(deadline) as stream:
+                rows = 0 if stream.schema is None else write_ipc_batches(output, stream, stream.schema)
+                terminal = stream.terminal_status
+                if terminal is None or terminal.state != "FINISHED":
+                    raise ProtocolError("Arrow IPC export lacks confirmed query completion")
+            if monotonic() >= deadline:
+                raise TimeoutError(f"Query {self.query_id} export deadline exceeded")
+            return rows
+        except BaseException as failure:
+            _close_preserving(self.close, failure)
+            raise
 
     def _batches_deadline(self, deadline: float) -> QueryBatchStream:
         if self._closed:
@@ -1034,6 +1120,15 @@ class Query:
         return self._batch_stream
 
 
+class _DatasetQuery(Query):
+    """Observe the original Dataset read without accepting SQL session changes."""
+
+    def _observe(self, status: QueryStatus) -> None:
+        if status.branch_selection is not None:
+            raise ProtocolError("Dataset read status cannot select a SQL branch")
+        super()._observe(status)
+
+
 def _require_success(status: QueryStatus) -> None:
     if status.state in {"FAILED", "CANCELLED"}:
         raise QueryError(status.query_id, status.state, status.error)
@@ -1043,11 +1138,13 @@ class QueryBatchStream:
     """Arrow batch iterator that confirms FINISHED after reading actual EOF."""
 
     def __init__(self, query: Query, stream: FlightBatchStream | None,
-                 deadline: float, terminal: QueryStatus | None):
+                 deadline: float, terminal: QueryStatus | None, *,
+                 dataset_endpoint: ResultEndpoint | None = None):
         self._query = query
         self._stream = stream
         self._deadline = deadline
         self._terminal = terminal
+        self._dataset_endpoint = dataset_endpoint
         self._closed = False
         self.schema = stream.schema if stream is not None else None
 
@@ -1082,6 +1179,8 @@ class QueryBatchStream:
             self._closed = True
             terminal = self._query._wait_deadline("TERMINAL", self._deadline)
             _require_success(terminal)
+            if self._dataset_endpoint is not None and terminal.endpoint != self._dataset_endpoint:
+                raise ProtocolError("Dataset read completion differs from its admitted Flight result")
             self._terminal = terminal
             raise
         except BaseException as primary:

@@ -5,8 +5,11 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 
 /** Catalog-scoped port for query reads of exclusively enrolled Paimon main-branch publications. */
 public interface PaimonServingCatalog {
@@ -17,7 +20,62 @@ public interface PaimonServingCatalog {
     record Selected(PaimonRetainedPublication publication, PaimonInitialSchema seed,
             SourceCatalogDeclaration declaration) {}
 
+    /** An original registered schema and empty head, not a manufactured publication or object owner. */
+    record Initial(PaimonRetainedPublication.Root root, java.util.UUID revision,
+            PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
+        public Initial {
+            java.util.Objects.requireNonNull(root);
+            java.util.Objects.requireNonNull(revision);
+            java.util.Objects.requireNonNull(seed);
+            java.util.Objects.requireNonNull(declaration);
+            if (!root.deployment().equals(declaration.deployment())
+                    || !root.schemaFingerprint().equals(seed.fingerprint())) {
+                throw new IllegalArgumentException("Paimon initial declaration differs from its registered owner");
+            }
+        }
+    }
+
     Optional<Selected> select(SourceTableKey key, OptionalLong snapshot);
+
+    /** Independent registered Native role; original publication permissions continue to be checked separately. */
+    default boolean supportsOssLogicalRead(PaimonOssLogicalReadContract.Source source) { return false; }
+
+    /** Metadata-only empty observation; the same host must revalidate it before planning the first write. */
+    default Optional<Initial> initial(SourceTableKey key) { return Optional.empty(); }
+
+    /** Reopen only the already observed original empty declaration, never a first-write permission. */
+    default Optional<Initial> initialForRead(SourceTableKey key, Initial observed) {
+        return initial(key).filter(observed::equals);
+    }
+    /** Look up only an existing active generation hold, never acquire a new owner or use the current head. */
+    default Optional<PaimonRetainedPublication> retainedGenerationOutput(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt) {
+        throw new UnsupportedOperationException("Paimon generation retention is unsupported");
+    }
+
+    /**
+     * Existing immutable publication of this independently retained generated owner, including its
+     * terminal tombstone for idempotent release. This is never permission to acquire another root.
+     */
+    default Optional<PaimonRetainedPublication> retainedGeneratedValuePublication(SourceTableKey key, long snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity identity) {
+        throw new UnsupportedOperationException("Paimon generated snapshot retention is unsupported");
+    }
+
+    /** Paimon journal publication records the original SDK request digest, not the membership digest. */
+    static PaimonRetainedPublication requireGenerationReceipt(SourceTableKey key,
+            RetainedGenerationOutput.Receipt receipt, PaimonRetainedPublication publication) {
+        var root = publication.root();
+        if (!key.table().equals(receipt.table()) || !root.tenant().equals(key.tenant())
+                || !root.schema().equals(key.table().schema()) || !root.table().equals(key.table().table())
+                || receipt.version() != publication.snapshot()
+                || !Sha256Digests.equalSha256(receipt.fingerprint(), publication.fingerprint())
+                || !Sha256Digests.equalSha256(receipt.manifestSha256(), publication.requestSha256())) {
+            throw new IllegalStateException("Paimon generation differs from its original accepted SDK receipt");
+        }
+        return publication;
+    }
+
     List<SchemaTableName> tables(String tenant);
     void pin(PaimonRetainedPublication publication, SnapshotPinOwner owner);
     void validate(PaimonRetainedPublication publication, SnapshotPinOwner owner);
@@ -25,6 +83,7 @@ public interface PaimonServingCatalog {
     PaimonAcceptedRequest acceptedRequest(PaimonRetainedPublication publication, SnapshotPinOwner owner);
     List<CatalogObjectMembership.Receipt> members(PaimonRetainedPublication publication, SnapshotPinOwner owner,
             long start, int limit);
-    PaimonRetainedFileRead requireFile(PaimonRetainedPublication publication, SnapshotPinOwner owner,
-            PaimonRetainedFileRead.Candidate candidate);
+    /** Resolve one bounded original SDK candidate cohort in its original order. */
+    List<PaimonRetainedFileRead> requireFiles(PaimonRetainedPublication publication, SnapshotPinOwner owner,
+            List<PaimonRetainedFileRead.Candidate> candidates);
 }

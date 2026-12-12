@@ -67,6 +67,40 @@ class TableControlCatalogDeploymentTest {
     }
 
     @Test
+    void reconcileRebindsTheSameIncarnationToTheCurrentRevision() {
+        TableControlRecord original = created();
+        catalog.set(descriptor("original", 2));
+        assertAllAdmissionRejected(original);
+
+        assertThat(control.reconcileCatalogRevision("cat", descriptor("original", 2))).isOne();
+
+        assertThat(control.describe("cat", "db", "t").tableId()).contains(original.tableId());
+        assertThat(store.findById(original.tableId()).orElseThrow().catalogRevision()).isEqualTo(2);
+        assertThat(control.reconcileCatalogRevision("cat", descriptor("original", 2))).isZero();
+    }
+
+    @Test
+    void reconcileNeverRebindsARecreatedCatalog() {
+        TableControlRecord original = created();
+        catalog.set(descriptor("replacement", 1));
+
+        assertThat(control.reconcileCatalogRevision("cat", descriptor("replacement", 1))).isZero();
+
+        assertThat(store.findById(original.tableId())).contains(original);
+        assertAllAdmissionRejected(original);
+    }
+
+    @Test
+    void reconcileNeverBindsARecordThatNeverCapturedADeployment() {
+        TableControlRecord legacy = legacy(created());
+        catalog.set(descriptor("original", 2));
+
+        assertThat(control.reconcileCatalogRevision("cat", descriptor("original", 2))).isZero();
+
+        assertThat(store.findById(legacy.tableId())).contains(legacy);
+    }
+
+    @Test
     void createdReplacementGetsANewStableIdInsteadOfTheOldGovernanceIdentity() {
         TableControlRecord original = created();
         catalog.set(descriptor("replacement", 1));

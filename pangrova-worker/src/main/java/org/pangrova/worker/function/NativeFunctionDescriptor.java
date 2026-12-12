@@ -1,6 +1,6 @@
 package org.pangrova.worker.function;
 
-import org.pangrova.worker.enums.NativeFunctionType;
+import org.pangrova.worker.function.enums.NativeFunctionType;
 
 import java.util.List;
 import java.util.Objects;

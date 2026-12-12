@@ -1,6 +1,6 @@
 package org.pangrova.parser.build;
 
-import org.pangrova.parser.api.ast.SourceLocation;
+import org.pangrova.parser.api.diagnostic.SourceLocation;
 
 import java.util.IdentityHashMap;
 import java.util.Optional;

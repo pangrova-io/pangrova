@@ -1,5 +1,6 @@
 package org.pangrova.protocol.catalog;
 
+import org.pangrova.protocol.catalog.enums.PaimonStagedObjectKind;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -12,7 +13,12 @@ import java.util.Objects;
 import java.util.UUID;
 
 /** A reservation for one real SDK-generated immutable name, before its first physical submission. */
-public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long bytes, String sha256) {
+public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long bytes, String sha256,
+        PaimonStagedObjectKind kind) {
+    public PaimonStagedObject(UUID reservation, Plan plan, String uri, long bytes, String sha256) {
+        this(reservation, plan, uri, bytes, sha256, PaimonStagedObjectKind.ORDINARY);
+    }
+
     public record Plan(PaimonRetainedPublication.Root root, UUID parentRevision, long parentSnapshot,
             String fingerprint) {
         public Plan {
@@ -28,11 +34,12 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
     public PaimonStagedObject {
         Objects.requireNonNull(reservation);
         Objects.requireNonNull(plan);
+        Objects.requireNonNull(kind);
         String table = plan.root().scope().tableRoot();
         StorageObjectScope.object(URI.create(table).getScheme(), table, uri);
         if (bytes < 0 || !Sha256Digests.isSha256Hex(sha256)
                 || objectKey(uri).getBytes(StandardCharsets.UTF_8).length > 1024
-                || !eligible(uri.substring(table.length() + 1))) {
+                || !eligible(uri.substring(table.length() + 1), kind)) {
             throw new IllegalArgumentException("Not an immutable append object under this exact table");
         }
     }
@@ -46,11 +53,42 @@ public record PaimonStagedObject(UUID reservation, Plan plan, String uri, long b
 
     private static String objectKey(String uri) { return URI.create(uri).getPath().substring(1); }
 
-    private static boolean eligible(String relative) {
+    private static boolean eligible(String relative, PaimonStagedObjectKind kind) {
+        if (kind == PaimonStagedObjectKind.MOW_DELETION_VECTOR) return officialIndexName(relative);
         String first = relative.split("/", 2)[0];
         // Scope deliberately excludes direct snapshot, tag, branch and changelog authority.
         return !List.of("snapshot", "tag", "branch", "changelog", "statistics", "index").contains(first)
                 && !relative.endsWith("/LATEST") && !relative.endsWith("/EARLIEST");
+    }
+
+    /** Classifies official immutable index layout, without admitting any Worker or operation. */
+    public static boolean isMowIndexUri(Plan plan, String uri) {
+        String root = plan.root().scope().tableRoot() + "/";
+        return uri.startsWith(root) && officialIndexName(uri.substring(root.length()));
+    }
+
+    private static boolean officialIndexName(String relative) {
+        String prefix = "index/index-";
+        if (!relative.startsWith(prefix)) return false;
+        String name = relative.substring(prefix.length());
+        int separator = name.lastIndexOf('-');
+        if (separator <= 0) return false;
+        try {
+            var identity = name.substring(0, separator);
+            var counter = name.substring(separator + 1);
+            int ordinal = Integer.parseInt(counter);
+            return UUID.fromString(identity).toString().equals(identity)
+                    && ordinal >= 0 && Integer.toString(ordinal).equals(counter);
+        } catch (IllegalArgumentException invalid) {
+            return false;
+        }
+    }
+
+    /** Original ordinary write owners do not own the separately admitted maintenance index role. */
+    public void requireOrdinary() {
+        if (kind != PaimonStagedObjectKind.ORDINARY) {
+            throw new IllegalArgumentException("Expected an ordinary Paimon reservation");
+        }
     }
 
     /** Verify the originating acknowledgement against every immutable reservation field. */

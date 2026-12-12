@@ -1,0 +1,88 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
+
+import java.time.Duration;
+import java.util.Objects;
+import java.util.Optional;
+
+/**
+ * Explicit, already qualified deployment supplied by a trusted embedding owner.
+ * Neither catalog discovery nor a configuration flag grants Worker compaction authority.
+ * The owner must install its independently authenticated stage channel and provide the
+ * exact deployment/resource qualification used by the existing scheduler.
+ */
+@Internal
+public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+        WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
+        Duration leaseTtl, StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> preparedRecovery,
+        java.util.List<IcebergCompactionQualification> ordinaryIceberg,
+        java.util.List<PaimonMowCompactionQualification> paimonMow) {
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
+            StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> recovery,
+            java.util.List<IcebergCompactionQualification> ordinaryIceberg) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, recovery, ordinaryIceberg, java.util.List.of());
+    }
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
+            StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> recovery) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, recovery, java.util.List.of());
+    }
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
+            Duration leaseTtl, StageControlFactory stageControl) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, Optional.empty());
+    }
+
+    public CoordinatorCompactionDeployment {
+        ordinaryIceberg = java.util.List.copyOf(ordinaryIceberg);
+        paimonMow = java.util.List.copyOf(paimonMow);
+        Objects.requireNonNull(policy, "deployment qualification");
+        Objects.requireNonNull(grants, "qualified Worker grants");
+        Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
+        Objects.requireNonNull(stageControl, "qualified stage control");
+        Objects.requireNonNull(preparedRecovery, "prepared publication recovery qualification");
+        if (maxActiveRuns <= 0 || leaseTtl.isNegative() || leaseTtl.isZero()) {
+            throw new IllegalArgumentException("Qualified compaction requires bounded run ownership");
+        }
+    }
+
+    /**
+     * Explicit independent qualification of a fully prepared successor publication.
+     * No Worker stage qualification or static provider implicitly enables recovery.
+     */
+    @FunctionalInterface
+    public interface PreparedRecoveryPolicy {
+        boolean qualifies(org.pangrova.protocol.v2.CatalogExecutionBinding catalog, String tenant);
+
+        /** Independent same-release proof for actual metadata-only re-preparation, never implied by sealed CAS. */
+        default boolean qualifiesMetadataPreparation(org.pangrova.protocol.v2.CatalogExecutionBinding catalog,
+                String tenant) {
+            return false;
+        }
+    }
+
+    /**
+     * Starts the supplied deployment's independent, authenticated Worker control transport.
+     * Each selected format borrows its own role from the existing host; the same listener
+     * can serve independent qualified roles without sharing catalog or publication authority.
+     * Startup must be atomic: a factory failure must close any partially opened resources.
+     */
+    @FunctionalInterface
+    public interface StageControlFactory {
+        StageControlLifetime start(CoordinatorStageServices roles);
+    }
+
+    /** Actual stage transport lifetime: close seals admission and joins every admitted call. */
+    @FunctionalInterface
+    public interface StageControlLifetime extends AutoCloseable {
+        @Override
+        void close();
+    }
+}

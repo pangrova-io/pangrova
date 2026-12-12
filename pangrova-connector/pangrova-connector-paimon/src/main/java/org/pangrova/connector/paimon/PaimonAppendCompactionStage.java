@@ -1,17 +1,26 @@
 package org.pangrova.connector.paimon;
 
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.append.AppendCompactTask;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.operation.BaseAppendFileStoreWrite;
+import org.apache.paimon.operation.FileSystemWriteRestore;
+import org.apache.paimon.operation.KeyValueFileStoreWrite;
+import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.sink.CommitMessage;
+import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.sink.TableWriteImpl;
+import org.pangrova.connector.paimon.enums.PaimonCompactionPlanAlgorithm;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CancellationException;
@@ -20,7 +29,7 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * One private plain-append SDK stage. It owns its synchronous compaction writer,
+ * One private SDK compaction stage. It owns its synchronous compaction writer,
  * explicitly supplied SDK executor and local spill. The already admitted table
  * and exact FileIO remain borrowed: the format's future physical stage owner
  * must also independently join that provider before reporting Worker exit.
@@ -35,10 +44,21 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     private final Snapshot parent;
     private final List<PaimonManifestClosure.DataFile> expected;
     private final BinaryRow partition;
+    private final int bucket;
+    private final int totalBuckets;
     private final List<DataFileMeta> inputs;
     private final String commitUser;
     private final Path spillDirectory;
     private final PaimonCompactionGroupBudget budget;
+    private final PaimonCompactionPlanAlgorithm algorithm;
+    private final KeyedInput keyed;
+
+    private sealed interface KeyedInput permits FixedKeyInput, MowInput {}
+
+    private record MowInput(PaimonMowCompactionEffects.Group group, long maxRowBytes) implements KeyedInput {}
+
+    private record FixedKeyInput(PaimonManifestClosure.FixedPrimaryKeySelection original, long maxRowBytes)
+            implements KeyedInput {}
 
     private volatile boolean cancellationRequested;
     private boolean started;
@@ -50,6 +70,22 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
     PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
             BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory,
             PaimonCompactionGroupBudget budget) {
+        this(table, parent, expected, partition, inputs, commitUser, spillDirectory, budget,
+                PaimonCompactionPlanAlgorithm.COMPLETE_GROUP);
+    }
+
+    PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent, List<PaimonManifestClosure.DataFile> expected,
+            BinaryRow partition, List<DataFileMeta> inputs, String commitUser, Path spillDirectory,
+            PaimonCompactionGroupBudget budget, PaimonCompactionPlanAlgorithm algorithm) {
+        this(table, parent, expected, partition, inputs, commitUser, spillDirectory, budget, algorithm, null);
+    }
+
+    private PaimonAppendCompactionStage(FileStoreTable table, Snapshot parent,
+            List<PaimonManifestClosure.DataFile> expected, BinaryRow partition, List<DataFileMeta> inputs,
+            String commitUser, Path spillDirectory, PaimonCompactionGroupBudget budget,
+            PaimonCompactionPlanAlgorithm algorithm, KeyedInput keyed) {
+        this.algorithm = Objects.requireNonNull(algorithm);
+        this.keyed = keyed;
         this.table = Objects.requireNonNull(table);
         this.parent = Objects.requireNonNull(parent);
         this.budget = Objects.requireNonNull(budget);
@@ -58,9 +94,69 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
         this.expected = List.copyOf(expected);
         this.partition = Objects.requireNonNull(partition).copy();
+        this.bucket = expected.get(0).bucket();
+        this.totalBuckets = expected.get(0).totalBuckets();
         this.inputs = List.copyOf(inputs);
         this.commitUser = Objects.requireNonNull(commitUser);
         this.spillDirectory = Objects.requireNonNull(spillDirectory);
+    }
+
+    /** A private first-cohort fixed-key stage, without granting any retained deployment or storage authority. */
+    static PaimonAppendCompactionStage fixedPrimaryKey(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.FixedPrimaryKeySelection original, byte[] wire, String digest,
+            String commitUser, Path spillDirectory, PaimonCompactionGroupBudget budget,
+            long maxRowBytes, Runnable checkpoint) throws IOException {
+        if (maxRowBytes <= 0) throw new IOException("Fixed primary-key proof needs an explicit row bound");
+        var decoded = PaimonCompactionGroupCodec.decodeFixedPrimaryKey(table, parent, original, wire, digest,
+                checkpoint);
+        var expected = new ArrayList<PaimonManifestClosure.DataFile>();
+        for (var file : decoded.files()) {
+            checkpoint.run();
+            var actual = PaimonCompactionMaintenance.buildDataFile(table, decoded.partition(), decoded.bucket(),
+                    decoded.totalBuckets(), file);
+            if (!actual.equals(original.physical().dataFiles().get(actual.uri()))) {
+                throw new IOException("Fixed primary-key stage differs from its original physical inventory");
+            }
+            expected.add(actual);
+        }
+        return new PaimonAppendCompactionStage(table, parent, expected, decoded.partition(), decoded.files(),
+                commitUser, spillDirectory, budget, PaimonCompactionPlanAlgorithm.COMPLETE_GROUP,
+                new FixedKeyInput(original, maxRowBytes));
+    }
+
+    /** Private official fixed MOW stage; the host supplies the original typed output reservation. */
+    static PaimonAppendCompactionStage fixedMow(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.MowSelection original, int bucket, String commitUser, Path spillDirectory,
+            PaimonCompactionGroupBudget budget, long maxRowBytes, Runnable checkpoint) throws IOException {
+        var group = PaimonMowCompactionEffects.group(table, parent, original, bucket,
+                budget.maxInputObjects(), budget.maxInputBytes(), checkpoint);
+        return newMowStage(table, parent, original, group, commitUser, spillDirectory, budget, maxRowBytes);
+    }
+
+    record OriginalMowGroup(org.pangrova.connector.api.compaction.CompactionPlan.Group issued,
+            PaimonRetainedObjects retained, org.pangrova.protocol.catalog.CatalogObjectMembership.Scope scope) {}
+
+    static PaimonAppendCompactionStage fixedMow(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.MowSelection original, OriginalMowGroup source, String commitUser,
+            Path spillDirectory, PaimonCompactionGroupBudget budget, long maxRowBytes, Runnable checkpoint)
+            throws IOException {
+        var reference = org.pangrova.protocol.catalog.PaimonMowCompactionReference.fromOriginalGroup(source.issued())
+                .orElseThrow(() -> new IOException("Expected the original fixed MOW compaction group"));
+        var group = PaimonMowCompactionEffects.group(table, parent, original, reference.bucket(),
+                budget.maxInputObjects(), budget.maxInputBytes(), checkpoint);
+        PaimonMowCompactionGroupCodec.require(source.issued(), PaimonMowCompactionGroupCodec.reference(
+                table, parent, group, source.retained(), source.scope(), checkpoint));
+        checkpoint.run();
+        return newMowStage(table, parent, original, group, commitUser, spillDirectory, budget, maxRowBytes);
+    }
+
+    private static PaimonAppendCompactionStage newMowStage(FileStoreTable table, Snapshot parent,
+            PaimonManifestClosure.MowSelection original, PaimonMowCompactionEffects.Group group, String commitUser,
+            Path spillDirectory, PaimonCompactionGroupBudget budget, long maxRowBytes) throws IOException {
+        if (maxRowBytes <= 0) throw new IOException("MOW stage requires its original logical row bound");
+        return new PaimonAppendCompactionStage(table, parent, original.bucketFiles(group.bucket()),
+                BinaryRow.EMPTY_ROW, group.files(), commitUser, spillDirectory, budget,
+                PaimonCompactionPlanAlgorithm.COMPLETE_GROUP, new MowInput(group, maxRowBytes));
     }
 
     /** Actual SDK effect and observed object counts, not durable output or exit evidence. */
@@ -74,8 +170,16 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         started = true;
         Runnable active = () -> requireRunning(requireActive);
         active.run();
-        PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, 0, -1, inputs);
-        var original = budget.measureInput(table.fileIO(), expected, active);
+        if (keyed instanceof MowInput mow) {
+            requireMowOriginal(mow);
+        } else if (keyed instanceof FixedKeyInput fixed) {
+            fixed.original().requireOriginal(table, parent);
+        } else {
+            PaimonCompactionStageMessage.requireOriginalInputs(table, parent, expected, partition, bucket, totalBuckets,
+                    inputs);
+        }
+        var original = keyed instanceof MowInput mow ? budget.measureMowInput(table.fileIO(), mow.group().inputs(),
+                active) : budget.measureInput(table.fileIO(), expected, active);
         active.run();
         try {
             // Own the SDK executor explicitly. The default SDK close calls
@@ -83,16 +187,27 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
             compactExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
                     new ArrayBlockingQueue<>(1));
             spill = new IOManagerImpl(spillDirectory.toString());
-            writer = table.newWrite(commitUser);
+            // The fixed plan admits a complete, bounded group of at least two files.
+            // The SDK's default full compaction may skip groups with fewer than three
+            // files. Only this exact maintenance writer must rewrite the full group,
+            // including when ingestion disables compaction.
+            var writerTable = algorithm == PaimonCompactionPlanAlgorithm.COMPLETE_GROUP
+                    && table.bucketMode() == BucketMode.HASH_FIXED
+                    ? table.copy(Map.of(CoreOptions.WRITE_ONLY.key(), "false",
+                            CoreOptions.COMPACTION_FORCE_REWRITE_ALL_FILES.key(), "true")) : table;
+            writer = writerTable.newWrite(commitUser);
             writer.withCompactExecutor(compactExecutor).withIOManager(spill);
-            if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
-                throw new IOException("Paimon SDK writer differs from the plain append stage");
+            if (table.bucketMode() == BucketMode.HASH_FIXED) {
+                // SDK default restore searches mutable filesystem snapshots.
+                // The admitted catalog-backed source exposes the exact parent only.
+                writer.withWriteRestore(new FileSystemWriteRestore(writerTable.coreOptions(),
+                        writerTable.snapshotManager(), writerTable.store().newScan(),
+                        writerTable.store().newIndexFileHandler(), parent.id()));
             }
-            active.run();
-            var message = new AppendCompactTask(partition, inputs).doCompact(table, append);
-            active.run();
-            var encoded = PaimonCompactionStageMessage.encode(table, parent, expected, message);
-            var produced = budget.measureOutput(table.fileIO(), encoded.produced(), active);
+            var encoded = executeWriter(active);
+            var produced = keyed instanceof MowInput ? budget.measureMowOutput(table.fileIO(),
+                    encoded.mow().orElseThrow().effect().physicalOutputs(), active)
+                    : budget.measureOutput(table.fileIO(), encoded.produced(), active);
             active.run();
             return new Result(encoded, original, produced);
         } catch (RuntimeException | Error failure) {
@@ -102,6 +217,67 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         } catch (Exception failure) {
             throw sdkFailure("Paimon SDK append compaction failed", failure);
         }
+    }
+
+    private void requireMowOriginal(MowInput mow) throws IOException {
+        var original = mow.group();
+        if (!original.tableRoot().equals(table.location().toString()) || original.snapshotId() != parent.id()
+                || original.schemaId() != parent.schemaId() || !PaimonRetainedMowScan.supports(table)) {
+            throw new IOException("MOW stage differs from its original immutable SDK cohort");
+        }
+    }
+
+    private PaimonCompactionStageMessage.Encoded executeWriter(Runnable active) throws Exception {
+        active.run();
+        if (keyed instanceof MowInput mow) {
+            if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
+                throw new IOException("Paimon SDK writer differs from the qualified fixed MOW stage");
+            }
+            var message = compactFullBucket();
+            active.run();
+            return PaimonCompactionStageMessage.encodeMow(table, parent, mow.group(), message, spill,
+                    mow.maxRowBytes(), active);
+        }
+        if (keyed instanceof FixedKeyInput fixed) {
+            if (!(writer.getWrite() instanceof KeyValueFileStoreWrite)) {
+                throw new IOException("Paimon SDK writer differs from the qualified fixed-key stage");
+            }
+            var message = compactFullBucket();
+            active.run();
+            return PaimonCompactionStageMessage.encodeFixedPrimaryKey(table, parent, fixed.original(), bucket,
+                    message, spill, fixed.maxRowBytes(), active);
+        }
+        if (!(writer.getWrite() instanceof BaseAppendFileStoreWrite append)) {
+            throw new IOException("Paimon SDK writer differs from the plain append stage");
+        }
+        var message = compact(append);
+        active.run();
+        return PaimonCompactionStageMessage.encode(table, parent, expected, message);
+    }
+
+    private CommitMessage compact(BaseAppendFileStoreWrite append) throws Exception {
+        if (algorithm == PaimonCompactionPlanAlgorithm.FIXED_SEQUENCE) {
+            if (table.bucketMode() != BucketMode.HASH_FIXED) {
+                throw new IOException("Paimon fixed sequence rewrite requires a fixed append bucket");
+            }
+            return PaimonFixedSequenceCompaction.rewrite(append, partition, bucket, totalBuckets, inputs);
+        }
+        if (table.bucketMode() == BucketMode.BUCKET_UNAWARE) {
+            return new AppendCompactTask(partition, inputs).doCompact(table, append);
+        }
+        // Fixed buckets use the official full bucket writer, not the
+        // partition-only AppendCompactTask (which always targets bucket zero).
+        return compactFullBucket();
+    }
+
+    private CommitMessage compactFullBucket() throws Exception {
+        writer.compact(partition, bucket, true);
+        var messages = writer.prepareCommit().stream()
+                .filter(message -> !(message instanceof CommitMessageImpl impl) || !impl.isEmpty()).toList();
+        if (messages.size() != 1) {
+            throw new IOException("Fixed Paimon bucket did not produce one exact compact effect");
+        }
+        return messages.get(0);
     }
 
     /** Cancellation is cooperative; the SDK may still be running until execute actually exits. */
@@ -116,7 +292,14 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
     }
 
-    /** Retry the same resources after an incomplete close; never discard an unresolved owner. */
+    /**
+     * Retry the same resources after an incomplete close; never discard an unresolved owner.
+     *
+     * <p>The writer borrows the executor and spill owner. Shutdown is only a request, not proof
+     * that the executor has exited. Keep every still-borrowed resource until its owner is closed
+     * and the actual executor termination is observed. A later close retries the remaining owners.
+     * The bounded executor shutdown fallback is retained without treating it as a completed join.</p>
+     */
     @Override
     public synchronized void close() throws IOException {
         closing = true;
@@ -144,10 +327,14 @@ final class PaimonAppendCompactionStage implements AutoCloseable {
         }
         try {
             if (!compactExecutor.awaitTermination(JOIN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
+                // The SDK pool is not a daemon pool: without a force-stop an unfinished compaction
+                // task keeps running after the stage is abandoned and outlives the Worker task.
+                compactExecutor.shutdownNow();
                 throw new IOException("Paimon SDK compact executor has not exited");
             }
             compactExecutor = null;
         } catch (InterruptedException failure) {
+            compactExecutor.shutdownNow();
             throw sdkFailure("Interrupted while joining the Paimon SDK compact executor", failure);
         }
     }

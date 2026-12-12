@@ -1,6 +1,9 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
+
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 
 import java.util.Optional;
@@ -35,6 +38,11 @@ public interface ConnectorOutputTableHandle {
         return "UNKNOWN";
     }
 
+    /** This original allocation may be published only by its qualified host SDK runtime. */
+    default boolean requiresOriginalSdkPublication() {
+        return false;
+    }
+
     /** Whether CDC row changes must be applied together in one ordered source range. */
     default boolean requiresSingleCdcRange() {
         return false;
@@ -55,6 +63,37 @@ public interface ConnectorOutputTableHandle {
      * @return immutable dataset allocation, or empty for connector PageSink writes
      */
     default Optional<NativeWriteAllocation> nativeWriteAllocation() {
+        return Optional.empty();
+    }
+
+    /** Explicit Native physical schema contract; never inferred from ordinary column names. */
+    default NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
+        return NativeDatasetSchemaProfile.STANDARD;
+    }
+
+    /** Private original input allocation from the connector's frozen media schema, if explicitly issued. */
+    default Optional<NativeOriginalArrowInputAllocation> nativeOriginalArrowInputAllocation() {
+        return Optional.empty();
+    }
+
+    /** Opt-in to one bounded ordinary file, distinct from the private original-input producer. */
+    default Optional<NativeDatasetFileLimits> nativeDatasetFileLimits() {
+        return Optional.empty();
+    }
+
+    /** Exact ordered declared columns retained by the original ordinary Dataset handle. */
+    default java.util.List<org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column>
+            nativeDatasetFileColumns() {
+        return java.util.List.of();
+    }
+
+    /** Exact accepted manifest version for an original ordinary APPEND, never a new storage authority. */
+    default Optional<ExactObjectRevision> nativeDatasetFileBaseRevision() {
+        return Optional.empty();
+    }
+
+    /** Exact format-owned source state captured by the original ordinary bounded file allocation. */
+    default Optional<SourceTableState> nativeDatasetFileSource() {
         return Optional.empty();
     }
 

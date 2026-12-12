@@ -4,9 +4,13 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import RawIOBase
 import json
+from pathlib import Path
+import ssl
 from threading import Thread
-from time import sleep
+from tempfile import TemporaryFile
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
 from weakref import ref
@@ -16,17 +20,29 @@ import pyarrow.flight as flight
 
 from pangrova.client import Client, QueryBatchStream
 from pangrova.errors import ProtocolError, RequestError, QueryError
-from pangrova.dataset import DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest
-from pangrova.dataset_client import get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range, get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status
+from pangrova.dataset import (DatasetRangeCheckpoint, DatasetRangeExpired, DatasetReadError, DatasetRangeRequest,
+                              DatasetSourceVersion, MaterializedDatasetManifest, SnapshotDatasetManifest)
+from pangrova.dataset_client import (get_materialized_dataset_manifest, open_dataset_range, iter_dataset_range,
+                                     get_snapshot_dataset_manifest, open_snapshot_dataset, get_dataset_version_status,
+                                     get_dataset_manifest, iter_dataset_batches, next_dataset_page, iter_dataset_pages,
+                                     export_dataset_range_arrow_ipc, export_snapshot_dataset_arrow_ipc,
+                                     export_logical_dataset_range_arrow_ipc)
 
 
 class FixtureFlight(flight.FlightServerBase):
-    def __init__(self):
-        super().__init__(location="grpc://127.0.0.1:0")
+    def __init__(self, tls=None):
+        self.endpoint_protocol = "grpc" if tls is None else "grpc+tls"
+        self.endpoint_host = "127.0.0.1" if tls is None else "localhost"
+        if tls is None:
+            super().__init__(location="grpc://127.0.0.1:0")
+        else:
+            super().__init__(location="grpc+tls://127.0.0.1:0", tls_certificates=[tls])
         self.calls = 0
         self.rows = [0, 1, 2]
         self.extra_rows = []
         self.label_bytes = 0
+        self.label_metadata = None
+        self.schema_metadata = None
 
     def do_get(self, context, ticket):
         self.calls += 1
@@ -36,7 +52,9 @@ class FixtureFlight(flight.FlightServerBase):
         values = self.rows[int(start):int(stop)] + self.extra_rows
         if self.label_bytes:
             # Generate one genuinely large variable-width Arrow batch at a time.
-            schema = pa.schema([("id", pa.int64()), ("label", pa.binary())])
+            schema = pa.schema([pa.field("id", pa.int64()),
+                                pa.field("label", pa.binary(), metadata=self.label_metadata)],
+                               metadata=self.schema_metadata)
             def batches():
                 for i in range(0, len(values), 2):
                     ids = values[i:i + 2]
@@ -44,17 +62,22 @@ class FixtureFlight(flight.FlightServerBase):
                         bytes([value % 251]) * self.label_bytes for value in ids], pa.binary())], schema=schema)
             return flight.GeneratorStream(schema, batches())
         batches = [pa.record_batch({"id": values[index:index + 2]}) for index in range(0, len(values), 2)]
-        return flight.RecordBatchStream(pa.Table.from_batches(batches))
+        return flight.RecordBatchStream(pa.Table.from_batches(batches, schema=pa.schema([("id", pa.int64())])))
 
 
 class FixtureRest:
-    def __init__(self, flight_server):
+    def __init__(self, flight_server, tls=None):
         self.flight_server = flight_server
+        self.tls = tls
         self.events = []
         self.authorizations = []
         self.opened = 0
         self.segments = [(0, 3, 1024)]
         self.plan_changes = {}
+        self.qualification_members = []
+        self.qualification_member_pages = []
+        self.qualification_pages = []
+        self.physical_pages = []
         self.plan_echo_changes = {}
         now = datetime.now(timezone.utc)
         self.retention = int((now + timedelta(minutes=10)).timestamp() * 1000)
@@ -72,6 +95,8 @@ class FixtureRest:
         self.echo_changes = {}
         self.close_status = 204
         self.snapshot_state = "FINISHED"
+        self.snapshot_terminal_stream_mode = "exact"
+        self.snapshot_endpoint = None
         self.range_state = "FINISHED"
         self.range_states = []
         self.range_observations = []
@@ -94,8 +119,14 @@ class FixtureRest:
             def do_GET(self):
                 owner.events.append(("GET", self.path))
                 if self.path.startswith("/v1/query/fixture-snapshot/state"):
+                    endpoint = owner.snapshot_endpoint
+                    if owner.snapshot_terminal_stream_mode == "different-stream":
+                        endpoint = endpoint | {"ticket": "fixture-other-attempt"}
+                    stream = owner.snapshot_state == "FINISHED" and owner.snapshot_terminal_stream_mode != "resultless"
                     self._send(200, {"query_id": "fixture-snapshot", "state": owner.snapshot_state,
-                                     "result_disposition": "NONE", "version": 2, "drained": True,
+                                     "result_disposition": "STREAM" if stream else "NONE",
+                                     "version": 2, "drained": True,
+                                     **({"result_endpoint": endpoint} if stream else {}),
                                      **({"error": {"code": "FIXTURE_FAILURE"}} if owner.snapshot_state == "FAILED" else {})})
                     return
                 if self.path.startswith("/v1/query/fixture-read-"):
@@ -111,27 +142,58 @@ class FixtureRest:
                                          "message": "Exact read owner unavailable"})
                         return
                     terminal = state in ("FINISHED", "FAILED", "CANCELLED")
+                    stream = state not in ("FAILED", "CANCELLED")
                     self._send(200, {"query_id": read_id, "state": state,
-                                     "result_disposition": "NONE" if terminal else "STREAM",
+                                     "result_disposition": "STREAM" if stream else "NONE",
                                      "version": len(owner.range_observations), "drained": terminal,
-                                     **({} if terminal else {"result_endpoint": owner.range_endpoints[read_id]}),
+                                     **({"result_endpoint": owner.range_endpoints[read_id]} if stream else {}),
                                      **({"error": {"code": "FIXTURE_FAILURE"}} if state == "FAILED" else {})})
                     return
-                if self.path != "/v1/training-datasets/lake/training/samples/versions/7":
+                version_path = "/v1/training-datasets/lake/training/samples/versions/7"
+                if self.path == version_path + "?includeArrowSchema=true":
+                    owner.authorizations.append((self.path, self.headers.get("Authorization")))
+                    self._send(200, owner.manifest | getattr(owner, "schema_response", {}))
+                elif self.path != version_path:
                     self._send(404, {"code": "NOT_FOUND"})
                 else:
                     self._send(200, owner.manifest)
+
+            def _send_physical_page(self, response):
+                opened = response.get("read", {})
+                read_id = opened.get("readId")
+                endpoint = opened.get("resultEndpoint")
+                if read_id == "fixture-snapshot":
+                    owner.snapshot_endpoint = endpoint
+                elif read_id is not None and endpoint is not None:
+                    owner.range_endpoints[read_id] = endpoint
+                self._send(200, response)
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.events.append(("POST", self.path, body))
                 owner.authorizations.append((self.path, self.headers.get("Authorization")))
+                if self.path.endswith("/qualification/physical-members") and owner.qualification_member_pages:
+                    self._send(200, owner.qualification_member_pages.pop(0))
+                    return
+                if self.path.endswith("/qualification/physical-member") and owner.qualification_members:
+                    self._send(200, owner.qualification_members.pop(0))
+                    return
+                if self.path.endswith("/qualification/physical-page") and owner.qualification_pages:
+                    self._send_physical_page(owner.qualification_pages.pop(0))
+                    return
+                if (self.path.endswith("/physical-page") and "/qualification/" not in self.path
+                        and owner.physical_pages):
+                    self._send_physical_page(owner.physical_pages.pop(0))
+                    return
                 if self.path.endswith("/open-snapshot"):
                     owner.opened += 1
+                    owner.snapshot_endpoint = {
+                        "host": owner.flight_server.endpoint_host, "port": owner.flight_server.port,
+                        "ticket": "fixture-range-ticket:0:3", "protocol": owner.flight_server.endpoint_protocol,
+                    }
                     self._send(200, {"manifestSha256": body["manifestSha256"], "readId": "fixture-snapshot",
                                      "admissionDeadlineEpochMs": owner.read_expiry,
-                                     "resultEndpoint": {"host": "127.0.0.1", "port": owner.flight_server.port,
-                                                        "ticket": "fixture-range-ticket:0:3", "protocol": "grpc"}})
+                                     "resultEndpoint": owner.snapshot_endpoint})
                     return
                 if self.path == "/v1/training-datasets/next-page":
                     start, stop = body["start"], body["stop"]
@@ -154,8 +216,8 @@ class FixtureRest:
                 owner.opened += 1
                 ticket = f'fixture-range-ticket:{body["start"]}:{body["stop"]}'
                 read_id = f"fixture-read-{owner.opened}"
-                endpoint = {"host": "127.0.0.1", "port": owner.flight_server.port,
-                            "ticket": ticket, "protocol": "grpc"}
+                endpoint = {"host": owner.flight_server.endpoint_host, "port": owner.flight_server.port,
+                            "ticket": ticket, "protocol": owner.flight_server.endpoint_protocol}
                 owner.range_endpoints[read_id] = endpoint
                 self._send(200, {"range": dict(body) | owner.echo_changes, "readId": read_id,
                                  "expiresAtEpochMs": owner.read_expiry_overrides.get(owner.opened, owner.read_expiry),
@@ -170,6 +232,10 @@ class FixtureRest:
                     self._send(404, {"code": "NOT_FOUND"})
 
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls is not None:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.load_cert_chain(*tls)
+            self.http.socket = context.wrap_socket(self.http.socket, server_side=True)
         self.thread = Thread(target=self.http.serve_forever)
         self.thread.start()
 
@@ -179,7 +245,11 @@ class FixtureRest:
         self.thread.join()
 
     def client(self, token=None):
-        return Client(f"http://127.0.0.1:{self.http.server_port}", token=token, allow_insecure=True)
+        if self.tls is None:
+            return Client(f"http://127.0.0.1:{self.http.server_port}", token=token, allow_insecure=True)
+        cert, _ = self.tls
+        return Client(f"https://localhost:{self.http.server_port}", token=token,
+                      ca_file=cert, flight_ca_file=cert)
 
 
 class DatasetClientTest(unittest.TestCase):
@@ -214,6 +284,247 @@ class DatasetClientTest(unittest.TestCase):
                                "manifestSha256": "a" * 64, "split": "all", "epoch": 0,
                                "orderVersion": "artifact-manifest-order-v1", "start": 0, "stop": 3,
                                "columns": ["id"]})
+
+    def test_materialized_page_arrow_ipc_export_preserves_rows_and_caller_owned_file(self):
+        request = self._request()
+        with self.rest.client() as client:
+            for start in (0, 1):
+                with self.subTest(start=start), TemporaryFile("w+b") as output:
+                    page = next_dataset_page(client, replace(request, start=start))
+                    self.assertEqual(export_dataset_range_arrow_ipc(client, page.request, output), 3 - start)
+                    self.assertFalse(output.closed)
+                    output.seek(0)
+                    with pa.ipc.open_stream(output) as reader:
+                        self.assertEqual(reader.schema, pa.schema([("id", pa.int64())]))
+                        self.assertEqual(reader.read_all().to_pydict(), {"id": list(range(start, 3))})
+        self.assertEqual(self.flight_server.calls, 2)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE"])
+        self.assertEqual(self.rest.range_observations,
+                         [("fixture-read-1", "FINISHED"), ("fixture-read-2", "FINISHED")])
+
+    def test_arrow_ipc_exports_complete_short_writes_to_caller_owned_stream(self):
+        class BoundedOutput(RawIOBase):
+            # Ordinary synchronous non-seekable output may commit only a prefix.
+            def __init__(self, target):
+                self.target = target
+                self.short_writes = 0
+
+            def writable(self):
+                return True
+
+            def write(self, data):
+                count = self.target.write(memoryview(data)[:17])
+                if count < len(data):
+                    self.short_writes += 1
+                return count
+
+        self.flight_server.rows = list(range(6))
+        self.rest.manifest["splitRowCounts"]["all"] = 6
+        self.rest.segments = [(0, 2, 40 * 1024 * 1024), (2, 4, 40 * 1024 * 1024),
+                              (4, 6, 40 * 1024 * 1024)]
+        request = self._request()
+        with self.rest.client() as client:
+            page = next_dataset_page(client, request)
+            with TemporaryFile("w+b") as target:
+                output = BoundedOutput(target)
+                rows = export_dataset_range_arrow_ipc(client, page.request, output)
+                self.assertEqual(rows, 2)
+                self.assertFalse(output.closed)
+                self.assertFalse(target.closed)
+                self.assertGreater(output.short_writes, 0)
+                target.seek(0)
+                with pa.ipc.open_stream(target) as reader:
+                    self.assertEqual(reader.read_all().to_pydict(), {"id": [0, 1]})
+
+        with TemporaryFile("w+b") as target:
+            output = BoundedOutput(target)
+            self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 6)
+            self.assertFalse(output.closed)
+            self.assertFalse(target.closed)
+            self.assertGreater(output.short_writes, 0)
+            target.seek(0)
+            with pa.ipc.open_stream(target) as reader:
+                self.assertEqual(reader.read_all().to_pydict(), {"id": list(range(6))})
+
+        with self.rest.client() as client, TemporaryFile("w+b") as target:
+            snapshot = self._snapshot(client)
+            self.flight_server.rows = [0, 1, 2]
+            output = BoundedOutput(target)
+            self.assertEqual(export_snapshot_dataset_arrow_ipc(client, snapshot, output), 3)
+            self.assertFalse(output.closed)
+            self.assertFalse(target.closed)
+            self.assertGreater(output.short_writes, 0)
+            target.seek(0)
+            with pa.ipc.open_stream(target) as reader:
+                self.assertEqual(reader.read_all().to_pydict(), {"id": [0, 1, 2]})
+        self.assertEqual(self.flight_server.calls, 5)
+        self.assertEqual(sum(e[0] == "DELETE" for e in self.rest.events), 5)
+
+    def test_native_arrow_output_remains_caller_owned(self):
+        request = self._request()
+        output = pa.BufferOutputStream()
+        self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 3)
+        self.assertFalse(output.closed)
+        with pa.ipc.open_stream(output.getvalue()) as reader:
+            self.assertEqual(reader.read_all().to_pydict(), {"id": [0, 1, 2]})
+
+    def test_framework_neutral_logical_pages_preserve_arrow_types_and_field_metadata(self):
+        self.flight_server.rows = list(range(8))
+        self.flight_server.label_bytes = 17
+        self.flight_server.label_metadata = {b"fixture.media": b"synthetic"}
+        self.flight_server.schema_metadata = {b"fixture.dataset": b"version-7"}
+        self.rest.manifest["splitRowCounts"]["all"] = 8
+        self.rest.segments = [(0, 3, 40 * 1024 * 1024), (3, 6, 35 * 1024 * 1024), (6, 8, 35 * 1024 * 1024)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 1, 8, ("id", "label"))
+        expected_schema = pa.schema([pa.field("id", pa.int64()),
+                                     pa.field("label", pa.binary(), metadata=self.flight_server.label_metadata)],
+                                    metadata=self.flight_server.schema_metadata)
+        observed = []
+        with iter_dataset_batches(self.rest.client, request) as stream:
+            for start, stop, batch in stream:
+                self.assertTrue(batch.schema.equals(expected_schema, check_metadata=True))
+                self.assertEqual(batch.column("id").to_pylist(), list(range(start, stop)))
+                self.assertEqual(batch.column("label").to_pylist(), [bytes([i]) * 17 for i in range(start, stop)])
+                observed.extend(range(start, stop))
+        self.assertEqual(observed, list(range(1, 8)))
+        self.assertEqual(self.flight_server.calls, 3)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE",
+                          "POST", "POST", "GET", "DELETE"])
+
+    def test_logical_range_arrow_ipc_export_uses_one_draft_across_verified_pages(self):
+        self.flight_server.rows = list(range(6))
+        self.flight_server.label_bytes = 13
+        self.flight_server.label_metadata = {b"fixture.media": b"synthetic"}
+        self.flight_server.schema_metadata = {b"fixture.dataset": b"version-7"}
+        self.rest.manifest["splitRowCounts"]["all"] = 6
+        self.rest.segments = [(0, 2, 40 * 1024 * 1024), (2, 5, 35 * 1024 * 1024), (5, 6, 35 * 1024 * 1024)]
+        with self.rest.client() as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 1, 6, ("id", "label"))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        with TemporaryFile("w+b") as output:
+            self.assertEqual(export_logical_dataset_range_arrow_ipc(self.rest.client, request, output), 5)
+            self.assertFalse(output.closed)
+            output.seek(0)
+            with pa.ipc.open_stream(output) as reader:
+                expected_schema = pa.schema([pa.field("id", pa.int64()),
+                                             pa.field("label", pa.binary(),
+                                                      metadata=self.flight_server.label_metadata)],
+                                            metadata=self.flight_server.schema_metadata)
+                self.assertTrue(reader.schema.equals(expected_schema, check_metadata=True))
+                self.assertEqual(reader.read_all().to_pydict(),
+                                 {"id": list(range(1, 6)), "label": [bytes([i]) * 13 for i in range(1, 6)]})
+        self.assertEqual(checkpoint.next_position, request.start)
+        self.assertEqual(self.flight_server.calls, 3)
+        self.assertEqual([event[0] for event in self.rest.events],
+                         ["GET", "POST", "POST", "GET", "DELETE", "POST", "POST", "GET", "DELETE",
+                          "POST", "POST", "GET", "DELETE"])
+        plans = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/next-page"]
+        reads = [event[2] for event in self.rest.events if event[1] == "/v1/training-datasets/open-range"]
+        self.assertEqual([(1, 6), (2, 6), (5, 6)], [(body["start"], body["stop"]) for body in plans])
+        self.assertEqual([(1, 2), (2, 5), (5, 6)], [(body["start"], body["stop"]) for body in reads])
+
+    def test_snapshot_arrow_ipc_export_preserves_schema_even_when_empty(self):
+        with self.rest.client() as client:
+            manifest = self._snapshot(client)
+            for expected in ([0, 1, 2], []):
+                with self.subTest(rows=expected), TemporaryFile("w+b") as output:
+                    self.flight_server.rows = expected
+                    self.assertEqual(export_snapshot_dataset_arrow_ipc(client, manifest, output), len(expected))
+                    self.assertFalse(output.closed)
+                    output.seek(0)
+                    with pa.ipc.open_stream(output) as reader:
+                        self.assertEqual(reader.schema, pa.schema([("id", pa.int64())]))
+                        self.assertEqual(reader.read_all().to_pydict(), {"id": expected})
+                    self.assertFalse(hasattr(manifest, "row_count"))
+                    self.assertEqual(self.rest.events[-1],
+                                     ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.assertEqual(self.flight_server.calls, 2)
+        self.assertEqual(sum(event[1].startswith("/v1/query/fixture-snapshot/state")
+                             for event in self.rest.events), 2)
+
+    def test_one_optional_deadline_spans_actual_tls_metadata_flight_and_ipc_pages(self):
+        cert_root = Path(__file__).resolve().parents[3] / (
+            "pangrova-testing/pangrova-testing-integration-tests/src/test/resources/shuffle-fixture/tls")
+        cert, key = cert_root / "localhost-cert.pem", cert_root / "localhost-key.pem"
+        flight_server = FixtureFlight((cert.read_bytes(), key.read_bytes()))
+        flight_thread = Thread(target=flight_server.serve)
+        flight_thread.start()
+
+        def close_flight():
+            flight_server.shutdown()
+            flight_thread.join()
+
+        self.addCleanup(close_flight)
+        rest = FixtureRest(flight_server, (str(cert), str(key)))
+        self.addCleanup(rest.close)
+        flight_server.rows = list(range(6))
+        rest.manifest["splitRowCounts"] = {"all": 6}
+        rest.segments = [(0, 2, 40 * 1024 * 1024), (2, 4, 40 * 1024 * 1024),
+                         (4, 6, 40 * 1024 * 1024)]
+        with rest.client(token="ordinary-fixture") as client:
+            manifest = get_materialized_dataset_manifest(client, "lake", "training", "samples", 7)
+        request = DatasetRangeRequest(manifest, 0, 6, ("id",))
+        deadlines = []
+        cleanup_timeouts = []
+
+        def connect():
+            client = rest.client(token="ordinary-fixture")
+            real_request = client._request_json_at
+            real_result = client.open_result
+
+            def observe_timeout(kind, timeout):
+                self.assertIsNotNone(timeout)
+                self.assertGreater(timeout, 0)
+                deadlines.append((kind, monotonic() + timeout))
+
+            def observed_request(transport, method, path, **kwargs):
+                if method == "POST":
+                    observe_timeout(path, kwargs.get("timeout"))
+                elif method == "GET" and path.startswith("/v1/query/"):
+                    observe_timeout("terminal", kwargs.get("timeout"))
+                elif method == "DELETE":
+                    cleanup_timeouts.append(kwargs.get("timeout"))
+                return real_request(transport, method, path, **kwargs)
+
+            def observed_result(endpoint, *, timeout=None):
+                observe_timeout("Flight", timeout)
+                return real_result(endpoint, timeout=timeout)
+
+            client._request_json_at = observed_request
+            client.open_result = observed_result
+            return client
+
+        with TemporaryFile("w+b") as draft:
+            self.assertEqual(export_logical_dataset_range_arrow_ipc(connect, request, draft, timeout=20), 6)
+            self.assertFalse(draft.closed)
+            draft.seek(0)
+            with pa.ipc.open_stream(draft) as reader:
+                self.assertEqual(reader.read_all().to_pydict(), {"id": list(range(6))})
+        self.assertEqual(flight_server.calls, 3)
+        self.assertEqual([kind for kind, _ in deadlines],
+                         ["/v1/training-datasets/next-page", "/v1/training-datasets/open-range",
+                          "Flight", "terminal"] * 3)
+        absolute = [deadline for _, deadline in deadlines]
+        self.assertLess(max(absolute) - min(absolute), .2)
+        self.assertEqual(cleanup_timeouts, [None, None, None])
+        self.assertEqual([event[0] for event in rest.events],
+                         ["GET"] + ["POST", "POST", "GET", "DELETE"] * 3)
+
+        # Metadata discovery uses the same caller-selected total budget, but
+        # never opens a Flight stream or acquires a lease.
+        deadlines.clear()
+        pages = list(iter_dataset_pages(connect, request, timeout=20))
+        self.assertEqual([(page.request.start, page.request.stop) for page in pages],
+                         [(0, 2), (2, 4), (4, 6)])
+        self.assertEqual(len(deadlines), 3)
+        self.assertLess(max(deadline for _, deadline in deadlines) -
+                        min(deadline for _, deadline in deadlines), .2)
+        self.assertEqual(flight_server.calls, 3)
 
     def test_materialized_late_failed_or_cancelled_never_exposes_final_checkpoint(self):
         request = self._request()
@@ -254,8 +565,30 @@ class DatasetClientTest(unittest.TestCase):
                 self.assertEqual(next(stream).column("id").to_pylist(), [2])
                 self.assertEqual(self.rest.range_observations, [
                     ("fixture-read-1", "RUNNING"), ("fixture-read-1", "FINISHING"), ("fixture-read-1", "FINISHED")])
+                # The final delivered batch is now the page's complete successful payload,
+                # not a speculative checkpoint that still awaits read-close acceptance.
+                self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
                 self.assertEqual(list(stream), [])
-        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-read-1"))
+        self.assertEqual(self.rest.events.count(("DELETE", "/v1/training-datasets/reads/fixture-read-1")), 1)
+
+    def test_materialized_final_batch_waits_for_exact_read_close_acceptance(self):
+        request = self._request()
+        self.rest.close_status = 503
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        with self.assertRaises(RequestError) as failure:
+            with iter_dataset_range(self.rest.client, request) as stream:
+                start, stop, batch = next(stream)
+                self.assertEqual(batch.column("id").to_pylist(), [0, 1])
+                checkpoint = checkpoint.advance(start, stop)
+                # Exact EOF and FINISHED alone cannot expose the final batch when
+                # this original read-close confirmation is unavailable.
+                next(stream)
+        self.assertEqual(failure.exception.status, 503)
+        self.assertFalse(checkpoint.complete)
+        self.assertEqual(self.rest.range_observations, [("fixture-read-1", "FINISHED")])
+        self.assertEqual(self.rest.events.count(("DELETE", "/v1/training-datasets/reads/fixture-read-1")), 1)
+        self.assertEqual(self.flight_server.calls, 1)
+        self.assertEqual(self.rest.opened, 1)
 
     def test_materialized_unsigned_owner_loss_never_replays_or_completes(self):
         request = self._request()
@@ -467,6 +800,7 @@ class DatasetClientTest(unittest.TestCase):
             status = get_dataset_version_status(client, "lake", "training", "samples", 7)
         self.assertEqual([source.format for source in status.source_versions], ["ICEBERG", "LANCE", "PAIMON"])
         request = replace(self._request(), columns=("id", "label"))
+        self.assertEqual(request.manifest.source_versions, status.source_versions)
         checkpoint = DatasetRangeCheckpoint.begin(request)
         delivered = sha256()
         expected = sha256()
@@ -586,7 +920,7 @@ class DatasetClientTest(unittest.TestCase):
             checkpoint.advance(True, 2)
         advanced = checkpoint.advance(1, 2)
         for changed in (
-                {"checkpoint_version": True}, {"checkpoint_version": 2}, {"next_position": True},
+                {"checkpoint_version": True}, {"checkpoint_version": 1}, {"checkpoint_version": 3}, {"next_position": True},
                 {"next_position": 0}, {"next_position": 4}, {"extra": "unexpected"},
                 {"range": {"start": 1, "stop": 3, "columns": {"id": True}}},
                 {"manifest": dict(advanced.to_dict()["manifest"], manifest_sha256="wrong")},
@@ -664,6 +998,63 @@ class DatasetClientTest(unittest.TestCase):
                                   orderVersion=None, epoch=None, splitRowCounts=None, generation=None, jobId=None, columns=["id"])
         return get_snapshot_dataset_manifest(client, "lake", "training", "samples", 7)
 
+    def test_format_neutral_snapshot_batches_preserve_mixed_source_versions_without_fake_ordinals(self):
+        versions = (
+            DatasetSourceVersion("lake.raw.iceberg", "ICEBERG", "9007199254740993"),
+            DatasetSourceVersion("lake.raw.lance", "LANCE", "17"),
+            DatasetSourceVersion("lake.raw.paimon", "PAIMON", "42"),
+        )
+        self.rest.manifest["sourceVersions"] = [
+            {"sourceId": entry.source_id, "format": entry.format, "snapshot": entry.snapshot}
+            for entry in versions
+        ]
+        with self.rest.client() as client:
+            self._snapshot(client)
+            snapshot = get_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.assertIsInstance(snapshot, SnapshotDatasetManifest)
+        self.assertEqual(snapshot.source_versions, versions)
+        self.assertFalse(hasattr(snapshot, "row_count"))
+        self.assertFalse(hasattr(snapshot, "order_version"))
+        with iter_dataset_batches(self.rest.client, snapshot) as stream:
+            actual = []
+            for start, stop, batch in stream:
+                self.assertIsNone(start)
+                self.assertIsNone(stop)
+                actual.extend(batch.column("id").to_pylist())
+        self.assertEqual(actual, [0, 1, 2])
+        self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
+        self.assertEqual([event[1] for event in self.rest.events if event[0] == "POST"],
+                         ["/v1/training-datasets/lake/training/samples/versions/7/open-snapshot"])
+
+    def test_format_neutral_ordered_batches_checkpoint_preserves_source_vector(self):
+        self.rest.manifest["sourceVersions"] = [
+            {"sourceId": "lake.raw.iceberg", "format": "ICEBERG", "snapshot": "11"},
+            {"sourceId": "lake.raw.paimon", "format": "PAIMON", "snapshot": "22"},
+        ]
+        with self.rest.client() as client:
+            manifest = get_dataset_manifest(client, "lake", "training", "samples", 7)
+        self.assertIsInstance(manifest, MaterializedDatasetManifest)
+        request = DatasetRangeRequest(manifest, 0, 3, ("id",))
+        checkpoint = DatasetRangeCheckpoint.begin(request)
+        with iter_dataset_batches(self.rest.client, request) as stream:
+            start, stop, batch = next(stream)
+            self.assertEqual((start, stop, batch.column("id").to_pylist()), (0, 2, [0, 1]))
+            checkpoint = checkpoint.advance(start, stop)
+        restored = DatasetRangeCheckpoint.from_dict(json.loads(json.dumps(checkpoint.to_dict())))
+        self.assertEqual(restored.request.manifest.source_versions, manifest.source_versions)
+        changed_sources = manifest.source_versions[:-1] + (
+            DatasetSourceVersion("lake.raw.paimon", "PAIMON", "23"),)
+        different = replace(request, manifest=replace(manifest, source_versions=changed_sources))
+        with self.assertRaisesRegex(DatasetReadError, "differs from the exact manifest"):
+            restored.remaining_request(different)
+        with iter_dataset_batches(self.rest.client, restored.remaining_request(request)) as stream:
+            start, stop, batch = next(stream)
+            self.assertEqual((start, stop, batch.column("id").to_pylist()), (2, 3, [2]))
+            restored = restored.advance(start, stop)
+        self.assertTrue(restored.complete)
+        self.assertEqual(restored.request.manifest.source_versions, manifest.source_versions)
+        self.assertEqual([event[0] for event in self.rest.events].count("DELETE"), 2)
+
     def test_snapshot_stream_has_no_ordinal_contract_and_confirms_actual_query_terminal(self):
         with self.rest.client() as client:
             snapshot = self._snapshot(client)
@@ -675,6 +1066,23 @@ class DatasetClientTest(unittest.TestCase):
                 self.assertEqual(stream.terminal_status.state, "FINISHED")
             self.assertEqual(self.rest.events[-1], ("DELETE", "/v1/training-datasets/reads/fixture-snapshot"))
             self.assertTrue(any(event[1].startswith("/v1/query/fixture-snapshot/state") for event in self.rest.events))
+
+    def test_snapshot_finished_status_must_confirm_the_original_flight_result(self):
+        with self.rest.client() as client:
+            snapshot = self._snapshot(client)
+            close = ("DELETE", "/v1/training-datasets/reads/fixture-snapshot")
+            for index, mode in enumerate(("different-stream", "resultless"), 1):
+                with self.subTest(mode=mode):
+                    self.rest.snapshot_terminal_stream_mode = mode
+                    received = []
+                    with self.assertRaisesRegex(ProtocolError, "completion differs from its admitted Flight result"):
+                        with open_snapshot_dataset(client, snapshot) as stream:
+                            for batch in stream:
+                                received.extend(batch.column("id").to_pylist())
+                    self.assertEqual(received, [0, 1, 2])
+                    self.assertIsNone(stream.terminal_status)
+                    self.assertEqual(self.rest.events.count(close), index)
+                    self.assertEqual(self.rest.events[-1], close)
 
     def test_snapshot_late_failure_and_early_close_do_not_claim_success(self):
         with self.rest.client() as client:

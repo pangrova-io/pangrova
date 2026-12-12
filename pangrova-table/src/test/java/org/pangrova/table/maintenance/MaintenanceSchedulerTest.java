@@ -4,6 +4,7 @@ import org.pangrova.table.maintenance.enums.TriggerPriority;
 
 import org.pangrova.table.api.maintenance.CompactionResult;
 import org.pangrova.table.api.maintenance.MaintenanceStatus;
+import org.pangrova.table.api.maintenance.MaintenanceTableSource;
 import org.pangrova.table.api.maintenance.OrphanCleanupResult;
 import org.pangrova.table.api.enums.ScheduledMaintenanceOutcome;
 import org.pangrova.table.api.maintenance.SnapshotExpirationResult;
@@ -18,7 +19,6 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -289,6 +289,65 @@ class MaintenanceSchedulerTest {
     }
 
     @Test
+    void blockedStatusProbeCannotBlockWritesAndCannotEnqueueAfterInterveningCompaction() throws Exception {
+        var entered = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        StubTableMaintenance delayed = new StubTableMaintenance() {
+            @Override
+            public MaintenanceStatus getMaintenanceStatus(String table) {
+                entered.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new AssertionError("Probe did not resume");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return MaintenanceStatus.reported(table, 1, 50, 1000L, 5, 15, 500L, 0);
+            }
+        };
+        var executor = Executors.newFixedThreadPool(2);
+        try (MaintenanceScheduler separate = new MaintenanceScheduler(delayed, config)) {
+            var scan = executor.submit(() -> separate.scanAllTablesWithPriority(List.of("observed")));
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                executor.submit(() -> {
+                    separate.onWriteComplete("other", stubWriteResult());
+                    separate.onWriteComplete("observed", stubWriteResult());
+                }).get(5, TimeUnit.SECONDS);
+                awaitIdle(separate, "observed");
+                assertThat(delayed.callsFor("observed")).isOne();
+            } finally {
+                release.countDown();
+            }
+            scan.get(5, TimeUnit.SECONDS);
+            assertThat(separate.queueSize()).isZero();
+            awaitIdle(separate, "other");
+            assertThat(delayed.callsFor("other")).isOne();
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void unavailableTableDoesNotPreventAnotherTablesScheduledPolicyCycle() throws Exception {
+        StubTableMaintenance partial = new StubTableMaintenance() {
+            @Override
+            public MaintenanceStatus getMaintenanceStatus(String table) {
+                if (table.equals("unavailable")) throw new IllegalStateException("Catalog offline");
+                return super.getMaintenanceStatus(table);
+            }
+        };
+        partial.scheduledDue = true;
+        try (MaintenanceScheduler separate = new MaintenanceScheduler(partial, config)) {
+            separate.scanAllTablesWithPriority(List.of("unavailable", "available"));
+            assertThat(separate.queueSize()).isOne();
+            separate.processTaskQueue();
+            assertThat(partial.scheduledCycle.await(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
+
+    @Test
     void scheduledDueTriggersThePolicyCycle() throws Exception {
         spi.scheduledDue = true;
 
@@ -365,6 +424,43 @@ class MaintenanceSchedulerTest {
     }
 
     @Test
+    void periodicScanPassesFilteredPageAndStopsLateLeaderObservation() throws Exception {
+        var cursor = java.util.UUID.randomUUID();
+        var arrived = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var returned = new CountDownLatch(1);
+        spi.scheduledDue = true;
+        scheduler.startPeriodicScan((after, limit) -> {
+            if (after.isEmpty()) return new MaintenanceTableSource.Page(List.of(), java.util.Optional.of(cursor));
+            if (!after.get().equals(cursor)) throw new AssertionError("wrong cursor");
+            arrived.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            returned.countDown();
+            return new MaintenanceTableSource.Page(List.of("stale"), java.util.Optional.empty());
+        });
+        try {
+            assertThat(arrived.await(5, TimeUnit.SECONDS)).isTrue();
+            scheduler.stopPeriodicScan();
+            var nextLeader = new CountDownLatch(1);
+            scheduler.startPeriodicScan((after, limit) -> {
+                nextLeader.countDown();
+                return new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty());
+            });
+            release.countDown();
+            assertThat(returned.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(nextLeader.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThat(spi.scheduledCycle.getCount()).isEqualTo(1);
+            assertThat(scheduler.queueSize()).isZero();
+        } finally {
+            release.countDown();
+        }
+    }
+
+    @Test
     void periodicScanStartStopIsRepeatableAcrossLeaderFlaps() {
         MaintenanceConfig longScan = new MaintenanceConfig(
             Duration.ofMillis(1), Duration.ofHours(6), Duration.ofHours(12),
@@ -373,13 +469,15 @@ class MaintenanceSchedulerTest {
             2, 2, 4, Duration.ofSeconds(5));
         MaintenanceScheduler leaderGated = new MaintenanceScheduler(spi, longScan);
         try {
-            leaderGated.startPeriodicScan(List::of);
+            leaderGated.startPeriodicScan((after, limit) ->
+                    new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
             assertThat(leaderGated.isPeriodicScanRunning()).isTrue();
 
             leaderGated.stopPeriodicScan();
             assertThat(leaderGated.isPeriodicScanRunning()).isFalse();
 
-            leaderGated.startPeriodicScan(List::of);
+            leaderGated.startPeriodicScan((after, limit) ->
+                    new MaintenanceTableSource.Page(List.of(), java.util.Optional.empty()));
             assertThat(leaderGated.isPeriodicScanRunning()).isTrue();
         } finally {
             leaderGated.close();
@@ -419,7 +517,8 @@ class MaintenanceSchedulerTest {
         private volatile boolean skipCompaction;
         private final AtomicInteger compactionCalls = new AtomicInteger();
         private final ConcurrentHashMap<String, AtomicInteger> callsByTable = new ConcurrentHashMap<>();
-        private volatile ScheduledMaintenanceOutcome cycleOutcome = ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
+        private volatile ScheduledMaintenanceOutcome cycleOutcome =
+                ScheduledMaintenanceOutcome.OTHER_OPERATION_COMPLETED;
 
         void blockCompaction() {
             compactionGate = new CountDownLatch(1);
@@ -442,37 +541,34 @@ class MaintenanceSchedulerTest {
         }
 
         @Override
-        public CompletableFuture<CompactionResult> compactAsync(String tableName) {
+        public CompactionResult compact(String tableName, Runnable requireActive) {
             compactionCalls.incrementAndGet();
             callsByTable.computeIfAbsent(tableName, ignored -> new AtomicInteger()).incrementAndGet();
             if (skipCompaction) {
-                return CompletableFuture.completedFuture(CompactionResult.skipped(tableName));
+                return CompactionResult.skipped(tableName);
             }
             CountDownLatch gate = compactionGate;
             if (gate != null) {
-                return CompletableFuture.supplyAsync(() -> {
-                    try {
-                        gate.await();
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    }
-                    return CompactionResult.completed(tableName, 5, 1, 1000L);
-                });
+                try {
+                    gate.await();
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(interrupted);
+                }
+                requireActive.run();
+                return CompactionResult.completed(tableName, 5, 1, 1000L);
             }
-            return CompletableFuture.completedFuture(
-                CompactionResult.completed(tableName, 5, 1, 1000L));
+            return CompactionResult.completed(tableName, 5, 1, 1000L);
         }
 
         @Override
-        public CompletableFuture<OrphanCleanupResult> cleanOrphansAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                OrphanCleanupResult.completed(tableName, 0, 0L));
+        public OrphanCleanupResult cleanOrphans(String tableName, Duration olderThan, Runnable requireActive) {
+            return OrphanCleanupResult.completed(tableName, 0, 0L);
         }
 
         @Override
-        public CompletableFuture<SnapshotExpirationResult> expireSnapshotsAsync(String tableName, Duration olderThan) {
-            return CompletableFuture.completedFuture(
-                SnapshotExpirationResult.completed(tableName, 0));
+        public SnapshotExpirationResult expireSnapshots(String tableName, Duration olderThan, Runnable requireActive) {
+            return SnapshotExpirationResult.completed(tableName, 0);
         }
 
         @Override
@@ -486,12 +582,12 @@ class MaintenanceSchedulerTest {
         }
 
         @Override
-        public CompletableFuture<ScheduledMaintenanceOutcome> runScheduledMaintenanceAsync(String tableName) {
+        public ScheduledMaintenanceOutcome runScheduledMaintenance(String tableName, Runnable requireActive) {
             if (!scheduledDue) {
-                return TableMaintenance.super.runScheduledMaintenanceAsync(tableName);
+                return TableMaintenance.super.runScheduledMaintenance(tableName, requireActive);
             }
             scheduledCycle.countDown();
-            return CompletableFuture.completedFuture(cycleOutcome);
+            return cycleOutcome;
         }
     }
 }

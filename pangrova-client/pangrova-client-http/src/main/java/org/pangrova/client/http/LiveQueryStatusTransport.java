@@ -2,10 +2,14 @@ package org.pangrova.client.http;
 
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.client.http.enums.HttpExchangePurpose;
+import org.pangrova.common.client.enums.ClientFailureCode;
+import org.pangrova.common.client.enums.QueryLifecycleState;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.query.QueryOwnerEndpoint;
 import org.pangrova.common.client.query.QueryStatusResponse;
+import org.pangrova.common.client.result.ResultEndpoint;
 import org.pangrova.common.enums.QueryWaitTarget;
+import org.pangrova.common.enums.ResultDisposition;
 
 import java.net.URI;
 import java.net.http.HttpRequest;
@@ -72,24 +76,27 @@ final class LiveQueryStatusTransport {
     }
 
     static PangrovaConnectionException statusDeadline(String queryId, Throwable cause) {
-        return new PangrovaConnectionException("QUERY_STATUS_DEADLINE_EXCEEDED",
+        return new PangrovaConnectionException(ClientFailureCode.QUERY_STATUS_DEADLINE_EXCEEDED.code(),
                 "Query deadline exceeded waiting for state queryId=" + queryId, cause);
     }
 
-    QueryObservation.StatusReader datasetReader(String readId, EndpointSelector.Selection origin) {
-        return new DatasetStatusReader(readId, origin);
+    QueryObservation.StatusReader datasetReader(String readId, EndpointSelector.Selection origin,
+            ResultEndpoint endpoint) {
+        return new DatasetStatusReader(readId, origin, endpoint);
     }
 
     /** No synthetic SQL submission, route ticket, fallback owner or recovery for Dataset receipts. */
     private final class DatasetStatusReader implements QueryObservation.StatusReader {
         private final String readId;
         private final EndpointSelector.Selection origin;
+        private final ResultEndpoint endpoint;
         private final String observer = UUID.randomUUID().toString();
         private Long version;
 
-        DatasetStatusReader(String readId, EndpointSelector.Selection origin) {
+        DatasetStatusReader(String readId, EndpointSelector.Selection origin, ResultEndpoint endpoint) {
             this.readId = readId;
             this.origin = origin;
+            this.endpoint = Objects.requireNonNull(endpoint);
         }
 
         @Override
@@ -105,6 +112,12 @@ final class LiveQueryStatusTransport {
             var status = DatasetReadWire.status(response.body());
             if (!coherent(status, readId, version) || status.branchSelection() != null) {
                 throw DatasetReadWire.invalid("Dataset read status differs from its exact live identity");
+            }
+            // The terminal live owner must confirm the same stream that actually reached EOF.
+            if (status.lifecycleState() == QueryLifecycleState.FINISHED
+                    && (status.resultDisposition() != ResultDisposition.STREAM
+                            || !endpoint.equals(status.resultEndpoint()))) {
+                throw DatasetReadWire.invalid("Dataset read completion differs from its admitted Flight result");
             }
             version = status.version();
             return status;

@@ -105,7 +105,7 @@ public final class TabularOutputCohortContract {
         }
         requireSchemaDependency(target);
         ArtifactStorageAuthority storage = target.getStorageAuthority();
-        ArtifactStorageAuthorityContract.validate(storage);
+        ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(storage);
         if (!storage.getRootUri().equals(target.getStagingUri())) {
             throw invalid("Ordered tabular cohort storage root differs from its immutable generation");
         }
@@ -115,14 +115,17 @@ public final class TabularOutputCohortContract {
 
     private static void requireSchemaDependency(ArtifactWriteBinding target) {
         String schemaSha256 = Sha256Digests.sha256Hex(target.getTabularOutputSchema().toByteArray());
-        var dependencies = GenerationDependencySet.sourceSnapshotWithOutputSchema(
-                target.getSourceId(), target.getSourceSnapshot(), schemaSha256);
         var actualDependencies = target.getDependenciesList().stream().map(dependency ->
                 new GenerationDependency(
                         dependency.getKind(), dependency.getId(), dependency.getVersion())).toList();
-        if (!dependencies.dependencies().equals(actualDependencies)
+        var dependencies = GenerationDependencySet.of(actualDependencies);
+        var inputs = dependencies.tabularInputs().orElseThrow(
+                () -> invalid("Ordered tabular output schema lacks its canonical dependency commitment"));
+        if (!Sha256Digests.equalSha256(schemaSha256, inputs.outputSchemaSha256())
+                || !target.getSourceSnapshot().equals(inputs.snapshots().get(target.getSourceId()))
+                || !dependencies.dependencies().equals(actualDependencies)
                 || target.getDependencySetChecksum().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
-                || !dependencies.sha256().equals(HexFormat.of().formatHex(
+                || !Sha256Digests.equalSha256(dependencies.sha256(), HexFormat.of().formatHex(
                         target.getDependencySetChecksum().getDigest().toByteArray()))) {
             throw invalid("Ordered tabular output schema lacks its canonical dependency commitment");
         }
@@ -154,6 +157,33 @@ public final class TabularOutputCohortContract {
         }
     }
 
+    /** Use the frozen NamedStruct for ordered output names, not an execution stage alias or an object path. */
+    public void requireWireSchemaSource(TabularWireSchema receipt, boolean representative) {
+        receipt.requireSource(representative, representative
+                ? org.pangrova.protocol.substrait.SubstraitRelationLayout.topLevelNames(target.getTabularOutputSchema())
+                : List.of());
+    }
+
+    /** Bounded private multipart metadata must retain the original ordered write allowance. */
+    public void requireMultipartDraft(long chunkBytes, long reservedBytes, long maxSpillBytes) {
+        if (ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).isEmpty()
+                || chunkBytes <= 0 || chunkBytes > MAX_CHUNK_BYTES || reservedBytes < chunkBytes
+                || reservedBytes > maxWriteBytes || reservedBytes > maxSpillBytes) {
+            throw invalid("Multipart draft exceeds its frozen versioned chunk or aggregate allowance");
+        }
+    }
+
+    /** Projects only the expected typed identity of an already issued multipart target. */
+    public ExactObjectRevision multipartRevision(String uri, String originalVersion, long sizeBytes) {
+        var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority).orElseThrow();
+        if (authority.getExactRevisionScopeSha256().size() != 32 || !ownsObject(uri)) {
+            throw invalid("Multipart readback differs from its frozen versioned storage scope");
+        }
+        return new ExactObjectRevision(provider,
+                HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()),
+                absoluteStorageUri(uri).getRawPath().substring(1), originalVersion, sizeBytes);
+    }
+
     /** One successful work page commits exactly one complete ordinal-dense cohort, never a partial report. */
     public void requireOutputs(String workUnitId, List<GenerationOutput> outputs) {
         if (outputs.isEmpty() || outputs.size() > MAX_CHUNKS_PER_PAGE) {
@@ -164,7 +194,9 @@ public final class TabularOutputCohortContract {
         for (int ordinal = 0; ordinal < outputs.size(); ordinal++) {
             var output = outputs.get(ordinal);
             requireChunk(output, workUnitId, ordinal, outputs.size());
-            if (output.exactRevision().isPresent()) requirePersistedRevision(authority, output);
+            if (output.exactRevision().isPresent() || ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+                requirePersistedRevision(authority, output);
+            }
             if (!ids.add(output.objectId()) || !uris.add(output.opaqueUri())
                     || !ownsObject(output.opaqueUri())
                     || !target.getEncryptionKeyRef().equals(output.encryptionKeyRef())
@@ -172,6 +204,12 @@ public final class TabularOutputCohortContract {
                 throw invalid("Ordered tabular output differs from exact storage receipt or identity");
             }
         }
+    }
+
+    /** Project a report object under the already verified, frozen ordered binding. */
+    public GenerationOutput projectReportOutput(org.pangrova.protocol.v2.ArtifactObject object) {
+        return GenerationArtifactReportEvidence.output(object,
+                ArtifactStorageAuthorityContract.requireQualifiedTypedRevision(authority, object));
     }
 
     /** Canonical chunk shape shared by publication and manifest readers. */
@@ -195,19 +233,21 @@ public final class TabularOutputCohortContract {
      * Both page acceptance and publication check the exact original report, not a reconstructed
      * output list. A missing/truncated/substituted chunk cannot be made into a new manifest.
      */
-    public void requireReportEvidence(byte[] bytes, String reportSha256,
+    public GenerationArtifactReportEvidence.VerifiedReport requireReportEvidence(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected, List<GenerationOutput> outputs) {
-        var admitted = verifiedReport(bytes, reportSha256, expected).stream()
+        var verified = verifiedReport(bytes, reportSha256, expected);
+        var admitted = verified.outputs().stream()
                 .map(this::persistedReceipt).toList();
         if (!admitted.equals(outputs)) {
             throw invalid("Ordered tabular artifact cohort differs from its original durable report and scope");
         }
+        return verified;
     }
 
     /** Admission derives a receipt once from original write evidence and the frozen deployment. */
     public List<GenerationOutput> admitReportEvidence(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected, List<GenerationOutput> outputs) {
-        var reported = verifiedReport(bytes, reportSha256, expected);
+        var reported = verifiedReport(bytes, reportSha256, expected).outputs();
         if (!reported.equals(outputs)) {
             throw invalid("Ordered tabular artifact cohort differs from its original durable report");
         }
@@ -215,7 +255,7 @@ public final class TabularOutputCohortContract {
     }
 
     /** Verifies a restored output against the exact storage authority originally persisted for the export. */
-    public static void requirePersistedRevision(byte[] storedAuthority, GenerationOutput output) {
+    public static void requireStoredRevision(byte[] storedAuthority, GenerationOutput output) {
         try {
             requirePersistedRevision(ArtifactStorageAuthority.parseFrom(storedAuthority), output);
         } catch (com.google.protobuf.InvalidProtocolBufferException invalidAuthority) {
@@ -223,9 +263,9 @@ public final class TabularOutputCohortContract {
         }
     }
 
-    /** The current read projection is still S3-only; verify the durably scoped receipt first. */
+    /** Verify the exact receipt against its frozen provider and generation scope. */
     public static void requirePersistedRevision(ArtifactStorageAuthority authority, GenerationOutput output) {
-        ArtifactStorageAuthorityContract.validate(authority);
+        var provider = ArtifactStorageAuthorityContract.qualifiedVersionProvider(authority);
         if (authority.getExactRevisionScopeSha256().isEmpty()) {
             if (output.exactRevision().isPresent()) {
                 throw invalid("Historical storage authority cannot adopt a new revision proof");
@@ -233,7 +273,7 @@ public final class TabularOutputCohortContract {
             return;
         }
         if (output.exactRevision().isEmpty()
-                || output.exactRevision().orElseThrow().provider() != StorageType.S3
+                || !provider.filter(output.exactRevision().orElseThrow().provider()::equals).isPresent()
                 || !output.exactRevision().orElseThrow().scopeSha256().equals(
                         HexFormat.of().formatHex(authority.getExactRevisionScopeSha256().toByteArray()))) {
             throw invalid("Persisted artifact revision differs from its immutable authority");
@@ -258,10 +298,11 @@ public final class TabularOutputCohortContract {
                 output.s3VersionId(), output.sizeBytes()));
     }
 
-    private List<GenerationOutput> verifiedReport(byte[] bytes, String reportSha256,
+    private GenerationArtifactReportEvidence.VerifiedReport verifiedReport(byte[] bytes, String reportSha256,
             GenerationArtifactReportEvidence.Identity expected) {
         requireReportBytes(bytes.length);
-        var verified = GenerationArtifactReportEvidence.verify(bytes, reportSha256, expected);
+        var verified = GenerationArtifactReportEvidence.verifyOrderedReportWithAuthority(
+                bytes, reportSha256, expected, authority);
         requireReportSchema(verified.tabularOutputSchemaSha256());
         var reported = verified.outputs();
         requireOutputs(expected.pageId(), reported);
@@ -269,7 +310,7 @@ public final class TabularOutputCohortContract {
         if (verified.spillBytes() < totalBytes || verified.objectStoreWriteBytes() < totalBytes) {
             throw invalid("Ordered tabular durable receipt exceeds its reported transfer/spill evidence");
         }
-        return reported;
+        return verified;
     }
 
     /** The Native receipt attests the exact projected schema, not just an Arrow format signature. */
@@ -310,7 +351,7 @@ public final class TabularOutputCohortContract {
     }
 
     private static boolean supportedBackend(URI uri) {
-        if ("s3".equals(uri.getScheme())) {
+        if ("s3".equals(uri.getScheme()) || "oss".equals(uri.getScheme())) {
             return uri.getHost() != null && uri.getPort() == -1;
         }
         return "file".equals(uri.getScheme()) && uri.getAuthority() == null;

@@ -43,24 +43,44 @@ WITH (
 );
 ```
 
+<!-- behaviour: streaming.cdc-write-authority -->
+
 `cdc.write.privileges` is mandatory for a CDC target in either role. It must be an
 explicit comma-separated subset of `INSERT`, `UPDATE`, and `DELETE`; the
 Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
-`UPDATE` and `DELETE`. Iceberg mutations require a format v2 table that is
+`UPDATE` and `DELETE`. Paimon primary-key MERGE uses one ordered source
+partition and one SDK writer per bounded publication range. Multiple polls of
+that range are staged together; independent writers that start at the same
+snapshot cannot establish the order of repeated changes to the same key.
+Multi-partition MERGE is not qualified for publication. INSERT-only streams
+retain independent bounded append ranges. Iceberg mutations require a format v2 table that is
 unpartitioned or has one stable identity partition specification, whole Parquet files, Parquet position
-deletes, and boolean, integer, bigint or string columns. An update may change
+deletes, and boolean, integer, bigint, string, exact fixed-scale decimal, DATE, TIME, TIMESTAMP,
+VARBINARY or non-partition FIXED columns.
+An update may change
 identity partition values; the delete uses the exact source file's partition and
 the after-image is written to its new partition. Transformed and evolved
 partition specifications remain unsupported. Before-image scans also validate
 each surviving row against its declared identity partition; inconsistent
 existing data requires an explicit repair before mutation. Capture complete
 before and after images. Each before-image must identify exactly one visible
-row, including changes from earlier events in the same range. Use a single source partition to preserve that event order.
+row, including changes from earlier events in the same range. Values in the
+supported INTEGER and BIGINT image columns are compared in the exact target
+integer domain; fractional or out-of-domain values are not silently narrowed.
+DECIMAL images are normalized to the declared precision and scale without rounding;
+SDK file pruning and before-image comparison use that same exact decimal domain.
+Temporal images preserve their declared units; Iceberg v2 TIME and TIMESTAMP require exact
+microsecond precision. A timestamp without time zone keeps its wall time, while a zoned
+timestamp is represented by the UTC instant. The SDK partition and before-image domains agree.
+Binary images keep their exact declared byte content (including empty, NUL and non-UTF-8 bytes),
+and FIXED data columns require the SDK-declared byte length. The official Iceberg 1.12 FIXED
+partition manifest limitation remains; a VARBINARY identity partition is supported.
+Use a single source partition to preserve that event order.
 The connector rejects a mutation scan above 1,024 files, 100,000 records, or
-64 MiB of file data. The ordered CDC range also has a 16 MiB payload limit.
+64 MiB of file data. The ordered CDC range has a 16 MiB payload limit and at most 10,000 offsets.
 Append-only Iceberg streams continue to use the append sink.
 The Coordinator admits up to 1,000 source offsets per partition in each
 publication cycle. An empty poll can occur while records are still available.
@@ -156,6 +176,21 @@ declares its contract version through `apiVersion()`. The Coordinator requires
 before constructing any decoder. A factory returns one thread-safe decoder
 whose `formatId()` matches its identifier. Duplicate IDs, incompatible versions,
 and mismatched decoder identifiers fail startup.
+
+For schema-bearing Debezium JSON, source-declared primitive `float` and `double`
+use the original binary floating-point domain (32-bit and 64-bit respectively).
+Logical Decimal and schema-less JSON numbers retain their decimal values and
+scale. Canal FlatMessage JDBC REAL and DOUBLE similarly restore the declared
+32-bit and 64-bit source domains; JDBC FLOAT alone does not prove a binary
+width and retains its exact decimal-text representation. Canal FlatMessage JDBC
+BIT represents an unsigned integer, even for BIT(1); values above signed BIGINT
+can be written exactly to DECIMAL(20,0). When appending to Iceberg or Paimon, a binary floating-point input to
+`DECIMAL(p,s)` is accepted only when its exact value fits both the declared
+precision and scale. For example, binary `0.5` fits `DECIMAL(10,2)`;
+binary `0.1` does not. If rounding is intended, provide an explicitly
+converted decimal value from the source. Distinct map keys must remain
+distinct after destination conversion. A rejected value fails its staged
+range without publishing the target or acknowledging its offsets.
 
 DDL persists the requested state on the accepting coordinator. Only the elected
 maintenance coordinator starts pipelines; it reconciles changes accepted by other

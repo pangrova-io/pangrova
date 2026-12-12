@@ -102,6 +102,7 @@
         <iceberg-oss-sdk.version>3.18.5</iceberg-oss-sdk.version>
         <avro.version>1.12.2</avro.version>
         <paimon.version>2.1.1</paimon.version>
+        <lance.version>0.39.0</lance.version>
         <hadoop.version>3.5.0</hadoop.version>
         <yetus.audience.version>0.12.0</yetus.audience.version>
         <commons-io.version>2.20.0</commons-io.version>
@@ -753,6 +754,13 @@
                 <version>${project.version}</version>
             </dependency>
 
+            <!-- Official Lance SDK: test-scope qualification oracle only, pinned once here. -->
+            <dependency>
+                <groupId>com.lancedb</groupId>
+                <artifactId>lance-core</artifactId>
+                <version>${lance.version}</version>
+            </dependency>
+
             <!-- Apache Iceberg -->
             <dependency>
                 <groupId>org.apache.iceberg</groupId>
@@ -804,6 +812,56 @@
                 <groupId>org.apache.avro</groupId>
                 <artifactId>avro</artifactId>
                 <version>${avro.version}</version>
+            </dependency>
+
+            <!-- Official Iceberg 1.12.0 ORC runtime pin, also required for compile-time reader API access. -->
+            <dependency>
+                <groupId>org.apache.orc</groupId>
+                <artifactId>orc-core</artifactId>
+                <version>1.9.9</version>
+                <classifier>nohive</classifier>
+                <exclusions>
+                    <exclusion>
+                        <groupId>org.slf4j</groupId>
+                        <artifactId>slf4j-log4j12</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.mortbay.jetty</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.sun.jersey</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.sun.jersey.contribs</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.pentaho</groupId>
+                        <artifactId>pentaho-aggdesigner-algorithm</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.jetbrains</groupId>
+                        <artifactId>annotations</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>commons-lang</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>com.google.protobuf</groupId>
+                        <artifactId>protobuf-java</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.apache.hadoop</groupId>
+                        <artifactId>*</artifactId>
+                    </exclusion>
+                    <exclusion>
+                        <groupId>org.apache.hive</groupId>
+                        <artifactId>hive-storage-api</artifactId>
+                    </exclusion>
+                </exclusions>
             </dependency>
 
             <!-- Apache Parquet (compile-time access for Iceberg Parquet reader API) -->

@@ -29,7 +29,7 @@ import org.pangrova.security.api.tenant.ResourceQuota;
 import org.pangrova.security.api.tenant.Tenant;
 import org.postgresql.ds.PGSimpleDataSource;
 import org.pangrova.server.coordinator.enums.CoordinatorDeploymentRole;
-import org.pangrova.transport.client.ColumnDescriptor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import org.pangrova.transport.client.FlightResultFetcher;
 
 import org.junit.jupiter.api.AfterEach;

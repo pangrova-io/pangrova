@@ -18,13 +18,10 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.CdcSourceCommitIdentity;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
-import org.pangrova.connector.api.data.ConnectorCdcPageSink;
-import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
-import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.PaimonMetadata;
 import org.pangrova.connector.paimon.PaimonSplitRegistry;
 import org.pangrova.connector.paimon.handle.PaimonOutputHandleCodec;
@@ -53,13 +50,12 @@ import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.SerializedConnectorOutputHandle;
 import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.protocol.v2.WriteOutputBinding;
-import org.pangrova.streaming.api.cdc.CdcEnvelope;
 import org.pangrova.streaming.api.cdc.CdcRecordConverter;
-import org.pangrova.streaming.api.cdc.CdcRow;
 import org.pangrova.streaming.api.checkpoint.StreamState;
 import org.pangrova.streaming.api.checkpoint.TopicPartitionOffset;
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
 import org.pangrova.streaming.api.source.CdcSourceReader;
+import org.pangrova.streaming.cdc.BoundCdcPageSinkWriter;
 import org.pangrova.streaming.cdc.CdcRangeBatchWriter;
 import org.pangrova.streaming.cdc.CdcRecordConverterRegistry;
 import org.pangrova.streaming.coordinator.CdcSourceRegistry;
@@ -67,7 +63,6 @@ import org.pangrova.streaming.worker.CdcWorkerTaskBackend;
 import org.pangrova.streaming.worker.CdcWorkerTaskOptions;
 import org.pangrova.streaming.worker.CdcWorkerTaskResources;
 import org.pangrova.testing.testkit.ContainerTestBase;
-import org.pangrova.types.value.TypedRow;
 import org.testcontainers.containers.KafkaContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
@@ -98,7 +93,7 @@ import static org.awaitility.Awaitility.await;
  * Live acceptance for two Worker CDC execution.
  *
  * <p>Real Kafka records are planned into bounded ranges, executed by two independent
- * Worker-JVM backends, and published as one Paimon merge. The first attempt injects
+ * Worker-JVM backends, and published as one append of distinct primary keys. The first attempt injects
  * a resource-open failure in one backend; it must not publish or acknowledge offsets.
  * The retry must publish exactly once and acknowledge only after publication.</p>
  */
@@ -131,7 +126,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
         try (var coordinatorReader = sources.open("kafka", "fixture-coordinator",
                 sourceProperties("fixture-coordinator"))) {
             PaimonMetadata metadata = new PaimonMetadata(catalog, CATALOG_NAME, splits);
-            PaimonOutputTableHandle output = (PaimonOutputTableHandle) metadata.beginMerge(
+            PaimonOutputTableHandle output = (PaimonOutputTableHandle) metadata.beginInsert(
                     SESSION, metadata.getTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE)));
             CdcWriteAuthority.CdcWritePlan writePlan = writePlan(output);
             PaimonPageSinkProvider sinks = new PaimonPageSinkProvider(
@@ -185,7 +180,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                     .containsEntry(12L, "value-12");
 
             appendRecords(2);
-            var nextOutput = (PaimonOutputTableHandle) metadata.beginMerge(
+            var nextOutput = (PaimonOutputTableHandle) metadata.beginInsert(
                     SESSION, metadata.getTableHandle(SESSION, new SchemaTableName(DATABASE, TABLE)));
             var nextWrite = writePlan(nextOutput);
             var nextPlan = plan(coordinatorReader, nextWrite, nextOutput, "attempt-c", retryPlan.endOffsets());
@@ -277,7 +272,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                         .setConnector(ConnectorWriteBinding.newBuilder()
                                 .setOutputHandle(serialized))
                         .build(),
-                receipt, new WriteAllocationIntent("MERGE", Map.of()));
+                receipt, new WriteAllocationIntent("INSERT", Map.of()));
     }
 
     private Catalog openCatalog() throws Exception {
@@ -356,7 +351,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
         return new StreamState("stream-live", TENANT, "checkpoint-live",
                 StreamLifecycleState.RUNNING, CATALOG_NAME + "." + DATABASE + "." + TABLE,
                 "kafka", Map.of("topic", TOPIC), "debezium-json",
-                Map.of("cdc.write.privileges", "INSERT,UPDATE,DELETE"),
+                Map.of("cdc.write.privileges", "INSERT"),
                 "creator", "coordinator", 1L, 1, null,
                 0L, 0L, 0L, null, Instant.EPOCH, Instant.EPOCH);
     }
@@ -427,32 +422,11 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             return new CdcWorkerTaskResources() {
                 @Override public CdcSourceReader sourceReader() { return reader; }
                 @Override public CdcRecordConverter converter() { return converter; }
-                @Override public CdcRangeBatchWriter writer() { return WorkerFleet.this::write; }
+                @Override public CdcRangeBatchWriter writer() {
+                    return new BoundCdcPageSinkWriter(sinks, SESSION, output);
+                }
                 @Override public void close() { reader.close(); }
             };
-        }
-
-        private List<byte[]> write(List<CdcEnvelope> envelopes) {
-            ConnectorCdcPageSink sink = sinks.createCdcPageSink(
-                    ConnectorTransactionHandle.empty(), SESSION, output);
-            try {
-                for (CdcEnvelope envelope : envelopes) {
-                    switch (envelope.operation()) {
-                        case INSERT -> sink.appendRow(row(envelope.after()), CdcRowKind.INSERT);
-                        case UPDATE -> {
-                            sink.appendRow(row(envelope.before()), CdcRowKind.UPDATE_BEFORE);
-                            sink.appendRow(row(envelope.after()), CdcRowKind.UPDATE_AFTER);
-                        }
-                        case DELETE -> sink.appendRow(row(envelope.before()), CdcRowKind.DELETE);
-                        default -> throw new IllegalStateException(
-                                "Unsupported CDC operation: " + envelope.operation());
-                    }
-                }
-                byte[] fragment = sink.finishWithMetadata();
-                return fragment == null ? List.of() : List.of(fragment);
-            } finally {
-                sink.close();
-            }
         }
 
         private CdcTaskDispatchPort dispatcher() {
@@ -490,7 +464,7 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
                     lastFailure.set(canonical.getError().getMessage());
                 }
                 WriteResultDescriptor write = finished
-                        ? new WriteResultDescriptor(List.of(), 0, 0, new byte[0],
+                        ? new WriteResultDescriptor(new byte[0],
                                 backend.getCommitFragments(handle))
                         : null;
                 canonical = TaskReport.parseFrom(backend.release(handle).orElseThrow());
@@ -526,13 +500,6 @@ class LiveTwoWorkerCdcAcceptanceTest extends ContainerTestBase {
             workerA.close();
             workerB.close();
         }
-    }
-
-    private static TypedRow row(CdcRow row) {
-        if (row == null) {
-            throw new IllegalStateException("CDC envelope has no row for its operation");
-        }
-        return TypedRow.fromRawMap(row.toMap());
     }
 
     private record Session() implements ConnectorSession {

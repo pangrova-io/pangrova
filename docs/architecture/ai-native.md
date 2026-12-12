@@ -97,7 +97,11 @@ Admission is fail-closed:
 
 1. The Coordinator resolves catalog objects and immutable versions.
 2. It selects Workers whose canonical inventory contains every required exact
-   capability and compatible artifact format.
+   capability and compatible artifact format. For a governed model it first requires
+   the invoking principal to hold `USAGE_MODEL` on that exact model, and inventory
+   decoding rejects a model-invocation or rerank capability that does not declare
+   `AI_MODEL_USAGE` as its required privilege. See
+   [Governed AI model authority](./security.md#governed-ai-model-authority).
 3. The Worker validates task identity, ownership epoch, resource grant, model
    binding, and artifact binding before JNI execution.
 4. Native validates the same bindings before opening data or allocating an
@@ -146,6 +150,41 @@ Provider credentials and prompt/file payloads never enter Coordinator memory or
 the canonical plan. Per-invocation results and audit records retain actual
 provider usage and request identity; generic Native task reports carry physical
 resource usage, not a separate LLM token/fee ledger or sensitive content.
+
+### Catalog authority versus Worker presence
+
+Model resolution needs two independent authorities to agree: the durable model catalog
+proves the caller may invoke the name, and the live Worker inventory proves a deployment
+actually serves it. Only the second is a topology fact, so only the second is reported as
+worker absence. An absent catalog name (`AI-0001`), an unwired catalog (`AI-0009`), or a
+missing `USAGE_MODEL` grant is permanent for the query, and surfacing it as a transient
+scheduling failure would let the dispatcher retry a fragment that no Worker can ever
+accept. Callers that reschedule on worker absence therefore cannot mistake a governance
+refusal for a departing Worker.
+
+### Model signature versus deployment binding
+
+Two digests guard an AI invocation, and they are deliberately different values:
+
+| Digest | Commits to | Purpose |
+|---|---|---|
+| Model signature | provider model ID, routing and execution semantics, capability envelope | Which model a plan is allowed to call |
+| Deployment binding | signature inputs plus endpoint, the digest of the opaque credential reference, and the operation's advertised capability contract | Which serving deployment the Worker actually calls |
+
+Because the signature excludes credential material, two deployments of the same
+model behind different credentials share a signature but advertise different
+bindings. The Coordinator copies the selected deployment binding into the
+durable `ModelBinding`, and the Worker recomputes it from its live serving
+configuration at invocation time. A governed call is refused when the two
+differ, so a plan cannot execute against a deployment whose provider route,
+endpoint, or credential reference moved after dispatch. Inventory validation,
+generation-stage templates, rerank intents, and the Native binding projector all
+reject a deployment binding that merely repeats the public model signature, and
+batch grouping key includes it so rows never batch across serving deployments.
+
+Credential references are never transported or persisted in a plan; only their
+irreversible digest is. A deployment that explicitly requires no authentication
+still produces a stable binding.
 
 ## Generated values and embeddings
 

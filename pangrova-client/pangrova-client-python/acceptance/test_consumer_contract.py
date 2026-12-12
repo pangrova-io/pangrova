@@ -96,7 +96,8 @@ class ConsumerOracleTest(unittest.TestCase):
         # Actual SDK dataclasses carried into external spawn workers are
         # serializable without a Client, ticket, transport or connection.
         manifest = MaterializedDatasetManifest("lake", "acceptance", "fixture", 1, "a" * 64, "b" * 64,
-            "artifact-manifest-order-v1", ("id", "feature", "payload"), 10, 2_000_000_000_000)
+            "artifact-manifest-order-v1", ("id", "feature", "payload"), 10, 2_000_000_000_000,
+            (DatasetSourceVersion("lake.raw.fixture", "ICEBERG", "1"),))
         requests = tuple(DatasetRangeRequest(manifest, start, stop, ("id", "feature"))
                          for start, stop in ranges_for(10, 3))
         restored = pickle.loads(pickle.dumps(requests))

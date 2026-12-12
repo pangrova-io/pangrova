@@ -2,6 +2,7 @@ package org.pangrova.coordinator.query.execution.dispatch.task;
 
 import org.pangrova.query.statement.TableProcedureCall;
 import java.util.List;
+import java.util.Map;
 
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.query.api.enums.StatementCategory;
@@ -12,6 +13,7 @@ import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.parser.api.ast.statement.maintenance.CallStatement;
 import org.pangrova.coordinator.query.statement.ControlledTableMaintenance;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.types.enums.PangrovaType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -25,6 +27,22 @@ import org.slf4j.LoggerFactory;
 public final class CallProcedureTask implements MetadataTask<CallStatement> {
 
     private static final Logger LOG = LoggerFactory.getLogger(CallProcedureTask.class);
+
+    private static final List<String> COMPACTION_STATUS_COLUMNS = List.of(
+            "table", "task_id", "state", "operation", "mode", "source_version", "published_version",
+            "files_compacted", "files_produced", "started_at", "finished_at",
+            "execution_state", "original_lease_live", "latest_page", "page_groups", "page_issued_groups",
+            "page_drained_groups", "page_settled_groups", "page_settled", "recovery_disposition");
+    private static final Map<String, PangrovaType> COMPACTION_STATUS_TYPES = Map.of(
+            "files_compacted", PangrovaType.BIGINT,
+            "files_produced", PangrovaType.BIGINT,
+            "original_lease_live", PangrovaType.BOOLEAN,
+            "latest_page", PangrovaType.BIGINT,
+            "page_groups", PangrovaType.BIGINT,
+            "page_issued_groups", PangrovaType.BIGINT,
+            "page_drained_groups", PangrovaType.BIGINT,
+            "page_settled_groups", PangrovaType.BIGINT,
+            "page_settled", PangrovaType.BOOLEAN);
 
     private final CatalogRegistry catalogRegistry;
     private final ControlledTableMaintenance maintenance;
@@ -43,6 +61,11 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
             TableWarmupExecutor warmup = new TableWarmupExecutor(catalogRegistry);
             List<TypedRow> rows = warmup.execute(call.target(), context.session());
             return StatementResult.fromRows(rows, null, StatementCategory.MAINTENANCE);
+        }
+        if (call.isCompactionStatus()) {
+            var rows = maintenance.readCompactionStatus(call.target(), call.compactionRunId(), context.session());
+            return new StatementResult(rows, COMPACTION_STATUS_COLUMNS, null, StatementCategory.SHOW,
+                    COMPACTION_STATUS_TYPES);
         }
         List<TypedRow> rows = maintenance.executeProcedure(
                 call.procedureName(), call.target(), call.arguments(), context.session());

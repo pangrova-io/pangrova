@@ -59,6 +59,21 @@ struct FlightResultServerConfig {
   // Default 300s (5 min) to accommodate long-running sparse-output queries.
   // Set <=0 to use the finite admitted result-authority expiry only.
   int64_t result_fetch_timeout_seconds = 300;
+  // Detached results outlive their task attempt until this retention window ends.
+  int64_t detach_retention_seconds = 300;
+  // Retained detached results are bounded; a detach beyond the budget is refused.
+  int max_detached_results = 64;
+};
+
+// Outcome of releasing a task's result registration. The server, not the producer,
+// decides whether an undrained result survives its task.
+enum class ResultRelease {
+  // The delivery was discarded: its authority is revoked and its payloads are gone.
+  kDiscarded,
+  // The server keeps the sealed result until a reader drains, detaches, or it expires.
+  kRetainedForReader,
+  // This owner has no registration here; it releases its own queue and authority.
+  kNotRegistered,
 };
 
 // Arrow Flight server for the task-owned result payload queue.
@@ -95,8 +110,12 @@ class FlightResultServer : public arrow::flight::FlightServerBase {
     // reader releases its credits and unblocks suspended Drivers.
     std::function<void(const std::string&)> report_stream_failure;
     std::function<void(const protocol::v2::NativeResultDeliveryStats&)> report_stream_finished;
+    uint64_t detach_expires_at_epoch_ms = 0;
     bool ready = false;
     bool claimed = false;
+    // Set when the producer's sealed result was released with payloads still undrained; the
+    // registration then survives only until the query deadline unless a reader detaches it.
+    bool producer_released = false;
   };
 
   explicit FlightResultServer(FlightResultServerConfig config);
@@ -128,8 +147,11 @@ class FlightResultServer : public arrow::flight::FlightServerBase {
   // Activates the registration after Velox has successfully started its Drivers.
   static bool markTaskOutputReady(const std::string& task_id);
 
-  // Removes the cached output type for a task (called during task cleanup).
-  static void unregisterTaskOutputType(const std::string& task_id,
+  // Releases the cached output type for a task (called during task cleanup). Producer completion
+  // is not consumption: a registration whose producer sealed successfully still has payloads is
+  // moved to retention instead of being discarded, so its reader can drain or detach it.
+  [[nodiscard]] static ResultRelease unregisterTaskOutputType(
+      const std::string& task_id,
       const std::shared_ptr<ResultOwnershipState>& owner);
 
   // Returns physical and logical result types in one atomic cache lookup.
@@ -141,6 +163,20 @@ class FlightResultServer : public arrow::flight::FlightServerBase {
       const protocol::v2::ResultReadGrant& grant,
       const arrow::flight::ServerCallContext* context = nullptr);
 
+  // Resumes a detached result from its retained registration.
+  arrow::Result<std::unique_ptr<arrow::flight::FlightDataStream>> openDetachedTaskOutput(
+      const protocol::v2::ResultDetachGrant& grant,
+      const arrow::flight::ServerCallContext* context = nullptr);
+
+  // Commits a reader's detach: releases its stream, moves the registration to retention and returns
+  // the grant whose minted token authorizes the exact resume.
+  arrow::Result<protocol::v2::ResultDetachGrant> detachTaskOutput(
+      const protocol::v2::ResultReadGrant& grant);
+
+  // True while the server retains this result for a detach; the task must not release it.
+  static bool retainsDetachedResult(const std::string& task_id,
+      const std::shared_ptr<ResultOwnershipState>& owner);
+
   // Singleton instance accessor. Set during start(), cleared during stop().
   static FlightResultServer* instance();
 
@@ -151,6 +187,13 @@ class FlightResultServer : public arrow::flight::FlightServerBase {
       const arrow::flight::ServerCallContext& context,
       const arrow::flight::Ticket& request,
       std::unique_ptr<arrow::flight::FlightDataStream>* stream) override;
+
+  // Arrow Flight DoAction override. `pangrova.result.detach` declares a detach for the exact
+  // live stream the supplied read authority owns and returns its resume token.
+  arrow::Status DoAction(
+      const arrow::flight::ServerCallContext& context,
+      const arrow::flight::Action& action,
+      std::unique_ptr<arrow::flight::ResultStream>* result) override;
 
  private:
   FlightResultServerConfig config_;
@@ -165,6 +208,12 @@ class FlightResultServer : public arrow::flight::FlightServerBase {
   // Guarded by their respective mutexes; accessed via instance().
   mutable std::mutex output_type_mutex_;
   std::unordered_map<std::string, TaskOutputInfo> output_type_cache_;
+  // Retained detached results; guarded by output_type_mutex_ like the live registrations.
+  std::unordered_map<std::string, TaskOutputInfo> detached_;
+  std::thread detached_sweeper_;
+  std::atomic<bool> sweeping_{false};
+  void sweepDetached();
+  static void releaseDetached(std::vector<TaskOutputInfo> expired);
   static std::atomic<FlightResultServer*> instance_;
   // Pins the actual service during short registration operations. Never held
   // over network shutdown, joins or output-buffer callbacks.

@@ -1,4 +1,5 @@
 #include "jni/JniEntryPoints.h"
+#include "jni/JniAttachedEnv.h"
 
 #include <cstdio>
 #include <cstring>
@@ -16,11 +17,14 @@
 #include "capabilities/capability/FunctionCatalogPublication.h"
 #include "jni/callback/GlobalEgressRegistry.h"
 #include "jni/callback/GlobalWriterRegistry.h"
+#include "jni/callback/JniNativeMultipartJournal.h"
+#include "jni/callback/JniOrdinaryFileCustody.h"
 #include "command/flight/FlightServerRegistry.h"
 #include "command/NativeCommandDispatcher.h"
 #include "command/StatusSerializer.h"
 #include "command/task/TaskRequestParser.h"
 #include "jni/RuntimeInitializer.h"
+#include "engine/executor/driver/SelectedSourceReads.h"
 #include "command/resource/HandleRegistry.h"
 #include "engine/observability/NativeTracer.h"
 #include "engine/observability/PangrovaLog.h"
@@ -52,31 +56,6 @@ namespace pangrova::jni {
 namespace {
 std::atomic<JavaVM*> g_cached_jvm{nullptr};
 
-// Result readiness and drain are published from Native threads.
-class TaskEventJniEnv {
- public:
-  explicit TaskEventJniEnv(JavaVM* vm) : vm_(vm) {
-    const auto status = vm_->GetEnv(reinterpret_cast<void**>(&env_), JNI_VERSION_1_8);
-    if (status == JNI_EDETACHED) {
-      attached_ = vm_->AttachCurrentThreadAsDaemon(reinterpret_cast<void**>(&env_), nullptr) == JNI_OK;
-      if (!attached_) env_ = nullptr;
-    } else if (status != JNI_OK) {
-      env_ = nullptr;
-    }
-  }
-
-  TaskEventJniEnv(const TaskEventJniEnv&) = delete;
-  TaskEventJniEnv& operator=(const TaskEventJniEnv&) = delete;
-
-  ~TaskEventJniEnv() { if (attached_) vm_->DetachCurrentThread(); }
-  JNIEnv* get() const { return env_; }
-
- private:
-  JavaVM* vm_;
-  JNIEnv* env_ = nullptr;
-  bool attached_ = false;
-};
-
 class TaskEventUpcall {
  public:
   TaskEventUpcall(JNIEnv* env, jobject runnable, int64_t handle)
@@ -91,7 +70,7 @@ class TaskEventUpcall {
 
   ~TaskEventUpcall() {
     if (!runnable_) return;
-    TaskEventJniEnv thread(vm_);
+    JniAttachedEnv thread(vm_);
     if (auto* env = thread.get()) {
       env->DeleteGlobalRef(runnable_);
     } else {
@@ -100,7 +79,7 @@ class TaskEventUpcall {
   }
 
   bool notify() noexcept {
-    TaskEventJniEnv thread(vm_);
+    JniAttachedEnv thread(vm_);
     auto* env = thread.get();
     if (!env) {
       PANGROVA_LOG_ERROR << "event=native_task_callback_attach_failed executor_handle=" << handle_;
@@ -147,16 +126,31 @@ std::shared_ptr<pangrova::executor::TaskExecutor> constructTaskExecutor(
 }
 
 int64_t createTaskExecutor(JNIEnv* env, protocol::v2::TaskRequest request,
-                          const std::string& trace_id = {}, const std::string& span_id = {}) {
+                          const std::string& trace_id = {}, const std::string& span_id = {},
+                          jobject multipart_callbacks = nullptr, jobject ordinary_callbacks = nullptr) {
   auto& registry = HandleRegistry::instance();
-  const auto handle = registry.reserveCreation(creationIdentity(request));
+  const auto identity = creationIdentity(request);
+  const auto handle = registry.reserveCreation(identity);
   try {
-    auto config = taskConfigFromRequest(request);
+    auto config = taskConfigFromRequest(request,
+        identity.admission_seal().canonical_request_checksum().digest());
+    executor::attachOriginalSelectedLanceReads(config);
     config.function_catalog = NativeEngineLifecycle::instance()
         .functionCatalogStartup()->requirePublished();
     config.function_registry = config.function_catalog->registry();
     config.trace_id = trace_id;
     config.span_id = span_id;
+    if (multipart_callbacks) {
+      config.multipart_journals = std::make_shared<JniNativeMultipartJournalFactory>(env, multipart_callbacks);
+    }
+    const bool ordinary = config.write_config.lance_output &&
+        config.write_config.lance_output->ordinary_file.has_value();
+    if (ordinary != (ordinary_callbacks != nullptr) || (ordinary_callbacks && multipart_callbacks)) {
+      throw std::invalid_argument("Original ordinary output requires its own exact task custody owner");
+    }
+    if (ordinary_callbacks) {
+      config.ordinary_file_custody = std::make_shared<JniOrdinaryFileCustody>(env, ordinary_callbacks);
+    }
     registry.attachCreation(handle, constructTaskExecutor(env, std::move(config)));
   } catch (...) {
     // All constructor locals have unwound before this exit is recorded. An
@@ -608,6 +602,39 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithTraceCont
   return 0;
 }
 
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithMultipartControl0(
+    JNIEnv* env, jclass, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks) {
+  pangrova::jni::JniLocalFrameGuard frame(env, 8);
+  if (!frame.valid()) {
+    pangrova::jni::throwJniCallException(
+        env, "PushLocalFrame failed in nativeCreateTaskExecutorWithMultipartControl");
+    return 0;
+  }
+  try {
+    if (!callbacks) throw std::invalid_argument("Native multipart task control is absent");
+    return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
+                                           toString(env, traceId), toString(env, spanId), callbacks);
+  } JNI_CATCH_AND_THROW(env)
+  return 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithOrdinaryFileControl0(
+    JNIEnv* env, jclass, jbyteArray taskRequestProto, jstring traceId, jstring spanId, jobject callbacks) {
+  pangrova::jni::JniLocalFrameGuard frame(env, 8);
+  if (!frame.valid()) {
+    pangrova::jni::throwJniCallException(env, "No original ordinary task creation frame");
+    return 0;
+  }
+  try {
+    if (!callbacks) throw std::invalid_argument("Missing original ordinary task custody callback");
+    return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
+                                           toString(env, traceId), toString(env, spanId), nullptr, callbacks);
+  } JNI_CATCH_AND_THROW(env)
+  return 0;
+}
+
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTask0(
     JNIEnv* env, jclass, jlong executorHandle) {
@@ -740,7 +767,6 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeGetTaskStats0(
 // nativeNoMoreExchangeSources — REMOVED: exchange path migrated to native PangrovaExchangeSource.
 
 // nativeInjectDynamicFilter — REMOVED: migrated to unified command channel.
-// nativeUpdateMemoryLimit — REMOVED: migrated to unified command channel.
 
 JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTaskWithReadiness0(

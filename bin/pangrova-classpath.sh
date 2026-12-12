@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Shared launcher classpath resolution. This file is sourced, never evals build output.
+# All three role launchers resolve this home before sourcing the helper. Make it
+# available to their packaged YAML's existing environment placeholder resolver.
+export PANGROVA_HOME
 pangrova_runtime_classpath() {
     local role="$1" module artifact target properties version dependencies entry result=""
     local lib_dir="$PANGROVA_HOME/lib" jar

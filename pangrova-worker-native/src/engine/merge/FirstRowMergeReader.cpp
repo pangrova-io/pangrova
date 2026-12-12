@@ -26,17 +26,8 @@ bool FirstRowHeapComparator::operator()(
   // Min-heap: return true if lhs should come AFTER rhs.
   // We want smallest primary key popped first.
   // For equal keys, lowest sequence number popped first (first row).
-  facebook::velox::CompareFlags flags;
-  flags.nullsFirst = false;
-  flags.ascending = true;
-
-  for (auto idx : key_indices_) {
-    auto cmp = lhs.batch->childAt(idx)->compare(
-        rhs.batch->childAt(idx).get(), lhs.row, rhs.row, flags);
-    if (cmp.has_value() && cmp.value() != 0) {
-      return cmp.value() > 0;
-    }
-  }
+  const auto comparison = comparePersistedPrimaryKeys(lhs, rhs, key_indices_);
+  if (comparison != 0) return comparison > 0;
 
   // Keys are equal: pop lower sequence number first (ascending).
   // lhs should come AFTER rhs if lhs.seq > rhs.seq.
@@ -91,7 +82,9 @@ void FirstRowMergeReader::initialize(
 
 facebook::velox::RowVectorPtr FirstRowMergeReader::next(
     uint64_t size,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
+  checkpoint();
   if (!initialized_ || !pool || !heap_) {
     return nullptr;
   }
@@ -100,7 +93,7 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
   if (!heap_primed_) {
     heap_primed_ = true;
     for (int i = 0; i < static_cast<int>(readers_.size()); ++i) {
-      advanceReader(i, pool);
+      advanceReader(i, pool, checkpoint);
     }
   }
 
@@ -113,20 +106,24 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
   output_rows.reserve(std::min(batch_size, static_cast<uint64_t>(1024)));
 
   while (!heap_->empty() && output_rows.size() < batch_size) {
-    auto versions = collectKeyVersions(*heap_, stats_,
-        [&](const auto& first, const auto& second) { return keysEqual(first, second); },
+    std::optional<HeapEntry> first;
+    bool unsupportedRetract = false;
+    visitKeyVersions(*heap_, stats_,
+        [&](const auto& a, const auto& b) { return keysEqual(a, b); },
         [&](const auto& entry) {
           readers_[entry.reader_index].current_row = entry.row + 1;
-          advanceReader(entry.reader_index, pool);
-        });
-    std::optional<HeapEntry> first;
-    for (const auto& version : versions) {
-      const auto kind = persistedValueKind(version);
-      if (kind == 1 || kind == 3) {
-        if (!delete_policy_.ignore_delete) throw std::invalid_argument("First-row merge rejects DELETE/UPDATE_BEFORE");
-        continue;
-      }
-      if (!first) first = version;
+          advanceReader(entry.reader_index, pool, checkpoint);
+        }, persistedValueKind, [&](const auto& entry, int8_t kind) {
+          if (kind == 1 || kind == 3) {
+            if (!delete_policy_.ignore_delete) unsupportedRetract = true;
+            return;
+          }
+          retainFirstKeyVersion(first, entry);
+        }, checkpoint);
+    // As before, validate and consume the complete key history before
+    // applying the first-row engine's existing delete policy.
+    if (unsupportedRetract) {
+      throw std::invalid_argument("First-row merge rejects DELETE/UPDATE_BEFORE");
     }
     if (first) {
       output_rows.push_back(copyRow(*first, pool));
@@ -135,10 +132,13 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::next(
   }
 
   if (output_rows.empty()) {
+    checkpoint();
     return nullptr;
   }
 
-  return assembleOutput(output_rows, pool);
+  auto result = assembleOutput(output_rows, pool, checkpoint);
+  checkpoint();
+  return result;
 }
 
 bool FirstRowMergeReader::hasNext() const {
@@ -175,7 +175,8 @@ void FirstRowMergeReader::close() {
 
 void FirstRowMergeReader::advanceReader(
     int reader_index,
-    facebook::velox::memory::MemoryPool* pool) {
+    facebook::velox::memory::MemoryPool* pool,
+    const MergeCheckpoint& checkpoint) {
   auto& state = readers_[reader_index];
   if (state.exhausted) {
     return;
@@ -183,12 +184,14 @@ void FirstRowMergeReader::advanceReader(
 
   while (!state.current_batch ||
          state.current_row >= state.current_batch->size()) {
+    checkpoint();
     if (!state.reader->hasNext()) {
       state.exhausted = true;
       state.current_batch = nullptr;
       return;
     }
     state.current_batch = state.reader->next(kDefaultBatchSize, pool);
+    checkpoint();
     state.current_row = 0;
 
     if (!state.current_batch || state.current_batch->size() == 0) {
@@ -220,18 +223,7 @@ void FirstRowMergeReader::pushCurrentRow(int reader_index) {
 bool FirstRowMergeReader::keysEqual(
     const HeapEntry& a,
     const HeapEntry& b) const {
-  facebook::velox::CompareFlags flags;
-  flags.nullsFirst = false;
-  flags.ascending = true;
-
-  for (auto idx : key_indices_) {
-    auto cmp = a.batch->childAt(idx)->compare(
-        b.batch->childAt(idx).get(), a.row, b.row, flags);
-    if (cmp.has_value() && cmp.value() != 0) {
-      return false;
-    }
-  }
-  return true;
+  return comparePersistedPrimaryKeys(a, b, key_indices_) == 0;
 }
 
 int64_t FirstRowMergeReader::extractSequenceNumber(
@@ -265,7 +257,7 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::copyRow(
 
 facebook::velox::RowVectorPtr FirstRowMergeReader::assembleOutput(
     std::vector<facebook::velox::RowVectorPtr>& rows,
-    facebook::velox::memory::MemoryPool* pool) const {
+    facebook::velox::memory::MemoryPool* pool, const MergeCheckpoint& checkpoint) const {
   if (rows.empty()) {
     return nullptr;
   }
@@ -283,6 +275,7 @@ facebook::velox::RowVectorPtr FirstRowMergeReader::assembleOutput(
         col_type, total_rows, pool);
 
     for (facebook::velox::vector_size_t r = 0; r < total_rows; ++r) {
+      mergeCheckpointAt(r, checkpoint);
       combined->copy(rows[r]->childAt(col).get(), r, 0, 1);
     }
     children[col] = std::move(combined);

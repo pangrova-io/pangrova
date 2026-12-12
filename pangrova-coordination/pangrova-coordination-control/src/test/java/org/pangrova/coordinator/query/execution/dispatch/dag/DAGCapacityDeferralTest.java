@@ -257,7 +257,7 @@ class DAGCapacityDeferralTest {
             blocker = transport.bindWorkerIdentity(prepared, worker);
             tracker.prepareTaskDispatch(blocker, worker);
             var context = new DAGDispatchContext(transport, tracker, null, null, 30, null, null,
-                    PipelineConfig.DISABLED, null, null, journal);
+                    PipelineConfig.DISABLED, null, null, journal, new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts(), new org.pangrova.coordinator.query.audit.QueryLineageCapture());
             engine = new DAGDispatchEngine(context, List.of(),
                     (fragment, sources, overrides, session, granularity) -> List.of(), null, null);
         }

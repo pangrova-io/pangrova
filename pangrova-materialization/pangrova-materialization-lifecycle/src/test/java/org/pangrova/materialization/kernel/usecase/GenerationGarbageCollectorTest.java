@@ -77,6 +77,32 @@ class GenerationGarbageCollectorTest {
     }
 
     @Test
+    void eachPassObservesOneExpiredQueryPinBatchWithoutCollectingPublishedGeneration() {
+        repository.putObject(object.publish(HEAD_ID, 0, NOW));
+        repository.putGeneration(published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW));
+        for (int i = 0; i < 1025; i++) {
+            repository.pinReader(new ReaderPin(HEAD_ID, ReaderId.query(new QueryId("expired-" + i)),
+                    "reader", NOW.minusSeconds(1), NOW.minusSeconds(2)));
+        }
+        var refresh = ReaderId.refreshAttempt(AttemptId.random());
+        repository.pinReader(new ReaderPin(HEAD_ID, refresh, "refresh",
+                NOW.minusSeconds(1), NOW.minusSeconds(2)));
+        var live = ReaderId.query(new QueryId("live"));
+        repository.pinReader(new ReaderPin(HEAD_ID, live, "reader", NOW.plusSeconds(30), NOW));
+
+        var first = collector.runOnce(new GcPolicy(RETENTION, 10));
+        assertThat(first.expiredQueryPins()).isEqualTo(1024);
+        assertThat(first.collected()).isZero();
+        assertThat(repository.findReaderPins(HEAD_ID)).hasSize(3);
+        var next = collector.runOnce(new GcPolicy(RETENTION, 10));
+        assertThat(next.expiredQueryPins()).isOne();
+        assertThat(next.collected()).isZero();
+        assertThat(repository.findReaderPins(HEAD_ID)).extracting(ReaderPin::reader)
+                .containsExactlyInAnyOrder(refresh, live);
+        assertThat(store.dropped).isEmpty();
+    }
+
+    @Test
     void collectsRetiredGenerationAfterRetention() {
         Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
         Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),
@@ -101,6 +127,31 @@ class GenerationGarbageCollectorTest {
         assertThat(repository.events())
                 .extracting(event -> event.eventType())
                 .contains(MaterializationEventType.GC_COLLECTED);
+    }
+
+    @Test
+    void resumesTheOriginalPendingDecisionAfterCollectorRestart() {
+        var retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),
+                NOW.minus(Duration.ofHours(2))).retire();
+        repository.putGeneration(retired);
+        String evidence = "state=RETIRED attempt=" + retired.producingAttempt().value()
+                + " table=" + retired.physicalTable().qualifiedName();
+        var failed = GcLedgerEntry.pending(retired.id(), evidence, NOW.minusSeconds(20));
+        repository.recordGcDecision(failed);
+        repository.updateGcDecision(failed.entryId(), GcState.FAILED, NOW.minusSeconds(10));
+        var original = GcLedgerEntry.pending(retired.id(), evidence, NOW.minusSeconds(5));
+        repository.recordGcDecision(original);
+
+        var reopened = new GenerationGarbageCollector(repository, store, new FixedClock(NOW));
+        assertThat(reopened.runOnce(new GcPolicy(RETENTION, 10)).collected()).isOne();
+        assertThat(store.dropped).containsExactly(retired.physicalTable());
+        assertThat(repository.gcLedger()).hasSize(2);
+        assertThat(repository.gcLedger().get(0).state()).isEqualTo(GcState.FAILED);
+        assertThat(repository.gcLedger().get(1)).satisfies(entry -> {
+            assertThat(entry.entryId()).isEqualTo(original.entryId());
+            assertThat(entry.createdAt()).isEqualTo(original.createdAt());
+            assertThat(entry.state()).isEqualTo(GcState.APPLIED);
+        });
     }
 
     @Test
@@ -242,6 +293,26 @@ class GenerationGarbageCollectorTest {
     }
 
     @Test
+    void collectsQuarantinedGenerationWhenAttemptIsAbandoned() {
+        PhysicalTableRef table = candidateTable(6);
+        repository.putGeneration(Generation.candidate(QUARANTINED_ID, object.id(),
+                        MaterializationTestFixtures.INCARNATION, 1, ABANDONED_ATTEMPT,
+                        Optional.empty(), table, RefreshKind.FULL, VECTOR,
+                        NOW.minus(Duration.ofHours(3)))
+                .quarantine());
+        repository.putAttempt(attempt(ABANDONED_ATTEMPT, table)
+                .markBuilding(NOW.minus(Duration.ofHours(3)))
+                .abandon("owner lost", NOW.minus(Duration.ofHours(3))));
+
+        GcReport report = collector.runOnce(new GcPolicy(RETENTION, 10));
+
+        assertThat(report.collected()).isEqualTo(1);
+        assertThat(store.dropped).containsExactly(table);
+        assertThat(repository.findGeneration(QUARANTINED_ID).orElseThrow().state())
+                .isEqualTo(GenerationState.COLLECTED);
+    }
+
+    @Test
     void retainsGenerationAndMarksLedgerFailedWhenDropFails() {
         Generation head = published(HEAD_ID, HEAD_ATTEMPT, candidateTable(1), NOW);
         Generation retired = published(RETIRED_ID, RETIRED_ATTEMPT, candidateTable(0),
@@ -261,6 +332,64 @@ class GenerationGarbageCollectorTest {
         assertThat(repository.gcLedger()).hasSize(1);
         assertThat(repository.gcLedger().get(0).state())
                 .isEqualTo(GcState.FAILED);
+    }
+
+    @Test
+    void failedPhysicalDropCannotBlockLaterGenerationsAndRetriesNextSweep() {
+        Instant settled = NOW.minus(Duration.ofHours(2));
+        var first = eligibleCandidate(1, settled);
+        var second = eligibleCandidate(2, settled);
+        repository.putGeneration(first);
+        repository.putGeneration(second);
+        store.failures.add(first.physicalTable());
+        var policy = new GcPolicy(RETENTION, 1);
+
+        var failed = collector.runOnce(policy);
+        assertThat(failed.failed()).isOne();
+        assertThat(failed.scannedGenerationRows()).isOne();
+        assertThat(failed.sweepExhausted()).isFalse();
+        var next = new GenerationGarbageCollector(repository, store, new FixedClock(NOW)).runOnce(policy);
+        assertThat(next.collected()).isOne();
+        assertThat(next.sweepExhausted()).isTrue();
+        assertThat(store.dropped).containsExactly(second.physicalTable());
+
+        store.failures.clear();
+        assertThat(collector.runOnce(policy).collected()).isOne();
+        assertThat(store.dropped).containsExactly(second.physicalTable(), first.physicalTable());
+    }
+
+    @Test
+    void boundsMetadataPagesEvenWithNoEligibleRowsAndResumesAfterProtection() {
+        Instant settled = NOW.minus(Duration.ofHours(2));
+        for (int i = 1; i <= 17; i++) {
+            var generation = eligibleCandidate(i, settled);
+            repository.putGeneration(generation);
+            repository.pinReader(new ReaderPin(generation.id(), ReaderId.refreshAttempt(AttemptId.random()),
+                    "refresh", NOW.minusSeconds(1), NOW.minusSeconds(2)));
+        }
+        var last = eligibleCandidate(18, settled);
+        repository.putGeneration(last);
+        var policy = new GcPolicy(RETENTION, 1);
+        var first = collector.runOnce(policy);
+        assertThat(first.scanPages()).isEqualTo(16);
+        assertThat(first.scannedGenerationRows()).isEqualTo(16);
+        assertThat(first.examined()).isZero();
+        assertThat(first.sweepExhausted()).isFalse();
+        var next = collector.runOnce(policy);
+        assertThat(next.scannedGenerationRows()).isEqualTo(2);
+        assertThat(next.collected()).isOne();
+        assertThat(next.sweepExhausted()).isTrue();
+        assertThat(store.dropped).containsExactly(last.physicalTable());
+    }
+
+    private Generation eligibleCandidate(int number, Instant settled) {
+        String suffix = String.format("%02x", number);
+        var id = generationId(suffix);
+        var producing = attemptId(suffix);
+        var table = candidateTable(number);
+        repository.putAttempt(attempt(producing, table).markBuilding(settled).abandon("owner lost", settled));
+        return Generation.candidate(id, object.id(), MaterializationTestFixtures.INCARNATION, 1, producing,
+                Optional.empty(), table, RefreshKind.FULL, VECTOR, settled);
     }
 
     @Test

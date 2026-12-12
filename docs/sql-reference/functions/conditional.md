@@ -109,7 +109,7 @@ Inclusive range check: equivalent to `expr >= low AND expr <= high`.
 
 ```sql
 SELECT * FROM orders WHERE amount BETWEEN 100.00 AND 500.00;
-SELECT * FROM events WHERE event_time BETWEEN TIMESTAMP '2024-01-01' AND TIMESTAMP '2024-12-31';
+SELECT * FROM events WHERE event_time BETWEEN TIMESTAMP '2024-01-01 00:00:00' AND TIMESTAMP '2024-12-31 23:59:59';
 ```
 
 ---

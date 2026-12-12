@@ -600,6 +600,8 @@ See [14 §7](./observability.md) for structured logging format.
 
 ## 12. Stage and task retry
 
+<!-- behaviour: query.stage-retry-ownership -->
+
 A live query owns a DAG and its task-terminal registrations. Each registered task is
 bound to its Stage instance and attempt generation. The authenticated report receiver
 first validates the issued request and Worker identity. A report may arrive before
@@ -832,6 +834,8 @@ class CheckpointTriggerPolicy:
 
 ## 15. Durable process incarnation ownership
 
+<!-- behaviour: coordination.process-incarnation-ownership -->
+
 `ProcessIncarnationStore` supplies a local physical-exit proof for services that
 retain task admission in memory. A persistent directory holds an opaque domain
 UUID and a checksum-chained incarnation ledger. Startup takes an exclusive file
@@ -908,4 +912,8 @@ Can a slow node block the entire operation indefinitely? Worker heartbeat timeou
 
 ### CI Enforcement
 
-The `distributed-checklist` CI job detects critical module changes, verifies the PR body contains a "Distributed Correctness" section with at least one checked item and explanation.
+Distributed-correctness constraints are enforced by the repository gates that run in CI:
+`check-module-manifest.sh` for module ownership and allowed dependencies,
+`check-native-boundaries.sh` for the native layout, the JNI boundary and runtime-command
+symmetry, and `check-doc-class-refs.sh` for documented classes. There is no separate
+`distributed-checklist` job.

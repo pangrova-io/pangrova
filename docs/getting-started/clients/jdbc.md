@@ -40,7 +40,14 @@ jdbc:pangrova://localhost:8080/iceberg_catalog?connectTimeoutMs=5000
 jdbc:pangrova://coordinator.prod:8080/prod_iceberg?ssl=true
 ```
 
-The URL parser validates host (required) and port (1-65535, required). Catalog is optional — if omitted, queries must use fully-qualified table names (`catalog.schema.table`).
+The URL parser validates the whole address before it opens a socket. The host is required and the
+port must be `1-65535`. The path is at most one catalog name: `catalog/schema` is rejected instead
+of being sent as a catalog called `catalog/schema`. Userinfo (`jdbc:pangrova://user@host:8080`) is
+rejected because credentials reach this driver as the `user`/`password` properties or `token`, and
+an embedded userinfo would advertise authentication the connection never performs. Catalog is optional —
+if omitted, queries must use fully-qualified table names (`catalog.schema.table`). Every query pair
+must be a named `key=value`, and one property may not appear twice — a URL that states `ssl` twice is
+an unresolved conflict, not a setting that silently takes its last value.
 
 ### Java Example
 
@@ -73,6 +80,27 @@ as needed. JDBC validates the Coordinator's terminal outcome before returning
 try-with-resources. Closing a partial result closes Flight and requests
 cancellation if its query is still active. `isBeforeFirst()` and `isLast()`
 are optional JDBC operations and are unsupported for the streaming cursor.
+
+### Transaction semantics
+
+Pangrova has no explicit transactions: every statement is its own stateless
+submission, so a connection is always in auto-commit mode. `getAutoCommit()`
+returns `true` and `setAutoCommit(true)` is accepted; `setAutoCommit(false)`
+throws `SQLFeatureNotSupportedException`. Auto-commit mode can never be
+disabled, so `commit()` also throws `SQLFeatureNotSupportedException` rather
+than reporting a commit that never happened — the JDBC contract requires
+`commit()` to fail while the connection is in auto-commit mode. `rollback()`,
+`setSavepoint()`, `releaseSavepoint()`, `rollback(Savepoint)` and
+`setTransactionIsolation()` throw `SQLFeatureNotSupportedException` as well,
+and `getTransactionIsolation()` returns `TRANSACTION_NONE`.
+`DatabaseMetaData` reports the same facts: `supportsTransactions()`,
+`supportsMultipleTransactions()` and `supportsSavepoints()` are `false`, and
+`getDefaultTransactionIsolation()` is `TRANSACTION_NONE`.
+
+Durable multi-statement sessions are a separate, explicitly authorized
+lifecycle; see [SQL Session](../../sql-reference/session.md). Opening,
+replaying and closing such a session does not make `commit()` or `rollback()`
+available on this connection.
 
 ### Scalar result values
 
@@ -135,6 +163,14 @@ narrow the catalog, schema, table or column selection.
 contract supplies column names and types, not nullability, defaults or all
 precision information. JDBC reports unknown fields as specified (including
 `columnNullableUnknown` and empty `IS_NULLABLE`) rather than inventing facts.
+`getColumns` reports a column through the same canonical type declaration the result
+schema uses, so `TYPE_NAME` carries the declared parameters (`DECIMAL(16,4)`,
+`TIMESTAMP WITH TIME ZONE`, `VECTOR(384)`) and `COLUMN_SIZE` and `DECIMAL_DIGITS`
+are read from that declaration instead of a second name table; a declaration the
+engine does not author is reported as `Types.OTHER` with its text rather than mapped
+onto a similar-looking type. `getTypeInfo` enumerates that published vocabulary, and
+every type it lists agrees with the `DATA_TYPE` `getColumns` reports for a column of
+that name. A 32-bit float is reported as `Types.REAL` under the name `FLOAT`.
 The original column ordinal is preserved before applying the JDBC column pattern.
 
 ### Prepared Parameter Admission
@@ -149,15 +185,40 @@ Prepared `executeQuery()`, `executeUpdate()`, and `execute()` use the same
 typed literal renderer, query receipt, cancellation, timeout, and result-kind
 handling as plain statements. Missing parameters fail before a new query is
 submitted. `executeUpdate()` waits for terminal success of resultless
-operations. When the server supplies actual affected-row statistics, JDBC returns
-that count if it fits its integer contract. The current status response omits
-those statistics, so the driver returns `0` with a `SQLWarning` (SQLState
-`01000`); this fallback does not prove that no rows changed. Inspect
-`Statement.getWarnings()` before the next execution, which clears the warning.
+operations. The driver returns the affected-row count the connector commit
+proves, when the terminal status carries one: an append-shaped write publishes
+exactly the rows the statement supplied, so its count is reported. A
+copy-on-write delete, update, merge, or overwrite publishes survivors together
+with rebuilt rows, so the files it adds cannot prove how many rows left the
+table; that statement's count is absent, and the driver returns `0` with a
+`SQLWarning` (SQLState `01000`) because JDBC's `executeUpdate()` has no way to
+express an unknown integer. Inspect `Statement.getWarnings()` before the next
+execution, which clears the warning. A warning therefore means "this engine
+cannot prove the count", never "no rows changed".
 `execute()` returns whether a result stream is available. The vendor prepared
 statement's explicit selected session query,
 update, and generic execution methods use the chosen durable revision and
 caller-retained key, not connection-local defaults.
+
+Zone-aware temporals are rendered as the documented
+[`TIMESTAMP WITH TIME ZONE` literal](../../data-types/date-time/literal-only-types.md) in UTC, so
+`setObject(1, OffsetDateTime.now())`, a `ZonedDateTime` and an `Instant` all bind the same instant
+rather than a quoted string. Nanoseconds finer than a microsecond fail with SQLState `22003` instead
+of being rounded, and an `OffsetTime` fails with `07006` because zoned time has no SQL literal form.
+A plain `LocalDateTime` or `java.sql.Timestamp` keeps every fractional digit the value carries, up to
+the precision-9 `TIMESTAMP_NS` spelling; the target column decides the final scale.
+
+`Types.REAL` is this engine's 32-bit `FLOAT` and `Types.FLOAT` is double precision, following the JDBC
+definition of those two constants; the driver does not treat them as aliases, because one code that meant two
+widths would make a declared type unreportable.
+
+`setObject(index, value, targetSqlType)` and its `scaleOrLength` overload admit the declared type
+against the bound value: `0`, `Types.OTHER` and `Types.JAVA_OBJECT` let the driver derive the SQL type
+from the value's class, `NULL` is valid for every type, and a value that cannot render as the declared
+type fails with `07006` rather than reaching the engine as a different type. Types this driver has no
+literal form for, such as `Types.STRUCT` and `Types.SQLXML`, throw
+`SQLFeatureNotSupportedException`. `scaleOrLength` is advisory: column precision and length limits are
+enforced by the Coordinator, which sees the exact literal.
 
 This is client-side parameterization. It does not add server-side prepared
 statements, expand supported connector DML, implement batching or unsupported
@@ -172,6 +233,49 @@ try-with-resources to close statements and results. Query timeout and fetch-size
 values must be non-negative; fetch size is a hint, not an Arrow batch-size or
 memory bound.
 
+### Parameter Metadata
+
+`getParameterMetaData()` reports the declaration the driver will actually render, because this driver decides a
+parameter's SQL type from the bound Java class: a `long` is `BIGINT`, a `float` is `FLOAT` (`Types.REAL`),
+a `BigDecimal("12.34")` is `DECIMAL(4,2)` with precision 4 and scale 2, a `LocalDateTime` of
+`2026-12-11T01:02:03.1` is `TIMESTAMP(6)`, the same clock reading with nanosecond digits is `TIMESTAMP(9)`, an
+`Instant` is `TIMESTAMP_TZ(6)`, and a bound array is `ARRAY(<declared element>)`. A timestamp's width comes from
+the digits the value itself carries, exactly as a decimal's does, and the literal is written out to that width
+rather than to the shortest form Java's `toString()` would pick — so the digits sent are the digits declared. For a SQL null the caller's declared target type answers, so
+`setNull(1, Types.DATE)` reports `DATE`; temporal domains report the six fractional digits the literal carries.
+Widths the caller never declared are reported as unknown (`precision` and `scale` 0) rather than invented, and a
+parameter with neither a bound value nor a declared type reports `Types.OTHER` / `UNKNOWN` instead of assuming
+`VARCHAR`. Nullability is `parameterNullableUnknown` because the driver neither sees the target column nor asks
+the server. `getParameterClassName()` shares its table with result-set metadata, so the class a caller reads a
+column back as is the class it may bind.
+
+A bound value whose class has no SQL literal form is refused with SQLState `07006` both by parameter metadata and
+by substitution; the driver never renders `toString()` as a quoted string, which would send a value the caller
+had not chosen a type for.
+
+### Typed ARRAY Parameters
+
+`Connection.createArrayOf` reads its element type through the same declaration grammar that turns a result
+schema and a `DESCRIBE` row into a column type, so it accepts exactly the engine's own spellings: `BOOLEAN`,
+`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR`, `VARBINARY`, `DATE`,
+`TIME`, `TIMESTAMP`, `UUID`, and the nested form `ARRAY(<element>)`. Vendor aliases the engine never authors
+(`INT`, `STRING`, `DOUBLE PRECISION`, `NUMERIC`) are refused with SQLState `07006` rather than mapped onto a
+similar-looking type, and a bare `DECIMAL` is refused because this engine only publishes a decimal with its
+declared precision and scale. An element type the array path cannot carry — a zoned timestamp, `CHAR` or
+`BINARY` width, `ROW`, `MAP`, `VECTOR` — is refused with SQLState `0A000` at declaration time, before the
+caller has built any values. `PreparedStatement.setArray` binds through the same typed literal renderer as scalar
+parameters and casts each element to its declared type, so null elements keep their declared type and an
+empty array renders as `CAST(ARRAY[] AS ARRAY(<element>))`.
+
+Validation happens before submission. An `Array` whose reported base type disagrees with its declared
+element type, a missing element type name, a `null` array, and a Java value of the wrong class each fail
+with SQLState `07006`. A value that cannot be represented in the declared element type — an out-of-range
+integral, a DECIMAL exceeding its declared precision or scale, a non-finite float, or a `TIME` finer
+than microseconds — fails with SQLState `22003` instead of being truncated. `TIMESTAMP` elements keep
+their nanoseconds like scalar `TIMESTAMP` parameters. An unrecognized element
+type name raises `SQLFeatureNotSupportedException`. A nullable array column needs an explicit SQL `NULL`
+literal in the statement text because `setArray` requires a non-null `Array`.
+
 ### UUID Result Values
 
 Results declared with the canonical Arrow `arrow.uuid` extension are exposed by
@@ -180,6 +284,85 @@ string. JDBC metadata reports `Types.OTHER`, type name `UUID`, display width 36,
 and precision and scale 0. Untagged 16-byte binary values remain binary values.
 This describes client result decoding; SQL and connector UUID support requires
 separate end-to-end validation.
+
+### Error Reporting
+
+A failed statement raises a `PangrovaSQLException`, which is the ordinary `SQLException` plus the
+Coordinator's domain code as data:
+
+| Accessor | Content |
+|----------|---------|
+| `errorCode()` | Pangrova error code, either a Coordinator domain code such as `AI-0001` or a client-originated code such as `TRANSPORT_UNAVAILABLE` |
+| `errorType()` | Server-side failure type, when the Coordinator reported one |
+| `getSQLState()` | Failure family chosen by the driver, listed below |
+| `getCause()` | The original `PangrovaClientException` subclass, for transport failures |
+
+Every code a driver can originate on its own behalf is one constant of
+`org.pangrova.common.client.enums.ClientFailureCode`, and the driver maps each constant to exactly one
+SQLSTATE family. A code that reaches the client from the Coordinator resolves to the family declared by
+`org.pangrova.common.enums.PangrovaErrorCode`, the same catalog the Coordinator throws, so a rejected
+statement no longer reaches a caller as `HY000`.
+
+A rejected or undecodable response keeps the code of the exchange that rejected it, such as
+`INVALID_QUERY_STATUS_RESPONSE` for the owner projection or `INVALID_FILE_RESPONSE` for the FILE service,
+while the HTTP status stays on the exception's own status field. The status is never folded into the code,
+because a value built from runtime data resolves to no catalog entry and would erase the distinction
+between a broken contract, an expired authority and a cluster fault. A response that arrived intact but was
+larger than the bound the client itself admitted is `CONTROL_RESPONSE_LIMIT_EXCEEDED`, not one of the
+exchange codes: the first is a caller budget to raise, the second is a peer fault to report, and conflating
+them would send both to the same handling. `ClientFailureCodeCoveragePropertyTest`
+fails the build if any client source emits a code that resolves against neither catalog.
+
+| `getSQLState()` | Family | Representative codes |
+|-----------------|--------|----------------------|
+| `08001` | No usable connection | `CONNECTION_REFUSED`, `CONNECTION_TIMEOUT`, `DNS_RESOLUTION_FAILED`, `TRANSPORT_UNAVAILABLE`, `TRANSPORT_TLS_REQUIRED`, `HEALTH_CHECK_FAILED` |
+| `08006` | Connection broke mid-exchange | `CONNECTION_INTERRUPTED`, `TRANSPORT_IDLE_TIMEOUT`, `TRANSPORT_ERROR` |
+| `08P01` | The peer contradicted the result contract | `DECODE_FAILED`, `TRANSPORT_RESULT_SCHEMA_MISMATCH`, `TRANSPORT_RESULT_SCHEMA_MISSING`, `TRANSPORT_RESULT_DETACH_MISSING`, `TRANSPORT_RESULT_CARDINALITY_MISMATCH`, `DATASET_READ_CARDINALITY_MISMATCH`, `INVALID_QUERY_RESULT_DISPOSITION`, `RESULT_ENDPOINT_MISSING`, `INVALID_QUERY_STATUS_RESPONSE`, `INVALID_QUERY_RECOVERY_RESPONSE`, `INVALID_CANCEL_RESPONSE`, `INVALID_FILE_RESPONSE`, `INVALID_DATASET_METADATA_RESPONSE`, `INVALID_DATASET_READ_RESPONSE`, `INVALID_QUERY_DIAGNOSTICS_RESPONSE`, `INVALID_SQL_SESSION_RESPONSE`, `INVALID_CATALOG_METADATA_RESPONSE`, `INVALID_LINEAGE_RESPONSE`, `INVALID_STAGE_IMPORT_RESPONSE`, `UNEXPECTED_HTTP_STATUS`, `UNEXPECTED_FILE_STATUS`, `SERIALIZATION_FAILED`, `DESERIALIZATION_FAILED` |
+| `HY008` | The operation was cancelled | `QUERY_CANCELLED`, `INTERRUPTED`, `TRANSPORT_CANCELLED`, `METADATA_CANCEL_UNCONFIRMED` |
+| `28000` | Authority for the call was refused | `TRANSPORT_UNAUTHORIZED`, `TRANSPORT_UNAUTHENTICATED` |
+| `HYT00` | A budget expired, raised as `java.sql.SQLTimeoutException` | `REQUEST_TIMEOUT`, `QUERY_STATUS_DEADLINE_EXCEEDED`, `TRANSPORT_TIMED_OUT`, `TRANSPORT_QUERY_DEADLINE_EXCEEDED`, `STAGE_IMPORT_WAIT_TIMEOUT` |
+| `HY000` | A driver condition with no standard class | `RESULT_UNAVAILABLE`, `RESULT_ROW_LIMIT_EXCEEDED`, `DATASET_RETENTION_EXPIRED`, `TRANSPORT_RESOURCE_EXHAUSTED`, `CONTROL_RESPONSE_LIMIT_EXCEEDED`, `SERVER_ERROR_UNPARSEABLE` |
+
+The `errorCode()` still carries the Coordinator's own value, and `getSQLState()` reports its family:
+
+| `getSQLState()` | Coordinator condition | Representative domain codes |
+|-----------------|-----------------------|-----------------------------|
+| `42601` | The statement was rejected | `PARSER-0001`, `PLANNER-0001`, `DML-0001` |
+| `0A000` | The feature is not supported | `PARSER-0002`, `SUBSTRAIT-0001` |
+| `42501` | Privilege over an object was denied | `SECURITY-0002`, `TENANT-*`, `GOVERNANCE-*` |
+| `28000` | The supplied identity was not accepted | `SECURITY-0001`, `SECURITY-0006` |
+| `53000` | The cluster has no capacity right now | `THROTTLE-0001`..`THROTTLE-0003`, `RESOURCE-*` |
+| `58P01` | A backing service or definition is unavailable | `CONNECTOR-*`, `MATERIALIZATION-*`, `DYNATBL-*`, `AI-*` |
+| `58030` | Data could not be read or written | `FILE-*`, `NATIVE-*`, `COORDINATOR-*`, `WORKER-*` |
+| `08006`, `08P01` | The peer or its protocol failed | `TRANSPORT-*`, `PROTOCOL-*` |
+
+Each error category states its family deliberately in that catalog, and a repository test fails when a new
+category falls through to `HY000` without being declared, so the mapping cannot quietly regress.
+
+A driver-enforced `Statement.setQueryTimeout` and a Coordinator-confirmed cancellation are therefore
+distinguishable both by exception type (`SQLTimeoutException`) and by `errorCode()`, without reading the
+message.
+
+`SQLException.getErrorCode()` remains `0` because Pangrova codes are strings rather than vendor
+integers, so a retry or error-mapping policy reads `errorCode()`. The code is still prefixed to the
+message as `[CODE] message` for log readers.
+
+Branch on the code rather than the message, and only retry what can actually converge: a `08001`
+topology condition or an expired budget can succeed on a later attempt once the cluster or the caller's
+deadline changes, while `08P01`, `HY008`, `28000` and a domain code such as `AI-0001` describe a
+decision the server already made and repeat identically on every attempt. A statement timeout cancels
+the query it was guarding, so re-issuing it re-executes the work rather than resuming it. See
+[Model Resolution and Failure Semantics](../../sql-reference/functions/ai-functions.md#model-resolution-and-failure-semantics).
+
+### Client Dependency Boundary
+
+The driver and its result transport expose no Coordinator wire types: no Protobuf-generated
+`pangrova-protocol` class and no Substrait type appears in a public signature, so an application needs
+only the driver and the Arrow runtime it already pulls in. A declared vector column reaches the client
+as `Types.ARRAY` whose `ResultSetMetaData` type name is the canonical form `VECTOR(<dimension>)` or
+`VECTOR(<dimension>,DOUBLE)`, and `getObject` returns `float[]` or `double[]` according to the declared
+coordinate precision. The Coordinator can therefore evolve its internal logical-type schema without
+forcing a driver upgrade.
 
 ### Connection Properties
 
@@ -218,6 +401,12 @@ authentication contract. Use TLS for credentials. Prefer `Properties` to embeddi
 secrets in a URL; URL property components use UTF-8 form decoding, so encode reserved
 characters such as `&`, `=`, `+`, and `:` when they occur in property values.
 
+`Driver.getPropertyInfo` advertises every property name above, but it never echoes a
+credential: `token`, `password`, `sslTrustStorePassword` and `resultTlsPrivateKey`
+report a `null` value even when they are configured through `Properties` or the URL
+query, because tooling that inspects `DriverPropertyInfo` routinely logs or displays
+the reported values. Non-secret properties still report their current value.
+
 Result PEM credentials are separate from the REST Java trust store. They retain
 certificate and endpoint hostname verification and never rewrite the advertised
 endpoint. `Connection.close()` seals new statement admission, cancels active
@@ -228,11 +417,16 @@ statement exits. A closed-for-admission connection is not itself a physical drai
 
 ### SSL Configuration
 
-An explicit `sslTrustStore` requires `ssl=true` and is loaded into that connection's
-HTTPS context. A missing store or incorrect password fails connection construction;
-it never falls back to the driver's shared system-trust client. Connections without
-an explicit store retain the shared system-trust client. REST stores are not result
-channel PEM credentials.
+An explicit `sslTrustStore` requires `ssl=true`, and the driver enforces it: a trust store or trust
+store password supplied without `ssl=true` fails the connection instead of building a plaintext client
+that ignores the store. `sslTrustStorePassword` additionally requires `sslTrustStore`. Property names
+are matched against the documented spelling exactly, and a name that differs only in case (`SSL`,
+`Password`) is rejected rather than dropped, so a mistyped security setting cannot leave the connection
+on TLS or on no credentials. An unrecognized name that begins with a security prefix is rejected too,
+while unrecognized non-security properties are tolerated for tool compatibility. A missing store or
+incorrect password fails connection construction; it never falls back to the driver's shared
+system-trust client. Connections without an explicit store retain the shared system-trust client. REST
+stores are not result channel PEM credentials.
 
 Explicit trust-store connections own an executor of exactly `poolSize` threads
 (including the default of 4). System-trust connections share the driver's first
@@ -347,5 +541,5 @@ schema arguments.
 | Connection pooling | Use HikariCP or similar; Pangrova connections are lightweight |
 | Timeout configuration | Tune `connectTimeoutMs`/`requestTimeoutMs` for production |
 | Catalog selection | Use the URL catalog, or JDBC catalog/schema setters for subsequent stateless queries |
-| Error handling | Catch `SQLException` and check `getErrorCode()` for retry logic |
+| Error handling | Catch `SQLException`, cast to `PangrovaSQLException`, and branch on `errorCode()`; retry only a connection or `HYT00` condition |
 | SSL in production | Always enable `ssl=true` when security is enabled |

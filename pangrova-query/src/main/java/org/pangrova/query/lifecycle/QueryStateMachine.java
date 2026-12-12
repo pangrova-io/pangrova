@@ -14,6 +14,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,7 +61,7 @@ public class QueryStateMachine {
     );
 
     private volatile Status status =
-            new Status(0, QueryState.QUEUED, null, ResultDisposition.PENDING, null, false, null);
+            new Status(0, QueryState.QUEUED, null, ResultDisposition.PENDING, null, false, null, null);
     private Map<QueryWaitTarget, Set<CompletableFuture<Status>>> statusWaiters;
     private final Instant createdAt = Instant.now();
     @GuardedBy("this")
@@ -71,6 +72,33 @@ public class QueryStateMachine {
     private volatile String sql;
     private volatile QueryAuditRecord terminalAudit;
     private volatile org.pangrova.query.api.session.BranchSelection branchSelection;
+    private volatile org.pangrova.connector.api.write.CommittedWrite committedWrite;
+    private volatile Instant executionStartedAt;
+
+    /** Milliseconds from submission until the query first reached RUNNING, or null while it never ran. */
+    public Long queuedTimeMs() {
+        Instant started = executionStartedAt;
+        return started == null ? null : java.time.Duration.between(createdAt, started).toMillis();
+    }
+
+    /**
+     * Records what this query's distributed commit published. Called by the commit owner before the query
+     * reaches its terminal state, because a client polling a finished query must be able to read the same
+     * evidence the commit acted on rather than a re-derived estimate.
+     */
+    public void recordCommittedWrite(org.pangrova.connector.api.write.CommittedWrite write) {
+        java.util.Objects.requireNonNull(write, "committed write evidence must not be null");
+        if (isTerminal()) {
+            // A late record would never reach a published status, so a client would silently read no counts.
+            throw new IllegalStateException(
+                    "Cannot record commit evidence after the query reached " + status.state());
+        }
+        committedWrite = write;
+    }
+
+    public org.pangrova.connector.api.write.CommittedWrite committedWrite() {
+        return committedWrite;
+    }
 
     public void selectBranch(org.pangrova.query.api.session.BranchSelection selection) {
         this.branchSelection = java.util.Objects.requireNonNull(selection);
@@ -87,6 +115,12 @@ public class QueryStateMachine {
     private volatile boolean controlPlaneWriteFinalization;
     private volatile boolean readOnlyTaskExecution;
     private final AtomicBoolean terminalEffectsApplied = new AtomicBoolean();
+    @GuardedBy("this")
+    private boolean runningObservationClaimed;
+    @GuardedBy("this")
+    private boolean runningObservationReleased;
+    @GuardedBy("this")
+    private long runningObservedAtNanos;
     private final AtomicBoolean retirementCheckInProgress = new AtomicBoolean();
     private volatile boolean physicalCleanupApplied;
     private final AtomicBoolean journalOwnership = new AtomicBoolean();
@@ -259,6 +293,17 @@ public class QueryStateMachine {
         return connectorAuthority;
     }
 
+    /** Trusted original-input dispatch only; never a client session property or a new query authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void bindOriginalInputDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        if (connectorAuthority == null || !hasJournalOwnership() || connectorAdmissionClosed()
+                || !connectorAuthority.queryId().equals(scope.executionId())) {
+            throw new IllegalStateException("Original input definition requires its admitted current query owner");
+        }
+        connectorAuthority.bindOriginalInputDefinition(scope);
+    }
+
     public synchronized boolean hasConnectorAuthority() {
         return connectorAuthority != null;
     }
@@ -320,7 +365,11 @@ public class QueryStateMachine {
         }
         if (terminalAudit == null) {
             Instant completedAt = Instant.now();
-            terminalAudit = QueryAuditRecord.wallTimeOnly(queryId, auditPrincipal, sql, tenantId,
+            var committed = committedWrite();
+            // The stage registry is the Coordinator's own count, and a connector commit is the only place
+            // an output row count is proven; every other quantity waits for retained Native attempt telemetry.
+            terminalAudit = QueryAuditRecord.terminal(queryId, auditPrincipal, sql, tenantId,
+                    stageStates.size(), committed == null ? null : committed.rowsWritten(),
                     java.time.Duration.between(createdAt, completedAt).toMillis(), completedAt,
                     status.state() == QueryState.FINISHED);
         }
@@ -607,7 +656,8 @@ public class QueryStateMachine {
     /** Coherent state, result disposition, authority and physical-release evidence for one query owner. */
     public record Status(long version, QueryState state, QueryFailure error,
                          ResultDisposition disposition, ResultEndpoint endpoint, boolean drained,
-                         org.pangrova.query.api.session.BranchSelection branchSelection) {
+                         org.pangrova.query.api.session.BranchSelection branchSelection,
+                         org.pangrova.connector.api.write.CommittedWrite committedWrite) {
         public Status {
             if (disposition == null || disposition == ResultDisposition.UNAVAILABLE) {
                 throw new IllegalArgumentException("Live status requires a live result disposition");
@@ -663,8 +713,15 @@ public class QueryStateMachine {
                 TRANSITIONS.get(state).isEmpty() && disposition == ResultDisposition.PENDING
                         ? ResultDisposition.NONE
                         : disposition;
-        var next = new Status(Math.incrementExact(previousVersion), state, error,
-                publishedDisposition, endpoint, drained, state == QueryState.FINISHED ? branchSelection : null);
+        boolean terminal = TRANSITIONS.get(state).isEmpty();
+        if (state == QueryState.RUNNING && executionStartedAt == null) {
+            // Reaching RUNNING is the only boundary this owner can prove for the time a query waited before it
+            // executed; a query that never ran has no queued interval to report.
+            executionStartedAt = Instant.now();
+        }
+        var next = new Status(Math.incrementExact(previousVersion), state, error, publishedDisposition, endpoint,
+                drained, state == QueryState.FINISHED ? branchSelection : null,
+                terminal ? committedWrite : null);
         status = next;
         if (statusWaiters == null) return StatusChange.UNOBSERVED;
         List<Set<CompletableFuture<Status>>> released = null;
@@ -719,6 +776,35 @@ public class QueryStateMachine {
         readOnlyTaskExecution = true;
     }
 
+    @GuardedBy("this")
+    private boolean datasetFlightResultRequired;
+    @GuardedBy("this")
+    private boolean datasetFlightCompletionDeferred;
+
+    /** This locally issued Native Dataset read cannot finish resultless while its real Flight ACK is pending. */
+    public synchronized void requireDatasetFlightResultBeforeFinish() {
+        if (!readOnlyTaskExecution || status.state() != QueryState.SCHEDULING
+                || status.disposition() != ResultDisposition.PENDING || datasetFlightResultRequired) {
+            throw new IllegalStateException("Dataset Flight result requires its one original read dispatch");
+        }
+        datasetFlightResultRequired = true;
+    }
+
+    /** Keeps successful Native completion under the original owner until its pending endpoint is published. */
+    public synchronized boolean deferDatasetFlightCompletion() {
+        if (!datasetFlightResultRequired || status.disposition() != ResultDisposition.PENDING) return false;
+        datasetFlightCompletionDeferred = true;
+        return true;
+    }
+
+    /** The existing dispatch owner consumes deferred completion only after publishing the actual result. */
+    public synchronized boolean takeDeferredDatasetFlightCompletion() {
+        if (!datasetFlightCompletionDeferred || status.disposition() != ResultDisposition.STREAM
+                || status.state() == QueryState.FAILED || status.state() == QueryState.CANCELLED) return false;
+        datasetFlightCompletionDeferred = false;
+        return true;
+    }
+
     /** Requires positive local planning evidence. Recovered executions have no such evidence. */
     public boolean hasReadOnlyTaskExecution() {
         return readOnlyTaskExecution;
@@ -748,6 +834,26 @@ public class QueryStateMachine {
     /** Logical publication evidence; does not certify physical resource release. */
     public boolean terminalEffectsApplied() {
         return terminalEffectsApplied.get();
+    }
+
+    /**
+     * Claims the single running observation of this query.
+     *
+     * <p>Returns false once a terminal already published its effects, so a claim that loses
+     * the race against terminal publication can never leave an unpaired increment behind.</p>
+     */
+    public synchronized boolean claimRunningObservation(long nanos) {
+        if (runningObservationClaimed || terminalEffectsApplied.get()) return false;
+        runningObservationClaimed = true;
+        runningObservedAtNanos = nanos;
+        return true;
+    }
+
+    /** Releases the single running observation and returns its start, or empty when nothing is paired. */
+    public synchronized OptionalLong releaseRunningObservation() {
+        if (!runningObservationClaimed || runningObservationReleased) return OptionalLong.empty();
+        runningObservationReleased = true;
+        return OptionalLong.of(runningObservedAtNanos);
     }
 
     // ── Stage state aggregation ──

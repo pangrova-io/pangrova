@@ -8,6 +8,7 @@ import org.pangrova.parser.api.ast.AllColumns;
 import org.pangrova.parser.api.ast.CteQuery;
 import org.pangrova.parser.api.ast.CubeGroupBy;
 import org.pangrova.parser.api.ast.Expression;
+import org.pangrova.parser.api.ast.expression.DefaultValueExpression;
 import org.pangrova.parser.api.ast.ExpressionItem;
 import org.pangrova.parser.api.ast.GroupByExpression;
 import org.pangrova.parser.api.ast.GroupByItem;
@@ -17,6 +18,8 @@ import org.pangrova.parser.api.ast.SystemTableReference;
 import org.pangrova.parser.api.ast.JoinClause;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.ast.NamedWindow;
+import org.pangrova.parser.api.ast.PivotClause;
 import org.pangrova.parser.api.ast.Query;
 import org.pangrova.parser.api.ast.RerankClause;
 import org.pangrova.parser.api.ast.RollupGroupBy;
@@ -26,6 +29,7 @@ import org.pangrova.parser.api.ast.SortItem;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.TimeTravelSpec;
+import org.pangrova.parser.api.ast.UnpivotClause;
 import org.pangrova.parser.api.ast.ValuesTable;
 import org.pangrova.parser.api.ast.WindowSpec;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
@@ -48,6 +52,7 @@ import org.pangrova.parser.api.ast.RerankClause.RerankStrategy;
 import org.pangrova.parser.api.ast.expression.StarFunctionCall;
 import org.pangrova.parser.api.ast.expression.StructConstructor;
 import org.pangrova.parser.api.ast.expression.SubstringExpression;
+import org.pangrova.parser.api.ast.expression.SubscriptExpression;
 import org.pangrova.parser.api.ast.expression.SubqueryExpression;
 import org.pangrova.parser.api.ast.expression.BetweenExpression;
 import org.pangrova.parser.api.ast.expression.UnaryMinusExpression;
@@ -57,12 +62,13 @@ import org.pangrova.parser.api.ast.statement.maintenance.CompactStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.OptimizeStatement;
 import org.pangrova.parser.api.ast.statement.maintenance.VacuumStatement;
 
-import java.util.Locale;
+import org.pangrova.parser.lexical.ReservedWordPolicy;
+
 import java.util.HashMap;
 import java.util.List;
 import java.util.Optional;
 import java.util.Map;
-import java.util.Set;
+import java.util.regex.Pattern;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -113,11 +119,15 @@ public final class AstPrinter {
             sb.append(' ').append(joinTypeText(join.joinType())).append(" JOIN ");
             sb.append(printRef(join.right()));
             join.condition().ifPresent(c -> sb.append(" ON ").append(printExpr(c)));
+            if (!join.usingColumns().isEmpty()) {
+                sb.append(" USING (").append(joinIdentifiers(join.usingColumns())).append(')');
+            }
         }
         q.where().ifPresent(w -> sb.append(" WHERE ").append(printExpr(w)));
         appendListClause(sb, " GROUP BY ", q.groupBy(), this::joinGroupByItems);
         q.having().ifPresent(h -> sb.append(" HAVING ").append(printExpr(h)));
         q.qualify().ifPresent(qf -> sb.append(" QUALIFY ").append(printExpr(qf)));
+        appendListClause(sb, " WINDOW ", q.windowDefinitions(), this::joinWindowDefinitions);
         appendListClause(sb, " ORDER BY ", q.orderBy(), this::joinSortItems);
         q.rerankBy().ifPresent(r -> sb.append(" RERANK BY ").append(printRerankClause(r)));
         appendPagination(sb, q.limit(), q.offset());
@@ -191,14 +201,39 @@ public final class AstPrinter {
     }
 
     private String printCteQuery(CteQuery cte) {
-        var sb = new StringBuilder("WITH ");
+        var sb = new StringBuilder(cte.recursive() ? "WITH RECURSIVE " : "WITH ");
         for (int i = 0; i < cte.ctes().size(); i++) {
             if (i > 0) sb.append(", ");
-            var def = cte.ctes().get(i);
-            sb.append(quote(def.name())).append(" AS (").append(print(def.query())).append(')');
+            appendCteDefinition(sb, cte.ctes().get(i));
         }
         sb.append(' ').append(print(cte.body()));
         return sb.toString();
+    }
+
+    private void appendCteDefinition(StringBuilder sb, CteQuery.CteDefinition definition) {
+        sb.append(quote(definition.name()));
+        if (!definition.columnList().isEmpty()) {
+            sb.append('(').append(joinIdentifiers(definition.columnList())).append(')');
+        }
+        sb.append(" AS (").append(print(definition.query())).append(')');
+        definition.searchClause().ifPresent(search -> {
+            String prefix = switch (search.order()) {
+                case DEPTH_FIRST -> " SEARCH DEPTH FIRST BY ";
+                case BREADTH_FIRST -> " SEARCH BREADTH FIRST BY ";
+            };
+            sb.append(prefix).append(joinSortItems(search.orderBy())).append(" SET ")
+                    .append(quote(search.sequenceColumn()));
+        });
+        definition.cycleClause().ifPresent(cycle -> sb.append(" CYCLE ")
+                .append(joinIdentifiers(cycle.cycleColumns()))
+                .append(" SET ").append(quote(cycle.cycleMarkColumn()))
+                .append(" TO ").append(printLiteralValue(cycle.cycleValue()))
+                .append(" DEFAULT ").append(printLiteralValue(cycle.noCycleValue()))
+                .append(" USING ").append(quote(cycle.pathColumn())));
+    }
+
+    private String joinIdentifiers(List<String> identifiers) {
+        return identifiers.stream().map(this::quote).collect(Collectors.joining(", "));
     }
 
     private String setOpText(SetOperatorType op) {
@@ -218,6 +253,7 @@ public final class AstPrinter {
     private Map<Class<? extends Expression>, Function<Expression, String>> buildExprDispatch() {
         return Map.ofEntries(
                 Map.entry(Literal.class, e -> printLiteral((Literal) e)),
+                Map.entry(DefaultValueExpression.class, e -> "DEFAULT"),
                 Map.entry(Identifier.class, e -> printId((Identifier) e)),
                 Map.entry(BinaryExpression.class, e -> printBinary((BinaryExpression) e)),
                 Map.entry(FunctionCall.class, e -> printFn((FunctionCall) e)),
@@ -239,6 +275,7 @@ public final class AstPrinter {
                 Map.entry(UnaryMinusExpression.class, e -> printUnaryMinus((UnaryMinusExpression) e)),
                 Map.entry(ExtractExpression.class, e -> printExtract((ExtractExpression) e)),
                 Map.entry(SubstringExpression.class, e -> printSubstringExpr((SubstringExpression) e)),
+                Map.entry(SubscriptExpression.class, e -> printSubscript((SubscriptExpression) e)),
                 Map.entry(ArrayConstructor.class, e -> printArrayConstructor((ArrayConstructor) e)),
                 Map.entry(MapConstructor.class, e -> printMapConstructor((MapConstructor) e)),
                 Map.entry(StructConstructor.class, e -> printStructConstructor((StructConstructor) e))
@@ -263,6 +300,7 @@ public final class AstPrinter {
         map.put(LiteralValue.BooleanValue.class, v -> ((LiteralValue.BooleanValue) v).value() ? "TRUE" : "FALSE");
         map.put(LiteralValue.NullValue.class, v -> "NULL");
         map.put(LiteralValue.DateValue.class, v -> "DATE '" + ((LiteralValue.DateValue) v).value() + "'");
+        map.put(LiteralValue.TimeValue.class, v -> "TIME '" + ((LiteralValue.TimeValue) v).value() + "'");
         map.put(LiteralValue.UuidValue.class, v -> "UUID '" + ((LiteralValue.UuidValue) v).value() + "'");
         map.put(LiteralValue.TimestampValue.class, v -> "TIMESTAMP '" + ((LiteralValue.TimestampValue) v).value()
                 + "'");
@@ -281,9 +319,13 @@ public final class AstPrinter {
     }
 
     String printLiteral(Literal lit) {
-        var handler = literalDispatch.get(lit.value().getClass());
-        if (handler != null) return handler.apply(lit.value());
-        throw new IllegalArgumentException("Unknown literal type: " + lit.value().getClass());
+        return printLiteralValue(lit.value());
+    }
+
+    private String printLiteralValue(LiteralValue value) {
+        var handler = literalDispatch.get(value.getClass());
+        if (handler != null) return handler.apply(value);
+        throw new IllegalArgumentException("Unknown literal type: " + value.getClass());
     }
 
     String printId(Identifier id) {
@@ -318,11 +360,14 @@ public final class AstPrinter {
 
     private String printFn(FunctionCall fn) {
         String distinctPrefix = fn.distinct() ? "DISTINCT " : "";
-        return printId(fn.name()) + "(" + distinctPrefix + joinExprs(fn.arguments()) + ")";
+        var sb = new StringBuilder(printId(fn.name())).append('(')
+                .append(distinctPrefix).append(joinExprs(fn.arguments())).append(')');
+        appendAggregateFilter(sb, fn.filter());
+        return sb.toString();
     }
 
     private String printCast(CastExpression cast) {
-        return "CAST(" + printExpr(cast.operand()) + " AS " + cast.targetType() + ")";
+        return "CAST(" + printExpr(cast.operand()) + " AS " + cast.targetType().toCanonicalString() + ")";
     }
 
     private String printIn(InExpression in) {
@@ -368,14 +413,31 @@ public final class AstPrinter {
 
     private String printWindowedFn(WindowedFunctionCall wfn) {
         String distinctPrefix = wfn.distinct() ? "DISTINCT " : "";
-        return printId(wfn.name()) + "(" + distinctPrefix + joinExprs(wfn.arguments()) + ") OVER ("
-                + printWindowSpec(wfn.window()) + ")";
+        return printId(wfn.name()) + "(" + distinctPrefix + joinExprs(wfn.arguments()) + ")"
+                + printOver(wfn.window());
     }
 
     private String printStarFn(StarFunctionCall sfn) {
         var sb = new StringBuilder(printId(sfn.name())).append("(*)");
-        sfn.window().ifPresent(w -> sb.append(" OVER (").append(printWindowSpec(w)).append(")"));
+        appendAggregateFilter(sb, sfn.filter());
+        sfn.window().ifPresent(window -> sb.append(printOver(window)));
         return sb.toString();
+    }
+
+    private void appendAggregateFilter(StringBuilder sb, Optional<Expression> filter) {
+        filter.ifPresent(predicate -> sb.append(" FILTER (WHERE ").append(printExpr(predicate)).append(')'));
+    }
+
+    private String printOver(WindowSpec spec) {
+        return spec.windowName().map(name -> " OVER " + quote(name))
+                .orElseGet(() -> " OVER (" + printWindowSpec(spec) + ")");
+    }
+
+    private String joinWindowDefinitions(List<NamedWindow> definitions) {
+        return definitions.stream().map(window -> quote(window.name()) + " AS ("
+                + printWindowSpec(new WindowSpec(Optional.empty(), window.partitionBy(), window.orderBy(),
+                        window.frame())) + ")")
+                .collect(Collectors.joining(", "));
     }
 
     private String printWindowSpec(WindowSpec spec) {
@@ -430,6 +492,11 @@ public final class AstPrinter {
                 + " FOR " + printExpr(sub.length()) + ")";
     }
 
+    private String printSubscript(SubscriptExpression expression) {
+        // Bracket access binds more tightly than its base may; keep the original grouping.
+        return "(" + printExpr(expression.base()) + ")[" + printExpr(expression.index()) + "]";
+    }
+
     private String printMapConstructor(MapConstructor map) {
         return "MAP[" + joinExprs(map.entries()) + "]";
     }
@@ -482,32 +549,7 @@ public final class AstPrinter {
             return sb.toString();
         }
         if (ref.isTableFunction()) {
-            var funcRef = ref.tableFunctionRef().orElseThrow();
-            var sb = new StringBuilder();
-            if (funcRef.functionType() == TableFunctionType.UNNEST
-                    || funcRef.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
-                sb.append("UNNEST(").append(printExpr(funcRef.argument())).append(")");
-                if (funcRef.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
-                    sb.append(" WITH ORDINALITY");
-                }
-            } else {
-                if (ref.lateral()) {
-                    sb.append("LATERAL ");
-                }
-                sb.append("TABLE(");
-                sb.append(funcRef.functionType().name());
-                sb.append("(").append(printExpr(funcRef.argument()));
-                funcRef.endArgument().ifPresent(end ->
-                        sb.append(", ").append(printExpr(end)));
-                sb.append("))");
-            }
-            if (funcRef.alias().isPresent()) {
-                sb.append(" AS ").append(quote(funcRef.alias().get()));
-                if (!funcRef.columnAliases().isEmpty()) {
-                    sb.append("(").append(String.join(", ", funcRef.columnAliases())).append(")");
-                }
-            }
-            return sb.toString();
+            return printTableFunctionRef(ref);
         }
         if (ref.isDerived()) {
             var sb = new StringBuilder();
@@ -527,8 +569,66 @@ public final class AstPrinter {
         }
         var sb = new StringBuilder(printId(ref.name()));
         ref.timeTravelSpec().ifPresent(tt -> sb.append(" ").append(printTimeTravel(tt)));
+        ref.tableSample().ifPresent(sample -> {
+            sb.append(" TABLESAMPLE ").append(sample.method().name()).append('(')
+                    .append(printExpr(sample.percentage())).append(')');
+            sample.seed().ifPresent(seed -> sb.append(" REPEATABLE(").append(printExpr(seed)).append(')'));
+        });
+        ref.pivotClause().ifPresent(pivot -> sb.append(' ').append(printPivot(pivot)));
+        ref.unpivotClause().ifPresent(unpivot -> sb.append(' ').append(printUnpivot(unpivot)));
         ref.alias().ifPresent(a -> sb.append(" AS ").append(quote(a)));
         return sb.toString();
+    }
+
+    private String printTableFunctionRef(TableRef ref) {
+        var function = ref.tableFunctionRef().orElseThrow();
+        var sb = new StringBuilder();
+        if (function.functionType() == TableFunctionType.UNNEST
+                || function.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
+            sb.append("UNNEST(").append(printExpr(function.argument())).append(")");
+            if (function.functionType() == TableFunctionType.UNNEST_WITH_ORDINALITY) {
+                sb.append(" WITH ORDINALITY");
+            }
+        } else if (function.functionType() == TableFunctionType.GENERATE_SERIES) {
+            sb.append("GENERATE_SERIES(").append(printExpr(function.argument()));
+            function.endArgument().ifPresent(end -> sb.append(", ").append(printExpr(end)));
+            function.stepArgument().ifPresent(step -> sb.append(", ").append(printExpr(step)));
+            sb.append(')');
+        } else {
+            if (ref.lateral()) {
+                sb.append("LATERAL ");
+            }
+            sb.append("TABLE(").append(function.functionType().name());
+            sb.append("(").append(printExpr(function.argument()));
+            function.endArgument().ifPresent(end -> sb.append(", ").append(printExpr(end)));
+            sb.append("))");
+        }
+        function.alias().ifPresent(alias -> {
+            sb.append(" AS ").append(quote(alias));
+            if (!function.columnAliases().isEmpty()) {
+                sb.append("(").append(joinIdentifiers(function.columnAliases())).append(")");
+            }
+        });
+        return sb.toString();
+    }
+
+    private String printPivot(PivotClause pivot) {
+        String aggregates = pivot.aggregates().stream().map(aggregate -> printId(aggregate.function())
+                        + "(" + printExpr(aggregate.argument()) + ")"
+                        + aggregate.alias().map(alias -> " AS " + quote(alias)).orElse(""))
+                .collect(Collectors.joining(", "));
+        String values = pivot.inValues().stream().map(value -> printExpr(value.value())
+                        + value.alias().map(alias -> " AS " + quote(alias)).orElse(""))
+                .collect(Collectors.joining(", "));
+        return "PIVOT (" + aggregates + " FOR " + printId(pivot.forColumn()) + " IN (" + values + "))";
+    }
+
+    private String printUnpivot(UnpivotClause unpivot) {
+        String columns = unpivot.sourceColumns().stream().map(column -> printId(column.column())
+                        + column.alias().map(label -> " AS " + printLiteral(Literal.ofString(label))).orElse(""))
+                .collect(Collectors.joining(", "));
+        return "UNPIVOT " + unpivot.nullHandling().name() + " NULLS (" + printId(unpivot.valueColumn())
+                + " FOR " + printId(unpivot.nameColumn()) + " IN (" + columns + "))";
     }
 
     private String printTimeTravel(TimeTravelSpec tt) {
@@ -545,8 +645,10 @@ public final class AstPrinter {
     }
 
     private String printSort(SortItem item) {
-        String s = printExpr(item.expression());
-        return item.direction().map(d -> s + " " + d.name()).orElse(s);
+        var sb = new StringBuilder(printExpr(item.expression()));
+        item.direction().ifPresent(direction -> sb.append(' ').append(direction.name()));
+        item.nullOrdering().ifPresent(ordering -> sb.append(" NULLS ").append(ordering.name()));
+        return sb.toString();
     }
 
     String joinExprs(List<Expression> exprs) {
@@ -612,20 +714,9 @@ public final class AstPrinter {
         return needsQuoting(name) ? "\"" + name.replace("\"", "\"\"") + "\"" : name;
     }
 
-    private boolean needsQuoting(String name) {
-        if (name.isEmpty() || RESERVED.contains(name.toUpperCase(Locale.ROOT))) return true;
-        char first = name.charAt(0);
-        if (!Character.isLetter(first) && first != '_') return true;
-        for (int i = 1; i < name.length(); i++) {
-            char c = name.charAt(i);
-            if (!Character.isLetterOrDigit(c) && c != '_') return true;
-        }
-        return false;
-    }
+    private static final Pattern SIMPLE_IDENTIFIER = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
 
-    private static final Set<String> RESERVED = Set.of(
-            "SELECT", "FROM", "WHERE", "GROUP", "BY", "HAVING",
-            "ORDER", "AS", "ON", "AND", "OR", "NOT", "TRUE", "FALSE",
-            "ASC", "DESC", "CREATE", "DROP", "ALTER", "FOR", "OF"
-    );
+    private boolean needsQuoting(String name) {
+        return !SIMPLE_IDENTIFIER.matcher(name).matches() || ReservedWordPolicy.INSTANCE.isReserved(name);
+    }
 }

@@ -7,10 +7,10 @@ import org.pangrova.common.file.ExactObjectRevision;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
-import java.nio.channels.Channels;
-import java.nio.channels.FileChannel;
+import java.nio.channels.SeekableByteChannel;
 import java.util.HexFormat;
 import java.util.Objects;
+import java.util.function.LongConsumer;
 
 /**
  * Provider-neutral physical transfer of an already allocated, never-reused object reservation.
@@ -20,7 +20,7 @@ import java.util.Objects;
  */
 @Internal
 public final class ReservedObjectTransfer {
-    private static final int PREPARED_FILE_BUFFER_BYTES = 64 * 1024;
+    private static final int PREPARED_MEMBER_WINDOW_BYTES = 64 * 1024;
 
     private ReservedObjectTransfer() {}
 
@@ -64,12 +64,65 @@ public final class ReservedObjectTransfer {
     public static Intent preflight(ObjectStoreAccessor accessor, ObjectLocation location,
             String relativePath, long sizeBytes, String expectedSha256) {
         var intent = new Intent(location.exactTarget(relativePath, sizeBytes), expectedSha256);
-        requireLocalTarget(accessor, location, relativePath, intent);
+        requireLocalTarget(accessor, location, relativePath, intent.target());
         if (!accessor.supportsReservedPut(location)
-                || !intent.target().equals(accessor.requireReservedPutTarget(location, relativePath, sizeBytes))) {
+                || !intent.target().equals(requireWritableTarget(accessor, location, relativePath, sizeBytes))) {
             throw new IllegalArgumentException("Original reservation differs from its admitted write route");
         }
         return intent;
+    }
+
+    /** Pure provider validation used before a format-owned original object slot is allocated. */
+    public static ExactObjectRevision.Target requireWritableTarget(ObjectStoreAccessor accessor,
+            ObjectLocation location, String relativePath, long sizeBytes) {
+        var target = location.exactTarget(relativePath, sizeBytes);
+        requireLocalTarget(accessor, location, relativePath, target);
+        if (!target.equals(accessor.requireReservedPutTarget(location, relativePath, sizeBytes))) {
+            throw new IllegalArgumentException("Original reservation differs from its admitted write route");
+        }
+        return target;
+    }
+
+    /**
+     * Physical original PUT for existing format-owned, durably initiated slots. Its caller retains
+     * the original ACK before any subsequent provider or catalog operation. No durable START,
+     * confirmation, publication or retry is performed here. The input remains borrowed.
+     */
+    public static ExactObjectRevision putOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, ExactObjectRevision.Target target, InputStream input, String contentType)
+            throws IOException {
+        Objects.requireNonNull(target, "target");
+        if (!target.equals(requireWritableTarget(accessor, location, relativePath, target.sizeBytes()))) {
+            throw new IllegalArgumentException("Durable reservation differs from its intended object");
+        }
+        var window = new ExactUploadStream(input, target.sizeBytes());
+        var original = accessor.putReservedRevision(location, relativePath, window, target.sizeBytes(), contentType);
+        window.requireConsumed();
+        requireOriginal(target, original);
+        return original;
+    }
+
+    /**
+     * Positive, bounded historical content observation of an already acknowledged object.
+     * Format-specific durable confirmation remains with the caller; no new PUT is possible.
+     */
+    public static Verified verifyOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, Intent intent, ExactObjectRevision original, Runnable checkpoint) throws IOException {
+        return verifyOriginal(accessor, location, relativePath, intent, original, ignored -> {}, checkpoint);
+    }
+
+    /** Original readback with the caller's already owned cumulative physical range budget. */
+    public static Verified verifyOriginal(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, Intent intent, ExactObjectRevision original, LongConsumer reserveRead,
+            Runnable checkpoint) throws IOException {
+        requireLocalTarget(accessor, location, relativePath, intent.target());
+        requireOriginal(intent.target(), original);
+        String observed = ExactObjectRangeTransfer.digestReservedRevision(accessor, location, original, relativePath,
+                ExactObjectRangeTransfer.MAX_RANGE_BYTES, reserveRead, checkpoint);
+        if (!Sha256Digests.equalSha256(intent.sha256(), observed)) {
+            throw new IOException("Reserved object bytes differ from the original expected content");
+        }
+        return new Verified(original, observed);
     }
 
     /**
@@ -95,8 +148,7 @@ public final class ReservedObjectTransfer {
             throw new IOException("Host changed the original reservation before submission");
         }
         reservation.start();
-        var original = accessor.putReservedRevision(location, relativePath, input, target.sizeBytes(), contentType);
-        requireOriginal(intent, original);
+        var original = putOriginal(accessor, location, relativePath, target, input, contentType);
         // Never substitute a later HEAD, or perform more provider I/O before preserving this ACK.
         reservation.acknowledge(original);
         var recorded = reservation.acknowledged();
@@ -107,90 +159,110 @@ public final class ReservedObjectTransfer {
     }
 
     /**
-     * Streams an already opened private spool through the original reservation. The local identity
-     * is checked with bounded scratch before START, and the same channel is rewound for PUT.
-     * The caller retains the file/channel lifetime; neither inspection nor submission reopens it.
-     * The provider ACK and independent versioned readback remain the only completion evidence.
+     * Streams one frozen SDK member or local spool using its already open, exclusively borrowed
+     * handle. No path is reopened and no whole-member array is created. The host must keep the
+     * handle immutable and alive until this call joins. Neither preflight nor the local member
+     * digest substitutes for an original provider acknowledgement and versioned readback.
      */
     public static Verified submitPrepared(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
-            OriginalReservation reservation, FileChannel source, String contentType) throws IOException {
+            OriginalReservation reservation, SeekableByteChannel source, String contentType) throws IOException {
         Objects.requireNonNull(source, "prepared source");
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
         reservation.requireCurrent();
-        requirePreparedContent(source, intent, reservation::requireCurrent);
-        // The original submit path still performs its own route preflight, durable START and ACK.
-        return submitOriginal(accessor, location, relativePath, reservation,
-                Channels.newInputStream(source), contentType, intent);
-    }
-
-    private static void requirePreparedContent(FileChannel source, Intent intent, Runnable checkpoint)
-            throws IOException {
-        long expected = intent.target().sizeBytes();
-        if (source.size() != expected) {
-            throw new IOException("Prepared source length differs from the original reserved object");
+        if (!intent.equals(preflight(accessor, location, relativePath, intent.target().sizeBytes(), intent.sha256()))) {
+            throw new IllegalArgumentException("Prepared source differs from its reserved route");
         }
-        var buffer = ByteBuffer.allocate((int) Math.min(expected, PREPARED_FILE_BUFFER_BYTES));
+        var input = new PreparedMemberInput(source, intent.target().sizeBytes(), reservation::requireCurrent);
         var digest = Sha256Digests.sha256();
-        source.position(0);
-        long observed = 0;
-        while (observed < expected) {
-            checkpoint.run();
-            buffer.clear();
-            buffer.limit((int) Math.min(buffer.capacity(), expected - observed));
-            int count = source.read(buffer);
-            if (count <= 0) {
-                throw new IOException("Prepared source ended before its original reserved length");
-            }
-            observed = Math.addExact(observed, count);
-            buffer.flip();
-            digest.update(buffer);
-        }
-        if (source.size() != expected
-                || !Sha256Digests.equalSha256(intent.sha256(), HexFormat.of().formatHex(digest.digest()))) {
+        var scratch = new byte[(int) Math.min(Math.max(1, intent.target().sizeBytes()), PREPARED_MEMBER_WINDOW_BYTES)];
+        for (int count; (count = input.read(scratch)) != -1;) digest.update(scratch, 0, count);
+        if (!Sha256Digests.equalSha256(intent.sha256(), HexFormat.of().formatHex(digest.digest()))) {
             throw new IOException("Prepared source differs from the original reserved content");
         }
-        source.position(0);
+        input.rewind();
+        return submitOriginal(accessor, location, relativePath, reservation, input, contentType, intent);
+    }
+
+    /** The provider cannot enlarge a frozen member read, even if it supplies a very large buffer. */
+    private static final class PreparedMemberInput extends InputStream {
+        private final SeekableByteChannel source;
+        private final long size;
+        private final Runnable checkpoint;
+        private final byte[] single = new byte[1];
+        private long remaining;
+
+        PreparedMemberInput(SeekableByteChannel source, long size, Runnable checkpoint) throws IOException {
+            this.source = source;
+            this.size = size;
+            this.checkpoint = checkpoint;
+            rewind();
+        }
+
+        void rewind() throws IOException {
+            checkpoint.run();
+            if (source.size() != size) throw new IOException("Prepared source length differs from its reservation");
+            source.position(0);
+            remaining = size;
+        }
+
+        @Override
+        public int read(byte[] target, int offset, int length) throws IOException {
+            Objects.checkFromIndexSize(offset, length, target.length);
+            if (length == 0) return 0;
+            if (remaining == 0) return -1;
+            checkpoint.run();
+            int maximum = (int) Math.min(Math.min(length, PREPARED_MEMBER_WINDOW_BYTES), remaining);
+            var window = ByteBuffer.wrap(target, offset, maximum).slice();
+            int actual = source.read(window);
+            if (actual <= 0 || actual != window.position() || actual > maximum) {
+                throw new IOException("Prepared source did not supply the requested bounded bytes");
+            }
+            remaining -= actual;
+            return actual;
+        }
+
+        @Override
+        public int read() throws IOException {
+            return read(single, 0, 1) < 0 ? -1 : Byte.toUnsignedInt(single[0]);
+        }
     }
 
     /** Reverify an existing durable ACK after a restart. No write preflight or PUT is performed. */
     public static Verified recoverAcknowledged(ObjectStoreAccessor accessor, ObjectLocation location,
             String relativePath, OriginalReservation reservation) throws IOException {
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
-        requireLocalTarget(accessor, location, relativePath, intent);
+        requireLocalTarget(accessor, location, relativePath, intent.target());
         reservation.requireCurrent();
         return verify(accessor, location, relativePath, reservation, intent, reservation.acknowledged());
     }
 
     private static Verified verify(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
             OriginalReservation reservation, Intent intent, ExactObjectRevision recorded) throws IOException {
-        requireLocalTarget(accessor, location, relativePath, intent);
-        requireOriginal(intent, recorded);
+        requireLocalTarget(accessor, location, relativePath, intent.target());
+        requireOriginal(intent.target(), recorded);
         if (!intent.equals(reservation.intent())) {
             throw new IOException("Host changed the original reservation during transfer");
         }
-        String observed = ExactObjectRangeTransfer.digestReservedRevision(accessor, location, recorded, relativePath,
-                intent.target().sizeBytes(), reservation::requireCurrent);
-        if (!Sha256Digests.equalSha256(intent.sha256(), observed)) {
-            throw new IOException("Reserved object bytes differ from the original expected content");
-        }
-        var expected = new Verified(recorded, observed);
+        var expected = verifyOriginal(accessor, location, relativePath, intent, recorded,
+                reservation::requireCurrent);
         reservation.requireCurrent();
-        if (!expected.equals(reservation.confirm(recorded, observed))) {
+        if (!expected.equals(reservation.confirm(recorded, expected.sha256()))) {
             throw new IOException("Host changed the verified original revision");
         }
         return expected;
     }
 
     private static void requireLocalTarget(ObjectStoreAccessor accessor, ObjectLocation location,
-            String relativePath, Intent intent) {
+            String relativePath, ExactObjectRevision.Target target) {
         if (!accessor.supportsExactVersionReads() || accessor.storageType() != location.profile().type()
-                || !intent.target().equals(location.exactTarget(relativePath, intent.target().sizeBytes()))) {
+                || !target.equals(location.exactTarget(relativePath, target.sizeBytes()))) {
             throw new IllegalArgumentException("Durable reservation differs from the original storage route");
         }
     }
 
-    private static void requireOriginal(Intent intent, ExactObjectRevision original) throws IOException {
-        if (original == null || !intent.target().acknowledged(original.versionId()).equals(original)) {
+    private static void requireOriginal(ExactObjectRevision.Target target, ExactObjectRevision original)
+            throws IOException {
+        if (original == null || !target.acknowledged(original.versionId()).equals(original)) {
             throw new IOException("Original provider acknowledgment differs from the reserved target");
         }
     }

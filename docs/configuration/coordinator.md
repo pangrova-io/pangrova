@@ -48,6 +48,78 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+## Qualified Paimon compaction
+
+The distributed Paimon COMPACT deployment is opt-in through the Coordinator role
+classpath. Keep this configuration disabled until the deployment has qualified its
+exact catalog revisions, Worker incarnations, storage access and physical resource
+envelopes. A configured provider that cannot be discovered or prepared prevents
+startup; it does not fall back silently.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `coordinator.compaction.deployment-provider` | string | `disabled` | Selects an installed deployment provider. Use `paimon-static` or `iceberg-static` for the corresponding provisioned fleet. |
+| `coordinator.compaction.deployment.properties.manifest-file` | string | — | Absolute path to the static deployment's versioned JSON manifest. Only the selected provider receives these scoped properties. |
+
+The static providers are available to `QUERY` and `COMBINED` roles. The Paimon manifest
+uses version `1` and requires each of the following top-level entries:
+
+| Entry | Required fields |
+|-------|-----------------|
+| `version` | `1` |
+| `listener` | `host`, `port`, `certificateChain`, `privateKey`, `rootCa`, `backlog`, `threads`, `queue`, `drainTimeoutMs` |
+| `run` | `maxActiveRuns`, `leaseTtlMs`, `runTimeoutMs`, `pagesPerVisit`, `workerActionsPerVisit`, `visitTimeoutMs`, `pollIntervalMs`, `budget` |
+| `run.budget` | `maxGroupsPerPage`, `maxReferenceBytesPerPage`, `maxInputFilesPerGroup`, `maxInputBytesPerGroup`, `maxWorkingSetBytesPerGroup`, `maxOutputFilesPerGroup`, `maxOutputBytesPerGroup` |
+| `catalogs[]` | `name`, `incarnation`, `revision`, `configurationSha256`, `tenant` |
+| `workers[]` | `workerId`, `admissionDomainId`, `incarnationId`, `credentialFile`, `tenants`, `cpuSlots`, `heapBytes`, `spoolBytes`, `readBytes`, `writeBytes` |
+
+Optionally set `preparedRecoveryCatalogs` to a list of exact entries from
+`catalogs` to allow a successor to publish an **already prepared** COMPACT on
+those deployments. Each entry repeats the catalog name, incarnation, revision,
+configuration digest and tenant. For example, if only catalog A is qualified
+for recovery, list A here even if both A and B can run Worker stages. Omit the
+list or leave it empty to keep prepared publications deferred. The successor
+still needs the original durable preparation, matching catalog binding, current
+table policy and its own maintenance lease; it does not rerun the Worker.
+
+For `iceberg-static`, provide the same listener, run limits, catalog identities
+and Worker grants. Add `metadata` with an absolute spool `directory`,
+`fileBytes`, `spoolBytes`, `windowBytes` and `readStreams`. The provider
+validates these limits against the planning budget. Ordinary unsorted rewrites
+use the Worker's `iceberg-ordinary` role. The optional `nativeSort` array binds a
+sort budget to a specific Worker incarnation. The optional `deleteAware` array
+binds a Worker incarnation and catalog scope to delete-aware unsorted rewrites.
+
+TLS files and peer credential files are independently provisioned by the
+deployment owner. The manifest references their paths, not secret values.
+Each peer credential belongs to one exact Worker incarnation and must be
+different from the ordinary cluster HTTP credential. A restarted Worker is not
+automatically granted its predecessor's identity. Requalify the deployment with
+its new incarnation before further dispatch.
+
+The run's `workerActionsPerVisit` bounds actual pending-group observations as well
+as their possible Worker transport operations. This budget spans all pages in
+the visit. Pending groups rotate in canonical page order; receipts already
+observed with durable drain evidence are retained only for the current page.
+The page's original durable authority separately verifies every drain and
+receipt before settlement. A restarted visitor reopens that authority rather
+than depending on the in-memory cursor or inventing replacement work.
+
+The Worker uses the `worker.compaction.stage.*` settings and the dedicated HTTPS
+control origin. The configured budget must fit every selected Worker's actual
+stage resource capacity; the Coordinator still requires the Worker's independent
+request-level preflight and the existing durable authority before dispatch.
+Publication and physical drain are separate from stage completion. The Worker
+retains the exact completed stage inventory before retiring its execution handle.
+Both ordinary completion and explicit successful retirement acknowledge that
+original inventory before publishing the independently joined drain; a lost
+acknowledgement retries the same original envelope and sequence.
+
+This is the static deployment contract, not a production acceptance claim.
+Cross-node SDK execution, recovery and capacity qualification must be established
+for the actual deployment.
+
+
 ## coordinator.transport
 
 These keys configure bounded statement acknowledgements, not relational query
@@ -114,6 +186,7 @@ system properties (`-D...`) on every coordinator. Explicit backend selection req
 | `coordinator.query.timeout` | duration | `"5m"` | Maximum query execution time before timeout |
 | `coordinator.query.placement-provider` | string | `load-balanced` | Installed worker placement strategy ID |
 | `coordinator.query.max-concurrent` | int | `100` | Maximum number of concurrently executing queries |
+| `coordinator.query.adaptive.enabled` | boolean | `true` | Enables adaptive query execution (partition coalescing, skew handling, broadcast switching). Disable to compare results against a no-optimization baseline. |
 | `coordinator.task.spill.max-bytes` | long | `8589934592` (8 GiB) | Per-task spill ceiling. The shipped `coordinator.yml` sets this to zero. Native physical writes require a positive value and a Worker-local spill directory. |
 
 Task spill budgets are signed 64-bit non-negative byte counts. Invalid, negative,
@@ -168,6 +241,13 @@ redact the connection parameters. The bundled development defaults retain empty
 credentials for deployments that deliberately use the JDBC driver's default
 authentication mode.
 
+The metadata pool is the only `javax.sql.DataSource` the Coordinator creates. Its
+retirement belongs to the same owner that created it, so the shutdown sequence
+closes the pool through `PooledDataSourceFactory.close` and rejects a
+`DataSource` of any other type rather than skipping an uncloseable one; a
+Coordinator that reports a clean shutdown has therefore released its metadata
+connections.
+
 ---
 
 ## Feature Flags
@@ -186,11 +266,10 @@ except `security.enabled`, `tenant.enabled` and `indexing.enabled`.
 | `indexing.base-path` | string | — (required when indexing is enabled) | Durable scalar `.idx` and Native artifact staging root; PostgreSQL stores only descriptors, mappings and manifests |
 | `indexing.build.thread-pool-size` / `parallelism` / `batch-flush-size` | int | `4` / `4` / `500` | Scalar builder threads, per-index file concurrency and mapping batch size |
 | `indexing.build.max-concurrent-per-tenant` | int | `2` | Maximum admitted scalar builds for one tenant |
+| `indexing.build.max-pending` | int | `64` | Maximum scalar builds deferred while dispatch is paused or at capacity; a tenant may retain at most `max-concurrent-per-tenant` of them, and any further submission is rejected instead of being retained |
 | `indexing.cache.size-bytes` | long | `-1` | Coordinator scalar evaluation cache; negative selects `min(256 MiB, 12.5% of max heap)` |
 | `indexing.eval.parallelism` / `timeout-ms` | int / long | `8` / `5000` | Scalar split evaluation concurrency and timeout |
-| `indexing.eval.circuit-failure-threshold` / `circuit-open-seconds` | int | `5` / `60` | Scalar evaluation circuit breaker |
-| `indexing.eval.include-stale` | bool | `true` | Permit conservative hints for STALE scalar indexes |
-| `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period |
+| `indexing.gc.interval-minutes` / `grace-period-minutes` | int | `60` / `1440` | Index GC interval and dropped-index grace period; each invocation visits at most 16 pages of 1024 mapping rows and 16 pages of 100 dropped descriptors; both scans resume durable cursors on subsequent invocations; each dropped descriptor retires at most 256 mapping rows per visit and waits for pending physical retirements |
 | `indexing.commit-listener.enabled` / `poll-batch-size` | bool / int | `false` / `64` | Durable commit-driven maintenance and poll batch; enable only after lifecycle qualification |
 | `indexing.consistency.check-interval-minutes` / `rebuild-threshold` | int / double | `30` / `0.8` | Coverage check interval and refresh threshold |
 | `indexing.consistency.auto-rebuild-enabled` | bool | `false` | Automatic replacement; enable only after lifecycle qualification |
@@ -237,6 +316,14 @@ object-read permission.
 `MANAGE_STORAGE_PROFILE` is a namespace permission and may be pre-granted for
 profile creation; it remains after a drop.
 An explicit `*` grant remains account-wide and applies to future names.
+For governed AI models, provision `USAGE_MODEL` or `MANAGE_MODEL` in `security_grants`
+with `object_type = 'MODEL'`, `catalog_name` equal to the exact model name (or `*` for
+a deliberate account-wide grant), and the schema/table/column scope columns set to
+`NULL`; the same rows may instead be issued with
+`GRANT USAGE_MODEL ON MODEL model_name TO ROLE role_name`. Model grants authorize only
+model placement: `MANAGE_MODEL` does not confer `USAGE_MODEL`, and neither is satisfied
+by a catalog, schema, table, volume, stage or storage-profile grant. See
+[Governed AI model authority](../architecture/security.md#governed-ai-model-authority).
 
 Query admission resolves the tenant from the authenticated user's membership when
 `tenant.enabled=true`; it requires `security.enabled=true` with an authenticator

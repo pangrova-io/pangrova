@@ -32,7 +32,8 @@ native_container="$(docker create "$image_id")"
 trap 'docker rm "$native_container" >/dev/null' EXIT
 docker cp "$native_container:/opt/pangrova/lib" "$native_stage/lib" >&2
 docker cp "$native_container:/opt/pangrova/cli" "$native_stage/cli" >&2
-docker cp "$native_container:/opt/pangrova/shuffle" "$native_stage/shuffle" >&2
+# Keep the frozen regression-stage layout without copying the executable twice.
+mv -- "$native_stage/lib/shuffle" "$native_stage/shuffle"
 shopt -s nullglob
 jars=("$native_stage/lib"/*.jar)
 [[ ${#jars[@]} -gt 0 ]] || { echo "Production image has no runtime JARs" >&2; exit 1; }

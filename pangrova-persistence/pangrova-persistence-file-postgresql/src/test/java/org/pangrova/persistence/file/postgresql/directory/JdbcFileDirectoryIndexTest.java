@@ -3,6 +3,9 @@ package org.pangrova.persistence.file.postgresql.directory;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.util.List;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import javax.sql.DataSource;
 import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -20,13 +23,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class JdbcFileDirectoryIndexTest {
+    private DataSource source;
     private JdbcFileSpaceRegistry spaces;
     private JdbcFileDirectoryIndex index;
     private FileSpace stage;
 
     @BeforeEach
     void setUp() throws Exception {
-        var source = MigratedPostgres.create();
+        source = MigratedPostgres.create();
         spaces = new JdbcFileSpaceRegistry(source);
         index = new JdbcFileDirectoryIndex(source);
         stage = spaces.create(new FileSpaceDefinition(FileSpaceType.STAGE, "media", "raw", "landing",
@@ -58,6 +62,54 @@ class JdbcFileDirectoryIndexTest {
         assertThat(index.publish(token)).isEqualTo(1);
         assertThat(index.page(stage, null, 10)).containsExactly(file("new.txt"));
         assertThatThrownBy(() -> index.publish(token)).hasMessageContaining("finished");
+    }
+
+    @Test
+    void completeRefreshKeepsIdenticalPhysicalEntriesButPublishesEveryObservation() throws Exception {
+        var steady = file("a-steady.txt");
+        var original = file("b-changed.txt");
+        var removed = file("c-removed.txt");
+        var initial = index.begin(stage, "");
+        index.append(initial, null, new FileListing(List.of(steady, original, removed), null));
+        assertThat(index.publish(initial)).isEqualTo(3);
+        var before = physicalTuples();
+        var changed = new FileStat(original.path(), 456, original.lastModified(), null,
+                "text/plain", "version-2", "abc");
+        var added = file("d-added.txt");
+
+        var next = index.begin(stage, "");
+        index.append(next, null, new FileListing(List.of(steady, changed, added), null));
+        assertThat(index.page(stage, null, 100)).containsExactly(steady, original, removed);
+        assertThat(index.publish(next)).isEqualTo(3);
+        assertThat(index.reference(stage).generationId()).isEqualTo(next.refreshId());
+        assertThat(index.page(stage, null, 100)).containsExactly(steady, changed, added);
+        var after = physicalTuples();
+        assertThat(after).containsOnlyKeys(steady.path(), changed.path(), added.path());
+        assertThat(after.get(steady.path())).isEqualTo(before.get(steady.path()));
+        assertThat(after.get(changed.path())).isNotEqualTo(before.get(changed.path()));
+
+        var replay = index.begin(stage, "");
+        index.append(replay, null, new FileListing(List.of(steady, changed, added), null));
+        assertThat(index.publish(replay)).isEqualTo(3);
+        assertThat(index.reference(stage).generationId()).isEqualTo(replay.refreshId());
+        assertThat(physicalTuples()).isEqualTo(after);
+        assertThat(index.page(stage, null, 100)).containsExactly(steady, changed, added);
+    }
+
+    private Map<String, String> physicalTuples() throws Exception {
+        Map<String, String> result = new LinkedHashMap<>();
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT relative_path, ctid::text || ':' || xmin::text
+                FROM file_directory_index WHERE file_space_id=? ORDER BY relative_path
+                """)) {
+            query.setObject(1, stage.id());
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    result.put(rows.getString(1), rows.getString(2));
+                }
+            }
+        }
+        return result;
     }
 
     @Test

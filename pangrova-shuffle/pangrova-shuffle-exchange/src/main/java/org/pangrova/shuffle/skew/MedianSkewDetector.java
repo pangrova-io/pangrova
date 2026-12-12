@@ -4,8 +4,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
-import org.pangrova.shuffle.api.ShufflePartitionStats;
-import org.pangrova.shuffle.api.SkewDetector;
+import org.pangrova.shuffle.api.statistics.ShufflePartitionStats;
+import org.pangrova.shuffle.api.statistics.SkewDetector;
 
 /**
  * Default {@link SkewDetector} implementation using median-based detection.

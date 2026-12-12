@@ -4,6 +4,8 @@ import org.pangrova.server.coordinator.http.enums.QueryPeerOperation;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 import jakarta.ws.rs.GET;
+import jakarta.ws.rs.NotFoundException;
+import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.DefaultValue;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
@@ -16,6 +18,7 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import org.pangrova.query.runtime.QueryManager;
+import org.pangrova.query.lifecycle.QueryRegistry;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -23,7 +26,6 @@ import org.pangrova.query.profiling.QueryProfileService;
 
 import java.time.Instant;
 import java.util.List;
-import java.util.Map;
 
 /**
  * REST resource serving Web UI API endpoints for query list, query profile,
@@ -40,6 +42,8 @@ import java.util.Map;
 @Produces(MediaType.APPLICATION_JSON)
 public final class WebUiResource {
 
+    private static final int MAX_PAGE_SIZE = 200;
+
     private final QueryManager queryManager;
     private final WorkerManager workerManager;
     private final QueryProfileService queryProfileService;
@@ -54,17 +58,30 @@ public final class WebUiResource {
         this.queries = queries;
     }
 
-    /** Lists active queries submitted by the caller. */
+    /** Lists active queries submitted by the caller, newest first, as a bounded page. */
     @GET
     @Path("/queries")
-    public Response listQueries(@Context ContainerRequestContext requestContext) {
+    public Response listQueries(
+            @QueryParam("pageToken") @DefaultValue("0") int pageToken,
+            @QueryParam("pageSize") @DefaultValue("50") int pageSize,
+            @Context ContainerRequestContext requestContext) {
+        if (pageToken < 0 || pageToken > QueryRegistry.MAX_PAGE_OFFSET) {
+            throw new IllegalArgumentException(
+                    "pageToken must be between 0 and " + QueryRegistry.MAX_PAGE_OFFSET);
+        }
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
-        Map<String, QueryStateMachine> machines = queryManager.getStateMachines();
-        List<QuerySummary> summaries = machines.entrySet().stream()
-                .filter(entry -> entry.getValue().isOwnedBy(principal))
+        int effectivePageSize = Math.max(1, Math.min(pageSize, MAX_PAGE_SIZE));
+        var page = queryManager.pageStateMachines(
+                state -> state.isOwnedBy(principal), pageToken, effectivePageSize);
+        List<QuerySummary> summaries = page.entries().stream()
                 .map(entry -> toQuerySummary(entry.getKey(), entry.getValue()))
                 .toList();
-        return Response.ok(summaries).build();
+        int nextOffset = pageToken + summaries.size();
+        var response = Response.ok(summaries).header("X-Total-Count", page.totalMatches());
+        if (nextOffset < page.totalMatches()) {
+            response.header("X-Next-Page-Token", nextOffset);
+        }
+        return response.build();
     }
 
     /** Returns the stored profile for a query, or an error when unavailable. */
@@ -74,9 +91,8 @@ public final class WebUiResource {
             @QueryParam("history") @DefaultValue("false") boolean history,
             @Context ContainerRequestContext requestContext, @Suspended AsyncResponse response) {
         if (queryProfileService == null) {
-            response.resume(Response.status(Response.Status.SERVICE_UNAVAILABLE)
-                    .entity(Map.of("error", "Profile service not available"))
-                    .build());
+            response.resume(new WebApplicationException("Profile service not available",
+                    Response.Status.SERVICE_UNAVAILABLE));
             return;
         }
         String principal = AuthenticationFilter.queryPrincipal(requestContext);
@@ -85,14 +101,12 @@ public final class WebUiResource {
                 QueryPeerOperation.PROFILE, null, requestContext, response)) {
             return;
         }
-        response.resume(queryProfileService.getVisibleProfile(queryId, principal, owner, history)
-                .map(profile -> Response.ok(profile).build()).orElseGet(() -> profileNotFound(queryId)));
-    }
-
-    private static Response profileNotFound(String queryId) {
-        return Response.status(Response.Status.NOT_FOUND)
-                .entity(Map.of("error", "No profile for query: " + queryId))
-                .build();
+        var profile = queryProfileService.getVisibleProfile(queryId, principal, owner, history);
+        if (profile.isEmpty()) {
+            response.resume(new NotFoundException("No profile for query: " + queryId));
+            return;
+        }
+        response.resume(Response.ok(profile.orElseThrow()).build());
     }
 
     /** Lists summaries of all registered workers for the web UI. */

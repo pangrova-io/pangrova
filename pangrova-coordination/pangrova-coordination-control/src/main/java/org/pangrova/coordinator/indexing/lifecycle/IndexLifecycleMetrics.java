@@ -17,6 +17,13 @@ public final class IndexLifecycleMetrics {
 
     // GC metrics
     private final LongCounter gcOrphanedFiles;
+    private final LongCounter gcRetiredMappings;
+    private final LongCounter gcMappingPagesVisited;
+    private final LongCounter gcMappingRowsVisited;
+    private final LongCounter gcDroppedPagesVisited;
+    private final LongCounter gcDroppedMappingsRetired;
+    private final LongCounter gcDroppedDeferred;
+    private final LongCounter gcDroppedFailed;
     private final LongCounter gcPurgedIndexes;
 
     // Commit handler metrics
@@ -39,7 +46,28 @@ public final class IndexLifecycleMetrics {
         // GC
         this.gcOrphanedFiles = metricsProvider.createCounter(
                 "pangrova.index.gc.orphaned_files",
-                "Orphan index files cleaned by GC", "files");
+                "Index artifact reclaim operations completed by GC", "files");
+        this.gcRetiredMappings = metricsProvider.createCounter(
+                "pangrova.index.gc.retired_mappings",
+                "Obsolete index mappings retired before physical reclamation", "mappings");
+        this.gcMappingPagesVisited = metricsProvider.createCounter(
+                "pangrova.index.gc.mapping_pages_visited",
+                "Bounded stale mapping pages visited by GC", "pages");
+        this.gcMappingRowsVisited = metricsProvider.createCounter(
+                "pangrova.index.gc.mapping_rows_visited",
+                "Mapping rows visited including ineligible rows", "rows");
+        this.gcDroppedPagesVisited = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_pages_visited",
+                "Bounded dropped descriptor pages visited by GC", "pages");
+        this.gcDroppedMappingsRetired = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_mappings_retired",
+                "Dropped descriptor mappings durably retired before physical reclaim", "mappings");
+        this.gcDroppedDeferred = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_deferred",
+                "Dropped descriptor attempts awaiting remaining lifecycle work", "attempts");
+        this.gcDroppedFailed = metricsProvider.createCounter(
+                "pangrova.index.gc.dropped_failed",
+                "Dropped descriptor attempts reporting an execution failure", "attempts");
         this.gcPurgedIndexes = metricsProvider.createCounter(
                 "pangrova.index.gc.purged_indexes",
                 "DROPPED indexes fully purged by GC", "indexes");
@@ -84,13 +112,28 @@ public final class IndexLifecycleMetrics {
     }
 
     // GC recording
-    public void recordGcCycle(int orphanedCount, int purgedCount) {
-        if (orphanedCount > 0) {
-            gcOrphanedFiles.add(orphanedCount);
+    public void recordGcCycle(int retiredMappings, long artifactsReclaimed, int purgedIndexes) {
+        if (artifactsReclaimed > 0) {
+            gcOrphanedFiles.add(artifactsReclaimed);
         }
-        if (purgedCount > 0) {
-            gcPurgedIndexes.add(purgedCount);
+        if (retiredMappings > 0) {
+            gcRetiredMappings.add(retiredMappings);
         }
+        if (purgedIndexes > 0) {
+            gcPurgedIndexes.add(purgedIndexes);
+        }
+    }
+
+    public void recordGcSweep(int mappingPages, int mappingRows, int droppedPages) {
+        if (mappingPages > 0) gcMappingPagesVisited.add(mappingPages);
+        if (mappingRows > 0) gcMappingRowsVisited.add(mappingRows);
+        if (droppedPages > 0) gcDroppedPagesVisited.add(droppedPages);
+    }
+
+    public void recordDroppedRetirement(int retired, int deferred, int failed) {
+        if (retired > 0) gcDroppedMappingsRetired.add(retired);
+        if (deferred > 0) gcDroppedDeferred.add(deferred);
+        if (failed > 0) gcDroppedFailed.add(failed);
     }
 
     // Commit recording

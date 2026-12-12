@@ -10,6 +10,8 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import org.pangrova.security.api.enums.Privilege;
 import org.pangrova.security.api.policy.Role;
 import org.pangrova.security.api.policy.UserRoleAssignment;
+import org.pangrova.security.api.policy.PrivilegeGrant;
+import org.pangrova.persistence.security.postgresql.policy.JdbcGrantStore;
 import org.pangrova.persistence.security.postgresql.policy.JdbcRoleStore;
 import org.pangrova.ai.api.embedding.EmbeddingModelDescriptor;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
@@ -38,7 +40,12 @@ final class GeneratedAuthorityTestFixtures {
         roles.createRole(Role.of("model_invoker"));
         roles.grantRoleToUser(UserRoleAssignment.of("definition-owner", "model_owner"));
         roles.grantRoleToUser(UserRoleAssignment.of("alice", "model_invoker"));
-        var registry = new JdbcEmbeddingModelRegistry(dataSource, "model_owner", "model_invoker");
+        var grants = new JdbcGrantStore(dataSource);
+        grants.addGrant(PrivilegeGrant.of("model_owner", Privilege.MANAGE_MODEL, "MODEL", "catalog.embed",
+                null, null, null));
+        grants.addGrant(PrivilegeGrant.of("model_invoker", Privilege.USAGE_MODEL, "MODEL", "catalog.embed",
+                null, null, null));
+        var registry = new JdbcEmbeddingModelRegistry(dataSource);
         registry.validateSchema();
         registry.create(new EmbeddingModelDescriptor("catalog.embed",
                 new EmbeddingModelDescriptor.ProviderRoute("ollama", "http://localhost:11434", ""),
@@ -69,14 +76,18 @@ final class GeneratedAuthorityTestFixtures {
     }
 
     static String recordCommit(WriteCommitJournal journal, DeferredAuthorizationScope scope) {
+        return recordCommit(journal, scope, "generated-write");
+    }
+
+    static String recordCommit(WriteCommitJournal journal, DeferredAuthorizationScope scope, String queryId) {
         var receipt = DeferredAuthorizationScopeCodec.encodeWriteReceipt(scope);
-        var intent = new WriteCommitFingerprint.Intent("generated-write", "tenant-a", "lake", "sales.documents",
+        var intent = new WriteCommitFingerprint.Intent(queryId, "tenant-a", "lake", "sales.documents",
                 "INSERT", 40L, new byte[]{42}, "alice", receipt, null);
         String fingerprint = WriteCommitFingerprint.compute(intent, List.of(new byte[]{1}));
-        journal.recordIntent(new WriteCommitEntry("generated-write", "lake", "sales.documents",
+        journal.recordIntent(new WriteCommitEntry(queryId, "lake", "sales.documents",
                 WriteCommitState.PENDING, 1_000L, List.of(new byte[]{1}), "INSERT", fingerprint,
                 "tenant-a", "alice", receipt, 40L, new byte[]{42}, fingerprint, null, null, 0, null, null, null));
-        journal.markCommitted("generated-write");
+        journal.markCommitted(queryId);
         return fingerprint;
     }
 }

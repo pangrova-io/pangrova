@@ -23,12 +23,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 
-/** Ordinary SDK tags and catalog-owned Dataset holds use their respective publication authorities. */
+/** Ordinary SDK tags and independent retained source holds use their respective publication authorities. */
 final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     private final Catalog catalog;
     private final IcebergAcceptedReads reads;
     private final ConnectorSession retainedSession;
-    private final boolean qualification;
+    private final boolean datasetSourceHolds;
 
     IcebergSnapshotPinProvider(Catalog catalog) {
         this(catalog, IcebergAcceptedReads.NONE, null);
@@ -39,11 +39,11 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     }
 
     IcebergSnapshotPinProvider(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession retainedSession,
-            boolean qualification) {
+            boolean datasetSourceHolds) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.reads = Objects.requireNonNull(reads, "reads");
-        this.retainedSession = qualification ? Objects.requireNonNull(retainedSession) : retainedSession;
-        this.qualification = qualification;
+        this.retainedSession = datasetSourceHolds ? Objects.requireNonNull(retainedSession) : retainedSession;
+        this.datasetSourceHolds = datasetSourceHolds;
     }
 
     private void requireOrdinary(String schema, String table) {
@@ -146,72 +146,84 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     @Override
     public void pinRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        requireDatasetScope(catalogName, schemaName, owner, expected);
-        if (!qualification || !reads.retainDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+        requireRetainedScope(catalogName, schemaName, owner, expected);
+        if (!usesAcceptedOwner(owner) || !reads.retainSnapshotOwner(retainedSession,
+                new SchemaTableName(schemaName, tableName),
                 snapshotId(snapshotToken), expected, owner, false)) {
             mutate(schemaName, tableName,
-                    () -> pin(guardedDatasetTable(schemaName, tableName, expected), snapshotToken, owner));
+                    () -> pin(guardedRetainedTable(schemaName, tableName, expected), snapshotToken, owner));
         }
     }
 
     @Override
     public void validateRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        requireDatasetScope(catalogName, schemaName, owner, expected);
-        if (!qualification || !reads.retainDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+        requireRetainedScope(catalogName, schemaName, owner, expected);
+        if (!usesAcceptedOwner(owner) || !reads.retainSnapshotOwner(retainedSession,
+                new SchemaTableName(schemaName, tableName),
                 snapshotId(snapshotToken), expected, owner, true)) {
             requireOrdinary(schemaName, tableName);
-            validate(guardedDatasetTable(schemaName, tableName, expected), snapshotToken, owner);
+            validate(guardedRetainedTable(schemaName, tableName, expected), snapshotToken, owner);
         }
     }
 
     @Override
     public void unpinRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        requireDatasetScope(catalogName, schemaName, owner, expected);
-        var retired = qualification ? reads.retireDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+        requireRetainedScope(catalogName, schemaName, owner, expected);
+        var retired = usesAcceptedOwner(owner) ? reads.retireSnapshotOwner(retainedSession,
+                new SchemaTableName(schemaName, tableName),
                 snapshotId(snapshotToken), expected, owner, false) : java.util.Optional.<Boolean>empty();
         if (retired.isPresent()) {
             if (!retired.orElseThrow()) {
-                throw new IllegalStateException("Iceberg Dataset owner retirement is unconfirmed");
+                throw new IllegalStateException("Iceberg retained source owner retirement is unconfirmed");
             }
             return;
         }
         mutate(schemaName, tableName,
-                () -> unpin(guardedDatasetTable(schemaName, tableName, expected), snapshotToken, owner));
+                () -> unpin(guardedRetainedTable(schemaName, tableName, expected), snapshotToken, owner));
     }
 
     @Override
     public boolean revokeUnconfirmedRetainedSnapshot(String catalogName, String schemaName, String tableName,
             String snapshotToken, SnapshotPinOwner owner, TableIdentity expected) {
-        requireDatasetScope(catalogName, schemaName, owner, expected);
-        return qualification && reads.retireDataset(retainedSession, new SchemaTableName(schemaName, tableName),
+        requireRetainedScope(catalogName, schemaName, owner, expected);
+        return usesAcceptedOwner(owner) && reads.retireSnapshotOwner(retainedSession,
+                new SchemaTableName(schemaName, tableName),
                 snapshotId(snapshotToken), expected, owner, true).orElse(false);
     }
 
-    private void requireDatasetScope(String catalogName, String schemaName, SnapshotPinOwner owner,
+    /** A scoped owner resolves accepted snapshot receipts before considering SDK tags. */
+    private boolean usesAcceptedOwner(SnapshotPinOwner owner) {
+        return datasetSourceHolds || owner.isGeneratedValueGeneration();
+    }
+
+    private void requireRetainedScope(String catalogName, String schemaName, SnapshotPinOwner owner,
             TableIdentity expected) {
-        owner.requireTrainingDataset();
+        owner.requireRetainedSourceOwner();
         if (!"ICEBERG".equals(expected.format()) || !expected.hasFormatUuid()
-                || (qualification
-                    && (!retainedSession.getCatalog().equals(java.util.Optional.of(catalogName))
+                || (usesAcceptedOwner(owner)
+                    && (retainedSession == null
+                        || !retainedSession.getCatalog().equals(java.util.Optional.of(catalogName))
                         || !retainedSession.getSchema().equals(java.util.Optional.of(schemaName))))) {
-            throw new IllegalArgumentException("Incarnation-bound snapshot retention requires an exact dataset owner");
+            throw new IllegalArgumentException(
+                    "Incarnation-bound snapshot retention requires an exact retained source owner");
         }
     }
 
-    private Table guardedDatasetTable(String schema, String name, TableIdentity expected) {
+    private Table guardedRetainedTable(String schema, String name, TableIdentity expected) {
         Table table = load(schema, name);
         if (!(table instanceof HasTableOperations operations)) {
-            throw new IllegalStateException("Dataset snapshot retention requires authoritative Iceberg metadata");
+            throw new IllegalStateException("Retained snapshot requires authoritative Iceberg metadata");
         }
         var base = operations.operations().current();
         if (base == null || !expected.formatTableUuid().equals(base.uuid())
                 || !expected.location().equals(base.location())) {
-            throw new IllegalStateException("Dataset snapshot source incarnation changed");
+            throw new IllegalStateException("Retained snapshot source incarnation changed");
         }
         // The CAS guard rejects any SDK refresh against a different metadata base. A benign concurrent
-        // append may cause a retry at the durable dataset intent; a replacement can never inherit this pin mutation.
+        // append may cause a retry at the durable retained-source intent; a replacement can never inherit
+        // this pin mutation.
         return new BaseTable(new IcebergDeclarationTableOperations(operations.operations(), base, () -> {}),
                 table.name());
     }

@@ -5,6 +5,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.iceberg.IcebergMaterializationSourceProvider;
 import org.pangrova.coordinator.task.TestConnectorQuery;
@@ -21,6 +22,8 @@ import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.exception.MaterializationException;
 import org.pangrova.materialization.api.port.PublishCommand;
 import org.pangrova.materialization.api.port.SchedulingPauseCommand;
+import org.pangrova.materialization.usecase.MaterializationScheduler;
+import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import org.pangrova.persistence.materialization.postgresql.JdbcMaterializationRepository;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.query.api.session.QuerySession;
@@ -105,6 +108,47 @@ final class ScheduleClaimFixture {
         assertThat(automatic.schedule().state()).isEqualTo(ScheduleState.SUSPENDED);
         assertThat(automatic.schedule().version()).isEqualTo(failed.schedule().version() + 1);
         assertThat(automatic.schedule().lease()).isEmpty();
+    }
+
+    static void verifyPublishedCallbackFailure(AffectedKeyInsertReadFenceIntegrationTest.Fixture previous,
+            JdbcMaterializationRepository repo, IcebergMaterializationSourceProvider provider,
+            DefinitionRevision definition, Generation published, PhysicalTableRef destination,
+            long epoch, DynamicRbacAccessControl access) throws Exception {
+        var header = repo.findObject(published.object()).orElseThrow();
+        var schedule = repo.findSchedule(header.id()).orElseThrow();
+        repo.updateSchedule(schedule.defer(Instant.now().minusSeconds(1)), schedule.version());
+        var execution = new Execution(previous, repo, provider, definition, destination, epoch, access, false);
+        var publishedByCallback = new AtomicReference<Generation>();
+        var lostAcknowledgement = new IllegalStateException("callback failed after durable publication");
+        var scheduler = new MaterializationScheduler(repo, claim -> {
+            try {
+                var current = repo.findObject(claim.object()).orElseThrow();
+                publishedByCallback.set(execution.run(current, claim, true));
+            } catch (Exception failure) {
+                throw new IllegalStateException("fixture could not publish its actual SDK generation", failure);
+            }
+            throw lostAcknowledgement;
+        }, new MaterializationScheduler.Settings("callback-owner", Duration.ofMinutes(5),
+                Duration.ofSeconds(1), Duration.ofMinutes(1), 1));
+        var run = scheduler.runOnce().orElseThrow();
+        var actual = publishedByCallback.get();
+        assertThat(actual).isNotNull();
+        assertThat(actual.id()).isNotEqualTo(published.id());
+        var receipt = repo.findAttemptCommand(header.id().tenant(), run.claimed().commandId()).orElseThrow();
+        assertThat(receipt.publication()).get().satisfies(result -> {
+            assertThat(result.generation()).isEqualTo(actual.id());
+            assertThat(result.attempt()).isEqualTo(actual.producingAttempt());
+        });
+        assertThat(run.succeeded()).isTrue();
+        assertThat(run.deferred()).isFalse();
+        assertThat(run.failure()).isSameAs(lostAcknowledgement);
+        assertThat(run.settlementStatus()).isEqualTo(ScheduleSettlementStatus.SETTLED);
+        var settled = repo.findStatus(header.id()).orElseThrow();
+        assertThat(settled.published().orElseThrow().generation()).isEqualTo(actual.id());
+        assertThat(settled.schedule().lastSuccessAt()).isEqualTo(actual.publishedAt());
+        assertThat(settled.schedule().consecutiveFailures()).isZero();
+        assertThat(settled.schedule().state()).isEqualTo(ScheduleState.ACTIVE);
+        assertThat(settled.schedule().lease()).isEmpty();
     }
 
     private static void awaitExpiry(AffectedKeyInsertReadFenceIntegrationTest.Fixture fixture, ScheduleClaim claim) {

@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <arrow/status.h>
 #include <folly/futures/Future.h>
 
 #include "engine/executor/driver/TaskFailureReporter.h"
@@ -44,6 +45,8 @@ namespace pangrova::result {
 class ResultPayloadProducer;
 class ResultPayloadQueue;
 }
+
+namespace pangrova::lance { class SelectedLanceTaskFactory; }
 
 namespace pangrova::velox {
 
@@ -114,6 +117,8 @@ struct VeloxTaskRunnerConfig {
   // P0-VELOX-2: Per-task memory limit from Java-side ResourceLimit.
   // When > 0, used as createTaskPool max_bytes instead of totalMemory().
   int64_t max_memory_bytes = 0;
+  // Never sourced from session settings or network task fields.
+  std::shared_ptr<const lance::SelectedLanceTaskFactory> selected_lance_task;
 
   // Session properties from TaskRequest, forwarded to Velox connector configs.
   std::unordered_map<std::string, std::string> session_properties;
@@ -248,6 +253,7 @@ class VeloxTaskRunner
   // successful terminal state. A failed flush must leave the stream abortable.
   void finalizeShuffleOutput();
   bool commitResultOutput();
+  void abortResultOutput(const arrow::Status& failure);
   void failResultOutput(const std::string& failure);
 
   void cleanup();

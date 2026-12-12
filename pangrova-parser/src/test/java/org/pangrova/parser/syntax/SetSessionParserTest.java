@@ -31,7 +31,7 @@ class SetSessionParserTest {
             assertThat(statement.stringLiteral()).as(literal).isFalse();
         }
         assertThat(parse("SET schema = NULL").value()).isEqualTo("NULL");
-        assertThat(new SetSessionStatement("schema", "decoded").stringLiteral()).isTrue();
+        assertThat(new SetSessionStatement("schema", "decoded", true).stringLiteral()).isTrue();
     }
 
     private SetSessionStatement parse(String sql) {

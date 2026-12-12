@@ -10,6 +10,7 @@
 #include <jni.h>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,6 +36,30 @@ struct NativeRuntimeConfig {
   int64_t ram_cache_bytes = 8L * 1024 * 1024 * 1024;
   int64_t ssd_cache_bytes = 100L * 1024 * 1024 * 1024;
   std::string ssd_cache_path;
+  int32_t ssd_shards = 4;
+  int64_t checkpoint_interval_bytes = 64L * 1024 * 1024;
+
+  // RuntimeInitConfig scalar fields have no proto3 presence. The canonical
+  // Worker always supplies its positive shard count, even for the disabled
+  // cache sentinel. That declares its cache settings, including zero bytes
+  // (no data SSD cache) and zero checkpoint interval (no checkpoint).
+  // Omitted shard count preserves the original Native defaults for callers
+  // that did not declare these settings.
+  void applySsdSettings(int64_t bytes, const std::string& path,
+                        int32_t shards, int64_t checkpoint) {
+    if (bytes < 0 || shards < 0 || checkpoint < 0) {
+      throw std::invalid_argument("Native SSD cache settings must be non-negative");
+    }
+    if (shards > 0) {
+      ssd_cache_bytes = bytes;
+      ssd_shards = shards;
+      checkpoint_interval_bytes = checkpoint;
+    } else {
+      if (bytes > 0) ssd_cache_bytes = bytes;
+      if (checkpoint > 0) checkpoint_interval_bytes = checkpoint;
+    }
+    if (!path.empty()) ssd_cache_path = path;
+  }
   int64_t artifact_cache_bytes = 0;
   std::string artifact_cache_path;
   int64_t artifact_index_memory_bytes = 0;

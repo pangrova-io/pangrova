@@ -1,9 +1,10 @@
 package org.pangrova.coordinator.materialization;
 
 import java.util.Objects;
-import javax.sql.DataSource;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.query.dispatch.StatementExecutionContext;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.materialization.api.exception.MaterializationException;
@@ -39,7 +40,7 @@ public final class MaterializationKernelFactory {
     private final CatalogRegistry catalogs;
     private final HighAvailabilityCoordinationService coordination;
     private final CtasTask ctas;
-    private final DataSource metadataDataSource;
+    private final NativeMaterializationCommits commits;
     private final AccessControl accessControl;
     private final java.util.function.Supplier<SqlCompiler> compiler;
 
@@ -51,13 +52,13 @@ public final class MaterializationKernelFactory {
      * @param catalogs connector catalog registry
      * @param coordination leader election
      * @param ctas native CTAS task
-     * @param metadataDataSource metadata data source
+     * @param commits original Native publication captures
      * @param accessControl current authorization policy
      */
     public MaterializationKernelFactory(MaterializationRepository repository,
             MaterializationCatalog catalog, CatalogRegistry catalogs,
             HighAvailabilityCoordinationService coordination, CtasTask ctas,
-            DataSource metadataDataSource, AccessControl accessControl,
+            NativeMaterializationCommits commits, AccessControl accessControl,
             java.util.function.Supplier<SqlCompiler> compiler, MaterializationExtensionRegistry extensions,
             RetainedAuthorityStores retainedAuthority) {
         this.extensions = Objects.requireNonNull(extensions, "extensions");
@@ -67,7 +68,7 @@ public final class MaterializationKernelFactory {
         this.catalogs = Objects.requireNonNull(catalogs, "catalogs");
         this.coordination = Objects.requireNonNull(coordination, "coordination");
         this.ctas = Objects.requireNonNull(ctas, "ctas");
-        this.metadataDataSource = Objects.requireNonNull(metadataDataSource, "metadataDataSource");
+        this.commits = Objects.requireNonNull(commits, "commits");
         this.accessControl = Objects.requireNonNull(accessControl, "accessControl");
         this.compiler = Objects.requireNonNull(compiler, "compiler");
     }
@@ -98,17 +99,17 @@ public final class MaterializationKernelFactory {
                 repository,
                 catalog,
                 planner,
-                new NativeCtasExecutionEngine(context, catalogs, ctas, metadataDataSource, compiler,
+                new NativeCtasExecutionEngine(context, catalogs, ctas, commits, compiler,
                         new MaterializationRetainedAdmission.RuntimeAuthority(
-                                retainedAuthority.admissions(), retainedAuthority.holds(),
+                                retainedAuthority.admissions(), retainedAuthority.holds(), commits,
+                                repository::findGeneration,
                                 coordination::requireExecutionAnchor, coordination::validateDurableExecutionToken,
-                                extensions, selected -> compiler.get().forSession(
-                                        SessionContextConverter.toConnectorSession(selected)), accessControl)),
-                sourcePinning(),
+                                extensions, this::compilerForRead, accessControl)),
+                sourcePinning(java.util.Optional.of(context)),
                 new CoordinatorMaterializationAuthorizer(context.session(), accessControl),
                 fence,
                 fence,
-                new NativeCommitPublicationVerifier(metadataDataSource),
+                verifier(),
                 extensions,
                 new UuidIdGenerator(),
                 new CoordinatorClock()));
@@ -130,8 +131,8 @@ public final class MaterializationKernelFactory {
         return catalogs;
     }
 
-    public DataSource metadataDataSource() {
-        return metadataDataSource;
+    public NativeMaterializationCommits commits() {
+        return commits;
     }
 
     public CoordinatorExecutionFence fence(String queryId) {
@@ -140,15 +141,38 @@ public final class MaterializationKernelFactory {
     }
 
     public PublicationVerifier verifier() {
-        return new NativeCommitPublicationVerifier(metadataDataSource);
+        return new NativeCommitPublicationVerifier(commits, new CoordinatorGenerationOutputRetention(catalogs));
     }
 
     /** Returns the shared ordinary and original retained FULL pinning strategy. */
     public org.pangrova.materialization.api.port.SourceSnapshotPinner sourcePinning() {
-        var authority = new CoordinatorSourceSnapshotPinner.OriginalFullAuthority(
+        return sourcePinning(java.util.Optional.empty());
+    }
+
+    private org.pangrova.materialization.api.port.SourceSnapshotPinner sourcePinning(
+            java.util.Optional<StatementExecutionContext> context) {
+        var authority = new CoordinatorSourceSnapshotPinner.OriginalRetentionAuthority(
                 new CoordinatorRetainedReadHolds(catalogs, retainedAuthority.holds()),
                 coordination::requireExecutionAnchor);
-        return new CoordinatorSourceSnapshotPinner(catalogs, java.util.Optional.of(authority));
+        return new CoordinatorSourceSnapshotPinner(catalogs, java.util.Optional.of(authority),
+                context.map(statement -> (attempt, base) -> {
+                    var actor = statement.session();
+                    var definition = repository.findDefinition(attempt.object(), attempt.definitionRevision())
+                            .orElseThrow();
+                    if (!actor.queryId().equals(attempt.fence().executionAnchor()) || actor.userIdentity() == null
+                            || !actor.tenantId().equals(attempt.object().tenant().value())
+                            || !actor.userIdentity().principal().equals(attempt.definer().name())
+                            || !actor.userIdentity().groups().equals(definition.definerGroups())) {
+                        throw MaterializationException.fenceRejected("Retained interval requires its original definer");
+                    }
+                    return PublishedMaterializationBaseRead.observe(base, actor, catalogs, commits,
+                            this::compilerForRead, accessControl);
+                }));
+    }
+
+    private SqlCompiler compilerForRead(QuerySession selected) {
+        return compiler.get().forSession(SessionContextConverter.toConnectorSession(selected),
+                selected.publicationRevision());
     }
 
     public Clock clock() {

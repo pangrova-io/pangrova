@@ -62,7 +62,7 @@ final class IcebergCompactionCandidate {
         return Optional.of(new Candidate(parentUri, candidateUri, evidence, inventory, summary, terminalEvidence));
     }
 
-    private static void requireCandidate(ConnectorMaintenanceRun run, TableMetadata base, TableMetadata next) {
+    static void requireCandidate(ConnectorMaintenanceRun run, TableMetadata base, TableMetadata next) {
         IcebergPublicationProof.requireUnchangedHistory(base, next);
         var parent = base.currentSnapshot();
         var snapshot = next.currentSnapshot();

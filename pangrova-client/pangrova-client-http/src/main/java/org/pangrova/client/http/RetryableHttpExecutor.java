@@ -3,6 +3,7 @@ package org.pangrova.client.http;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.concurrency.ThreadSleeper;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
 import org.pangrova.common.client.session.RetryPolicy;
@@ -101,11 +102,6 @@ final class RetryableHttpExecutor {
         return executeOnce(selectedRequest.request());
     }
 
-    /** One bounded control response, reusing the existing owner without replay or raw body diagnostics. */
-    HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes) {
-        return executeBounded(selectedRequest, maxBytes, HttpExchangePurpose.FILE);
-    }
-
     HttpResponse<byte[]> executeBounded(EndpointSelector.SelectedRequest selectedRequest, int maxBytes,
             HttpExchangePurpose purpose) {
         routing.validate(selectedRequest);
@@ -123,30 +119,19 @@ final class RetryableHttpExecutor {
             var response = httpOwner.client().send(request, controlBody);
             ApiVersionHeaders.checkResponseVersion(response);
             return response;
-        } catch (java.net.http.HttpConnectTimeoutException e) {
-            throw new PangrovaConnectionException("CONNECTION_TIMEOUT",
-                    "Connection timeout to " + request.uri().getHost() + ":" + request.uri().getPort(), e);
-        } catch (java.net.http.HttpTimeoutException e) {
-            throw new PangrovaConnectionException("REQUEST_TIMEOUT",
-                    "Request timeout to " + request.uri().getHost() + ":" + request.uri().getPort(), e);
-        } catch (java.net.ConnectException e) {
-            throw new PangrovaConnectionException("CONNECTION_REFUSED",
-                    "Connection refused by " + request.uri().getHost() + ":" + request.uri().getPort(), e);
-        } catch (java.net.UnknownHostException e) {
-            throw new PangrovaConnectionException("DNS_RESOLUTION_FAILED",
-                    "Cannot resolve host " + request.uri().getHost(), e);
-        } catch (IOException e) {
-            if (BoundedHttpExchange.containsLimitFailure(e)) {
+        } catch (IOException failure) {
+            if (BoundedHttpExchange.containsLimitFailure(failure)) {
                 // A complete control body cannot be decoded within the admitted limit.
                 // This is not a transient connection failure and must not be retried.
-                throw new PangrovaProtocolException("CONTROL_RESPONSE_LIMIT_EXCEEDED",
+                throw new PangrovaProtocolException(ClientFailureCode.CONTROL_RESPONSE_LIMIT_EXCEEDED.code(),
                         "Coordinator control response exceeds its byte limit", -1);
             }
-            throw new PangrovaConnectionException("CONNECTION_FAILED",
-                    "Connection to " + request.uri().getHost() + ":" + request.uri().getPort() + " failed", e);
+            ClientFailureCode code = HttpExchangeFailures.catalogCode(failure);
+            throw new PangrovaConnectionException(code.code(),
+                    HttpExchangeFailures.detail(code, request.uri()), failure);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new PangrovaConnectionException("CONNECTION_INTERRUPTED",
+            throw new PangrovaConnectionException(ClientFailureCode.CONNECTION_INTERRUPTED.code(),
                     "Request interrupted to " + request.uri().getHost() + ":" + request.uri().getPort(), e);
         }
     }
@@ -172,7 +157,7 @@ final class RetryableHttpExecutor {
         ThreadSleeper.sleepQuietly(delay);
         if (Thread.currentThread().isInterrupted()) {
             throw new PangrovaConnectionException(
-                    "RETRY_INTERRUPTED", "Retry sleep interrupted", null);
+                    ClientFailureCode.INTERRUPTED.code(), "Retry sleep interrupted", null);
         }
     }
 }

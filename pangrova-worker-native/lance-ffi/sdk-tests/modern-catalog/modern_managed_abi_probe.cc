@@ -4,7 +4,11 @@
 #include "lance_c_ffi.h"
 #include <arrow/c/abi.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -14,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -125,17 +130,258 @@ void verify(const std::filesystem::path& scope, bool positions_only) {
   }
 }
 
+// Independent archived selected cursor with the same locally captured original
+// SDK member inventory. Real Worker StorageReadLease linkage is separately
+// qualified; no provider credential or ordinary task admission here.
+struct SelectedOwner {
+  const std::vector<uint8_t>& data;
+  std::atomic<size_t>& closed;
+};
+constexpr std::string_view kOriginalVersion = "local-fixture-1";
+
+int32_t selected_stat(void* opaque, LanceCObjectStat* out) noexcept {
+  if (!opaque || !out) return -1;
+  const auto& member = *static_cast<SelectedOwner*>(opaque);
+  LanceCObjectStat stat{};
+  stat.size = member.data.size();
+  stat.last_modified_seconds = 1700000000;
+  stat.version_len = static_cast<uint32_t>(kOriginalVersion.size());
+  std::copy(kOriginalVersion.begin(), kOriginalVersion.end(), stat.version);
+  *out = stat;
+  return 0;
+}
+int32_t selected_read(void* opaque, uint64_t offset, uint8_t* out, size_t size) noexcept {
+  if (!opaque || !out || size == 0) return -1;
+  const auto& member = *static_cast<SelectedOwner*>(opaque);
+  if (offset > member.data.size() || size > member.data.size() - offset) return -1;
+  std::copy_n(member.data.data() + offset, size, out);
+  return 0;
+}
+void selected_cancel(void*) noexcept {}
+void selected_close(void* opaque) noexcept {
+  std::unique_ptr<SelectedOwner> member(static_cast<SelectedOwner*>(opaque));
+  if (member) ++member->closed;
+}
+
+struct SelectedSlots {
+  std::vector<LanceCJoinedReadOwner> value;
+  SelectedSlots(const std::vector<std::vector<uint8_t>>& data, std::atomic<size_t>& count) {
+    value.reserve(data.size());
+    try {
+      for (const auto& member : data) {
+        auto owner = std::make_unique<SelectedOwner>(SelectedOwner{member, count});
+        value.push_back({owner.get(), selected_stat, selected_read, selected_cancel, selected_close});
+        (void)owner.release();
+      }
+    } catch (...) {
+      release();
+      throw;
+    }
+  }
+  ~SelectedSlots() { release(); }
+  void release() noexcept {
+    for (auto& slot : value) if (slot.owner) { slot.close(slot.owner); slot = {}; }
+  }
+};
+
+void verify_selected(const std::filesystem::path& root) {
+  const auto partition = bytes(root / "partition.pb");
+  size_t count = 0;
+  std::ifstream countFile(root / "member-count.txt");
+  require(static_cast<bool>(countFile >> count) && count >= 2 && count <= 257,
+      "Missing original bounded selected inventory");
+  std::vector<std::vector<uint8_t>> data;
+  data.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    data.push_back(bytes(root / ("member-" + std::to_string(i) + ".bin")));
+  }
+  const auto deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+      (std::chrono::system_clock::now() + std::chrono::seconds(60)).time_since_epoch()).count();
+  std::atomic<size_t> closed{0};
+  std::unique_ptr<LanceCSelectedReadTask, decltype(&lance_ffi_selected_read_task_close)> task(
+      lance_ffi_selected_read_task_open(static_cast<uint64_t>(deadline), 1048576, 64 * 1024 * 1024,
+          64 * 1024 * 1024), lance_ffi_selected_read_task_close);
+  require(task != nullptr, "Cannot open official ABI40 selected SDK task");
+  auto open = [&] {
+    SelectedSlots slots(data, closed);
+    std::unique_ptr<LanceCSelectedPartition, decltype(&lance_ffi_selected_partition_close)> cursor(
+        lance_ffi_selected_partition_open(task.get(), partition.data(), partition.size(),
+            slots.value.data(), slots.value.size()), lance_ffi_selected_partition_close);
+    require(cursor != nullptr, "Cannot consume exact selected partition in the official archive");
+    require(std::all_of(slots.value.begin(), slots.value.end(), [](const auto& slot) {
+          return !slot.owner && !slot.close;
+        }), "Selected cursor did not transfer each original owner exactly once");
+    return cursor;
+  };
+  auto first = open();
+  auto second = open();
+  Batch schema;
+  require(lance_ffi_selected_partition_schema(first.get(), &schema.schema) == 0 &&
+      schema.schema.n_children > 0, "Original selected base schema unavailable");
+  Batch retained;
+  require(lance_ffi_selected_partition_next(first.get(), 1, &retained.array, &retained.schema) == 1,
+      "Selected archive first batch unavailable");
+  require(retained.array.n_children == 2 && retained.schema.n_children == 2 &&
+      retained.array.children && retained.schema.children, "Selected retained first Arrow batch differs");
+  first.reset();
+  require(closed.load() == count, "Closing one cursor must release only its own objects");
+  std::vector<int64_t> ids, positions;
+  while (true) {
+    Batch batch;
+    const auto status = lance_ffi_selected_partition_next(second.get(), 1, &batch.array, &batch.schema);
+    if (status == 0) break;
+    require(status == 1 && batch.array.length == 1 && batch.array.n_children == 2 &&
+        batch.schema.n_children == 2 && batch.array.children && batch.schema.children,
+        "Selected archived Arrow output differs from its frozen projection");
+    ids.push_back(int64_value(*batch.array.children[0], *batch.schema.children[0], "id"));
+    positions.push_back(int64_value(*batch.array.children[1], *batch.schema.children[1], "$pangrova$row_position"));
+  }
+  require(ids == std::vector<int64_t>{std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()} &&
+      positions == std::vector<int64_t>{0, 2}, "Selected archived historical values or row positions differ");
+  second.reset();
+  require(closed.load() == 2 * count, "All original selected objects must release exactly once");
+  require(lance_ffi_selected_read_task_close(task.release()) == 0, "Selected SDK task did not join");
+  require(int64_value(*retained.array.children[0], *retained.schema.children[0], "id") ==
+      std::numeric_limits<int64_t>::min(), "Arrow output lost ownership after selected cursor closed");
+}
+
+// A distinct private ordinary maintenance consumer of the same linked archive.
+// The real source was created by the pinned Rust SDK fixture, not handcrafted
+// fragment metadata. Two owner cohorts independently reopen the original plan.
+void verify_ordinary_rewrite(const std::filesystem::path& root) {
+  const auto accepted = bytes(root / "accepted.pb");
+  const auto complete = bytes(root / "complete.sha256");
+  require(complete.size() == 32, "Missing original complete membership seal");
+  size_t count = 0;
+  std::ifstream countFile(root / "member-count.txt");
+  require(static_cast<bool>(countFile >> count) && count >= 2 && count <= 257,
+      "Missing original ordinary rewrite inventory");
+  std::vector<std::vector<uint8_t>> receipt_data, data;
+  receipt_data.reserve(count);
+  data.reserve(count);
+  for (size_t i = 0; i < count; ++i) {
+    receipt_data.push_back(bytes(root / ("receipt-" + std::to_string(i) + ".pb")));
+    data.push_back(bytes(root / ("member-" + std::to_string(i) + ".bin")));
+  }
+  std::vector<LanceCRewriteBytes> receipts;
+  receipts.reserve(count);
+  for (const auto& member : receipt_data) receipts.push_back({member.data(), member.size()});
+  const LanceCRewriteBytes original{accepted.data(), accepted.size()};
+  constexpr uint64_t budget = 8 * 1024 * 1024;
+  const LanceCOrdinaryRewriteProfile profile{4, 2, 1024 * 1024, 0, 2, 1024 * 1024,
+      1024 * 1024, 64, 64, budget, std::bit_cast<uint32_t>(0.1F)};
+  const auto deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
+      (std::chrono::system_clock::now() + std::chrono::seconds(60)).time_since_epoch()).count();
+  std::atomic<size_t> closed{0};
+  auto open = [&] {
+    SelectedSlots slots(data, closed);
+    auto* handle = lance_ffi_ordinary_rewrite_open(&original, receipts.data(), count, complete.data(),
+        slots.value.data(), &profile, static_cast<uint64_t>(deadline), 64, budget, budget);
+    require(handle != nullptr, "Cannot open original ordinary rewrite SDK source");
+    require(std::all_of(slots.value.begin(), slots.value.end(), [](const auto& slot) {
+      return !slot.owner && !slot.close;
+    }), "Ordinary rewrite did not transfer its original joined owners");
+    return std::unique_ptr<LanceCOrdinaryRewriteTask, decltype(&lance_ffi_ordinary_rewrite_close)>(
+        handle, lance_ffi_ordinary_rewrite_close);
+  };
+  auto planner = open();
+  size_t groups = 0;
+  require(lance_ffi_ordinary_rewrite_group_count(planner.get(), &groups) == 0 && groups > 1,
+      "Official original ordinary plan requires independent groups");
+  LanceCOrdinaryRewriteSummary summary{};
+  require(lance_ffi_ordinary_rewrite_summary(planner.get(), &summary) == 0 && summary.groups == groups &&
+      std::any_of(std::begin(summary.plan_sha256), std::end(summary.plan_sha256), [](auto b) { return b != 0; }),
+      "Actual official original plan summary differs");
+  LanceCOrdinaryRewriteGroup original_group{};
+  require(lance_ffi_ordinary_rewrite_group(planner.get(), 0, &original_group) == 0 &&
+      original_group.ordinal == 0 && original_group.input_files > 0 &&
+      original_group.input_bytes > 0 && original_group.physical_rows > 0,
+      "Original SDK plan group lacks actual physical facts");
+  require(std::equal(std::begin(summary.plan_sha256), std::end(summary.plan_sha256), original_group.plan_sha256),
+      "Original actual SDK plan summary and first group differ");
+  require(lance_ffi_ordinary_rewrite_close(planner.release()) == 0 && closed.load() == count,
+      "Original planning owner did not join");
+  auto worker = open();
+  LanceCOrdinaryRewriteSummary independent{};
+  require(lance_ffi_ordinary_rewrite_summary(worker.get(), &independent) == 0 &&
+      independent.groups == summary.groups && std::equal(std::begin(summary.plan_sha256),
+          std::end(summary.plan_sha256), independent.plan_sha256), "Original official plan summary changed");
+  LanceCOrdinaryRewriteGroup replay{};
+  require(lance_ffi_ordinary_rewrite_group(worker.get(), 0, &replay) == 0 &&
+      original_group.ordinal == replay.ordinal && original_group.input_files == replay.input_files &&
+      original_group.input_bytes == replay.input_bytes && original_group.physical_rows == replay.physical_rows &&
+      std::equal(std::begin(original_group.plan_sha256), std::end(original_group.plan_sha256), replay.plan_sha256) &&
+      std::equal(std::begin(original_group.sdk_task_sha256), std::end(original_group.sdk_task_sha256), replay.sdk_task_sha256) &&
+      std::equal(std::begin(original_group.input_inventory_sha256), std::end(original_group.input_inventory_sha256),
+          replay.input_inventory_sha256), "Independent Worker changed its frozen original SDK plan");
+  const std::array<uint8_t, 16> attempt{0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0x4c, 0xde,
+      0x8f, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd};
+  const auto spill = std::filesystem::absolute(root / "spill");
+  std::filesystem::create_directories(spill);
+  require(lance_ffi_ordinary_rewrite_stage(worker.get(), &original_group, attempt.data(), spill.c_str(), 8, budget) == 0,
+      "Cannot execute original ordinary SDK stage in actual linked archive");
+  size_t output_count = 0;
+  require(lance_ffi_ordinary_rewrite_output_count(worker.get(), &output_count) == 0 &&
+      output_count >= 2 && output_count <= 8, "Original ordinary output inventory differs");
+  uint64_t total = 0;
+  std::array<uint8_t, PANGROVA_LANCE_ORDINARY_REWRITE_CHUNK_BYTES> chunk{};
+  for (size_t index = 0; index < output_count; ++index) {
+    LanceCOrdinaryRewriteOutput output{};
+    require(lance_ffi_ordinary_rewrite_output(worker.get(), index, &output) == 0 &&
+        output.path_len > 0 && output.path_len <= sizeof(output.path) && output.bytes > 0 &&
+        std::any_of(std::begin(output.sha256), std::end(output.sha256), [](uint8_t byte) { return byte != 0; }),
+        "Missing original closed SDK output descriptor");
+    const std::string relative(reinterpret_cast<const char*>(output.path), output.path_len);
+    require(index == 0 ? relative == "_pangrova/maintenance/12345678-90ab-4cde-8f01-23456789abcd.rewrite" :
+        relative.starts_with("data/"), "Original SDK output relative role differs");
+    require(output.bytes <= budget - total, "Original SDK output exceeds grant");
+    for (uint64_t offset = 0; offset < output.bytes;) {
+      const auto extent = static_cast<size_t>(std::min<uint64_t>(chunk.size(), output.bytes - offset));
+      require(lance_ffi_ordinary_rewrite_read(worker.get(), index, offset, chunk.data(), extent) == 0,
+          "Cannot stream exact actual ordinary SDK output range");
+      offset += extent;
+    }
+    total += output.bytes;
+  }
+  require(total > 0 && lance_ffi_ordinary_rewrite_close(worker.release()) == 0 && closed.load() == 2 * count,
+      "Original rewrite output/source owner did not join");
+  require(std::filesystem::is_empty(spill), "Original local rewrite stage was not retired");
+  std::cout << "Official ordinary rewrite ABI40: replan " << groups << " groups, streamed " << output_count
+      << " closed members / " << total << " bytes, joined " << closed.load() << " exact source owners\n";
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   try {
     if (argc != 2) throw std::runtime_error("Usage: modern-managed-abi-probe <fixture-root>");
+    require(lance_ffi_abi_version() == 40u, "Expected single official Lance ABI40");
+    auto* volatile history_observe = &lance_ffi_realtime_history_observe;
+    auto* volatile history_open = &lance_ffi_selected_realtime_history_open;
+    require(history_observe && history_open, "Expected the original readonly retained history ABI");
+    auto* volatile event_init = &lance_ffi_prepare_realtime_event_initialization;
+    auto* volatile event_init_observe = &lance_ffi_observe_realtime_event_initialization;
+    require(event_init != nullptr && event_init_observe != nullptr,
+            "Expected both official realtime initialization and independent reopen symbols");
+    auto* volatile event_observe = &lance_ffi_realtime_event_store_observe;
+    auto* volatile event_publish = &lance_ffi_realtime_events_publish;
+    require(event_observe != nullptr && event_publish != nullptr,
+            "Expected the official realtime event observation and publication symbols");
+    auto* volatile scalar_prepare = &lance_ffi_scalar_index_stage_prepare;
+    auto* volatile scalar_put = &lance_ffi_scalar_index_stage_member_put;
+    auto* volatile scalar_observe = &lance_ffi_scalar_index_observe;
+    auto* volatile scalar_retire = &lance_ffi_scalar_index_stage_validate_retire;
+    auto* volatile scalar_close = &lance_ffi_scalar_index_stage_close;
+    require(scalar_prepare && scalar_put && scalar_observe && scalar_retire && scalar_close,
+            "Expected the complete same-version original scalar stage ABI");
     require(lance_ffi_runtime_init() == 0, "Cannot initialize official Lance runtime");
     const std::filesystem::path root(argv[1]);
     verify(root / "legacy-dataset", false);
     verify(root / "legacy-deleted-dataset", true);
+    verify_selected(root / "selected");
+    verify_ordinary_rewrite(root / "ordinary-rewrite");
     lance_ffi_runtime_shutdown();
-    std::cout << "Official ordinary Dataset C++ ABI: 2 exact pages, 5 visible rows, positions preserved\n";
+    std::cout << "Official ordinary and exact selected Dataset ABI40 C++: original rows/positions and joined owner release verified\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

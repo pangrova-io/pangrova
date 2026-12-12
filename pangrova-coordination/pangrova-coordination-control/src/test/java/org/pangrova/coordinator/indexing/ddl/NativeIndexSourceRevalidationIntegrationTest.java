@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.indexing.ddl;
 
+import org.pangrova.persistence.generation.api.job.GenerationJobStore;
 import org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity;
 import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
@@ -220,7 +221,8 @@ class NativeIndexSourceRevalidationIntegrationTest {
 
                 Instant observedAt = Instant.now().plusSeconds(expiredOnly ? 2 : 0).truncatedTo(ChronoUnit.MICROS);
                 Instant nextRetry = observedAt.plusSeconds(30);
-                assertThat(jobs.listRunnableJobs(1, observedAt))
+                assertThat(jobs.listRunnableJobs(1, Long.MAX_VALUE, observedAt))
+                        .extracting(GenerationJobStore.RunnableJob::key)
                         .containsExactly(new GenerationJobKey(TENANT, legacyId));
                 var before = pageObservations(db, legacyId);
                 assertThat(before.stream().filter(page -> page.state().equals("LEASED")).toList())
@@ -243,7 +245,8 @@ class NativeIndexSourceRevalidationIntegrationTest {
                 assertThat(jobs.listSnapshotPinCleanupCandidates(10, observedAt, observedAt))
                         .noneMatch(pin -> pin.pinOwner().equals(oldPin.pinOwner()));
                 assertThat(jobs.findJob(TENANT, qualifiedId)).contains(qualified);
-                assertThat(jobs.listRunnableJobs(1, observedAt))
+                assertThat(jobs.listRunnableJobs(1, Long.MAX_VALUE, observedAt))
+                        .extracting(GenerationJobStore.RunnableJob::key)
                         .containsExactly(new GenerationJobKey(TENANT, qualifiedId));
                 var validOwner = executions.takeOwnership(TENANT, qualifiedId, "new-owner", 8);
                 assertThat(jobs.claimNextPage(TENANT, qualifiedId, validOwner, 8,

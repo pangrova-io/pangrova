@@ -36,7 +36,8 @@ public record MetadataTableQuery(List<String> baseTable, MetadataTableListing li
         }
         var source = TableRef.systemTable(new SystemTableReference(
                 new Identifier(baseTable), listing.source().suffix()), Optional.empty(), Optional.empty());
-        return new Query(false, List.of(new AllColumns()), List.of(source), Optional.ofNullable(predicate),
-                List.of(), Optional.empty(), List.of(), Optional.empty());
+        return new Query(false, List.of(new AllColumns()), List.of(source), List.of(), Optional.ofNullable(predicate),
+                List.of(), Optional.empty(), Optional.empty(), List.of(), List.of(), Optional.empty(), Optional.empty(),
+                Optional.empty());
     }
 }

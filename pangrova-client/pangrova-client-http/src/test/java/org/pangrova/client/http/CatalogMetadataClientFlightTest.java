@@ -1,8 +1,8 @@
 package org.pangrova.client.http;
 
-import org.pangrova.client.http.enums.CatalogFileStorage;
-import org.pangrova.client.http.enums.CatalogVolumeType;
-import org.pangrova.client.http.enums.CatalogStageType;
+import org.pangrova.client.http.catalog.enums.CatalogFileStorage;
+import org.pangrova.client.http.catalog.enums.CatalogVolumeType;
+import org.pangrova.client.http.catalog.enums.CatalogStageType;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.flight.FlightServer;
@@ -74,9 +74,10 @@ class CatalogMetadataClientFlightTest {
             assertThat(read(metadata.listColumns(TABLE, "m%", TIMEOUT))).containsExactly(
                     new CatalogMetadataClient.ColumnDescription("media", "STRUCT"));
             assertThat(read(metadata.describeTableExtended(TABLE, TIMEOUT))).containsExactly(
-                    new CatalogMetadataClient.ExtendedColumnDescription("id", "BIGINT", null),
+                    new CatalogMetadataClient.ExtendedColumnDescription("id", "BIGINT", null, "42"),
                     new CatalogMetadataClient.ExtendedColumnDescription("media", "STRUCT",
-                            CatalogFileStorage.MANAGED));
+                            CatalogFileStorage.MANAGED, null),
+                    new CatalogMetadataClient.ExtendedColumnDescription("label", "VARCHAR", null, ""));
             assertThat(read(metadata.describeCatalog("lake", TIMEOUT))).containsExactly(
                     new CatalogMetadataClient.CatalogDescription("lake", "ICEBERG", "iceberg", "ACTIVE", 3));
             assertThat(fixture.sql).containsExactly("SHOW CATALOGS", "SHOW SCHEMAS IN \"lake\"",
@@ -350,7 +351,7 @@ class CatalogMetadataClientFlightTest {
             fixture.wrongSchema = true;
             assertThatThrownBy(() -> client.catalogMetadata().listCatalogs(TIMEOUT))
                     .isInstanceOfSatisfying(PangrovaClientException.class,
-                            failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_CATALOG_METADATA"));
+                            failure -> assertThat(failure.errorCode()).isEqualTo("INVALID_CATALOG_METADATA_RESPONSE"));
             assertThat(fixture.cancellations).hasValue(1);
         }
     }
@@ -480,9 +481,10 @@ class CatalogMetadataClientFlightTest {
                 case "DESCRIBE TABLE \"lake\".\"raw\".\"items\"" -> new Data(List.of("column_name", "data_type"),
                         List.of(List.of("id", "BIGINT"), List.of("media", "STRUCT")));
                 case "DESCRIBE TABLE \"lake\".\"raw\".\"items\" EXTENDED" ->
-                        new Data(List.of("column_name", "data_type", "file_storage"),
-                                List.of(java.util.Arrays.asList("id", "BIGINT", null),
-                                        List.of("media", "STRUCT", "MANAGED")));
+                        new Data(List.of("column_name", "data_type", "file_storage", "write_default"),
+                                List.of(java.util.Arrays.asList("id", "BIGINT", null, "42"),
+                                        java.util.Arrays.asList("media", "STRUCT", "MANAGED", null),
+                                        java.util.Arrays.asList("label", "VARCHAR", null, "")));
                 case "SHOW VIEWS FROM \"lake\".\"raw\"" -> names("view_name", "summary");
                 case "SHOW STAGES IN \"lake\".\"raw\"" -> stages(false);
                 case "SHOW VOLUMES FROM \"lake\".\"raw\"" -> volumes(false);

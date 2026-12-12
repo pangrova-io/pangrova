@@ -7,7 +7,7 @@ import org.pangrova.connector.api.enums.IndexEvalResult;
 import org.pangrova.indexing.strategies.normalization.IndexValueNormalizer;
 import org.pangrova.indexing.api.strategy.IndexStrategyProvider;
 import org.pangrova.indexing.api.enums.IndexType;
-import org.pangrova.indexing.api.data.HashIndexData;
+import org.pangrova.indexing.api.data.hash.HashIndexData;
 import org.pangrova.indexing.api.data.IndexData;
 import org.pangrova.connector.api.index.predicate.EqualTo;
 import org.pangrova.connector.api.index.predicate.InList;

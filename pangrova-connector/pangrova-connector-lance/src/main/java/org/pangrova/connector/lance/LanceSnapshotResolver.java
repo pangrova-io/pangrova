@@ -3,6 +3,7 @@ package org.pangrova.connector.lance;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetScanPage;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 
 import java.security.MessageDigest;
 import java.util.Arrays;
@@ -48,8 +49,7 @@ final class LanceSnapshotResolver {
         }
 
         String sourceIdentity() {
-            return publication.map(reference -> "lance-v1:" + reference.membershipId() + ":"
-                    + LanceTableHandle.hex(reference.manifestSha256())).orElseGet(() ->
+            return publication.map(LanceSnapshotResolver::acceptedReadIdentity).orElseGet(() ->
                     "lance-empty-v1:" + table.tableId() + ":" + table.revision() + ":"
                             + LanceTableHandle.hex(table.schemaFence()));
         }
@@ -62,44 +62,100 @@ final class LanceSnapshotResolver {
         }
     }
 
+    static String acceptedReadIdentity(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot reference) {
+        return "lance-v1:" + reference.membershipId() + ":" + LanceTableHandle.hex(reference.manifestSha256());
+    }
+
     LanceTableHandle resolve(ConnectorSession session, LanceTableHandle selector) {
-        return select(session, selector).table();
+        return originalWriteDefinition(session, selector).orElseGet(() -> select(session, selector).table());
     }
 
     LanceTableHandle catalogDefinition(ConnectorSession session, LanceTableHandle selector) {
-        return exactCatalogSelection(session, selector).table();
+        return originalWriteDefinition(session, selector)
+                .orElseGet(() -> exactCatalogSelection(session, selector).table());
+    }
+
+    private Optional<LanceTableHandle> originalWriteDefinition(ConnectorSession session, LanceTableHandle selector) {
+        if (selector.datasetUri().startsWith("oss://") && selector.version() >= 0
+                && catalog.equals(selector.catalog()) && selector.datasetUri().startsWith(warehouse + "/")) {
+            var scope = LanceOriginalInputDefinitions.scope(session, selector.catalog(), selector.tenantId(),
+                    selector.table());
+            if (scope.isPresent()) {
+                LanceSessionIdentity.requireTenant(session, selector.tenantId());
+                var current = store.get().loadOriginalOssBlobDefinition(scope.orElseThrow());
+                if (selector.version() == 0) return Optional.of(requireExactEmptyDefinition(current, selector));
+                if (current == null || current.version() != selector.version()
+                        || current.revision() != selector.revision() || current.rowCount() != selector.rowCount()
+                        || !current.tableId().equals(selector.tableId())
+                        || !current.datasetUri().equals(selector.datasetUri())
+                        || !MessageDigest.isEqual(current.schemaFence(), selector.schemaFence())
+                        || !MessageDigest.isEqual(LanceCatalogStore.state(current).payload(),
+                                LanceCatalogStore.state(selector).payload())) {
+                    throw new IllegalStateException("Private original OSS Blob APPEND definition is no longer current");
+                }
+                return Optional.of(current);
+            }
+        }
+        return Optional.empty();
     }
 
     Selection select(ConnectorSession session, LanceTableHandle selector) {
+        return select(session, selector, SplitPlanningBudget.standard());
+    }
+
+    Selection select(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget) {
+        return select(session, selector, budget, false);
+    }
+
+    /** Data selection requires the actual read representation, not merely a verified metadata base. */
+    Selection selectData(ConnectorSession session, LanceTableHandle selector) {
+        return selectData(session, selector, SplitPlanningBudget.standard());
+    }
+
+    Selection selectData(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget) {
+        return select(session, selector, budget, true);
+    }
+
+    private Selection select(ConnectorSession session, LanceTableHandle selector, SplitPlanningBudget budget,
+            boolean dataSelection) {
+        budget.check(0);
         var selection = exactCatalogSelection(session, selector);
+        if (dataSelection && LanceRealtimeTableDeclaration.declared(selection.table().properties())) {
+            throw new UnsupportedOperationException(
+                    "Realtime event data requires its immutable retained shard selection");
+        }
         if (selection.publication().isEmpty()) {
             return selection;
         }
         var historical = selection.table();
         var evidence = selection.publication().orElseThrow();
         var page = control.orElseThrow(() -> new IllegalStateException("Lance snapshot requires Native control"))
-                .scanPartitions(session, evidence, OptionalLong.empty(), 1);
+                .scanPartitions(session, evidence, OptionalLong.empty(), 1, budget);
         if (page.version() != historical.version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), historical.schemaFence())
                 || !MessageDigest.isEqual(page.manifestSha256(), evidence.manifestSha256())) {
             throw new IllegalStateException("Lance Native manifest differs from historical publication evidence");
         }
         requireFirstPage(historical, page);
+        budget.check(0);
         // The first exact immutable page is useful to split enumeration too.
         // Keep the validated probe instead of requesting it again from the start.
         return new Selection(historical, selection.publication(), Optional.of(page));
     }
 
-    private static void requireFirstPage(LanceTableHandle table,
+    static void requireFirstPage(LanceTableHandle table,
             org.pangrova.connector.api.metadata.NativeDatasetScanPage page) {
         long total = page.totalPartitions();
         int count = page.partitions().size();
         if (count != Math.min(1, total) || page.nextAfter().isPresent() != (total > 1)) {
             throw new IllegalStateException("Lance initial manifest page differs from exact partition count");
         }
-        long rows = count == 0 ? 0 : page.partitions().get(0).physicalRows();
+        var first = count == 0 ? null : page.partitions().get(0);
+        long rows = first == null ? 0 : first.visibleRows().orElse(first.physicalRows());
         if (rows > table.rowCount() || (total <= 1 && rows != table.rowCount())) {
-            throw new IllegalStateException("Lance initial manifest page differs from accepted physical rows");
+            throw new IllegalStateException(first != null && first.visibleRows().isPresent()
+                    ? "Lance initial manifest page differs from accepted visible rows"
+                    : "Lance initial manifest page differs from accepted physical rows");
         }
     }
 

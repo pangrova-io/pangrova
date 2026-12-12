@@ -7,6 +7,7 @@ option java_multiple_files = true;
 import "pangrova/protocol/v2/execution_binding.proto";
 import "pangrova/protocol/v2/runtime.proto";
 import "pangrova/protocol/v2/task.proto";
+import "pangrova/protocol/v2/lance_realtime.proto";
 import "pangrova/protocol/v2/common.proto";
 import "pangrova/protocol/v2/result.proto";
 
@@ -117,11 +118,14 @@ enum TaskRole {
   TASK_ROLE_BACKGROUND_VALIDATE = 5;
   TASK_ROLE_BACKGROUND_EXPORT = 6;
   TASK_ROLE_CDC_INGEST = 7;
+  TASK_ROLE_COMPACT_STAGE = 8;
 }
 
+// A write task reports only the commit evidence its own attempt produced. Row and byte totals belong to the
+// connector commit that publishes files, never to a task report a speculated or replayed attempt can falsify.
 message TaskWriteEvidence {
-  uint64 total_rows = 1;
-  uint64 total_bytes = 2;
+  reserved 1, 2;
+  reserved "total_rows", "total_bytes";
   bytes commit_metadata = 3;
   repeated bytes commit_fragments = 4;
 }
@@ -137,4 +141,146 @@ message TaskStatusAck {
     STALE_REJECTED = 2;
     RETIRED_RESULT_NOTICE = 3;
   }
+}
+
+// Synchronous metadata-only exchange, distinct from sequenced progress/terminal
+// reports. Neither the request nor the reply authenticates a Worker.
+message TaskFileCustodyRequest {
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    DATA = 1;
+    TRANSACTION = 2;
+    // Actual official empty transaction, mutually exclusive with DATA and TRANSACTION.
+    EMPTY_TRANSACTION = 3;
+    EVENT_FRAGMENT = 4;
+    HISTORY_READ = 5;
+  }
+  Role role = 8;
+  // Event-only original source interval and content identity; never the Arrow payload.
+  pangrova.protocol.v2.RealtimeEventStageReceipt realtime_event_fragment = 10;
+  string event_reservation_id = 11;
+  // DATA only: the exact ordinal in the original admitted roster.
+  uint32 data_ordinal = 9;
+  string task_id = 1;
+  bytes original_seal_sha256 = 2;
+  uint64 file_bytes = 3;
+  bytes file_sha256 = 4;
+  oneof operation {
+    FileStartRequest start = 5;
+    // Original provider response, never derived from a lookup of "latest".
+    pangrova.protocol.v2.ExactObjectRevisionRef acknowledge = 6;
+    FileReadback confirm = 7;
+    FileStartRequest reserve_event = 12;
+    RealtimeHistoryReadProofRequest prove_history_read = 13;
+  }
+}
+
+// Independent read-only attestation of the original retained Dataset task and immutable stage.
+message RealtimeHistoryReadProofRequest {
+  bytes selection_sha256 = 1;
+  bytes source_manifest_sha256 = 2;
+}
+
+message RealtimeHistoryReadProof {
+  bytes selection_sha256 = 1;
+  bytes source_manifest_sha256 = 2;
+}
+
+message FileStartRequest {}
+message FileReadback {
+  pangrova.protocol.v2.ExactObjectRevisionRef revision = 1;
+  bytes read_sha256 = 2;
+}
+
+message TaskFileCustodyReply {
+  bytes request_sha256 = 1;
+  oneof outcome {
+    // Only the invocation which durably performed RESERVED -> STARTED may PUT.
+    FilePutPermission put_once = 2;
+    // Already STARTED without a durable version: never grants another PUT.
+    FileStartedWithoutReceipt uncertain = 3;
+    pangrova.protocol.v2.ExactObjectRevisionRef acknowledged = 4;
+    pangrova.protocol.v2.ExactObjectRevisionRef verified = 5;
+    EventFileReservation event_reservation = 6;
+    RealtimeHistoryReadProof history_read = 7;
+  }
+}
+
+message EventFileReservation {
+  enum State {
+    STATE_UNSPECIFIED = 0;
+    RESERVED = 1;
+    STARTED = 2;
+    ACKNOWLEDGED = 3;
+    VERIFIED = 4;
+  }
+  string reservation_id = 1;
+  State state = 2;
+  pangrova.protocol.v2.ExactObjectRevisionRef revision = 3;
+}
+
+message FilePutPermission {
+  bytes scope_sha256 = 1;
+  string object_key = 2;
+}
+message FileStartedWithoutReceipt {}
+
+// A separate format-owned read-only operation on the existing registered task channel.
+// The request identifies the original task and canonical seal, never a catalog, URI or read grant.
+message PaimonOriginalReadRequest {
+  string task_id = 1;
+  bytes original_seal_sha256 = 2;
+  oneof operation {
+    PaimonOriginalReadMarker active = 3;
+    PaimonOriginalReadMarker parent = 4;
+    PaimonOriginalReadPage members = 5;
+  }
+}
+message PaimonOriginalReadMarker {}
+message PaimonOriginalReadPage {
+  uint64 start = 1;
+  uint32 limit = 2;
+}
+message PaimonOriginalReadMember {
+  string namespace_id = 1;
+  string uri = 2;
+  string immutable_version = 3;
+  uint64 byte_length = 4;
+  bytes content_sha256 = 5;
+}
+message PaimonOriginalReadMembers {
+  repeated PaimonOriginalReadMember members = 1;
+}
+message PaimonOriginalReadReply {
+  bytes request_sha256 = 1;
+  oneof result {
+    bool active = 2;
+    // Existing bounded PaimonAcceptedRequest domain encoding, not a new provider/token.
+    bytes parent = 3;
+    PaimonOriginalReadMembers members = 4;
+  }
+}
+
+// Ordinary WRITE keeps its original metadata point. The qualified CDC task may reopen only
+// the server-owned bounded accepted member roster by ordinal on the same registered channel.
+message IcebergOriginalCdcPage {
+  bytes parent_membership_sha256 = 1;
+  uint32 start = 2;
+  uint32 limit = 3;
+}
+
+message IcebergOriginalReadRequest {
+  string task_id = 1;
+  bytes original_seal_sha256 = 2;
+  oneof cdc_operation {
+    bool cdc_parent = 3;
+    IcebergOriginalCdcPage cdc_members = 4;
+  }
+}
+
+message IcebergOriginalReadReply {
+  bytes request_sha256 = 1;
+  bytes parent = 2;
+  bytes cdc_parent = 3;
+  bytes cdc_members = 4;
 }

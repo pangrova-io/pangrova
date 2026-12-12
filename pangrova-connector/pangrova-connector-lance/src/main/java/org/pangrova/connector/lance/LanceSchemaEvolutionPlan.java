@@ -1,14 +1,26 @@
 package org.pangrova.connector.lance;
 
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
+import org.pangrova.connector.api.metadata.NativeDatasetInputSchema;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
+import org.pangrova.connector.api.session.ConnectorSession;
+import org.pangrova.types.enums.PangrovaType;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.FileColumnDeclaration;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.table.RetainedLogicalRowIdentity;
 
+import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 
 /** Ordered logical declarations shared by V0 DDL and future exact published schema intents. */
 final class LanceSchemaEvolutionPlan {
@@ -29,6 +41,31 @@ final class LanceSchemaEvolutionPlan {
     static void requireUserColumnName(String name) {
         if (name == null || name.isBlank() || RetainedLogicalRowIdentity.FIELD_NAME.equalsIgnoreCase(name)) {
             throw new IllegalArgumentException("Lance column name is empty or reserved");
+        }
+    }
+
+    static Declaration add(LanceTableHandle current, ConnectorTableMetadata.Column column,
+            Map<String, String> structuralProperties) {
+        requireUserColumnName(column.name());
+        if (current.columns().stream().anyMatch(value -> value.name().equals(column.name()))) {
+            throw new IllegalArgumentException("Lance column already exists");
+        }
+        var added = LanceColumn.from(column);
+        added.requireManagedWriteSupported();
+        var columns = new ArrayList<>(current.columns());
+        columns.add(added);
+        var properties = new LinkedHashMap<>(current.properties());
+        addStructuralProperties(properties, column.name(), structuralProperties);
+        return new Declaration(columns, properties);
+    }
+
+    static void addStructuralProperties(Map<String, String> properties, String column,
+            Map<String, String> structuralProperties) {
+        for (var entry : structuralProperties.entrySet()) {
+            if (STRUCTURAL_COLUMN_PROPERTIES.stream().noneMatch(prefix -> entry.getKey().equals(prefix + column))
+                    || properties.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
+                throw new IllegalArgumentException("Lance column structural property differs from exact declaration");
+            }
         }
     }
 
@@ -63,6 +100,33 @@ final class LanceSchemaEvolutionPlan {
         return new Declaration(columns, properties);
     }
 
+    /** Keep the actual accepted physical profile when an ordinary scalar field changes beside declared VECTORs. */
+    static byte[] targetPhysicalFingerprint(ConnectorSession session, NativeDatasetControlPlane control,
+            LanceTableHandle accepted, Declaration target) {
+        var targetColumns = target.columns().stream().map(LanceColumn::metadata).toList();
+        var vectors = accepted.columns().stream().filter(column -> column.type() == PangrovaType.VECTOR).toList();
+        if (vectors.isEmpty()) {
+            return control.schemaFingerprint(session, targetColumns);
+        }
+        var targetVectors = target.columns().stream().filter(column -> column.type() == PangrovaType.VECTOR).toList();
+        if (!vectors.equals(targetVectors)) {
+            throw new UnsupportedOperationException("Published VECTOR field evolution requires its own exact contract");
+        }
+        var originalColumns = accepted.columns().stream().map(LanceColumn::metadata).toList();
+        var profile = NativeDatasetSchemaProfile.STANDARD;
+        var base = control.schemaFingerprint(session, originalColumns, profile);
+        if (!MessageDigest.isEqual(base, accepted.schemaFence())) {
+            // An explicit VECTOR declaration alone is not a physical profile. Legacy LIST
+            // and fixed-list storage remain distinct; resolve by the actual immutable fence.
+            profile = NativeDatasetSchemaProfile.ORDINARY_VECTOR;
+            base = control.schemaFingerprint(session, originalColumns, profile);
+            if (!MessageDigest.isEqual(base, accepted.schemaFence())) {
+                throw new IllegalArgumentException("Published VECTOR schema differs from its original physical fence");
+            }
+        }
+        return control.schemaFingerprint(session, targetColumns, profile);
+    }
+
     /**
      * Builds the exact logical target from a catalog-owned accepted base, not an arbitrary target payload.
      * The proposed physical fingerprint and retained field ID must later be verified by the qualified Native producer.
@@ -77,6 +141,54 @@ final class LanceSchemaEvolutionPlan {
             SourceSchemaEvolutionIntent.DropColumn change, byte[] proposedSchemaFence) {
         return intent(executionId, accepted, change, proposedSchemaFence,
                 drop(accepted.table(), change.sourceName()));
+    }
+
+    /**
+     * Build a proposed ordinary nullable addition from the same Native schema compiler used by writes.
+     * The original exact physical fence and every existing ordered Arrow field must be retained.
+     * The nominated ID is not yet proved by the actual SDK high-water mark and this grants no publication.
+     */
+    static SourceSchemaEvolutionIntent nullableAdditionIntent(String executionId, LanceCatalogStore.Snapshot accepted,
+            ConnectorTableMetadata.Column column, int fieldId, NativeDatasetInputSchema baseObservation,
+            NativeDatasetInputSchema targetObservation) {
+        var next = add(accepted.table(), column, Map.of());
+        if (!MessageDigest.isEqual(accepted.table().schemaFence(), baseObservation.physicalSchemaSha256())) {
+            throw new IllegalArgumentException("Nullable addition requires the original physical schema fence");
+        }
+        var before = OriginalArrowInputAllocationCodec.openSchema(baseObservation.arrowSchemaIpc());
+        var after = OriginalArrowInputAllocationCodec.openSchema(targetObservation.arrowSchemaIpc());
+        if (!before.getFields().stream().map(Field::getName).toList()
+                        .equals(accepted.table().columns().stream().map(LanceColumn::name).toList())
+                || after.getFields().size() != before.getFields().size() + 1
+                || !after.getFields().subList(0, before.getFields().size()).equals(before.getFields())
+                || !after.getCustomMetadata().equals(before.getCustomMetadata())) {
+            throw new IllegalArgumentException("Nullable addition changed unrelated ordered physical fields");
+        }
+        var added = after.getFields().get(before.getFields().size());
+        if (!added.getName().equals(column.name()) || !added.isNullable() || !added.getChildren().isEmpty()
+                || added.getDictionary() != null || !added.getMetadata().isEmpty()) {
+            throw new IllegalArgumentException("Nullable addition requires one ordinary scalar physical field");
+        }
+        var change = new SourceSchemaEvolutionIntent.AddNullableColumn(fieldId, column.name(),
+                new Schema(List.of(added)).serializeAsMessage());
+        return intent(executionId, accepted, change, targetObservation.physicalSchemaSha256(), next);
+    }
+
+    /** Validate recovery against the same requested logical declaration without querying another schema fingerprint. */
+    static SourceSchemaEvolutionIntent requireRecoveredNullableAddition(SourceSchemaEvolutionIntent original,
+            LanceCatalogStore.Snapshot accepted, ConnectorTableMetadata.Column column, OptionalInt proposedFieldId) {
+        if (!(original.change() instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition)
+                || !column.name().equals(addition.targetName())
+                || (proposedFieldId.isPresent() && proposedFieldId.getAsInt() != addition.fieldId())) {
+            throw new IllegalArgumentException("Nullable addition differs from its original durable proposal");
+        }
+        var expected = intent(original.executionId(), accepted, original.change(), original.target().schemaSha256(),
+                add(accepted.table(), column, Map.of()));
+        // Reconstruct only canonical logical metadata, never the Native field observation or allocated identity.
+        if (!MessageDigest.isEqual(expected.target().payload(), original.target().payload())) {
+            throw new IllegalArgumentException("Nullable logical target differs from its original durable proposal");
+        }
+        return original;
     }
 
     private static SourceSchemaEvolutionIntent intent(String executionId, LanceCatalogStore.Snapshot accepted,

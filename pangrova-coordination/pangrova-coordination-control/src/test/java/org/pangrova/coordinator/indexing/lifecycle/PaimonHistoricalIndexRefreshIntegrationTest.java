@@ -25,7 +25,7 @@ import org.pangrova.coordinator.indexing.ddl.DeferredSnapshotPinProvider;
 import org.pangrova.coordinator.indexing.ddl.IndexBuildServices;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlContext;
 import org.pangrova.coordinator.indexing.ddl.IndexDdlExecutor;
-import org.pangrova.indexing.api.data.BTreeIndexData;
+import org.pangrova.indexing.api.data.btree.BTreeIndexData;
 import org.pangrova.indexing.api.data.CompositeIndexKey;
 import org.pangrova.indexing.api.enums.IndexState;
 import org.pangrova.indexing.build.IndexBuildContext;
@@ -121,8 +121,7 @@ class PaimonHistoricalIndexRefreshIntegrationTest {
                     new MetadataBackedGenerationChecker(indexes),
                     new DeferredSnapshotPinProvider(indexes, null, resolver), null), null)) {
                 var services = new IndexBuildServices(builds, null);
-                try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver),
-                        null, null)) {
+                try (var ddl = new IndexDdlExecutor(new IndexDdlContext(indexes, services, registry, resolver), null)) {
                     ddl.executeCreateIndex(new CreateIndexStatement("idx",
                             org.pangrova.parser.api.ast.Identifier.of("cat", "db", "items"),
                             COLUMNS, "BTREE", false, Map.of(), true), session());

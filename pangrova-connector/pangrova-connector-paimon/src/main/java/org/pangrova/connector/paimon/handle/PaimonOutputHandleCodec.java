@@ -31,6 +31,32 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
     private static final int MAX_ENTRIES = 100_000;
     private static final int MAX_ALLOCATION_BYTES = 32 * 1024 * 1024;
 
+    private final Optional<String> servingCatalog;
+
+    public PaimonOutputHandleCodec() {
+        this(Optional.empty());
+    }
+
+    private PaimonOutputHandleCodec(Optional<String> servingCatalog) {
+        this.servingCatalog = servingCatalog;
+    }
+
+    /** Reopen only catalog-owned handles; a mutable SDK catalog has a different write lifecycle. */
+    public static PaimonOutputHandleCodec forServingCatalog(String catalog) {
+        return new PaimonOutputHandleCodec(Optional.of(catalog));
+    }
+
+    private PaimonOutputTableHandle requireHandle(ConnectorOutputTableHandle handle) {
+        if (!(handle instanceof PaimonOutputTableHandle paimon)) {
+            throw new IllegalArgumentException("Expected PaimonOutputTableHandle");
+        }
+        if (servingCatalog.isPresent() && !paimon.authoritativeAppend()
+                .map(selection -> selection.root().deployment().catalog()).equals(servingCatalog)) {
+            throw new IllegalArgumentException("Expected an original Paimon append in the serving catalog");
+        }
+        return paimon;
+    }
+
     @Override
     public String typeUrl() { return TYPE_URL; }
 
@@ -39,9 +65,7 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
 
     @Override
     public byte[] serialize(ConnectorOutputTableHandle handle) {
-        if (!(handle instanceof PaimonOutputTableHandle paimon)) {
-            throw new IllegalArgumentException("Expected PaimonOutputTableHandle");
-        }
+        var paimon = requireHandle(handle);
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             DataOutputStream out = new DataOutputStream(bytes);
@@ -115,7 +139,7 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
             if (in.available() != 0) {
                 throw new IllegalArgumentException("Trailing bytes in Paimon output handle");
             }
-            return handle;
+            return requireHandle(handle);
         } catch (IOException failure) {
             throw new IllegalArgumentException("Malformed Paimon output handle", failure);
         }
@@ -178,9 +202,7 @@ public final class PaimonOutputHandleCodec implements ConnectorOutputHandleCodec
 
     @Override
     public List<String> writeColumnNames(ConnectorOutputTableHandle handle) {
-        if (!(handle instanceof PaimonOutputTableHandle paimon)) {
-            throw new IllegalArgumentException("Expected PaimonOutputTableHandle");
-        }
+        var paimon = requireHandle(handle);
         return List.copyOf(PaimonTableHandleFactory.parseRowType(paimon).getFieldNames());
     }
 

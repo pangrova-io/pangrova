@@ -84,6 +84,30 @@ class PartitionReplaceRefreshStrategyTest {
     }
 
     @Test
+    void rendersOrdinaryInlineMembershipWithinTheSharedStrategyBudget() {
+        var many = java.util.stream.IntStream.range(0, 1200)
+                .mapToObj(index -> new PartitionChange(List.of(new PartitionValue("region",
+                        "'region-" + index + "-" + "a".repeat(24) + "'")))).toList();
+        var context = context(SCAN_ALIGNMENT, many);
+        assertThat(strategy.validate(context).compatible()).isTrue();
+        var plan = strategy.plan(context);
+        assertThat(plan.canonicalSql().length()).isLessThanOrEqualTo(256 * 1024);
+        assertThat(plan.canonicalSql()).contains("'region-0-" + "a".repeat(24) + "'",
+                "'region-1199-" + "a".repeat(24) + "'");
+        assertThat(strategy.plan(context).planFingerprint()).isEqualTo(plan.planFingerprint());
+    }
+
+    @Test
+    void reportsNormalLargeMembershipAsUnsupportedRatherThanChangingRefreshMode() {
+        var many = java.util.stream.IntStream.range(0, 4000)
+                .mapToObj(index -> new PartitionChange(List.of(new PartitionValue("region",
+                        "'region-" + index + "-" + "a".repeat(64) + "'")))).toList();
+        var context = context(SCAN_ALIGNMENT, many);
+        assertThat(strategy.validate(context).reason()).contains("bounded inline membership");
+        assertIncompatible(context);
+    }
+
+    @Test
     void anEmptyChangeSetCopiesTheBaseGeneration() {
         RefreshContext context = context(SCAN_ALIGNMENT, List.of());
 

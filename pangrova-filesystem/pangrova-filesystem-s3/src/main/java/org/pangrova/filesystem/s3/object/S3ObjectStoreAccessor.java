@@ -5,15 +5,18 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.regex.Pattern;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
+import org.pangrova.filesystem.s3.transfer.S3ReservedEncryption;
 
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.exception.PangrovaException;
-import org.pangrova.common.enums.StorageType;
-import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.enums.ExactObjectAbsenceReason;
 import org.pangrova.common.enums.ExactObjectReclaimObservation;
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.exception.PangrovaException;
+import org.pangrova.common.file.ExactObjectReclaimEvidence;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.ExactObjectReadStream;
 import org.pangrova.filesystem.api.object.ExactObjectReclaimVerifier;
@@ -24,10 +27,12 @@ import org.pangrova.filesystem.api.object.MultipartPartManifest;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
-import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.object.PresignedObjectUrl;
 import org.pangrova.filesystem.api.object.ReservedMultipartUpload;
 import org.pangrova.filesystem.api.object.UploadedPart;
+import org.pangrova.filesystem.api.object.enums.ExactDeleteFailure;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.transfer.S3MutationOutcome;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -38,9 +43,11 @@ import software.amazon.awssdk.services.s3.model.GetObjectResponse;
 import software.amazon.awssdk.services.s3.model.HeadObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
+import software.amazon.awssdk.services.s3.model.ObjectLockEventHold;
+import software.amazon.awssdk.services.s3.model.ObjectLockMode;
 import software.amazon.awssdk.services.s3.model.PutObjectRequest;
 import software.amazon.awssdk.services.s3.model.PutObjectResponse;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.model.S3Object;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
@@ -212,6 +219,34 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
 
     private FileStat statExactRevision(ObjectLocation location, ExactObjectRevision receipt,
             boolean verifyEncryption) {
+        var exact = headRevision(location, receipt);
+        if (verifyEncryption) requireReservedEncryption(location.profile(), exact.response());
+        return exact.stat();
+    }
+
+    @Override
+    public Instant requireImmutableRetentionThrough(ObjectLocation location, ExactObjectRevision receipt,
+            Instant through) {
+        Objects.requireNonNull(through, "Original immutable retention horizon");
+        var response = headRevision(location, receipt).response();
+        var retained = response.objectLockRetainUntilDate();
+        var eventHold = response.objectLockEventHold();
+        // An active event hold reports a computed (moving) date, not a fixed date.
+        // Compliance evidence must be for the actual version even with no mutable bucket default.
+        if (response.sdkHttpResponse().statusCode() != HTTP_OK
+                || response.objectLockMode() != ObjectLockMode.COMPLIANCE
+                || (eventHold != null && eventHold != ObjectLockEventHold.OFF)
+                || response.objectLockEventHoldDurationDays() != null
+                || response.objectLockEventHoldDurationYears() != null
+                || retained == null || retained.isBefore(through)) {
+            throw precondition("Exact S3 revision has no fixed compliance retention through the original horizon");
+        }
+        return retained;
+    }
+
+    private record ExactHead(FileStat stat, HeadObjectResponse response) {}
+
+    private ExactHead headRevision(ObjectLocation location, ExactObjectRevision receipt) {
         requireExactProfile(location);
         String path = location.requireRevisionPath(storageType(), receipt);
         try {
@@ -226,8 +261,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                     || observed.size() != receipt.sizeBytes()) {
                 throw precondition("Exact S3 revision identity or size changed");
             }
-            if (verifyEncryption) requireReservedEncryption(location.profile(), response);
-            return observed;
+            return new ExactHead(observed, response);
         } catch (S3Exception failure) {
             throw translate("Failed to stat exact S3 revision", failure);
         } catch (SdkException failure) {
@@ -340,7 +374,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     static boolean qualifiesConditionalCreate(org.pangrova.filesystem.api.profile.StorageProfile profile,
             java.util.Set<String> qualifiedEndpoints) {
         if (profile.type() != StorageType.S3) return false;
-        return S3SdkClients.isStandardAwsRoute(profile) || qualifiedEndpoints.contains(profile.endpoint());
+        return S3ClientRoutes.isStandardAwsRoute(profile) || qualifiedEndpoints.contains(profile.endpoint());
     }
 
     @Override
@@ -454,10 +488,15 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     public FileStat put(ObjectLocation location, String path, InputStream data, long size,
             String contentType) throws IOException {
         requireUploadSize(path, size);
-        var request = putRequest(location.profile(), location.key(path), size, contentType);
+        var input = new ExactUploadStream(data, size);
+        var request = putRequest(location.profile(), location.key(path), size, contentType)
+                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt);
         PutObjectResponse response;
         try {
-            response = client.putObject(request.build(), RequestBody.fromInputStream(data, size));
+            // Borrowed input is a single bounded window, as in the multipart
+            // path. A provider retry cannot rewind or consume its next object.
+            response = client.putObject(request.build(), RequestBody.fromInputStream(input, size));
+            input.requireConsumed();
         } catch (S3Exception failure) {
             throw translate("Failed to write '" + path + "'", failure);
         } catch (SdkException failure) {
@@ -654,27 +693,35 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 absent.orElseThrow());
         }
         try {
-            var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
-                    .expectedBucketOwner(request.expectedBucketOwner())
-                    .key(request.key()).versionId(request.versionId())
-                    .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
-            if (deleted.sdkHttpResponse().statusCode() != HTTP_NO_CONTENT
-                    || Boolean.TRUE.equals(deleted.deleteMarker())
-                    || (deleted.versionId() != null && !receipt.versionId().equals(deleted.versionId()))) {
-                throw precondition("S3 delete did not acknowledge the requested data version");
-            }
+            var confirmed = ExactObjectReclaimVerifier.deleteAndConfirmAbsence(requireOwner,
+                    () -> deleteVerifiedVersion(request), S3ObjectStoreAccessor::classifyDeleteFailure,
+                    () -> confirmExactAbsence(request));
+            return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
+                    confirmed);
         } catch (S3Exception failure) {
-            if (exactAbsenceReason(failure).isEmpty()) {
-                throw translate("Failed to reclaim exact S3 storage generation", failure);
-            }
+            throw translate("Failed to reclaim exact S3 storage generation", failure);
         } catch (SdkException failure) {
             throw storageFailure("Failed to reclaim exact S3 storage generation", failure);
         }
-        ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        var confirmed = confirmExactAbsence(request);
-        ExactObjectReclaimVerifier.checkpoint(requireOwner);
-        return new ExactObjectReclaimEvidence(receipt, sha256, ExactObjectReclaimObservation.AFTER_DELETE_REQUEST,
-                confirmed);
+    }
+
+    private void deleteVerifiedVersion(GetObjectRequest request) {
+        var deleted = client.deleteObject(DeleteObjectRequest.builder().bucket(request.bucket())
+                .expectedBucketOwner(request.expectedBucketOwner())
+                .key(request.key()).versionId(request.versionId())
+                .overrideConfiguration(S3ObjectStoreAccessor::singleAttempt).build());
+        if (deleted.sdkHttpResponse().statusCode() != HTTP_NO_CONTENT || Boolean.TRUE.equals(deleted.deleteMarker())
+                || (deleted.versionId() != null && !request.versionId().equals(deleted.versionId()))) {
+            throw precondition("S3 delete did not acknowledge the requested data version");
+        }
+    }
+
+    private static ExactDeleteFailure classifyDeleteFailure(RuntimeException failure) {
+        if (failure instanceof S3Exception service && exactAbsenceReason(service).isPresent()) {
+            return ExactDeleteFailure.EXACT_ABSENCE;
+        }
+        return failure instanceof SdkException sdk && S3MutationOutcome.isAmbiguous(sdk)
+                ? ExactDeleteFailure.AMBIGUOUS : ExactDeleteFailure.TERMINAL;
     }
 
     private Optional<ExactObjectAbsenceReason> verifyOrObserveAbsence(GetObjectRequest request, ExactObjectRevision

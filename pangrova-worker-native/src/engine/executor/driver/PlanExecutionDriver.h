@@ -34,6 +34,7 @@ class VeloxMemoryGovernor;
 namespace pangrova::lance {
 class LanceBatchWriter;
 class LancePhysicalBatchWriter;
+class LanceOrdinaryFileStage;
 }
 namespace pangrova::observability { class SpanScope; }
 
@@ -92,11 +93,14 @@ class PlanExecutionDriver {
   std::optional<protocol::v2::NativeTaskStats> collectTaskStats() const;
   bool hasFinalTaskStats() const;
   std::optional<protocol::v2::NativeObjectReadStats> objectReadStats() const;
+  // Actual SDK closed write metadata digest retained through the same joined owner.
+  std::optional<std::string> writeOutputMetadataDigest() const;
 
   // Cancel execution (best-effort, thread-safe).
   // Propagates cancel to VeloxTaskRunner if active, closes output
   // queue to unblock consumers, and transitions lifecycle to CANCELLED.
   void cancel();
+  void discardResultOutput();
 
   // Whether cancel has been requested (atomic, lock-free).
   bool isCancelled() const;
@@ -192,8 +196,11 @@ class PlanExecutionDriver {
   // This owner must outlive failed SDK drain/private-stage cleanup for retry.
   std::shared_ptr<lance::LancePhysicalBatchWriter> physical_writer_;
   std::shared_ptr<lance::LanceBatchWriter> dataset_writer_;
+  std::shared_ptr<lance::LanceOrdinaryFileStage> ordinary_writer_;
   // @GuardedBy: runner_mutex_; snapshot before actual Task deletion.
   std::optional<protocol::v2::NativeTaskStats> final_task_stats_;
+  // @GuardedBy: runner_mutex_; successful Java SDK sink output, not a catalog publication.
+  std::optional<std::string> write_output_metadata_digest_;
 
   // TableScan planNodeId → output RowType mapping.
   // Copied from VeloxPlanConverter after plan conversion.

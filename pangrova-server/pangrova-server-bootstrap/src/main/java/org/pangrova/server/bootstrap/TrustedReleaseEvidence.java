@@ -1,0 +1,255 @@
+package org.pangrova.server.bootstrap;
+
+import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.security.DigestInputStream;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
+import java.security.PublicKey;
+import java.security.Signature;
+import java.util.HexFormat;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
+
+/**
+ * Offline verification at the trusted deployment boundary. No ordinary runtime configuration or request
+ * selects a trust key or supplies qualification. The deployment owner supplies the independently observed
+ * installed release and the separately trusted acceptance authority's detached signature.
+ *
+ * <p>A verified role is only acceptance provenance; the original runtime still owns all qualification,
+ * per-task admission, exact inventory, resource, and authorization checks.</p>
+ */
+public final class TrustedReleaseEvidence {
+    private static final String SIGNATURE_DOMAIN = "pangrova-independent-role-acceptance-v1";
+    private static final int SHA256_HEX_LENGTH = 64;
+    private static final int MESSAGE_LIMIT = 256;
+    private static final int MAX_FORMATS = 3;
+    private static final int MAX_DATASET_COHORTS = 7;
+
+    private TrustedReleaseEvidence() {}
+
+    /** Release identity observed by the deployment owner, and included in independent acceptance. */
+    public record Release(String sourceCommit, String releaseTag, String classifier,
+            String ciRunId, String ciRunAttempt) {
+        public Release {
+            if (sourceCommit == null || !sourceCommit.matches("[0-9a-f]{40}")
+                    || !validToken(releaseTag)
+                    || classifier == null
+                    || !classifier.matches("(linux|osx)-(x86_64|aarch_64|aarch64|arm64)")
+                    || ciRunId == null || !ciRunId.matches("[1-9][0-9]*")
+                    || ciRunAttempt == null || !ciRunAttempt.matches("[1-9][0-9]*")
+                    || ciRunId.length() > MESSAGE_LIMIT || ciRunAttempt.length() > MESSAGE_LIMIT) {
+                throw new IllegalArgumentException("Expected exact release provenance");
+            }
+        }
+    }
+
+    /** Exact installed artifacts (including the independent, registered Worker inventory). */
+    public record Artifacts(String coordinatorSha256, String workerSha256, String nativeSha256,
+            String inventorySha256) {
+        public Artifacts {
+            requireDigest(coordinatorSha256);
+            requireDigest(workerSha256);
+            requireDigest(nativeSha256);
+            requireDigest(inventorySha256);
+        }
+    }
+
+    /**
+     * Positive acceptance statement by the external independent authority, for one role only.
+     * The owner attests the named evidence was a real successful, same-release qualification,
+     * not merely a capture of native capabilities. Cohort keys are canonical names in the role's
+     * existing typed contract; they never carry data-source or request permissions.
+     */
+    public record Acceptance(TrustedReleaseRole role, Release release, Artifacts artifacts,
+            String acceptanceName, String acceptanceSha256, Set<String> cohorts) {
+        public Acceptance {
+            Objects.requireNonNull(role);
+            Objects.requireNonNull(release);
+            Objects.requireNonNull(artifacts);
+            if (!validToken(acceptanceName)) {
+                throw new IllegalArgumentException("Expected independent named role acceptance");
+            }
+            requireDigest(acceptanceSha256);
+            cohorts = Set.copyOf(cohorts);
+            int maximum = switch (role) {
+                case SYNCHRONOUS_GENERATED_WRITE -> MAX_FORMATS;
+                case DATASET_PHYSICAL_VECTOR, DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
+                        DATASET_PUBLIC_MATERIALIZED -> MAX_DATASET_COHORTS;
+                case REALTIME_HISTORY_READ, REALTIME_EVENT_INITIALIZATION, REALTIME_EVENT_PUBLICATION,
+                        OSS_RETAINED_BLOB_READ, LANCE_GENERATED_SOURCE, LANCE_EXTERNAL_REGISTRATION,
+                        LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION -> 1;
+                case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
+                case PAIMON_OSS_LOGICAL_READ -> 32;
+                case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
+                        ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA -> 1;
+            };
+            if (cohorts.isEmpty() || cohorts.size() > maximum || cohorts.stream().anyMatch(
+                    cohort -> !validToken(cohort))) {
+                throw new IllegalArgumentException("Expected explicit independent accepted cohort");
+            }
+            var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
+            if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
+                throw new IllegalArgumentException("External metadata role requires its exact storage cohort");
+            }
+        }
+
+        /**
+         * Canonical signed payload for the external acceptance authority. All tokens are restricted
+         * to ASCII; the fields are in declaration order, each prefixed by its unsigned 16-bit byte
+         * length; cohorts are sorted and preceded by a 32-bit count. The domain denotes a positive
+         * independent acceptance statement, not a generic artifact manifest or a request.
+         */
+        public byte[] canonicalPayload() {
+            var bytes = new ByteArrayOutputStream();
+            try (var output = new DataOutputStream(bytes)) {
+                output.writeUTF(SIGNATURE_DOMAIN);
+                output.writeUTF(role.name());
+                output.writeUTF(release.sourceCommit());
+                output.writeUTF(release.releaseTag());
+                output.writeUTF(release.classifier());
+                output.writeUTF(release.ciRunId());
+                output.writeUTF(release.ciRunAttempt());
+                output.writeUTF(artifacts.coordinatorSha256());
+                output.writeUTF(artifacts.workerSha256());
+                output.writeUTF(artifacts.nativeSha256());
+                output.writeUTF(artifacts.inventorySha256());
+                output.writeUTF(acceptanceName);
+                output.writeUTF(acceptanceSha256);
+                output.writeInt(cohorts.size());
+                for (String cohort : new TreeSet<>(cohorts)) {
+                    output.writeUTF(cohort);
+                }
+            } catch (IOException e) {
+                throw new IllegalStateException("Could not encode role acceptance", e);
+            }
+            return bytes.toByteArray();
+        }
+    }
+
+    /**
+     * The trusted deployment owner supplies the actual installed/validated role distribution artifacts,
+     * identified independently of the signed acceptance; inventory is the actual registered Worker
+     * advertisement, not the raw Native capability catalogue. Evidence is the separate acceptance report.
+     */
+    public record Observation(Release release, Path coordinatorArtifact, Path workerArtifact,
+            Path nativeLibrary, Path registeredWorkerInventory, Path acceptanceReport) {
+        public Observation {
+            Objects.requireNonNull(release);
+            Objects.requireNonNull(coordinatorArtifact);
+            Objects.requireNonNull(workerArtifact);
+            Objects.requireNonNull(nativeLibrary);
+            Objects.requireNonNull(registeredWorkerInventory);
+            Objects.requireNonNull(acceptanceReport);
+        }
+    }
+
+    /** Exact independently observed plugin artifact closure from the signed metadata-only report. */
+    public record ExternalMetadataArtifact(String cohort, String serviceArtifactSha256, String loaderClosureSha256,
+            String qualificationEvidenceSha256) {}
+
+    /** A verified, immutable role statement; no public constructor or unchecked conversion. */
+    public static final class VerifiedRole {
+        private final Acceptance acceptance;
+        private final Artifacts observed;
+        private final Optional<ExternalMetadataArtifact> externalMetadataArtifact;
+
+        private VerifiedRole(Acceptance acceptance, Artifacts observed,
+                Optional<ExternalMetadataArtifact> externalMetadataArtifact) {
+            this.acceptance = acceptance;
+            this.observed = observed;
+            this.externalMetadataArtifact = externalMetadataArtifact;
+        }
+
+        public Acceptance acceptance() { return acceptance; }
+
+        /** One signed exact destination scope. It neither selects storage nor grants access to any source. */
+        public String exactStageBackendSha256() {
+            if (acceptance.role() != TrustedReleaseRole.FILE_EXACT_STAGE_PREPARATION) {
+                throw new IllegalArgumentException("Expected independent exact FILE preparation acceptance");
+            }
+            var backend = acceptance.cohorts().iterator().next();
+            requireDigest(backend);
+            return backend;
+        }
+
+        public Artifacts observedArtifacts() { return observed; }
+        public Optional<ExternalMetadataArtifact> externalMetadataArtifact() { return externalMetadataArtifact; }
+    }
+
+    /**
+     * The trusted deployment owner supplies a key it trusts independently; this component never loads
+     * a trust key from the signed report, creates a signer, or changes deployment credentials.
+     */
+    public static VerifiedRole verify(PublicKey trustedAcceptanceKey, Acceptance acceptance,
+            byte[] detachedSignature, Observation observation) throws IOException, GeneralSecurityException {
+        Objects.requireNonNull(acceptance);
+        Objects.requireNonNull(observation);
+        Signature verifier = Signature.getInstance("Ed25519");
+        verifier.initVerify(Objects.requireNonNull(trustedAcceptanceKey));
+        verifier.update(acceptance.canonicalPayload());
+        if (!verifier.verify(Objects.requireNonNull(detachedSignature))) {
+            throw new GeneralSecurityException("Independent role acceptance signature did not verify");
+        }
+        if (!acceptance.release().equals(observation.release())) {
+            throw new GeneralSecurityException("Independent role acceptance belongs to another release");
+        }
+        var observed = new Artifacts(digest(observation.coordinatorArtifact()), digest(observation.workerArtifact()),
+                digest(observation.nativeLibrary()), digest(observation.registeredWorkerInventory()));
+        var expected = acceptance.artifacts();
+        if (!equalDigest(observed.coordinatorSha256(), expected.coordinatorSha256())
+                || !equalDigest(observed.workerSha256(), expected.workerSha256())
+                || !equalDigest(observed.nativeSha256(), expected.nativeSha256())
+                || !equalDigest(observed.inventorySha256(), expected.inventorySha256())) {
+            throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
+        }
+        var externalCohort = ExternalMetadataReleaseCohort.forRole(acceptance.role());
+        if (externalCohort.isEmpty()) {
+            if (!equalDigest(digest(observation.acceptanceReport()), acceptance.acceptanceSha256())) {
+                throw new GeneralSecurityException("Independent role acceptance does not match observed evidence");
+            }
+            return new VerifiedRole(acceptance, observed, Optional.empty());
+        }
+        var report = ExternalMetadataArtifactReport.verify(
+                observation.acceptanceReport(), externalCohort.orElseThrow().name(), acceptance.acceptanceSha256());
+        return new VerifiedRole(acceptance, observed, Optional.of(new ExternalMetadataArtifact(
+                report.cohort(), report.serviceArtifactSha256(), report.loaderClosureSha256(),
+                report.qualificationEvidenceSha256())));
+    }
+
+    private static String digest(Path artifact) throws IOException, GeneralSecurityException {
+        if (!Files.isRegularFile(artifact)) {
+            throw new IOException("Expected independently observed release evidence file");
+        }
+        var digest = MessageDigest.getInstance("SHA-256");
+        try (var input = new DigestInputStream(Files.newInputStream(artifact), digest)) {
+            if (input.transferTo(OutputStream.nullOutputStream()) == 0) {
+                throw new IOException("Expected nonempty independently observed release evidence");
+            }
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static boolean equalDigest(String left, String right) {
+        return MessageDigest.isEqual(HexFormat.of().parseHex(left), HexFormat.of().parseHex(right));
+    }
+
+    private static void requireDigest(String value) {
+        if (value == null || value.length() != SHA256_HEX_LENGTH || !value.matches("[0-9a-f]+")) {
+            throw new IllegalArgumentException("Expected canonical SHA-256 identity");
+        }
+    }
+
+    private static boolean validToken(String value) {
+        return value != null && value.length() <= MESSAGE_LIMIT && value.matches("[A-Za-z0-9_.:-]+");
+    }
+}

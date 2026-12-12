@@ -28,6 +28,12 @@ trusted, isolated development instance using the NOOP authenticator:
 
 ```bash
 bin/pangrova-cli.sh --host localhost --port 8080
+
+`--help` (or `-h`) prints the accepted connection options and exits without connecting.
+
+Basic authentication accepts `--user` with either `--password` or `--password-env <NAME>`; the environment form keeps the secret out of the process argument list, which other local processes can read. The two password sources are mutually exclusive.
+
+Exit status: `0` on success or `--help`, `2` for an invalid invocation, and `1` for any other failure. Failures print a single `error: <reason>` line on standard error instead of a stack trace.
 ```
 
 For a credential-bearing connection, use the service's real authentication
@@ -65,6 +71,9 @@ verification to connect a client.
 | `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
 | `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
 | `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
+| `--dataset-action export` / `--dataset-output <path>` | — | Export one published immutable Dataset to a new local Arrow IPC stream |
+| `--dataset-start <integer>` / `--dataset-stop <integer>` | — | Materialized export requires an explicit nonempty half-open ordinal range |
+| `--dataset-columns <JSON array>` | Published columns | Materialized export's exact ordered projection; snapshot exports the full defined projection |
 | `--stage-import-action <submit/status/sources/cancel/await>` | — | Execute one standalone authorized Stage lifecycle action |
 | `--stage-import-request <path>` | — | Submit-only canonical bounded JSON request file |
 | `--stage-import-id <uuid>` | — | Exact Stage job identity for status, sources, cancellation or await |
@@ -135,6 +144,40 @@ object on a failed request or invalid response. An observation is not a read
 lease, proof of current availability, or authorization to read retained files.
 It neither submits a query nor starts a Dataset read, and cannot be combined
 with other standalone actions or SQL batch options.
+
+### Export a published Dataset to Arrow IPC
+
+Export a retained logical snapshot without inventing global row ordinals:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action export \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 42 \
+  --dataset-output /private/snapshot.arrow --query-timeout 30m
+```
+
+For an ordered materialization, select the exact nonempty logical range and
+optionally its ordered columns as a JSON string array:
+
+```bash
+bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
+  --token-env PANGROVA_TOKEN --dataset-action export \
+  --dataset-catalog lake --dataset-schema training --dataset-name samples --dataset-version 43 \
+  --dataset-start 0 --dataset-stop 100000 --dataset-columns '["id","payload"]' \
+  --dataset-output /private/range.arrow --query-timeout 30m
+```
+
+The CLI uses the existing exact Java Dataset/Flight path. A materialized
+export plans bounded pages and closes each admitted page before the next,
+while a snapshot exports its complete defined projection and reports only
+observed rows. The native Arrow IPC stream is written to a private local
+draft, forced and published atomically as a new file only after terminal
+query success and accepted read-close intent. Existing output is not
+replaced. One JSON receipt includes the exact version/source lineage,
+manifest/schema digests, projection, optional ordinal range, observed row
+count, file byte length and SHA-256. This receipt is local file integrity,
+not server read authority, a stable snapshot row count or an application
+checkpoint. The operation never combines with other standalone actions or SQL.
 
 ### Detached query job lifecycle
 

@@ -28,7 +28,7 @@ final class GeneratedColumnDefinitionCompiler {
 
     static void compile(
             List<CreateTableStatement.ColumnDefinition> columns,
-            Map<String, String> properties) {
+            Map<String, String> properties, java.util.function.Consumer<GeneratedColumnSet> synchronousAdmission) {
         requireUnmanagedProperties(properties);
         Map<String, CreateTableStatement.ColumnDefinition> columnsByName =
                 indexColumnsByName(columns);
@@ -41,7 +41,16 @@ final class GeneratedColumnDefinitionCompiler {
             });
         }
         if (definitions.getDefinitionsCount() > 0) {
-            properties.putAll(GeneratedColumnMetadataCodec.encode(definitions.build()));
+            var generated = definitions.build();
+            long sync = generated.getDefinitionsList().stream().filter(definition ->
+                    definition.getExecutionMode() == ExecutionMode.EXECUTION_MODE_SYNC).count();
+            if (sync != 0) {
+                if (sync != generated.getDefinitionsCount()) {
+                    throw validation("Mixed synchronous and deferred generated columns need a separate contract");
+                }
+                synchronousAdmission.accept(generated);
+            }
+            properties.putAll(GeneratedColumnMetadataCodec.encode(generated));
         }
     }
 
@@ -79,20 +88,14 @@ final class GeneratedColumnDefinitionCompiler {
             throw validation(
                     "generated column '" + column.name() + "' cannot also declare DEFAULT");
         }
-        requireAsynchronousNullable(column, embedding);
+        requireNullableDeferred(column, embedding);
         validateSources(column, embedding, columnsByName);
     }
 
-    private static void requireAsynchronousNullable(
+    private static void requireNullableDeferred(
             CreateTableStatement.ColumnDefinition column,
             AutoEmbeddingColumnSpec embedding) {
-        if (embedding.mode() == EmbeddingMode.SYNC) {
-            throw validation(
-                    "SYNC generated column '" + column.name()
-                            + "' is unavailable until the Native write relation materializes it "
-                            + "in the same atomic catalog commit; use ASYNC");
-        }
-        if (!column.nullable()) {
+        if (embedding.mode() != EmbeddingMode.SYNC && !column.nullable()) {
             throw validation(
                     "ASYNC generated column '" + column.name()
                             + "' must be nullable until its fenced background publication");
@@ -143,7 +146,8 @@ final class GeneratedColumnDefinitionCompiler {
                 .setCapability(BuiltInCapabilityCatalog.aiEmbeddingPlanRef())
                 .setLogicalModelName(embedding.modelName())
                 .addAllSourceColumns(embedding.sourceColumns())
-                .setExecutionMode(ExecutionMode.EXECUTION_MODE_ASYNC)
+                .setExecutionMode(embedding.mode() == EmbeddingMode.SYNC
+                        ? ExecutionMode.EXECUTION_MODE_SYNC : ExecutionMode.EXECUTION_MODE_ASYNC)
                 .setOutputType(VectorLogicalType.create(((DataTypeSpec.VectorType) column.type()).dimension()))
                 .build();
     }

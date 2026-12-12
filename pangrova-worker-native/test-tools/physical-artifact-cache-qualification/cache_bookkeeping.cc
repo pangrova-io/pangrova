@@ -1,13 +1,13 @@
 // Production physical cache bookkeeping with actual standard allocator failure
 // and logical byte counters. No cloud, protobuf, or Velox dependency.
-#include "capabilities/artifact/ArtifactCacheBookkeeping.h"
+#include "engine/resource/ArtifactCacheBookkeeping.h"
 
 #include <iostream>
 #include <limits>
 #include <new>
 #include <stdexcept>
 
-using pangrova::artifact::ArtifactCacheBookkeeping;
+using pangrova::resource::ArtifactCacheBookkeeping;
 namespace {
 void require(bool condition, const char* reason) {
   if (!condition) throw std::runtime_error(reason);

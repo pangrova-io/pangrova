@@ -38,6 +38,7 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 
 class PaimonPreparedAppendCommitTest {
     @TempDir java.nio.file.Path directory;
@@ -52,7 +53,7 @@ class PaimonPreparedAppendCommitTest {
                     "journaled-sdk-writer", UUID.randomUUID(), 0);
             var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
             var plan = new PaimonPreparedAppendCommit.Plan(parent, null, PaimonTableIdentity.schemaFingerprint(table.schema()),
-                    Sha256Digests.sha256Hex("original-authorized-execution"), budget);
+                    Sha256Digests.sha256Hex("original-authorized-execution"), budget, false);
             var journal = new Journal();
             var requests = new ArrayList<String>();
             var conflict = new java.util.concurrent.atomic.AtomicBoolean();
@@ -146,7 +147,7 @@ class PaimonPreparedAppendCommitTest {
                     "journaled-sdk-writer", UUID.randomUUID(), 0);
             var budget = new PaimonManifestClosure.Budget(16_000_000, 20, 100, 100, 100_000);
             var plan = new PaimonPreparedAppendCommit.Plan(parent, null, PaimonTableIdentity.schemaFingerprint(table.schema()),
-                    Sha256Digests.sha256Hex("borrowed-sdk-owner"), budget);
+                    Sha256Digests.sha256Hex("borrowed-sdk-owner"), budget, false);
             var journal = new Journal();
             var calls = new AtomicInteger();
             var closes = new AtomicInteger();
@@ -236,7 +237,7 @@ class PaimonPreparedAppendCommitTest {
                 genesis.namespaceId(), UUID.randomUUID(), 1);
         var accepted = new PaimonRetainedPublication(root, next.revision(), 1, journal.prepared.fingerprint(),
                 journal.prepared.requestDigest(), journal.prepared.membershipDigest(), journal.rows.size());
-        var pair = new PaimonAcceptedRequest(accepted, journal.prepared);
+        var pair = new PaimonAcceptedRequest(accepted, journal.prepared, PaimonAcceptedRequestKind.APPEND);
         assertThatThrownBy(() -> PaimonOriginalAppendParent.from(next, root, first.schemaFingerprint(),
                 Optional.empty())).hasMessageContaining("Missing");
         var pinned = PaimonOriginalAppendParent.from(next, root, first.schemaFingerprint(), Optional.of(pair));
@@ -263,7 +264,7 @@ class PaimonPreparedAppendCommitTest {
             @Override public void close() { }
         };
         var nextPlan = new PaimonPreparedAppendCommit.Plan(next, pinned.snapshotUuid(), first.schemaFingerprint(),
-                Sha256Digests.sha256Hex("second-authorized-owner"), budget);
+                Sha256Digests.sha256Hex("second-authorized-owner"), budget, pinned.compactionHistory());
         try (var callback = new PaimonPreparedAppendCommit(nextPlan,
                 sdk -> PaimonSharedObjectFileIOTest.stagedInput(table, sdk, io, next, budget), nextJournal,
                 new CatalogSnapshotCommit(catalog, Identifier.create("db", "events"), next.tableId().toString()))) {

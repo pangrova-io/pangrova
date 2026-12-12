@@ -12,8 +12,7 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         long acceptedOriginRevision, String exactRevisionScopeSha256) {
     /** Stable domain for the original managed source storage route; credentials are not part of it. */
     public static final String REVISION_PROFILE = "managed-source-v2";
-    private static final int MAX_RELATIVE_PATH_LENGTH = 8192;
-    private static final int ASCII_UPPER_BOUND = 127;
+    private static final int MAX_RELATIVE_PATH_LENGTH = 2048;
 
     public AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String tenant,
             String tableId, long generation, String datasetUri, long version, String manifestRelativePath,
@@ -31,7 +30,8 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         requireSourceIdentity(tenant, tableId, generation, datasetUri);
         // Strict historical Lance output handles omit the optional scope field.
         exactRevisionScopeSha256 = java.util.Objects.requireNonNullElse(exactRevisionScopeSha256, "");
-        requireRevisionScope(datasetUri, exactRevisionScopeSha256);
+        requireAcceptedRevisionScope(datasetUri, exactRevisionScopeSha256, version, namingScheme,
+                acceptedOriginRevision, deployment.revision());
         if (version <= 0 || manifestSize <= 0 || manifestSize > 256L * 1024 * 1024
                 || manifestSha256.length != 32 || schemaSha256.length != 32
                 || !("V1".equals(namingScheme) || "V2".equals(namingScheme))
@@ -48,6 +48,21 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
     @Override public byte[] manifestSha256() { return manifestSha256.clone(); }
     @Override public byte[] schemaSha256() { return schemaSha256.clone(); }
 
+    /** Validates the storage identity retained by both a connector snapshot and its task journal root. */
+    public static void requireAcceptedRevisionScope(String datasetUri, String scope, long version,
+            String namingScheme, long acceptedOriginRevision, long deploymentRevision) {
+        // The original ordinary OSS identity is a metadata shape only. Its actual original V191/V192
+        // authority and exact version receipts must independently be verified before a catalog accepts it.
+        if (datasetUri.startsWith("oss://") && version > 0 && scope != null && !scope.isEmpty()) {
+            if (!Sha256Digests.isSha256Hex(scope) || !"V2".equals(namingScheme)
+                    || acceptedOriginRevision != deploymentRevision) {
+                throw new IllegalArgumentException("Invalid original OSS source identity");
+            }
+        } else {
+            requireRevisionScope(datasetUri, scope);
+        }
+    }
+
     /** An absent historical scope is not an observed storage generation. */
     public static void requireRevisionScope(String datasetUri, String scope) {
         if (scope == null || (!scope.isEmpty()
@@ -63,14 +78,23 @@ public record AcceptedSourceSnapshot(SourceCatalogDeployment deployment, String 
         }
     }
 
-    /** Validates the storage-relative path without decoding or normalizing an untrusted identity. */
+    /**
+     * Validates the storage-relative path without decoding or normalizing an untrusted identity.
+     * The canonical dataset-relative object key is the single storage authority shared with the
+     * Native Lance boundary: ASCII letters, digits and {@code / - _ . =} only.
+     */
     public static void requireRelativePath(String path) {
-        if (path == null || path.isBlank() || path.length() > MAX_RELATIVE_PATH_LENGTH || path.startsWith("/")
-                || path.contains("\\") || path.contains(":") || path.contains("%") || path.contains("?")
-                || path.contains("#") || !path.chars().allMatch(value -> value >= 32 && value < ASCII_UPPER_BOUND)
+        if (path == null || path.isEmpty() || path.length() > MAX_RELATIVE_PATH_LENGTH
+                || path.startsWith("/") || path.endsWith("/")
+                || !path.chars().allMatch(AcceptedSourceSnapshot::isCanonicalObjectKeyByte)
                 || java.util.Arrays.stream(path.split("/", -1))
                         .anyMatch(part -> part.isEmpty() || part.equals(".") || part.equals(".."))) {
             throw new IllegalArgumentException("Invalid source relative object path");
         }
+    }
+
+    private static boolean isCanonicalObjectKeyByte(int value) {
+        return (value >= '0' && value <= '9') || (value >= 'a' && value <= 'z') || (value >= 'A' && value <= 'Z')
+                || value == '/' || value == '-' || value == '_' || value == '.' || value == '=';
     }
 }

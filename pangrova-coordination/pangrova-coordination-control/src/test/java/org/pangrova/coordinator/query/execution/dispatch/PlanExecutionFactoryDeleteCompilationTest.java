@@ -14,6 +14,7 @@ import org.pangrova.metadata.api.object.QualifiedTableRef;
 import org.pangrova.metadata.api.object.TableMetadata;
 import org.pangrova.metadata.api.schema.SchemaChange;
 import org.pangrova.metadata.api.resolution.MetadataService;
+import org.pangrova.connector.api.exception.SchemaNotFoundException;
 import org.pangrova.metadata.api.session.MetadataSessionContext;
 import org.pangrova.metadata.api.resolution.ResolvedTable;
 import org.pangrova.planner.analysis.DmlWriteTarget;
@@ -95,9 +96,54 @@ class PlanExecutionFactoryDeleteCompilationTest {
         }
 
         @Override
+        public List<String> listDurableCatalogs(MetadataSessionContext session) {
+            return List.of(CATALOG);
+        }
+
+        @Override
         public List<String> listSchemas(MetadataSessionContext session, String catalogName) {
             assertThat(catalogName).isEqualTo(CATALOG);
             return List.of(SCHEMA);
+        }
+
+        @Override
+        public List<org.pangrova.connector.api.metadata.table.SchemaTableName> listTables(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new AssertionError("DELETE compilation must not list tables");
+        }
+
+        @Override
+        public void createSchema(MetadataSessionContext session, String catalogName, String schemaName,
+                java.util.Map<String, String> properties) {
+            throw new AssertionError("DELETE compilation must not create schemas");
+        }
+
+        @Override
+        public void dropSchema(MetadataSessionContext session, String catalogName, String schemaName) {
+            throw new AssertionError("DELETE compilation must not drop schemas");
+        }
+
+        @Override
+        public java.util.Optional<java.util.Map<String, String>> schemaProperties(
+                MetadataSessionContext session, String catalogName, String schemaName) {
+            if (!listSchemas(session, catalogName).contains(schemaName)) {
+                throw new SchemaNotFoundException(schemaName);
+            }
+            return java.util.Optional.empty();
+        }
+
+        @Override
+        public org.pangrova.connector.api.metadata.SchemaPropertyMutation alterSchemaProperties(
+                MetadataSessionContext session, String catalogName, String schemaName,
+                java.util.Map<String, String> updates, List<String> removals) {
+            throw new AssertionError("DELETE compilation must not alter schema properties");
+        }
+
+        @Override
+        public org.pangrova.metadata.api.resolution.CatalogPropertyMutation alterCatalogProperties(
+                MetadataSessionContext session, String catalogName,
+                java.util.Map<String, String> updates, List<String> removals) {
+            throw new AssertionError("DELETE compilation must not alter catalog properties");
         }
 
         @Override

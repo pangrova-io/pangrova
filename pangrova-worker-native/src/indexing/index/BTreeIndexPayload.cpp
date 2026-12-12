@@ -1,7 +1,7 @@
 #include "indexing/index/BTreeIndexPayload.h"
 
+#include <algorithm>
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <stdexcept>
@@ -10,6 +10,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include "engine/columnar/JavaFloatingOrder.h"
 
 namespace pangrova::index::btree {
 namespace {
@@ -36,7 +38,7 @@ constexpr uint32_t kMaxCompositeComponents = 1024;
 
 class Input {
  public:
-  explicit Input(const std::string& bytes) : bytes_(bytes) {}
+  explicit Input(std::string_view bytes) : bytes_(bytes) {}
 
   size_t remaining() const { return bytes_.size() - position_; }
 
@@ -75,7 +77,7 @@ class Input {
 
   std::string_view readBytes(size_t length) {
     if (length > remaining()) malformed();
-    auto result = std::string_view(bytes_).substr(position_, length);
+    auto result = bytes_.substr(position_, length);
     position_ += length;
     return result;
   }
@@ -130,7 +132,7 @@ class Input {
   }
 
  private:
-  const std::string& bytes_;
+  std::string_view bytes_;
   size_t position_ = 0;
 };
 
@@ -251,19 +253,6 @@ std::optional<Key> parseKey(Input& input, bool allowComposite) {
   }
 }
 
-template <typename T>
-int compareFloating(T left, T right) {
-  if (std::isnan(left)) return std::isnan(right) ? 0 : 1;
-  if (std::isnan(right)) return -1;
-  if (left == right) {
-    if (left == T{0} && std::signbit(left) != std::signbit(right)) {
-      return std::signbit(left) ? -1 : 1;
-    }
-    return 0;
-  }
-  return left < right ? -1 : 1;
-}
-
 bool sameCompositeShape(const CompositeKey& left, const CompositeKey& right) {
   if (left.components.size() != right.components.size()) return false;
   for (size_t index = 0; index < left.components.size(); ++index) {
@@ -316,10 +305,10 @@ std::optional<int> compareStoredKeys(const Key& left, const Key& right) {
     return *a < b ? -1 : *a > b ? 1 : 0;
   }
   if (const auto* a = std::get_if<double>(&left)) {
-    return compareFloating(*a, *std::get_if<double>(&right));
+    return columnar::compareJavaFloating(*a, *std::get_if<double>(&right));
   }
   if (const auto* a = std::get_if<float>(&left)) {
-    return compareFloating(*a, *std::get_if<float>(&right));
+    return columnar::compareJavaFloating(*a, *std::get_if<float>(&right));
   }
   if (const auto* a = std::get_if<bool>(&left)) {
     const auto b = *std::get_if<bool>(&right);
@@ -426,6 +415,11 @@ bool validPredicate(const Predicate& predicate) {
   return false;
 }
 
+// Called only after predicate and stored key types have been qualified.
+bool sqlLess(const Key& left, const Key& right) {
+  return compareSqlKeys(left, right).value() < 0;
+}
+
 bool matches(const Key& key, const Predicate& predicate) {
   switch (predicate.kind) {
     case PredicateKind::kEqual:
@@ -444,10 +438,7 @@ bool matches(const Key& key, const Predicate& predicate) {
       return true;
     }
     case PredicateKind::kInList:
-      for (const auto& value : predicate.values) {
-        if (compareSqlKeys(key, value) == 0) return true;
-      }
-      return false;
+      return std::binary_search(predicate.values.begin(), predicate.values.end(), key, sqlLess);
     case PredicateKind::kIsNull:
       return false;
     case PredicateKind::kIsNotNull:
@@ -463,10 +454,15 @@ Key requireKey(const std::optional<Key>& key) {
 
 }  // namespace
 
-BTreeIndexReader::Result evaluatePayload(const std::string& payload, const Predicate& query) {
+BTreeIndexReader::Result evaluatePayload(std::string_view payload, Predicate query) {
   try {
     if (!validPredicate(query) || query.kind == PredicateKind::kIsNull) return Result::kUnknown;
     for (const auto& key : query.values) validateSqlKey(key);
+    // The protocol reader transfers ownership: prepare the IN values once
+    // in place. Stored pages remain checked in their original Java ordering.
+    if (query.kind == PredicateKind::kInList) {
+      std::sort(query.values.begin(), query.values.end(), sqlLess);
+    }
     if (query.lower) validateSqlKey(*query.lower);
     if (query.upper) validateSqlKey(*query.upper);
     const Key* queryKey = query.lower ? &*query.lower : query.upper ? &*query.upper
@@ -496,7 +492,7 @@ BTreeIndexReader::Result evaluatePayload(const std::string& payload, const Predi
           const auto comparison = compareStoredKeys(*previous, key);
           if (!comparison || *comparison > 0) malformed();
         }
-        if (queryKey && matches(key, query)) mayMatch = true;
+        if (!mayMatch && queryKey && matches(key, query)) mayMatch = true;
         previous = std::move(key);
         sawKey = true;
       }

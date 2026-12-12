@@ -10,10 +10,16 @@ on:
         description: Tag-shaped name for assembly verification (does not publish)
         required: true
         type: string
+      isolated_connectors:
+        description: Stage all supported connectors as isolated plugins and replay their SDK probes (candidate only)
+        required: false
+        type: boolean
+        default: false
 
 env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_tag || github.ref_name }}
   RELEASE_CANDIDATE: ${{ github.event_name == 'workflow_dispatch' }}
+  RELEASE_ISOLATED_CONNECTORS: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_connectors }}
   MAVEN_ARGS: -C --global-settings ${{ github.workspace }}/.mvn/ci-settings.xml
 
 jobs:
@@ -175,6 +181,7 @@ jobs:
           set -euo pipefail
           mode=()
           if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          if [[ "$RELEASE_ISOLATED_CONNECTORS" == true ]]; then mode+=(--all-isolated-connectors); fi
           python3 deploy/release/package-release.py assemble --project . "${mode[@]}" \
             --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --classifier "$CLASSIFIER" \
             --native-dir validated-native --bundle-dir validated-bundle \
@@ -216,6 +223,7 @@ jobs:
           set -euo pipefail
           mode=()
           if [[ "$RELEASE_CANDIDATE" == true ]]; then mode=(--candidate); fi
+          if [[ "$RELEASE_ISOLATED_CONNECTORS" == true ]]; then mode+=(--all-isolated-connectors); fi
           python3 deploy/release/package-release.py collect --project . "${mode[@]}" \
             --artifact-root artifacts --output release-assets \
             --source "$GITHUB_SHA" --tag "$RELEASE_TAG" --run-id "$GITHUB_RUN_ID" \

@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.split;
 
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.PaimonSplitDetail;
 import org.pangrova.protocol.v2.PhysicalFileScanDetail;
@@ -31,6 +32,9 @@ public final class SplitPlacementWeight {
         if (detail.hasPaimon() && detail.getPaimon().getNeedsMerge()) {
             return mergeWork(scanBytes, detail.getPaimon());
         }
+        if (ExactSourceReadContract.isPaimonMow(data)) {
+            return mowWork(data, scanBytes);
+        }
         long work = add(scanBytes, FILE_OPEN_BYTES);
         if (detail.hasPhysicalFileScan()) {
             return add(work, physicalFileWork(detail.getPhysicalFileScan(), DECODE_BYTES_PER_ROW));
@@ -45,14 +49,35 @@ public final class SplitPlacementWeight {
         return work;
     }
 
-    private static long mergeWork(long scanBytes, PaimonSplitDetail paimon) {
-        long work = scanBytes;
-        for (var level : paimon.getLsmLevelsList()) {
-            for (var file : level.getFilesList()) {
-                work = add(work, add(FILE_OPEN_BYTES, physicalFileWork(file.getScan(), MERGE_BYTES_PER_ROW)));
+    private static long mowWork(DataSplit split, long scanBytes) {
+        var scan = split.getFileDetail().getPhysicalFileScan();
+        long bytes = Math.max(0L, split.getLength());
+        long overhead = add(FILE_OPEN_BYTES, rowWork(scan.getPhysicalRows(), DECODE_BYTES_PER_ROW));
+        if (scan.hasDeletionVector()) {
+            var vector = scan.getDeletionVector();
+            // A retained vector uses an independently opened member and bounded header/body ranges.
+            // The live split includes those bytes; a restored split still knows the same range.
+            bytes = add(bytes, add(Math.max(0L, vector.getByteLength()), 16));
+            overhead = add(overhead, FILE_OPEN_BYTES);
+            if (vector.hasCardinality()) {
+                overhead = add(overhead, rowWork(vector.getCardinality(), DECODE_BYTES_PER_ROW));
             }
         }
-        return Math.max(FILE_OPEN_BYTES, work);
+        return add(Math.max(scanBytes, bytes), overhead);
+    }
+
+    private static long mergeWork(long scanBytes, PaimonSplitDetail paimon) {
+        long physicalBytes = 0;
+        long overhead = 0;
+        for (var level : paimon.getLsmLevelsList()) {
+            for (var file : level.getFilesList()) {
+                // Restored merge splits retain each member size, not just the top primary range.
+                physicalBytes = add(physicalBytes, Math.max(0L, file.getFileSize()));
+                overhead = add(overhead, add(FILE_OPEN_BYTES, physicalFileWork(file.getScan(), MERGE_BYTES_PER_ROW)));
+            }
+        }
+        // The live connector may already estimate the complete physical cohort; never count it twice.
+        return Math.max(FILE_OPEN_BYTES, add(Math.max(scanBytes, physicalBytes), overhead));
     }
 
     private static long physicalFileWork(PhysicalFileScanDetail file, long bytesPerRow) {

@@ -1,10 +1,13 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ArtifactStorageAuthority;
 import org.pangrova.protocol.v2.RelationDetailEnvelope;
 import org.pangrova.protocol.v2.TrainingReadDetail;
+import org.pangrova.protocol.v2.TabularOutputCohort;
 import org.pangrova.protocol.v2.TaskRequest;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.FileFormat;
@@ -15,7 +18,6 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
-import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
 import java.util.Optional;
@@ -26,27 +28,75 @@ public final class WorkerNativeStorageTasks {
 
     /** Authenticates every Native source/output deployment before enriching its local JNI payload. */
     public static TaskRequest prepare(TaskRequest request, WorkerCatalogRuntime catalogs) {
+        requireOrdinaryReaders(request);
         if (request.getWorkerLocalStorageBindingsCount() != 0 || request.hasWorkerLocalCopyInput()) {
             throw new SecurityException("Network TaskRequest must not contain Worker-local storage settings");
         }
-        request.getSplitsList().forEach(split ->
-                ExactSourceReadContract.requireTaskReaderSupported(split, request.getTaskKind()));
-        var trainingRead = directTrainingRead(request);
-        var bindings = bindings(request, trainingRead);
+        if (OriginalOssBlobInputTaskLease.isOriginal(request)) {
+            if (catalogs == null) throw new IllegalStateException("No original OSS Blob input admission");
+            return catalogs.prepareOriginalOssBlobInput(request);
+        }
+        if (request.getExecutionOptions().getWrite().getOutputBinding().getLance().hasOrdinaryFile()) {
+            if (catalogs == null) throw new IllegalStateException("No original CREATE admission");
+            return catalogs.prepareOrdinaryFile(request);
+        }
+        CanonicalTaskRequests.requireTaskReadersSupported(request);
+        boolean qualification = catalogs != null && catalogs.trainingArtifactQualification();
+        var trainingRead = directTrainingRead(request, qualification);
+        var candidates = qualifiedArtifactBindings(request, trainingRead, qualification);
+        var bindings = connectorBindings(request);
+        var connectorCatalogs = java.util.Set.copyOf(bindings.keySet());
+        var localArtifacts = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
+        for (var operator : request.getOperatorBindingsList()) {
+            var artifact = operator.getOutputArtifact();
+            if (artifact.hasStorageAuthority()) {
+                addArtifactBinding(artifact.getStorageAuthority(), qualification, bindings, localArtifacts);
+            }
+        }
+        trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read ->
+                addArtifactBinding(read.getStorageAuthority(), qualification, bindings, localArtifacts));
+        localArtifacts.keySet().removeAll(connectorCatalogs);
         if (bindings.isEmpty()) return request;
         if (catalogs == null) throw new IllegalStateException("Native dataset task requires Worker catalog runtime");
         var local = request.toBuilder();
+        boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE;
+        PhysicalProjection projection = request.getSplitsList().stream().anyMatch(split -> {
+            if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) return false;
+            var partition = split.getFileDetail().getScanPartition();
+            return partition.hasExactReadReceipts() || (retainedExport && partition.hasAcceptedSnapshot()
+                    && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty());
+        }) ? selectedProjection(request) : null;
         for (var entry : bindings.entrySet()) {
-            try (var lease = catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue())) {
-                requireLocations(request, trainingRead, entry.getKey(), lease);
+            var candidate = candidates.get(entry.getKey());
+            var localArtifact = localArtifacts.get(entry.getKey());
+            CatalogControlLease lease;
+            if (candidate != null) {
+                lease = catalogs.leaseQualifiedTrainingArtifact(candidate, request.getSecurity());
+            } else if (localArtifact != null) {
+                lease = catalogs.leaseLocalArtifact(localArtifact, request.getSecurity());
+            } else {
+                lease = catalogs.leaseControl(entry.getKey(), request.getSecurity(), entry.getValue());
+            }
+            try (lease) {
+                requireLocations(request, trainingRead, entry.getKey(), lease, qualification, projection);
                 local.addWorkerLocalStorageBindings(lease.storageBinding());
             }
         }
         return local.build();
     }
 
-    private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings(
-            TaskRequest request, Optional<TrainingReadDetail> trainingRead) {
+    private static void requireOrdinaryReaders(TaskRequest request) {
+        if (NativeScalarReadTaskQualification.containsScalar(request)
+                || NativeOfficialReadTaskQualification.containsOfficial(request)
+                || NativeRealtimeHistoryReadTaskQualification.containsHistory(request)
+                || org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
+            throw new IllegalArgumentException("Selected read requires its separately qualified original task owner");
+        }
+    }
+
+    private static LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> connectorBindings(
+            TaskRequest request) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         var bindings = new LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>>();
         if (output.hasLance()) bindings.put(output.getLance().getCatalog(), Optional.of(output));
@@ -54,28 +104,77 @@ public final class WorkerNativeStorageTasks {
         for (var split : request.getSplitsList()) {
             if (split.hasCatalog()) bindings.putIfAbsent(split.getCatalog(), Optional.empty());
         }
-        for (var operator : request.getOperatorBindingsList()) {
-            if (operator.getOutputArtifact().hasStorageAuthority()) {
-                var authority = operator.getOutputArtifact().getStorageAuthority();
-                ArtifactStorageAuthorityContract.validate(authority);
-                bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
-            }
-        }
-        trainingRead.filter(TrainingReadDetail::hasStorageAuthority).ifPresent(read -> {
-            ArtifactStorageAuthorityContract.validate(read.getStorageAuthority());
-            bindings.putIfAbsent(read.getStorageAuthority().getCatalog(), Optional.empty());
-        });
         return bindings;
     }
 
+    private static void addArtifactBinding(ArtifactStorageAuthority authority, boolean qualification,
+            LinkedHashMap<CatalogExecutionBinding, Optional<WriteOutputBinding>> bindings,
+            LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority> localArtifacts) {
+        validateArtifactAuthority(authority, qualification);
+        bindings.putIfAbsent(authority.getCatalog(), Optional.empty());
+        if (!authority.getRequireS3Version() && !ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+            localArtifacts.putIfAbsent(authority.getCatalog(), authority);
+        }
+    }
+
+    private static void validateArtifactAuthority(ArtifactStorageAuthority authority, boolean qualification) {
+        if (qualification) ArtifactStorageAuthorityContract.validateQualifiedVersionedCandidate(authority);
+        else ArtifactStorageAuthorityContract.validate(authority);
+    }
+
+    private static LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority> qualifiedArtifactBindings(
+            TaskRequest request, Optional<TrainingReadDetail> trainingRead, boolean qualification) {
+        var qualified = new LinkedHashMap<CatalogExecutionBinding, ArtifactStorageAuthority>();
+        if (!qualification) return qualified;
+        for (var operator : request.getOperatorBindingsList()) {
+            var artifact = operator.getOutputArtifact();
+            if (artifact.hasStorageAuthority()
+                    && ArtifactStorageAuthorityContract.isOssCandidate(artifact.getStorageAuthority())) {
+                if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                        || !artifact.getArtifactType().equals("TABULAR_EXPORT")
+                        || artifact.getTabularOutputCohort()
+                                != TabularOutputCohort.TABULAR_OUTPUT_COHORT_ORDERED_CHUNKS_V1
+                        || !artifact.hasTabularOutputSchema()) {
+                    throw new IllegalArgumentException("Private qualified OSS output requires ordered Native export");
+                }
+                if (qualified.putIfAbsent(artifact.getStorageAuthority().getCatalog(),
+                        artifact.getStorageAuthority()) != null) {
+                    throw new IllegalArgumentException("Private OSS artifact requires one ordered output");
+                }
+            }
+        }
+        trainingRead.filter(read -> read.hasStorageAuthority()
+                && ArtifactStorageAuthorityContract.isOssCandidate(read.getStorageAuthority())).ifPresent(read ->
+                    qualified.put(read.getStorageAuthority().getCatalog(), read.getStorageAuthority()));
+        if (!qualified.isEmpty() && (qualified.size() != 1
+                || request.getExecutionOptions().hasWrite()
+                || request.getSplitsList().stream().anyMatch(split -> qualified.containsKey(split.getCatalog())))) {
+            // This lease authorizes only artifact I/O. An ordinary OSS source
+            // or write requires its independent exact Native qualification.
+            throw new IllegalArgumentException("Private OSS artifact lease must not bind ordinary source or write I/O");
+        }
+        return qualified;
+    }
+
     private static void requireLocations(TaskRequest request, Optional<TrainingReadDetail> trainingRead,
-            CatalogExecutionBinding catalog, CatalogControlLease lease) {
+            CatalogExecutionBinding catalog, CatalogControlLease lease, boolean qualification,
+            PhysicalProjection projection) {
         var output = request.getExecutionOptions().getWrite().getOutputBinding();
         if (output.hasLance() && output.getLance().getCatalog().equals(catalog)) {
             lease.requireDatasetLocation(output.getLance().getDatasetUri());
             if (output.getLance().hasBaseSnapshot()) {
                 WorkerStorageRevisionScope.requireSourceSnapshot(output.getLance().getBaseSnapshot(),
                         lease.storageBinding());
+            }
+            if (output.getLance().hasOriginalInputTask()) {
+                var issued = org.pangrova.protocol.write.OriginalArrowInputTaskPlan.require(request);
+                var authority = issued.getStorageAuthority();
+                lease.requireDatasetLocation(authority.getRootUri());
+                requireRevisionScope(authority, lease.storageBinding());
+                issued.getObjectUrisList().forEach(uri -> {
+                    lease.requireDatasetLocation(uri);
+                    requireArtifactChild(authority, uri, false);
+                });
             }
         }
         if (output.hasPhysical() && output.getPhysical().getCatalog().equals(catalog)) {
@@ -88,7 +187,7 @@ public final class WorkerNativeStorageTasks {
             if (artifact.hasStorageAuthority() && artifact.getStorageAuthority().getCatalog().equals(catalog)) {
                 var authority = artifact.getStorageAuthority();
                 lease.requireDatasetLocation(authority.getRootUri());
-                requireRevisionScope(authority, lease.storageBinding());
+                requireArtifactRevisionScope(authority, lease.storageBinding(), qualification);
                 lease.requireDatasetLocation(artifact.getStagingUri());
                 requireArtifactChild(authority, artifact.getStagingUri(), true);
             }
@@ -97,26 +196,25 @@ public final class WorkerNativeStorageTasks {
                 && read.getStorageAuthority().getCatalog().equals(catalog)).ifPresent(read -> {
                     var authority = read.getStorageAuthority();
                     lease.requireDatasetLocation(authority.getRootUri());
-                    requireRevisionScope(authority, lease.storageBinding());
+                    requireArtifactRevisionScope(authority, lease.storageBinding(), qualification);
                     read.getObjectRangesList().forEach(range -> {
                         lease.requireDatasetLocation(range.getObject().getOpaqueUri());
                         requireArtifactChild(authority, range.getObject().getOpaqueUri(), false);
                     });
                 });
-        requireSplitLocations(request, catalog, lease);
+        requireSplitLocations(request, catalog, lease, projection);
     }
 
     private static void requireSplitLocations(TaskRequest request, CatalogExecutionBinding catalog,
-            CatalogControlLease lease) {
-        PhysicalProjection frozenProjection = null;
+            CatalogControlLease lease, PhysicalProjection projection) {
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
                 lease.requireDatasetLocation(split.getOpaqueLocation());
                 if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()) {
                     var partition = split.getFileDetail().getScanPartition();
                     if (partition.hasExactReadReceipts()) {
-                        if (frozenProjection == null) frozenProjection = selectedProjection(request);
-                        requireSelectedLanceRead(request, split, partition, lease, frozenProjection);
+                        requireSelectedLanceRead(request, split, partition, lease,
+                                java.util.Objects.requireNonNull(projection));
                     } else if (partition.hasAcceptedSnapshot()) {
                         WorkerStorageRevisionScope.requireSourceSnapshot(
                                 partition.getAcceptedSnapshot(), lease.storageBinding());
@@ -142,7 +240,10 @@ public final class WorkerNativeStorageTasks {
             throw new IllegalArgumentException("Selected Lance receipt differs from its bound physical projection");
         }
         var source = partition.getAcceptedSnapshot();
-        if (request.getTaskKind() != TaskKind.TASK_KIND_READ
+        boolean readTask = request.getTaskKind() == TaskKind.TASK_KIND_READ;
+        boolean retainedExport = request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE;
+        if ((!readTask && !retainedExport)
                 || !"lance".equals(split.getConnectorId())
                 || split.getFileDetail().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                 || !source.getTenantId().equals(request.getSecurity().getTenantId())
@@ -159,6 +260,12 @@ public final class WorkerNativeStorageTasks {
     }
 
     private static PhysicalProjection selectedProjection(TaskRequest request) {
+        if (request.getTaskKind() == TaskKind.TASK_KIND_BACKGROUND_EXPORT
+                || request.getTaskKind() == TaskKind.TASK_KIND_SHUFFLE_WRITE) {
+            var projection = NativeDatasetReadPlanCodec.retainedExportProjection(request);
+            NativeDatasetReadPlanCodec.requireRetainedReadBudget(request, projection);
+            return projection;
+        }
         if (request.getOperatorBindingsCount() != 0 || request.getSubstraitPlan().isEmpty()) {
             throw new IllegalArgumentException("Selected Lance read requires its bound ordinary physical plan");
         }
@@ -180,7 +287,16 @@ public final class WorkerNativeStorageTasks {
                 authority.getRootUri(), authority.getExactRevisionScopeSha256(), storage);
     }
 
-    private static Optional<TrainingReadDetail> directTrainingRead(TaskRequest request) {
+    private static void requireArtifactRevisionScope(ArtifactStorageAuthority authority,
+            ObjectStoreExecutionBinding storage, boolean qualification) {
+        if (qualification && ArtifactStorageAuthorityContract.isOssCandidate(authority)) {
+            WorkerStorageRevisionScope.requireQualifiedTrainingArtifact(authority, storage);
+        } else {
+            requireRevisionScope(authority, storage);
+        }
+    }
+
+    private static Optional<TrainingReadDetail> directTrainingRead(TaskRequest request, boolean qualification) {
         // The internal range carrier is a complete direct result task only.
         // Do not parse ordinary scans or write tasks a second time.
         if (request.getTaskKind() != org.pangrova.protocol.v2.TaskKind.TASK_KIND_READ
@@ -200,7 +316,11 @@ public final class WorkerNativeStorageTasks {
             var envelope = detail.unpack(RelationDetailEnvelope.class);
             if (!envelope.hasTrainingRead()) return Optional.empty();
             var read = envelope.getTrainingRead();
-            org.pangrova.protocol.substrait.TrainingReadContract.validate(read);
+            if (qualification) {
+                org.pangrova.protocol.substrait.TrainingReadContract.validateQualifiedCandidate(read);
+            } else {
+                org.pangrova.protocol.substrait.TrainingReadContract.validate(read);
+            }
             return Optional.of(read);
         } catch (com.google.protobuf.InvalidProtocolBufferException error) {
             throw new IllegalArgumentException("Malformed Native result relation", error);

@@ -1,7 +1,10 @@
 package org.pangrova.client.jdbc;
 
 import org.pangrova.client.http.QueryExecution;
-import org.pangrova.client.jdbc.exception.QueryCancelledException;
+import org.pangrova.client.jdbc.exception.PangrovaSQLException;
+import org.pangrova.common.client.enums.ClientFailureCode;
+import org.pangrova.common.client.enums.QueryLifecycleState;
+import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.enums.ResultDisposition;
@@ -22,12 +25,6 @@ final class QueryCompletionWaiter {
 
     private static final long MILLIS_PER_SECOND = 1000L;
 
-    private static final String STATE_FINISHED = "FINISHED";
-    private static final String STATE_RUNNING = "RUNNING";
-    private static final String STATE_FINISHING = "FINISHING";
-    private static final String STATE_FAILED = "FAILED";
-    private static final String STATE_CANCELLED = "CANCELLED";
-
     private QueryCompletionWaiter() {
     }
 
@@ -44,11 +41,11 @@ final class QueryCompletionWaiter {
                                                int queryTimeoutSeconds) throws SQLException {
         SubmitQueryResponse receipt = query.submission();
         String queryId = receipt.queryId();
-        if (STATE_FAILED.equals(receipt.state())) {
+        if (receipt.lifecycleState() == QueryLifecycleState.FAILED) {
             // The receipt contains no ErrorDetail. Preserve the owner's recorded failure.
             QueryStatusResponse status = awaitStatus(query, QueryWaitTarget.TERMINAL,
                     deadlineMs, queryTimeoutSeconds);
-            if (STATE_FAILED.equals(status.state())) {
+            if (status.lifecycleState() == QueryLifecycleState.FAILED) {
                 throw failedQueryException(status, queryId);
             }
             throw new SQLException("Query failed, queryId=" + queryId);
@@ -80,13 +77,14 @@ final class QueryCompletionWaiter {
         while (true) {
             QueryStatusResponse status = awaitStatus(query, QueryWaitTarget.TERMINAL,
                     deadlineMs, queryTimeoutSeconds);
-            if (STATE_FAILED.equals(status.state())) {
+            QueryLifecycleState state = status.lifecycleState();
+            if (state == QueryLifecycleState.FAILED) {
                 throw failedQueryException(status, queryId);
             }
-            if (STATE_CANCELLED.equals(status.state())) {
-                throw new QueryCancelledException(queryId);
+            if (state == QueryLifecycleState.CANCELLED) {
+                throw JdbcExceptions.cancelled(queryId);
             }
-            if (STATE_FINISHED.equals(status.state())) {
+            if (state == QueryLifecycleState.FINISHED) {
                 return status;
             }
         }
@@ -95,14 +93,15 @@ final class QueryCompletionWaiter {
     /** A readable endpoint can be present in the submit response itself. */
     private static ReadyResult checkImmediateResult(SubmitQueryResponse response,
                                                       String queryId) throws SQLException {
-        if (STATE_CANCELLED.equals(response.state())) {
-            throw new QueryCancelledException(queryId);
+        if (response.lifecycleState() == QueryLifecycleState.CANCELLED) {
+            throw JdbcExceptions.cancelled(queryId);
         }
-        if (response.resultDisposition() == ResultDisposition.STREAM && isReadableState(response.state())) {
+        if (response.resultDisposition() == ResultDisposition.STREAM && response.lifecycleState().streamReadable()) {
             return new ReadyResult(ResultDisposition.STREAM, response.resultEndpoint(),
-                    STATE_FINISHED.equals(response.state()), Optional.empty());
+                    response.lifecycleState() == QueryLifecycleState.FINISHED, Optional.empty());
         }
-        if (response.resultDisposition() == ResultDisposition.NONE && STATE_FINISHED.equals(response.state())) {
+        if (response.resultDisposition() == ResultDisposition.NONE
+                && response.lifecycleState() == QueryLifecycleState.FINISHED) {
             return new ReadyResult(ResultDisposition.NONE, null, true, Optional.empty());
         }
         return null;
@@ -112,8 +111,8 @@ final class QueryCompletionWaiter {
         if (System.currentTimeMillis() >= deadlineMs) {
             // Only PangrovaStatement.runQuery owns automatic cancellation and its acknowledgement.
             // A second cancellation here could overwrite a real ACK with a later NOT_FOUND.
-            throw new SQLTimeoutException(
-                    "Query timed out after " + queryTimeoutSeconds + "s, queryId=" + queryId);
+            throw JdbcExceptions.timeout("Query timed out after " + queryTimeoutSeconds
+                    + "s, queryId=" + queryId, ClientFailureCode.QUERY_STATUS_DEADLINE_EXCEEDED, null);
         }
     }
 
@@ -124,41 +123,44 @@ final class QueryCompletionWaiter {
      */
     private static ReadyResult handleReadableState(QueryStatusResponse status,
                                                      String queryId) throws SQLException {
-        String state = status.state();
-        if (STATE_FAILED.equals(state)) {
+        QueryLifecycleState state = status.lifecycleState();
+        if (state == QueryLifecycleState.FAILED) {
             throw failedQueryException(status, queryId);
         }
-        if (STATE_CANCELLED.equals(state)) {
-            throw new QueryCancelledException(queryId);
+        if (state == QueryLifecycleState.CANCELLED) {
+            throw JdbcExceptions.cancelled(queryId);
         }
         return switch (status.resultDisposition()) {
-            case STREAM -> isReadableState(state)
+            case STREAM -> state.streamReadable()
                     ? new ReadyResult(ResultDisposition.STREAM, status.resultEndpoint(),
-                        STATE_FINISHED.equals(state), Optional.empty())
+                        state == QueryLifecycleState.FINISHED, Optional.empty())
                     : null;
-            case NONE -> STATE_FINISHED.equals(state)
+            case NONE -> state == QueryLifecycleState.FINISHED
                     ? new ReadyResult(ResultDisposition.NONE, null, true, Optional.of(status))
                     : null;
-            case UNAVAILABLE -> throw new SQLException(
-                    "Query result is no longer available, queryId=" + queryId, "HY000");
+            case UNAVAILABLE -> throw JdbcExceptions.failure(
+                    "Query result is no longer available, queryId=" + queryId,
+                    ClientFailureCode.RESULT_UNAVAILABLE, null);
             case PENDING -> null;
         };
-    }
-
-    private static boolean isReadableState(String state) {
-        return STATE_RUNNING.equals(state) || STATE_FINISHING.equals(state)
-                || STATE_FINISHED.equals(state);
     }
 
     /** Carries a terminal resultless status when observed directly, so its update count need not be fetched twice. */
     record ReadyResult(ResultDisposition disposition, ResultEndpoint endpoint, boolean terminal,
                        Optional<QueryStatusResponse> terminalStatus) {}
 
+    /**
+     * Keeps the Coordinator's domain code as data: {@code SQLException.getErrorCode()} is an integer
+     * vendor code and Pangrova codes are strings, so callers read {@link PangrovaSQLException#errorCode()}.
+     */
     private static SQLException failedQueryException(QueryStatusResponse status, String queryId) {
-        String errorMsg = status.error() != null
-                ? "[" + status.error().errorCode() + "] " + status.error().message()
+        ErrorDetail error = status.error();
+        String errorMsg = error != null
+                ? "[" + error.errorCode() + "] " + error.message()
                 : "Query failed without error details";
-        return new SQLException("Query failed: " + errorMsg + ", queryId=" + queryId);
+        return new PangrovaSQLException("Query failed: " + errorMsg + ", queryId=" + queryId,
+                "HY000", error == null ? null : error.errorCode(),
+                error == null ? null : error.errorType());
     }
 
     private static QueryStatusResponse awaitStatus(QueryExecution query, QueryWaitTarget target,
@@ -168,12 +170,14 @@ final class QueryCompletionWaiter {
         try {
             return query.awaitStatus(target, deadlineMs);
         } catch (PangrovaConnectionException failure) {
-            if ("QUERY_STATUS_DEADLINE_EXCEEDED".equals(failure.errorCode())) {
-                throw new SQLTimeoutException("Query timed out after " + timeoutSeconds
-                        + "s, queryId=" + queryId, failure);
+            Optional<ClientFailureCode> code = failure.failureCode();
+            if (code.filter(ClientFailureCode.QUERY_STATUS_DEADLINE_EXCEEDED::equals).isPresent()) {
+                throw JdbcExceptions.timeout("Query timed out after " + timeoutSeconds
+                        + "s, queryId=" + queryId, ClientFailureCode.QUERY_STATUS_DEADLINE_EXCEEDED, failure);
             }
-            if ("CONNECTION_INTERRUPTED".equals(failure.errorCode())) {
-                throw new SQLException("Interrupted while waiting for query completion", failure);
+            if (code.filter(ClientFailureCode.CONNECTION_INTERRUPTED::equals).isPresent()) {
+                throw JdbcExceptions.failure("Interrupted while waiting for query completion",
+                        ClientFailureCode.CONNECTION_INTERRUPTED, failure);
             }
             throw failure;
         }

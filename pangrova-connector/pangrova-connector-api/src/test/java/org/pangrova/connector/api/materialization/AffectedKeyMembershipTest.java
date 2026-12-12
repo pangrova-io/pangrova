@@ -52,6 +52,11 @@ class AffectedKeyMembershipTest {
         assertThat(nullGroup.fingerprint(SOURCE, "other", from, to)).isNotEqualTo(digest);
         assertThat(nullGroup.fingerprint(SOURCE, "tenant", from, snapshot("different"))).isNotEqualTo(digest);
         assertThat(AffectedKeyMembership.verificationFingerprint(digest)).isNotEqualTo(digest);
+        String cdc = nullGroup.fingerprint(ChangeSetMode.CDC, SOURCE, "tenant", from, to);
+        assertThat(cdc).isNotEqualTo(digest);
+        assertThat(cdc).isEqualTo(nullGroup.fingerprint(ChangeSetMode.CDC, SOURCE, "tenant", from, to));
+        assertThat(AffectedKeyMembership.verificationFingerprint(ChangeSetMode.CDC, cdc))
+                .isNotEqualTo(AffectedKeyMembership.verificationFingerprint(cdc));
         assertThat(new AffectedKeyMembership(List.of(GROUP), List.of()).keys()).isEmpty();
     }
 
@@ -65,6 +70,9 @@ class AffectedKeyMembershipTest {
                 "missing", NOW, List.of());
         assertThat(unsupportedLegacy.affectedKeys()).isEmpty();
         var membership = new AffectedKeyMembership(List.of(GROUP), List.of());
+        var cdc = new ChangeSetPlan(SOURCE, from, to, ChangeSetMode.CDC, "private", NOW, List.of(),
+                Optional.of(membership));
+        assertThat(cdc.affectedKeys()).contains(membership);
         assertThatThrownBy(() -> new ChangeSetPlan(SOURCE, from, to, ChangeSetMode.PARTITION_REPLACE,
                 "wrong-mode", NOW, List.of(), Optional.of(membership)))
                 .hasMessageContaining("only affected-key mode");

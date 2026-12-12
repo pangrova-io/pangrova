@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.pangrova.common.client.constants.ApiVersion;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.protocol.rest.catalog.CatalogDeploymentResponse;
@@ -48,6 +49,7 @@ public final class CatalogDeploymentClient {
                         + "&revision=" + revision);
         HttpRequest request = HttpRequest.newBuilder(uri)
                 .timeout(REQUEST_TIMEOUT)
+                .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT))
                 .header("Authorization", "Bearer " + internalAuthSecret)
                 .GET()
                 .build();

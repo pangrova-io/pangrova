@@ -7,6 +7,9 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.types.value.TypedRow;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.operation.CleanOrphanFilesResult;
+import org.apache.paimon.operation.LocalOrphanFilesClean;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.TimeUtils;
@@ -41,6 +44,10 @@ final class PaimonProcedureExecutor {
     PaimonProcedureExecutor(Catalog catalog, String tempDir) {
         this.catalog = catalog;
         this.tempDir = java.util.Objects.requireNonNull(tempDir, "tempDir");
+    }
+
+    String tempDirectory() {
+        return tempDir;
     }
 
     /** Dispatches a procedure invocation to the matching handler. */
@@ -98,11 +105,18 @@ final class PaimonProcedureExecutor {
         }
         boolean dryRun = parseBooleanArgument(args, "3", "dry_run");
         Table table = loadFreshTableByName(tableName);
+        if (!(table instanceof FileStoreTable fileStoreTable)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Expire snapshots requires a Paimon file store table: " + tableName);
+        }
         long startMs = System.currentTimeMillis();
         int expiredCount;
         try {
+            // The explicit procedure chooses the retention window, not permission to
+            // exceed the table's SDK-configured physical maintenance work per run.
+            int maxDeletes = fileStoreTable.coreOptions().snapshotExpireLimit();
             if (dryRun) {
-                expiredCount = estimateExpiredSnapshots(table, retainMax);
+                expiredCount = estimateExpiredSnapshots(fileStoreTable, retainMax, maxDeletes);
                 LOG.info("event=procedure_expire_snapshots_dry_run table={} retain_max={} "
                         + "retain_min={} wouldExpire={}", tableName, retainMax, retainMin, expiredCount);
                 return List.of(TypedRow.builder()
@@ -115,12 +129,12 @@ final class PaimonProcedureExecutor {
                         .putLong("duration_ms", System.currentTimeMillis() - startMs)
                         .build());
             }
-            org.apache.paimon.options.ExpireConfig expireConfig =
-                    org.apache.paimon.options.ExpireConfig.builder()
-                            .snapshotRetainMax(retainMax)
-                            .snapshotRetainMin(retainMin)
-                            .build();
-            expiredCount = table.newExpireSnapshots()
+            ExpireConfig expireConfig = ExpireConfig.builder()
+                    .snapshotRetainMax(retainMax)
+                    .snapshotRetainMin(retainMin)
+                    .snapshotMaxDeletes(maxDeletes)
+                    .build();
+            expiredCount = fileStoreTable.newExpireSnapshots()
                     .config(expireConfig)
                     .expire();
             LOG.info("event=procedure_expire_snapshots_executed table={} retain_max={} "
@@ -142,10 +156,11 @@ final class PaimonProcedureExecutor {
                 .build());
     }
 
-    /** Counts snapshots beyond the retained window without expiring anything. */
-    private static int estimateExpiredSnapshots(Table table, int retainMax) throws Exception {
-        long snapshots = ((FileStoreTable) table).snapshotManager().snapshotCount();
-        return (int) Math.max(0L, snapshots - retainMax);
+    /** Estimates count-window candidates for this bounded invocation; the SDK applies retained consumers. */
+    private static int estimateExpiredSnapshots(FileStoreTable table, int retainMax, int maxDeletes)
+            throws Exception {
+        long snapshots = table.snapshotManager().snapshotCount();
+        return (int) Math.max(0L, Math.min(maxDeletes, snapshots - retainMax));
     }
 
     private List<TypedRow> executeCreateTagProcedure(String tableName, Map<String, String> args) {
@@ -220,6 +235,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeCreateBranchProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String branchName = args.getOrDefault("arg1", "");
+        PaimonBranchTagOperations.requireOrdinaryBranch(branchName);
         table.createBranch(branchName);
         LOG.info("event=procedure_create_branch table={} branch={}", tableName, branchName);
         return List.of(TypedRow.builder()
@@ -232,6 +248,7 @@ final class PaimonProcedureExecutor {
     private List<TypedRow> executeDeleteBranchProcedure(String tableName, Map<String, String> args) {
         Table table = loadFreshTableByName(tableName);
         String branchName = args.getOrDefault("arg1", "");
+        PaimonBranchTagOperations.requireOrdinaryBranch(branchName);
         table.deleteBranch(branchName);
         LOG.info("event=procedure_delete_branch table={} branch={}", tableName, branchName);
         return List.of(TypedRow.builder()
@@ -274,10 +291,7 @@ final class PaimonProcedureExecutor {
                     "remove_orphan_files requires a FileStoreTable: " + tableName);
         }
         try {
-            org.apache.paimon.operation.LocalOrphanFilesClean cleaner =
-                    new org.apache.paimon.operation.LocalOrphanFilesClean(
-                            fileStoreTable, cutoff, dryRun);
-            org.apache.paimon.operation.CleanOrphanFilesResult result = cleaner.clean();
+            var result = cleanOrphans(fileStoreTable, cutoff, dryRun);
             long candidates = result.getDeletedFileCount();
             return List.of(TypedRow.builder()
                     .putString("result", dryRun
@@ -288,11 +302,41 @@ final class PaimonProcedureExecutor {
                     .putLong("deleted_bytes", dryRun ? 0L : result.getDeletedFileTotalLenInBytes())
                     .putString("dry_run", String.valueOf(dryRun))
                     .build());
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+                    "Paimon orphan cleanup interrupted; outcome is unconfirmed", interrupted);
         } catch (Exception e) {
             throw new ConnectorException(
                     PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
                     "remove_orphan_files failed for " + tableName + ": " + e.getMessage(), e);
         }
+    }
+
+    /** The SDK tracks candidates and uses deleteQuietly; its count is not a confirmed outcome. */
+    static CleanOrphanFilesResult cleanOrphans(FileStoreTable table, long cutoff, boolean dryRun)
+            throws java.io.IOException, java.util.concurrent.ExecutionException, InterruptedException {
+        var result = new LocalOrphanFilesClean(table, cutoff, dryRun).clean();
+        if (dryRun) {
+            return result;
+        }
+        var paths = result.getDeletedFilesPath();
+        if (paths == null || paths.size() != result.getDeletedFileCount()) {
+            throw new java.io.IOException("Paimon orphan cleanup did not return all candidate paths");
+        }
+        long confirmed = 0;
+        var io = table.fileIO();
+        for (var path : paths) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("Paimon orphan cleanup confirmation interrupted");
+            }
+            if (io.exists(path)) {
+                throw new java.io.IOException("Paimon orphan cleanup incomplete: a candidate is still present"
+                        + " after " + confirmed + " observed absences; no retry was issued");
+            }
+            confirmed++;
+        }
+        return result;
     }
 
     private List<TypedRow> executeResetConsumerProcedure(

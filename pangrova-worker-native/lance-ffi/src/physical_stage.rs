@@ -120,6 +120,19 @@ impl FileStage {
         digest.ok_or_else(|| io::Error::other("Physical local stage has no closed content digest"))
     }
 
+    /// The original completed ordinary encoder retains this single opened
+    /// file throughout bounded provider transfer. Never expose its path.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn open_completed_input(&self) -> std::result::Result<File, String> {
+        self.closed_local_digest().map_err(|error| error.to_string())?;
+        let size = self.size()?;
+        let input = File::open(&self.file).map_err(|error| error.to_string())?;
+        if input.metadata().map_err(|error| error.to_string())?.len() != size {
+            return Err("Original completed physical file extent differs".into());
+        }
+        Ok(input)
+    }
+
     /// Open one existing private file. Callers supply the actual transfer buffer;
     /// neither the reader nor checksum validation allocates a file-sized payload.
     fn transfer(&self) -> std::result::Result<StageTransfer, String> {
@@ -173,6 +186,13 @@ impl FileStage {
             return Err("Transferred stage differs from its closed content digest".into());
         }
         Ok(())
+    }
+
+    // Observed local encoder bytes, including its write-before reservation.
+    // This is a rollover hint only; the same hard stage quota remains authoritative.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        self.quota.used.load(Ordering::Acquire)
     }
 
     pub(crate) fn size(&self) -> std::result::Result<u64, String> {
@@ -357,6 +377,18 @@ pub(crate) struct BoundedStore {
     opened: Arc<AtomicBool>,
 }
 impl BoundedStore {
+    /// Isolated metadata candidate memory owned by one admitted synchronous
+    /// mutation command. The same write-before byte ledger as file staging
+    /// prevents an allocation from exceeding its granted artifact bytes.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) fn private_metadata(object: Path, limit: u64) -> Self {
+        Self {
+            inner: Arc::new(object_store::memory::InMemory::new()),
+            object,
+            quota: Arc::new(Quota { used: AtomicU64::new(0), limit }),
+            opened: Arc::new(AtomicBool::new(false)),
+        }
+    }
     fn claim(&self, location: &Path) -> Result<()> {
         self.require(location)?;
         if self.opened.swap(true, Ordering::AcqRel) {

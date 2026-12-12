@@ -1,0 +1,170 @@
+package org.pangrova.coordinator.query.execution.dispatch.dag.control;
+
+import com.google.protobuf.ByteString;
+import io.substrait.proto.NamedStruct;
+import io.substrait.proto.Plan;
+import io.substrait.proto.PlanRel;
+import io.substrait.proto.ProjectRel;
+import io.substrait.proto.ReadRel;
+import io.substrait.proto.Rel;
+import io.substrait.proto.RelCommon;
+import io.substrait.proto.RelRoot;
+import io.substrait.proto.Type;
+import org.junit.jupiter.api.Test;
+import org.pangrova.generation.api.constants.GenerationOutputTypeIds;
+import org.pangrova.generation.api.dependency.GenerationDependencySet;
+import org.pangrova.generation.api.enums.GenerationEmptyPartitionPolicy;
+import org.pangrova.generation.api.enums.GenerationExecutionKind;
+import org.pangrova.generation.api.enums.GenerationJobState;
+import org.pangrova.generation.api.enums.GenerationPageKind;
+import org.pangrova.generation.api.exception.GenerationSourceUnqualifiedException;
+import org.pangrova.generation.api.graph.GenerationStageGraph.StagePlan;
+import org.pangrova.generation.api.job.GenerationJob;
+import org.pangrova.generation.execution.template.GenerationStageTemplateCodec;
+import org.pangrova.planner.generation.TabularExportPlanBuilder;
+import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
+import org.pangrova.protocol.execution.BoundExecutionPlan;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
+import org.pangrova.protocol.substrait.SubstraitProtocolVersion;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
+import org.pangrova.protocol.v2.ArtifactExecutionKind;
+import org.pangrova.protocol.v2.ArtifactWorkKind;
+import org.pangrova.protocol.v2.ArtifactWriteBinding;
+import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.OperatorBinding;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.TaskRequest;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class RetainedExportReadLayoutTest {
+    private static final String SOURCE = "lake.raw.items";
+    private static final Instant NOW = Instant.parse("2026-12-10T00:00:00Z");
+
+    @Test
+    void actualExportSinkKeepsItsPhysicalReadSchemaRatherThanOutputAlias() throws Exception {
+        var relational = input();
+        var plan = TabularExportPlanBuilder.build(relational.toByteArray());
+        var binding = binding(plan);
+        var split = split(1);
+        var projection = NativeDatasetReadPlanCodec.physicalExportProjection(
+                Plan.parseFrom(plan.planBytes()), List.of(binding));
+        assertThat(projection.requireSplit(split)).containsExactly("id", "predicate");
+        var frozen = new BoundExecutionPlan(plan.planBytes(), List.of(binding));
+        var stage = StagePlan.of(0, 1, GenerationPageKind.RELATIONAL_PARTITION, plan.planBytes(),
+                GenerationStageTemplateCodec.freeze(frozen, List.of()), List.of(SOURCE), List.of("display"), true);
+        RetainedExportReadLayout.freeze(stage, stage.planBytes()).requireLocalSplits(List.of(split, split(2)));
+        assertThat(stage.planBytes()).isEqualTo(plan.planBytes());
+    }
+
+    @Test
+    void oneCurrentLifecycleObservationServesAllOrdinarySourcesInTheClaimedWindow() {
+        var observed = new ArrayList<GenerationJob>();
+        var preparation = new DurableSourceReadPreparation(observed::add, Clock.fixed(NOW, ZoneOffset.UTC),
+                (job, candidates) -> { throw new AssertionError("Ordinary local source needs no receipts"); });
+        var job = job();
+        var first = request(split(1));
+        var second = request(split(2));
+        byte[] originalFirst = first.canonicalBytes();
+        byte[] originalSecond = second.canonicalBytes();
+        preparation.revalidate(job, List.of(first, second));
+        assertThat(observed).containsExactly(job);
+        assertThat(first.canonicalBytes()).isEqualTo(originalFirst);
+        assertThat(second.canonicalBytes()).isEqualTo(originalSecond);
+        // Restored winners/no new local reads do not repeat connector observation.
+        preparation.revalidate(job, List.of());
+        preparation.revalidate(job, List.of(SubmitTaskRequest.from(TaskRequest.newBuilder()
+                .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT).setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli())
+                .build())));
+        assertThat(observed).containsExactly(job);
+    }
+
+    /**
+     * A retained cohort whose plan cannot be read is an evidence gap that a later pass can resolve,
+     * unlike the structural absence of an exact-read Native reader. Keeping the two apart is what
+     * stops the durable dispatcher from cancelling a recoverable job or retrying a hopeless one.
+     */
+    @Test
+    void retainedCohortWithoutItsSourceProjectionStaysDeferredNotTerminal() {
+        var observed = new ArrayList<GenerationJob>();
+        var preparation = new DurableSourceReadPreparation(observed::add, Clock.fixed(NOW, ZoneOffset.UTC),
+                (ignoredJob, ignoredCandidates) -> {
+                    throw new AssertionError("Unreadable projection must not open remote receipt metadata");
+                });
+        var brokenPlan = SubmitTaskRequest.from(TaskRequest.newBuilder()
+                .setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+                .setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli())
+                .setSubstraitPlan(ByteString.copyFrom(new byte[] {(byte) 0xFF, (byte) 0xFF}))
+                .addSplits(exactScopeSplit(1)).build());
+
+        assertThatThrownBy(() -> preparation.revalidate(job(), List.of(brokenPlan)))
+                .isInstanceOf(GenerationSourceUnqualifiedException.class)
+                .hasMessage("Retained export lacks its exact source projection");
+        assertThat(observed).containsExactly(job());
+    }
+
+    private static DataSplit exactScopeSplit(int partition) {
+        return DataSplit.newBuilder().setConnectorId("lance").setSourceId(SOURCE).setSourceSnapshot("1")
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake"))
+                .setFileDetail(FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
+                        .setScanPartition(ScanPartitionDetail.newBuilder().setPartitionId(partition)
+                                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().setVersion(1)
+                                        .setExactRevisionScopeSha256(ByteString.copyFromUtf8("a".repeat(32))))))
+                .build();
+    }
+
+    private static Plan input() {
+        var i64 = Type.newBuilder().setI64(Type.I64.newBuilder()
+                .setNullability(Type.Nullability.NULLABILITY_REQUIRED));
+        var schema = NamedStruct.newBuilder().addAllNames(List.of("id", "predicate"))
+                .setStruct(Type.Struct.newBuilder().addTypes(i64).addTypes(i64));
+        var read = Rel.newBuilder().setRead(ReadRel.newBuilder().setBaseSchema(schema)
+                .setNamedTable(ReadRel.NamedTable.newBuilder().addAllNames(List.of("lake", "raw", "items"))));
+        var project = Rel.newBuilder().setProject(ProjectRel.newBuilder().setInput(read)
+                .setCommon(RelCommon.newBuilder().setEmit(RelCommon.Emit.newBuilder().addOutputMapping(0))));
+        return Plan.newBuilder().setVersion(SubstraitProtocolVersion.build()).addRelations(PlanRel.newBuilder()
+                .setRoot(RelRoot.newBuilder().setInput(project).addNames("display"))).build();
+    }
+
+    private static OperatorBinding binding(org.pangrova.planner.generation.GenerationPlan plan) {
+        return OperatorBinding.newBuilder().setPlanNodeId(plan.planNodeId()).setCapability(plan.capability())
+                .setOutputArtifact(ArtifactWriteBinding.newBuilder().setFormat(plan.format())
+                        .setArtifactType(GenerationOutputTypeIds.TABULAR_EXPORT)
+                        .setTabularOutputSchema(org.pangrova.protocol.substrait.SubstraitRelationLayout.rootSchema(
+                                input().getRelations(0).getRoot()))
+                        .setExecutionKind(ArtifactExecutionKind.ARTIFACT_EXECUTION_KIND_EXPORT)
+                        .setWorkKind(ArtifactWorkKind.ARTIFACT_WORK_KIND_RELATIONAL_PARTITION)).build();
+    }
+
+    private static DataSplit split(int partition) {
+        return DataSplit.newBuilder().setConnectorId("lance").setSourceId(SOURCE).setSourceSnapshot("1")
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake"))
+                .setFileDetail(FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
+                        .setScanPartition(ScanPartitionDetail.newBuilder().setPartitionId(partition)
+                                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().setVersion(1)))).build();
+    }
+
+    private static SubmitTaskRequest request(DataSplit split) {
+        return SubmitTaskRequest.from(TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT)
+                .setDeadlineEpochMs(NOW.plusSeconds(10).toEpochMilli()).addSplits(split).build());
+    }
+
+    private static GenerationJob job() {
+        return new GenerationJob("tenant", "job", "training-dataset/test", GenerationOutputTypeIds.TABULAR_EXPORT,
+                "generation", SOURCE, "1", GenerationExecutionKind.EXPORT,
+                GenerationDependencySet.sourceSnapshotWithOutputSchema(SOURCE, "1", "a".repeat(64)),
+                GenerationEmptyPartitionPolicy.ALLOW_ZERO_ROWS, "s3://bucket/exports", "format", 1, 0,
+                "b".repeat(64), "writer", "", "job", 2, 0, GenerationJobState.RUNNING, 0, NOW, NOW, NOW);
+    }
+}

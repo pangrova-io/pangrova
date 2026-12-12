@@ -1,8 +1,9 @@
 package org.pangrova.coordinator.task;
 
 import org.pangrova.coordinator.enums.ScheduledTaskState;
+import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.query.api.journal.PhysicalWriteIssuance;
+import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.query.api.journal.TaskIssuance;
 import org.pangrova.query.api.lifecycle.QueryOperation;
@@ -29,7 +30,7 @@ import org.pangrova.scheduler.api.speculation.TaskDuration;
  * Local publication is serialized with issuance sealing; transport operations run outside that gate.
  */
 @ThreadSafe
-public class CoordinatorTaskTracker {
+public class CoordinatorTaskTracker implements CompactionTaskDispatch, CompactionTaskReports {
 
     private final ConcurrentHashMap<String, ConcurrentHashMap<String, TaskStateMachine>> queryTasks =
             new ConcurrentHashMap<>();
@@ -45,9 +46,14 @@ public class CoordinatorTaskTracker {
     private final Object drainRetirementLock = new Object();
 
     /** Atomic task identity used for status fencing and optional speculative cloning. */
-    private final TaskIdentityRegistry taskIdentityStore = new TaskIdentityRegistry();
+    private final TaskIdentityRegistry taskIdentityStore;
 
     public CoordinatorTaskTracker() {
+        this(new TaskIdentityRegistry());
+    }
+
+    CoordinatorTaskTracker(TaskIdentityRegistry taskIdentityStore) {
+        this.taskIdentityStore = java.util.Objects.requireNonNull(taskIdentityStore);
         taskIdentityStore.onConnectorOperationExit(this::notifyQueryDrainProgress);
     }
 
@@ -241,6 +247,20 @@ public class CoordinatorTaskTracker {
         var state = findStateMachine(queryId, taskId);
         return state != null && state.getState() == ScheduledTaskState.RUNNING
                 ? taskIdentityStore.liveReadTarget(taskId, queryId) : null;
+    }
+
+    /** Dataset may publish its accepted Flight receipt only while the exact issued result is undrained. */
+    public boolean retainsDirectReadResult(SubmitTaskRequest request, WorkerInfo worker) {
+        return taskIdentityStore.retainsDirectReadResult(request, worker);
+    }
+
+    /** Original read-only history proof may observe an entered attempt before its network ACK. */
+    public IssuedTask enteredHistoryReadTarget(String queryId, String taskId) {
+        var issued = taskIdentityStore.liveReadTarget(taskId, queryId);
+        if (issued == null) return null;
+        var original = issued.request().taskRequest();
+        return original.getSplitsCount() == 1 && original.getSplits(0).hasFileDetail()
+                && original.getSplits(0).getFileDetail().hasLanceRealtimeHistory() ? issued : null;
     }
 
     /** Returns the most recently started task identity, when available. */
@@ -445,13 +465,77 @@ public class CoordinatorTaskTracker {
             queryDrainProgressListeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     private void notifyQueryDrainProgress(String queryId) {
+        completeRealtimeInitialWriteDrain(queryId);
         if (taskIdentityStore.queryOperationsDrained(queryId)) {
             queryDrainProgressListeners.forEach(listener -> listener.accept(queryId));
         }
     }
 
+    /** Seals only the actual successful original realtime v1 Worker roster, not the parent lifetime. */
+    @org.pangrova.common.api.annotation.Internal
+    public RealtimeInitialWriteDrain sealRealtimeInitialWrite(String queryId, String taskId, String workerId) {
+        var wait = taskIdentityStore.sealRealtimeInitialWrite(queryId, taskId,
+                java.util.Objects.requireNonNull(workerId, "Original realtime write Worker"));
+        wait.completion().whenComplete((ignored, failure) -> taskIdentityStore.forgetRealtimeInitialWriteDrain(
+                queryId, wait));
+        completeRealtimeInitialWriteDrain(queryId);
+        return wait;
+    }
+
+    /** Seals only this optional CREATE control continuation, not ordinary task issuance. */
+    @org.pangrova.common.api.annotation.Internal
+    public void closeRealtimeInitialWrites() {
+        for (var wait : taskIdentityStore.closeRealtimeInitialWrites()) {
+            wait.completion.completeExceptionally(
+                    new IllegalStateException("Original realtime CREATE continuation is closed"));
+        }
+    }
+
+    /** Guards an already-settled continuation that sat in the original executor queue during shutdown. */
+    @org.pangrova.common.api.annotation.Internal
+    public void requireOpenRealtimeInitialWrites() {
+        taskIdentityStore.requireOpenRealtimeInitialWrites();
+    }
+
+    private void completeRealtimeInitialWriteDrain(String queryId) {
+        var wait = taskIdentityStore.settledRealtimeInitialWrite(queryId);
+        // No continuation runs under the identity lock. The production caller schedules
+        // its already-admitted control work outside this report/notification call stack.
+        if (wait != null) wait.completion.complete(null);
+    }
+
+    /** Process-local wait, never durable proof or a new admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public static final class RealtimeInitialWriteDrain {
+        private final long deadlineEpochMs;
+        private final CompletableFuture<Void> completion = new CompletableFuture<>();
+
+        RealtimeInitialWriteDrain(long deadlineEpochMs) {
+            this.deadlineEpochMs = deadlineEpochMs;
+        }
+
+        public long deadlineEpochMs() {
+            return deadlineEpochMs;
+        }
+
+        /** Releases the original wait on terminal query, deadline or rejected continuation. */
+        public void abandon(Throwable failure) {
+            completion.completeExceptionally(failure);
+        }
+
+        /** Only the tracker can confirm physical drain. */
+        public CompletableFuture<Void> completion() {
+            return completion.copy();
+        }
+    }
+
+    /** Retains the listener's original host context until the actual query operations drain. */
     public void addQueryDrainProgressListener(java.util.function.Consumer<String> listener) {
-        queryDrainProgressListeners.add(java.util.Objects.requireNonNull(listener));
+        var callback = java.util.Objects.requireNonNull(listener);
+        var host = ConnectorServiceLease.captureHostContext();
+        // Connector-owned SDK permits may exit inside a private loader. A
+        // Coordinator listener remains owned by its original registrant.
+        queryDrainProgressListeners.add(queryId -> host.run(() -> callback.accept(queryId)));
     }
 
     /** Returns whether this exact report still owns a required publication or observer retry. */
@@ -543,6 +627,12 @@ public class CoordinatorTaskTracker {
                 new java.util.TreeMap<String, org.pangrova.query.api.journal.ManagedSourceReadSet.Membership>();
         String tenant = request.getSecurity().getTenantId();
         for (var split : request.getSplitsList()) {
+            if (split.hasFileDetail() && split.getFileDetail().hasLanceRealtimeHistory()) {
+                addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                        split.getFileDetail().getLanceRealtimeHistory().getStage().getAcceptedBase(),
+                        split.getCatalog()), tenant);
+                continue;
+            }
             if (!split.getFileDetail().hasScanPartition()
                     || !split.getFileDetail().getScanPartition().hasAcceptedSnapshot()) continue;
             addManagedSourceRead(memberships, org.pangrova.protocol.source.SourceSnapshotCodec.decode(
@@ -613,6 +703,32 @@ public class CoordinatorTaskTracker {
 
     /** Conservative entered boundary: a throw after this point still requires Worker seal/drain evidence. */
     public void enterTaskDispatch(SubmitTaskRequest request) { taskIdentityStore.enterDispatch(request); }
+
+    /** True when the exact original transport was already acknowledged or physically drained. */
+    public boolean originalDispatchAcknowledged(String taskId) {
+        return taskIdentityStore.originalDispatchAcknowledged(taskId);
+    }
+
+    /** Reopens the exact retained task and enters transport without double placement grants. */
+    public boolean beginOriginalDispatch(SubmitTaskRequest request, WorkerInfo worker) {
+        String taskId = request.taskRequest().getAttempt().getTaskId();
+        synchronized (drainRetirementLock) {
+            if (taskIdentityStore.originalDispatchAcknowledged(taskId)) return false;
+            var retained = getTaskRequest(taskId);
+            if (retained == null) {
+                prepareTaskDispatch(request, worker);
+            } else if (!retained.equals(request)) {
+                throw new IllegalStateException("Local original task differs from its durable request");
+            }
+            return taskIdentityStore.beginOriginalDispatch(request, worker);
+        }
+    }
+
+    /** Only an exact positive acknowledgement settles transport admission, never stage output or physical exit. */
+    public void finishOriginalDispatch(SubmitTaskRequest request, boolean acknowledged) {
+        taskIdentityStore.finishOriginalDispatch(request, acknowledged);
+        notifyQueryDrainProgress(request.taskRequest().getAttempt().getQueryOrJobId());
+    }
 
     public List<IssuedTask> sealQueryIssuance(String queryId) { return taskIdentityStore.sealQuery(queryId); }
 

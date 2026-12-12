@@ -47,7 +47,8 @@ class Bm25CorpusLease final {
   const std::string& objectId() const noexcept { return object_id_; }
   uint64_t documentCount() const noexcept { return statistics_->documentCount(); }
   static Bm25EligibleQuery prepare(std::shared_ptr<const Bm25CorpusLease> corpus,
-      const std::vector<std::string>& tokens, double k1, double b);
+      const std::vector<std::string>& tokens, double k1, double b,
+      const std::function<void()>& checkpoint = {});
 
  private:
   const ArtifactGenerationScope generation_;
@@ -81,7 +82,8 @@ class Bm25EligibleSource final {
   uint64_t eligibleCount() const noexcept { return eligibility_.eligibleCount(); }
   const ArtifactSourceScope& scope() const noexcept { return eligibility_.scope(); }
   const std::string& postingsObjectId() const noexcept { return postings_object_id_; }
-  resource::OwnerVector<EligibleBm25Row> search(Bm25EligibleQuery& query, uint64_t limit) const;
+  resource::OwnerVector<EligibleBm25Row> search(Bm25EligibleQuery& query, uint64_t limit,
+      const std::function<void()>& checkpoint = {}) const;
 
  private:
   const std::string postings_object_id_;

@@ -42,7 +42,7 @@ import org.pangrova.file.api.profile.StorageProfileRevision;
 import org.pangrova.file.api.space.FileSpace;
 import org.pangrova.file.api.space.FileSpaceLookup;
 import org.pangrova.filesystem.api.profile.StorageProfile;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
 import org.pangrova.security.api.authorization.FileSpaceAccessControl;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
@@ -54,10 +54,10 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Canonical route survives actual Coordinator issuance and Worker verification, including mixed-release readers. */
 class FileSpaceStorageRouteTest {
     private static final String HOST = "oss-file.example.test";
-    private static final String SECRET = "file-route-test";
+    static final String SECRET = "file-route-test";
     private static final String PROFILE_ID = "00000000-0000-0000-0000-000000000001";
     private static final UUID SPACE_ID = UUID.fromString("00000000-0000-0000-0000-000000000002");
-    private static final long NOW = 1_000L;
+    static final long NOW = 1_000L;
     private static final long EXPIRY = NOW + Duration.ofMinutes(5).toMillis();
     private static final UserIdentity USER = new UserIdentity("alice", Set.of(),
             Map.of("tenant_id", "tenant-a"), Instant.EPOCH);
@@ -177,8 +177,17 @@ class FileSpaceStorageRouteTest {
     }
 
     static FileAccessGrant issue(StorageProfile profile, FileSpaceType type, String operation) {
+        return issue(profile, type, operation, NOW);
+    }
+
+    static FileAccessGrant issue(StorageProfile profile, FileSpaceType type, String operation, long now) {
+        return issue(profile, type, operation, now, "oss://test-bucket/files");
+    }
+
+    static FileAccessGrant issue(StorageProfile profile, FileSpaceType type, String operation, long now,
+            String storageLocation) {
         var space = new FileSpace(SPACE_ID, type, "media", "raw", "landing", true,
-                profile.name(), "oss://test-bucket/files", "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
+                profile.name(), storageLocation, "", false, "", "alice", Instant.EPOCH, Instant.EPOCH);
         FileSpaceLookup spaces = new FileSpaceLookup() {
             @Override public Optional<FileSpace> find(UUID id) {
                 return SPACE_ID.equals(id) ? Optional.of(space) : Optional.empty();
@@ -201,7 +210,7 @@ class FileSpaceStorageRouteTest {
             @Override public void checkCanWriteStage(UserIdentity user, String catalog, String schema, String name) {}
             @Override public void checkCanReadVolume(UserIdentity user, String catalog, String schema, String name) {}
         };
-        var context = new FileSpaceAccessService.FileSpaceAccessContext("", Duration.ofMinutes(5), () -> NOW,
+        var context = new FileSpaceAccessService.FileSpaceAccessContext("", Duration.ofMinutes(5), () -> now,
                 () -> List.of("http://worker.test"), new FileGrantAudit(event -> {}), SECRET, authority);
         var service = new FileSpaceAccessService(spaces, name -> name.equals(profile.name())
                 ? Optional.of(new StorageProfileRevision(profile, PROFILE_ID, 1)) : Optional.empty(), access, context);

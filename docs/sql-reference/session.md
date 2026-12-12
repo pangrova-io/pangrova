@@ -48,11 +48,11 @@ behavior and does not install the SQL session lifecycle endpoint.
 New sessions are admitted by a serialized PostgreSQL tenant authority,
 with at most eight active sessions per principal and 128 per tenant. Closing or
 expiration releases capacity; retrying an exact keyed open does not allocate
-capacity. Exhausted capacity returns `SQL_SESSION_ACTIVE_QUOTA` (HTTP 429).
+capacity. Exhausted capacity returns `SESSION_ACTIVE_QUOTA` (HTTP 429).
 The original accepted expiry fixes a seven-day receipt replay horizon.
 Existing pre-policy receipts retain their previous unbounded replay contract.
 The policy does not physically delete historical identities or receipts, and an
-elapsed horizon returns `SQL_SESSION_RECEIPT_EXPIRED` (HTTP 410) without
+elapsed horizon returns `SESSION_RECEIPT_EXPIRED` (HTTP 410) without
 reissuing an open key or session ID. After the deadline, the session store
 checks expiry before comparing an accepted open key or SET operation with
 its original parameters. Before the deadline, changed parameters still

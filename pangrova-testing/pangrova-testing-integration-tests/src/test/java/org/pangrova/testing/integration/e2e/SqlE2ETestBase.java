@@ -296,6 +296,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             materializationCatalog;
     private static volatile org.pangrova.security.api.authorization.AccessControl featureAccessControl;
     private static volatile boolean durableStorageProfileScenario;
+    private static volatile org.pangrova.governance.runtime.lineage.LineageEventEmitter
+            scenarioLineageEmitter;
     private static volatile org.pangrova.security.api.authorization.AccessControl currentAccessControl;
     private static volatile org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordinator
             sharedGeneratedValueCoordinator;
@@ -623,6 +625,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         if (resultBufferExecutor != null) resultBufferExecutor.shutdownNow();
         if (asyncQueryExecutor != null) asyncQueryExecutor.shutdownNow();
         if (asyncQueryDeadlines != null) asyncQueryDeadlines.shutdownNow();
+        closeQuietly(takeScenarioLineageEmitter(), "lineage_emitter");
         if (coordinatorResultBuffer != null) coordinatorResultBuffer.close();
         if (metadataBootstrap != null) {
             try {
@@ -857,6 +860,36 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         rebuildQueryPipeline();
     }
 
+    /** Installs a scenario's lineage emitter so terminal facts reach the governance backend. */
+    protected static void configureLineageBackend(org.pangrova.governance.api.lineage.LineageBackend backend) {
+        var retired = takeScenarioLineageEmitter();
+        scenarioLineageEmitter = new org.pangrova.governance.runtime.lineage.LineageEventEmitter(
+                java.util.Objects.requireNonNull(backend, "E2E lineage backend must not be null"));
+        try {
+            rebuildQueryPipeline();
+        } finally {
+            closeQuietly(retired, "lineage_emitter");
+        }
+    }
+
+    /** Retires the scenario's lineage emitter and rebuilds the audit wiring without lineage. */
+    protected static void clearLineageBackend() {
+        var retired = takeScenarioLineageEmitter();
+        try {
+            rebuildQueryPipeline();
+        } finally {
+            closeQuietly(retired, "lineage_emitter");
+        }
+    }
+
+    /** Detaches the scenario emitter so its owner retires it once no pipeline references it. */
+    private static org.pangrova.governance.runtime.lineage.LineageEventEmitter
+            takeScenarioLineageEmitter() {
+        var retired = scenarioLineageEmitter;
+        scenarioLineageEmitter = null;
+        return retired;
+    }
+
     private static void startQueryMaintenance() {
         if (terminalCleanupTimer == null) {
             terminalCleanupTimer = org.pangrova.common.concurrency.ManagedExecutorFactory
@@ -936,7 +969,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                             metadataDataSourcePool));
         }
         var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
-                auditEmitter, queryAudit, null, dispatcher, null);
+                auditEmitter, queryAudit, scenarioLineageEmitter, dispatcher, null);
         return new QueryManagerContext(
                 dispatcher,
                 TRACING_PROVIDER,
@@ -2223,7 +2256,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 }));
         workerAdmissionIncarnation = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(
                 java.nio.file.Path.of(org.pangrova.testing.nativefixture.TestShuffleServiceConfig.admissionDirectory()));
-        TaskManager manager = new TaskManager(deps, WORKER_ID, 0.0, workerAdmissionIncarnation);
+        TaskManager manager = new TaskManager(deps, WORKER_ID, workerAdmissionIncarnation,
+                org.pangrova.worker.task.TaskLifecycleMetrics.disabled());
         manager.requireControlEpochHandshake();
         manager.observeControlEpoch(requireE2ECoordination().getCurrentEpoch());
         workerCleanupTimer = (java.util.concurrent.ScheduledThreadPoolExecutor)
@@ -2307,6 +2341,16 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
     // Wiring helpers (each ≤ 20 lines, single responsibility)
     // -----------------------------------------------------------------------
 
+    private static void validateGeneratedReadSnapshot(org.pangrova.generation.api.job.GenerationJob job) {
+        var catalogs = metadataBootstrap.catalogRegistry();
+        var accessors = new org.pangrova.coordinator.indexing.connector.ConnectorAccessorResolver(catalogs);
+        try (var compilation = new org.pangrova.coordinator.task.ConnectorMetadataCompilation()) {
+            new org.pangrova.coordinator.indexing.ddl.ArtifactSnapshotPinValidator(sharedArtifactBuildStore,
+                    catalogs, session -> accessors.forSession(session).resolveSnapshotPinProvider(), compilation)
+                    .validate(job);
+        }
+    }
+
     private static QueryDispatcher buildQueryDispatcher() {
         // Match production DML routing: compile the parsed statement once and
         // preserve its write mode, partition binding, and execution ownership.
@@ -2332,22 +2376,16 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                         metadataBootstrap.catalogRegistry()) : featureAccessControl;
         var embeddingRegistry = new org.pangrova.persistence.ai.postgresql.embedding.JdbcEmbeddingModelRegistry(
                 java.util.Objects.requireNonNull(
-                        stateStoreDataSource, "E2E PostgreSQL state store must be initialized"),
-                E2eCurrentAuthority.MODEL_ADMIN_ROLE, E2eCurrentAuthority.MODEL_USAGE_ROLE);
+                        stateStoreDataSource, "E2E PostgreSQL state store must be initialized"));
         embeddingRegistry.validateSchema();
         TaskScheduler scheduler = new TaskScheduler(new LoadBalancedStrategy(), ignoredTenantForPlacement -> java.util.Optional.empty());
         sharedGeneratedValueCoordinator = E2eCurrentAuthority.generatedValues(new E2eCurrentAuthority.GeneratedServices(
                 stateStoreDataSource, metadataBootstrap.catalogRegistry(), sharedArtifactBuildStore,
                 sharedWriteCommitJournal, workerManager, scheduler, embeddingRegistry,
-                tempDir.resolve("generated-artifacts").toUri().toString()));
+                tempDir.resolve("generated-artifacts").toUri().toString(), currentAccessControl));
         var generatedCoordinator = sharedGeneratedValueCoordinator;
-        generatedCoordinator.bindSourceCompiler((sql, actor) -> {
-            QueryDispatcher dispatcher = queryDispatcherRef.get();
-            if (dispatcher == null) {
-                throw new IllegalStateException("QueryDispatcher not initialized for generated input compilation");
-            }
-            return dispatcher.compileAuthorizedRelation(sql, actor);
-        });
+        generatedCoordinator.bindSourceCompiler(
+                org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler.fromDispatcher(queryDispatcherRef::get));
         sharedWriteAuthoritySupplier = generatedCoordinator::writeAuthority;
         var statementDispatcher = buildStatementDispatcher(
                 dmlDispatch, queryDispatcherRef, taskTracker, resultSvc,
@@ -2374,7 +2412,8 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                         sharedArtifactBuildStore),
                 new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(
                         sharedArtifactBuildStore,
-                        ModelAuthorityFixtures.artifacts().generatedPublications(stateStoreDataSource)));
+                        ModelAuthorityFixtures.artifacts().generatedPublications(stateStoreDataSource),
+                        SqlE2ETestBase::validateGeneratedReadSnapshot));
         var queryDispatcher = new QueryDispatcher(
                 deps, statementDispatcher, null, sharedWriteAuthoritySupplier);
         queryDispatcher.setWriteCommitTracker(writeCommitTracker);
@@ -2466,9 +2505,13 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                                     ModelAuthorityFixtures.artifacts().stages(
                                             stateStoreDataSource),
                                     ModelAuthorityFixtures.artifacts().exchanges(stateStoreDataSource),
+                                    ModelAuthorityFixtures.artifacts().multipart(stateStoreDataSource),
                                     java.util.Objects.requireNonNull(sharedQueryDispatcher,
                                             "shared QueryDispatcher must be initialized").dagEngine(),
-                                    SqlE2ETestBase::validateArtifactSnapshot),
+                                    SqlE2ETestBase::validateArtifactSnapshot, (job, candidates) -> {
+                                        throw new IllegalStateException(
+                                                "This harness has no retained training receipt lifecycle");
+                                    }),
                             new org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings(
                                     Duration.ofMinutes(2), Duration.ofSeconds(5), 32),
                             new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory());
@@ -2542,7 +2585,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
             }
 
             var indexAwareSplitFetcher = new org.pangrova.coordinator.indexing.IndexAwareSplitFetcher(
-                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore);
+                    metadataBootstrap.catalogRegistry(), sharedIndexingBootstrap.getSplitFilter(), indexMetadataStore, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
 
             LOG.info("event=index_infrastructure_initialized_in_e2e executor_type={} pruning=enabled",
                     indexExecutor.getClass().getSimpleName());
@@ -2656,7 +2699,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
-                        ddlExecutor, dmlDispatch, SqlE2ETestBase::buildSqlCompiler));
+                        ddlExecutor, dmlDispatch, (sql, session) -> queryDispatcherRef.get().compileCtasSource(sql, session)));
         // Views
         tasks.put(org.pangrova.parser.api.ast.statement.CreateViewStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CreateViewTask(catalog));
@@ -2721,7 +2764,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 new org.pangrova.coordinator.query.execution.dispatch.task.file.RemoveStageTask(
                         fileAccess, fileClient, fileClient));
         if (featureAccessControl != null) {
-            var aiStores = org.pangrova.persistence.ai.postgresql.controlplane.AiInfrastructureStores.jdbc(
+            var aiStores = org.pangrova.persistence.ai.postgresql.controlplane.DataCatalogStores.jdbc(
                     stateStoreDataSource, ModelAuthorityFixtures.artifacts().builds(stateStoreDataSource));
             var exports = new org.pangrova.coordinator.feature.DurableFeatureExportService(
                     aiStores.catalogExports(),
@@ -2782,9 +2825,10 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
         org.pangrova.server.coordinator.assembly.materialization.MaterializationDdlRegistrar.register(
                 factory, repository, catalog,
                 metadataBootstrap.catalogRegistry(), e2eCoordinationService,
-                java.util.Objects.requireNonNull(sharedDdlExecutor),
-                (sm, session, stmt) -> java.util.Objects.requireNonNull(sharedQueryDispatcher)
-                        .startDmlStatement(sm, stmt, session),
+                new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
+                        java.util.Objects.requireNonNull(sharedDdlExecutor),
+                        (sm, session, stmt) -> sharedQueryDispatcher.startDmlStatement(sm, stmt, session),
+                        (sql, session) -> sharedQueryDispatcher.compileCtasSource(sql, session)),
                 SqlE2ETestBase::buildSqlCompiler,
                 stateStoreDataSource, currentAccessControl);
         dispatcher.registerFactory(factory);

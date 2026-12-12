@@ -24,6 +24,60 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Qualified compaction stage
+
+The optional JVM compaction stage is installed only for an explicitly qualified
+Worker deployment. The stage service has an independently provisioned credential
+and an explicit trust root; neither the normal cluster HTTP credential nor
+the JVM's global TLS trust store substitutes for them.
+
+Set `worker.compaction.stage.roles` to the comma-separated stage roles that this
+Worker is provisioned to execute. The installed roles are `paimon`,
+`paimon-fixed-mow`, `iceberg-ordinary`, `iceberg-native-sort` and
+`iceberg-delete-aware`. The default selection is `paimon`. Each selected role
+also requires its matching Coordinator stage authority and the original catalog
+deployment. The Worker rejects unknown or duplicate selections at startup.
+
+The admitted JVM working-set grant is reserved in full from the existing node,
+global memory and tenant budgets before the stage is visible to the Worker
+executor. The allowance stays reserved until the task's real resources have
+joined. It is not a measurement of Native memory consumption. Provision the
+Worker JVM with enough heap for its concurrent stage grants and runtime
+headroom, and size the node and global memory budgets for both regular
+execution and maintenance reservations. The Worker rejects an unavailable
+full grant rather than partially admitting a maintenance task.
+
+Cancelling a stage task interrupts the Worker runner **and** delivers the request
+to the connector through the stage lease, because a format SDK can run part of a
+rewrite on an executor the interrupted thread never joins. The lease therefore has
+a required cancellation entry point that every provider states explicitly, and the
+Paimon stage forwards it to the cooperative checkpoint of its live SDK writer. A
+cancelled stage never returns a staged receipt, so nothing it produced can be
+published. Delivery is cooperative: the Worker reports `CANCELLED` only after the
+lease has actually closed, and a cancellation request is safe to repeat or to
+deliver while the lease is already being retired.
+
+A Native rewrite role transfers its staged output through the object-store accessor
+providers installed in this Worker process. The deployment therefore owns one accessor
+factory, hands it to the stage backend, and retires it with that backend. Only the
+exact accepted source receipts cross the JNI boundary; no provider credential or second
+storage owner does. A role that needs a storage type this Worker does not install fails
+its output transfer instead of selecting another route.
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `worker.compaction.stage.enabled` | bool | `false` | Install the qualified stage resources before Worker startup |
+| `worker.compaction.stage.roles` | CSV | `paimon` | Exact installed roles selected for this Worker |
+| `worker.compaction.stage.control-origin` | string | — | Dedicated Coordinator HTTPS origin |
+| `worker.compaction.stage.root-ca` | string | — | Absolute path to the PEM roots for the stage HTTPS service |
+| `worker.compaction.stage.peer-credential-file` | string | — | Absolute path to the independently provisioned Worker-incarnation credential |
+| `worker.compaction.stage.directory` | string | — | Existing absolute directory for stage drafts |
+| `worker.compaction.stage.max-file-bytes` | long | 1073741824 | Maximum bytes in one draft file |
+| `worker.compaction.stage.max-spool-bytes` | long | 4294967296 | Maximum draft bytes per active stage |
+| `worker.compaction.stage.max-concurrent` | int | 1 | Maximum concurrently executing stages |
+| `worker.compaction.stage.queue-capacity` | int | 1 | Maximum queued stages |
+
+
 ## worker (root)
 
 | Key | Type | Default | Description |
@@ -355,6 +409,12 @@ responses, a still-present upload and an uncertain probe remain held. Closed
 upload evidence never proves absence or deletion of completed FILE content.
 
 SQL file spaces discover their own `ObjectStoreAccessorProvider` implementations.
+The separately linked private Native OSS qualification can use an operator-owned
+absolute PEM trust bundle via the Worker process environment
+`PANGROVA_NATIVE_OSS_CA_BUNDLE`. Unset selects the normal transport CA store.
+This does not activate public OSS Native I/O or accept task-supplied trust;
+certificate and hostname verification remain mandatory.
+
 The standard Worker installs LOCAL, S3 and OSS file-space accessors through the
 shared filesystem SPI. The current governed COPY stage listener still requires
 its managed S3 cohort; ordinary FILE access or an OSS Blob factory does not
@@ -529,6 +589,11 @@ every `min(60, worker.task.result-retention-seconds)` seconds; cleanup occurs on
 the retention age is exceeded. This setting does not extend result authorization deadlines
 or impose a new timeout on running tasks. Resource release must succeed before registry removal.
 The timer is closed with the task subsystem, including partial bootstrap failure.
+The registry also owns per-query live task membership, so a terminal transition retires that
+query's execution-owner fence without scanning every tracked task.
+Terminal truth comes from the task state transition table alone: drain, cleanup, admission
+sealing and executor release all read it, so a state with no declared successor is terminal
+everywhere and an undeclared state fails fast instead of being treated as terminal.
 
 ### External connector plugins
 

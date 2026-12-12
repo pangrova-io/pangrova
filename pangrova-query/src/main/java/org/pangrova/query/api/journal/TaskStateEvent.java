@@ -1,8 +1,11 @@
 package org.pangrova.query.api.journal;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.common.crypto.Sha256Digests;
 
+import java.util.Arrays;
 import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Immutable journal event for task state transitions.
@@ -52,14 +55,59 @@ public record TaskStateEvent(
         if (reportAuthority != null && (issuance != null || workerId == null || context.coordinatorId() == null)) {
             throw new IllegalArgumentException("A Worker report requires its exact issuing owner");
         }
+        if (reportAuthority != null && reportAuthority.compactionOutput() != null
+                && (!"FINISHED".equals(state) || reportSequence <= 0)) {
+            throw new IllegalArgumentException("Compaction stage output requires its successful terminal event");
+        }
     }
 
     /** Original issuing grant carried by the validated task attempt. */
-    public record ReportAuthority(String ownerIncarnation, long fencingToken) {
+    public record ReportAuthority(String ownerIncarnation, long fencingToken, CompactionOutput compactionOutput) {
+        public ReportAuthority(String ownerIncarnation, long fencingToken) {
+            this(ownerIncarnation, fencingToken, null);
+        }
+
         public ReportAuthority {
             if (Objects.requireNonNull(ownerIncarnation, "ownerIncarnation").isBlank() || fencingToken <= 0) {
                 throw new IllegalArgumentException("Invalid Worker report execution grant");
             }
+        }
+    }
+
+    /** Immutable exact output projection and original canonical report bytes, not a drain or publication. */
+    public record CompactionOutput(UUID issuanceEventId, String outputInventorySha256, String receiptReference,
+            int outputFiles, long outputBytes, byte[] canonicalReport) {
+        private static final int MAX_REPORT_BYTES = 65_536;
+
+        public CompactionOutput {
+            Objects.requireNonNull(issuanceEventId);
+            Sha256Digests.requireSha256(outputInventorySha256, "staged inventory");
+            Objects.requireNonNull(receiptReference);
+            Objects.requireNonNull(canonicalReport);
+            if (receiptReference.isBlank() || receiptReference.length() > MAX_REPORT_BYTES
+                    || outputFiles < 0 || outputBytes < 0
+                    || outputFiles == 0 && outputBytes != 0
+                    || canonicalReport.length == 0 || canonicalReport.length > MAX_REPORT_BYTES) {
+                throw new IllegalArgumentException("Invalid bounded compaction stage output");
+            }
+            canonicalReport = canonicalReport.clone();
+        }
+
+        @Override public byte[] canonicalReport() { return canonicalReport.clone(); }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof CompactionOutput output && issuanceEventId.equals(output.issuanceEventId)
+                    && outputInventorySha256.equals(output.outputInventorySha256)
+                    && receiptReference.equals(output.receiptReference)
+                    && outputFiles == output.outputFiles && outputBytes == output.outputBytes
+                    && Arrays.equals(canonicalReport, output.canonicalReport);
+        }
+
+        @Override
+        public int hashCode() {
+            return 31 * Objects.hash(issuanceEventId, outputInventorySha256, receiptReference, outputFiles, outputBytes)
+                    + Arrays.hashCode(canonicalReport);
         }
     }
 }

@@ -44,12 +44,10 @@ public final class QueryProfileService {
     private QueryProfile buildProfile(QueryAuditRecord record) {
         List<OperatorStatsSource.Attempt> attempts = operatorStats == null
                 ? List.of() : operatorStats.attemptStats(record.queryId());
-        var timing = new TimingBreakdown(record.wallTimeMs(), record.cpuTimeMs(),
-                record.inputRows(), record.outputRows());
-        var memory = new MemoryUsage(record.peakMemoryBytes(), record.spilledBytes(), record.inputBytes(),
-                record.outputBytes(), record.shuffleReadBytes(), record.shuffleWriteBytes());
+        var totals = new ProfileTotals(record.wallTimeMs(), record.nativeCpuTimeMs(),
+                record.nativeSpilledBytes(), record.outputRows());
         return new QueryProfile(record.queryId(), record.sql(), record.success(),
-                attempts, timing, memory, !attempts.isEmpty(),
+                attempts, totals, !attempts.isEmpty(),
                 operatorStats == null ? null : operatorStats.executionGraph(record.queryId()));
     }
 
@@ -59,8 +57,7 @@ public final class QueryProfileService {
             String sql,
             boolean success,
             List<OperatorStatsSource.Attempt> attempts,
-            TimingBreakdown timing,
-            MemoryUsage memory,
+            ProfileTotals totals,
             boolean telemetryAvailable,
             OperatorStatsSource.ExecutionGraph executionGraph) {
         public QueryProfile {
@@ -68,19 +65,13 @@ public final class QueryProfileService {
         }
     }
 
-    /** Timing recorded by the query audit owner. */
-    public record TimingBreakdown(
-            long totalWallMs,
-            long totalCpuMs,
-            long inputRows,
-            long outputRows) {}
-
-    /** Memory and I/O counters recorded by the query audit owner. */
-    public record MemoryUsage(
-            long peakMemoryBytes,
-            long spilledBytes,
-            long inputBytes,
-            long outputBytes,
-            long shuffleReadBytes,
-            long shuffleWriteBytes) {}
+    /**
+     * Query totals the Coordinator proved. An absent counter was never measured: Native totals cover only the
+     * attempt telemetry retained for this query, and a quantity with no provable source is absent by design.
+     */
+    public record ProfileTotals(
+            long wallTimeMs,
+            Long nativeCpuTimeMs,
+            Long nativeSpilledBytes,
+            Long outputRows) {}
 }

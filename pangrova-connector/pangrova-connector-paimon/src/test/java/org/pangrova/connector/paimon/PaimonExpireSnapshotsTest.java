@@ -70,6 +70,14 @@ class PaimonExpireSnapshotsTest {
     }
 
     @Test
+    void snapshotExpirationDeclaresCountRange() {
+        var handle = metadata.getTableHandle(null,
+                new org.pangrova.connector.api.metadata.table.SchemaTableName("db", "test_expire"));
+        assertThat(metadata.snapshotExpirationArgumentPolicy(null, handle)).contains(
+                org.pangrova.connector.api.metadata.SnapshotExpirationArgumentPolicy.countRange());
+    }
+
+    @Test
     void unknownTagsAreRetainedWithoutConferringOwnerIdentityAfterRestart() throws Exception {
         commitData(0);
         FileStoreTable table = (FileStoreTable) catalog.getTable(tableId);

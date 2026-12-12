@@ -190,11 +190,13 @@ public class AuthenticationManager implements AutoCloseable {
         state.totalLatencyMs.addAndGet(latencyMs);
         if (result.success()) {
             state.successCount.incrementAndGet();
-            // CAS loop: atomically reset to HEALTHY snapshot
-            HealthSnapshot current = state.health.get();
-            if (current.consecutiveFailures() > 0 || current.status() != AuthenticatorHealthStatus.HEALTHY) {
-                state.health.set(HealthSnapshot.healthy());
-            }
+            HealthSnapshot oldSnap;
+            do {
+                oldSnap = state.health.get();
+                if (oldSnap.consecutiveFailures() == 0 && oldSnap.status() == AuthenticatorHealthStatus.HEALTHY) {
+                    break;
+                }
+            } while (!state.health.compareAndSet(oldSnap, HealthSnapshot.healthy()));
             LOG.info("event=authentication_success authenticator={} clientIp={} latencyMs={}",
                     authName, clientIp, latencyMs);
         } else {
@@ -275,9 +277,14 @@ public class AuthenticationManager implements AutoCloseable {
 
     private void updateHealthState(Authenticator auth, AuthenticatorState state, boolean healthy) {
         if (healthy) {
-            HealthSnapshot oldSnap = state.health.get();
+            HealthSnapshot oldSnap;
+            do {
+                oldSnap = state.health.get();
+                if (oldSnap.status() == AuthenticatorHealthStatus.HEALTHY) {
+                    break;
+                }
+            } while (!state.health.compareAndSet(oldSnap, HealthSnapshot.healthy()));
             if (oldSnap.status() != AuthenticatorHealthStatus.HEALTHY) {
-                state.health.set(HealthSnapshot.healthy());
                 LOG.info("event=authenticator_health_recovered authenticator={} oldStatus={}",
                         auth.getName(), oldSnap.status());
             }

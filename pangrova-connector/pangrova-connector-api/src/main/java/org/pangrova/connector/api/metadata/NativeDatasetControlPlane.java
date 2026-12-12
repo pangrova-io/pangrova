@@ -1,5 +1,7 @@
 package org.pangrova.connector.api.metadata;
 
+import org.pangrova.connector.api.enums.NativeDatasetSchemaProfile;
+
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 
 import org.pangrova.common.api.annotation.Experimental;
@@ -8,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.Optional;
 
 /**
  * Metadata-only control of a Native dataset through authenticated Worker execution.
@@ -21,9 +24,73 @@ public interface NativeDatasetControlPlane {
      */
     byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns);
 
-    /** Enumerates bounded physical partitions from one immutable dataset manifest, without rows. */
+    /** Native metadata registration is available only from the qualified original host. */
+    default Optional<ExternalSourceRegistrationService> externalSourceRegistration(ConnectorSession session) {
+        return Optional.empty();
+    }
+
+    /** The formal original event CREATE and independent SDK initialization must both be installed. */
+    default boolean supportsRealtimeEventTableCreate() {
+        return false;
+    }
+
+    /** Initializes an original accepted empty event store through its existing source publication owner. */
+    default SourceSnapshot initializeRealtimeEventTable(ConnectorSession session,
+            SourceRealtimeEventInitializationIntent intent, byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Realtime event initialization is not qualified");
+    }
+
+    /** Independently reopens an already admitted event table and observes its actual official SDK identity. */
+    default void verifyRealtimeEventTable(ConnectorSession session, AcceptedSourceSnapshot accepted,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Realtime event initialization verification is not qualified");
+    }
+
+    /**
+     * Returns the exact explicitly chosen format-owned physical schema. Ordinary
+     * callers retain the established standard fingerprint path.
+     */
+    default byte[] schemaFingerprint(ConnectorSession session, List<ConnectorTableMetadata.Column> columns,
+            NativeDatasetSchemaProfile profile) {
+        if (profile != NativeDatasetSchemaProfile.STANDARD) {
+            throw new UnsupportedOperationException("Native dataset schema profile is not qualified");
+        }
+        return schemaFingerprint(session, columns);
+    }
+
+    /** Qualified original retained manifest field identities for generated values only. */
+    default java.util.Optional<List<NativeDatasetOriginalField>> generatedValueSourceFields(
+            ConnectorSession session, AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+        return java.util.Optional.empty();
+    }
+
+    /**
+     * Private schema-only observation of the same Native input used by the physical fingerprint.
+     * The caller must retain its exact table declaration. This grants no managed-media write.
+     */
+    default NativeDatasetInputSchema inputSchema(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns) {
+        throw new UnsupportedOperationException("Native input schema observation is not available");
+    }
+
+    /** Private explicit format metadata observation. The physical fence belongs to the
+     * target manifest shape, while the returned logical schema is the producer input. */
+    default NativeDatasetInputSchema managedBlobInputSchema(ConnectorSession session,
+            List<ConnectorTableMetadata.Column> columns, List<String> declaredColumns) {
+        throw new UnsupportedOperationException("Managed Blob input schema observation is unavailable");
+    }
+
+    /** Enumerates bounded physical partitions from one immutable dataset manifest, without rows.
+     *  Every page shares the caller's original stage deadline and encoded metadata grant.
+     */
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
-            OptionalLong afterPartitionId, int pageSize);
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
+
+    /** Retire only successfully joined, not-yet-issued original media holds at actual query cleanup. */
+    default void cleanupOriginalRetainedMedia(
+            org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {
+        // Other control roles have no original retained media ownership.
+    }
 
     /** Executes only an exact authoritative deletion batch and returns after actual SDK deletion joins. */
     void cleanupSourceObjects(ConnectorSession session, SourcePublicationReservation reservation);
@@ -31,4 +98,39 @@ public interface NativeDatasetControlPlane {
     /** Prepares one immutable SDK manifest at the real PG reservation; UNKNOWN retains it for exact replay. */
     NativeWritePreparation prepareWrite(ConnectorSession session, ConnectorOutputTableHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context, SourcePublicationReservation reservation);
+
+    /**
+     * Private typed catalog mutation route when the host owns the admitted exact field identity,
+     * original deferred operation authority, and verified immutable storage publication path.
+     * A connector must not infer support for public DDL solely from the presence of this method.
+     */
+    default SourceSnapshot publishSchemaEvolution(ConnectorSession session, SourceSchemaEvolutionIntent intent,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Published schema mutation is not qualified for this host");
+    }
+
+    /** Recover an already persisted protected row deletion; this cannot create a selection or a new intent. */
+    default Optional<SourceSnapshot> resumeRowDeletion(ConnectorSession session, SourceSnapshot originalBase,
+            byte[] originalAuthorizationScope) {
+        return Optional.empty();
+    }
+
+    /**
+     * Private originally admitted IVF_FLAT L2 / BM25 publication; separate official qualification
+     * is required and is not inferred from scalar or artifact availability.
+     */
+    default SourceSnapshot publishOfficialIndex(ConnectorSession session, SourceOfficialIndexIntent intent,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Published official index is not qualified for this host");
+    }
+
+    /**
+     * Private, already admitted exact scalar index operation. This port grants no public index DDL capability;
+     * the host must retain the original producer and independent observation evidence before source adoption.
+     */
+    default SourceSnapshot publishScalarIndex(ConnectorSession session, SourceScalarIndexIntent intent,
+            byte[] originalAuthorizationScope) {
+        throw new UnsupportedOperationException("Published scalar index is not qualified for this host");
+    }
+
 }

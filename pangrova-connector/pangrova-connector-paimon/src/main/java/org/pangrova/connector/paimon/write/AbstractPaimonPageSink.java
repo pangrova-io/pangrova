@@ -44,7 +44,6 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
     private final PaimonRowConverter rowConverter;
     private final FileStoreTable table;
     private final PaimonOutputTableHandle output;
-    private final boolean dynamicBucket;
     private boolean finished;
     private boolean aborted;
     private boolean stopped;
@@ -61,7 +60,6 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
         this.table = context.table();
         this.output = context.output();
         this.rowConverter = new PaimonRowConverter(table.rowType());
-        this.dynamicBucket = context.dynamicBucket();
     }
 
     @Override
@@ -112,20 +110,33 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
 
     @Override
     public void abort() {
-        if (finished || aborted) {
+        if (finished) {
             return;
         }
         stopped = true;
-        closeWrite();
+        // Logical abort prevents prepareCommit even if physical owner release remains pending.
         aborted = true;
+        releaseOwners();
     }
 
     @Override
     public void close() {
         stopped = true;
-        // The writer may still be joining compaction/IO. Its owner and spill
-        // manager must survive a failed close; never free them first.
-        closeWrite();
+        releaseOwners();
+    }
+
+    /**
+     * Releases the actual dependencies in order and records only completed SDK closes.
+     *
+     * <p>The writer borrows the spill manager until its owner closes. If any step fails, retain
+     * that owner and all later dependencies for the next abort or close. A logical abort remains
+     * terminal for writes, but does not make an unresolved physical close successful.</p>
+     */
+    private void releaseOwners() {
+        if (!writeClosed) {
+            closeResource(tableWrite, "writer");
+            writeClosed = true;
+        }
         if (!commitClosed) {
             closeResource(tableCommit, "commit");
             commitClosed = true;
@@ -133,6 +144,19 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
         if (!ioClosed) {
             closeResource(ioManager, "spill manager");
             ioClosed = true;
+        }
+    }
+
+    private void closeResource(AutoCloseable resource, String name) {
+        try {
+            resource.close();
+        } catch (Exception failure) {
+            if (failure instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
+                    "Failed to close Paimon " + name + " for " + output.schemaName() + "." + output.tableName(),
+                    failure);
         }
     }
 
@@ -147,33 +171,12 @@ abstract class AbstractPaimonPageSink implements ColumnarPageSink {
     }
 
     private void writeConvertedRow(GenericRow row) throws Exception {
-        if (dynamicBucket) {
-            tableWrite.write(row, 0);
-        } else {
-            // The SDK extractor assigns fixed or postponed buckets from table options.
-            tableWrite.write(row);
-        }
+        // The already qualified ordinary SDK assigns the actual bucket from its original table layout.
+        tableWrite.write(row);
     }
 
     private void requireWriting() {
         if (stopped) throw new IllegalStateException("Paimon write sink has stopped accepting rows");
-    }
-
-    private void closeWrite() {
-        if (!writeClosed) {
-            closeResource(tableWrite, "writer");
-            writeClosed = true;
-        }
-    }
-
-    private void closeResource(AutoCloseable resource, String name) {
-        try {
-            resource.close();
-        } catch (Exception failure) {
-            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_WRITE_ERROR,
-                    "Failed to close Paimon " + name + " for " + output.schemaName() + "." + output.tableName(),
-                    failure);
-        }
     }
 
     /**

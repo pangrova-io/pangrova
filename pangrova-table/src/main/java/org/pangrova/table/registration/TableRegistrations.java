@@ -47,12 +47,16 @@ public final class TableRegistrations {
 
     /** Rejects a reserved name before any physical CREATE or registration. */
     public void requireCreatableName(String catalog, String schema, String table) {
-        store.find(catalog, schema, table).ifPresent(TableRegistrations::requireNoPendingRename);
+        store.find(catalog, schema, table).ifPresent(this::requireNoPendingRegistration);
     }
 
-    private static void requireNoPendingRename(TableControlRecord record) {
+    private void requireNoPendingRegistration(TableControlRecord record) {
         if (record.state() == TableControlState.RENAMING) {
             throw new AccessDeniedException("CREATE rejected: name is reserved by pending rename " + record.tableId());
+        }
+        if (record.state() == TableControlState.QUARANTINED && store.hasPendingOriginalCreate(record.tableId())) {
+            throw new AccessDeniedException("CREATE rejected: name retains its original pending creation "
+                    + record.tableId());
         }
     }
 
@@ -80,7 +84,7 @@ public final class TableRegistrations {
         Instant now = clock.instant();
         Optional<TableControlRecord> existing = store.find(catalog, schema, table);
         requireDeployment(catalog, deployment);
-        existing.ifPresent(TableRegistrations::requireNoPendingRename);
+        existing.ifPresent(this::requireNoPendingRegistration);
         if (existing.isPresent() && TableCatalogAuthority.matches(existing.get(), deployment)
                 && matchesIdentity(existing.get(), identity)) {
             TableControlRecord updated = withIdentity(existing.get(), identity, version, now)
@@ -251,7 +255,7 @@ public final class TableRegistrations {
         requireDeployment(catalog, deployment);
         if (existing.isPresent()) {
             var record = existing.get();
-            requireNoPendingRename(record);
+            requireNoPendingRegistration(record);
             catalogAuthority.requireCurrent(record, "Orphan registration");
             if (record.state() != TableControlState.ORPHANED_MANAGED
                     || record.ownershipMode() != OwnershipMode.MANAGED

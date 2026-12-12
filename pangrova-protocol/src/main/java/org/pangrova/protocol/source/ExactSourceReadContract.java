@@ -4,6 +4,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.StorageObjectScope;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.storage.ObjectRevisionCodec;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.DataSplit;
@@ -20,6 +21,9 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.function.BiConsumer;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
+import org.pangrova.protocol.source.enums.PhysicalLocatorDomain;
 
 /** The immutable ordinary source-file receipt is separate from a storage path and a table snapshot. */
 public final class ExactSourceReadContract {
@@ -27,6 +31,8 @@ public final class ExactSourceReadContract {
     public static final String REVISION_PROFILE = "ordinary-source-file-v1";
     public static final String ICEBERG_REVISION_PROFILE = "iceberg-warehouse";
     public static final String PAIMON_REVISION_PROFILE = "paimon-retained-source-v1";
+    /** Reserved descriptor namespace; logical Lance partitions are not provider object revisions. */
+    public static final String LANCE_REVISION_PROFILE = "lance-manifest-partition-v1";
     /** Reserved marker prevents a stripped additive receipt falling back to an ordinary reader. */
     public static final String ID_PREFIX = "exact-source-v1:";
 
@@ -39,13 +45,17 @@ public final class ExactSourceReadContract {
 
     /** Keeps the original object namespace of an accepted Iceberg catalog publication. */
     public static DataSplit attachIceberg(DataSplit split, ExactObjectRevision revision, String tableRoot) {
-        if (!"iceberg".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Iceberg split");
+        if (!ConnectorFormat.ICEBERG.connectorId().equals(split.getConnectorId())) {
+            throw new IllegalArgumentException("Expected Iceberg split");
+        }
         return attach(split, revision, Optional.of(tableRoot));
     }
 
     /** Attaches the table-scoped namespace from an independently accepted Paimon publication. */
     public static DataSplit attachPaimon(DataSplit split, ExactObjectRevision revision, String tableRoot) {
-        if (!"paimon".equals(split.getConnectorId())) throw new IllegalArgumentException("Expected Paimon split");
+        if (!ConnectorFormat.PAIMON.connectorId().equals(split.getConnectorId())) {
+            throw new IllegalArgumentException("Expected Paimon split");
+        }
         return attach(split, revision, Optional.of(tableRoot));
     }
 
@@ -57,11 +67,24 @@ public final class ExactSourceReadContract {
             }
             return split;
         }
-        DataSplitProtoCodec.requireStableSplitId(split);
+        if (isPaimonLogicalRead(split)) {
+            String ordinary = DataSplitProtoCodec.stableSplitId(split.getConnectorId(), split.getSourceId(),
+                    split.getSourceSnapshot(), split.getDataObjectId(), split.getOpaqueLocation(),
+                    split.getStartOffset(), split.getLength());
+            if (!ordinary.equals(split.getSplitId()) || publicationRoot(split).isPresent()) {
+                throw new IllegalArgumentException("Paimon logical candidate must have its original unbound identity");
+            }
+        } else {
+            DataSplitProtoCodec.requireStableSplitId(split);
+        }
         var builder = split.toBuilder().setExactSourceRevision(ObjectRevisionCodec.encode(revision));
         if (tableRoot.isPresent()) {
-            if ("paimon".equals(split.getConnectorId())) builder.setPaimonExactTableRoot(tableRoot.get());
-            else builder.setIcebergExactTableRoot(tableRoot.get());
+            switch (org.pangrova.connector.api.enums.ConnectorFormat.fromConnectorId(split.getConnectorId())) {
+                case PAIMON -> builder.setPaimonExactTableRoot(tableRoot.get());
+                case ICEBERG -> builder.setIcebergExactTableRoot(tableRoot.get());
+                default -> throw new IllegalArgumentException(
+                        "Unsupported connector format: " + split.getConnectorId());
+            }
         }
         var candidate = builder.build();
         requireShape(candidate, revision);
@@ -82,13 +105,98 @@ public final class ExactSourceReadContract {
         return receipt;
     }
 
-    /** Returns the original format-specific publication root carried by a serving split. */
-    public static Optional<String> publicationRoot(DataSplit split) {
-        if (split.hasIcebergExactTableRoot() && split.hasPaimonExactTableRoot()) {
+    /**
+     * Original, format-tagged publication namespace. This only interprets the
+     * typed descriptor; it neither proves retained membership nor qualifies a
+     * storage provider or a particular Native reader.
+     */
+    public record PublicationScope(ConnectorFormat format, String tableRoot) {
+        /** Canonical filesystem profile for this exact publication namespace. */
+        public String scopeProfile() {
+            return switch (format) {
+                case ICEBERG -> ICEBERG_REVISION_PROFILE;
+                case PAIMON -> PAIMON_REVISION_PROFILE;
+                case LANCE -> LANCE_REVISION_PROFILE;
+            };
+        }
+    }
+
+    /** Decode only the original typed publication field, if present. */
+    public static Optional<PublicationScope> publicationScope(DataSplit split) {
+        int roots = (split.hasIcebergExactTableRoot() ? 1 : 0)
+                + (split.hasPaimonExactTableRoot() ? 1 : 0)
+                + (split.hasLanceExactTableRoot() ? 1 : 0);
+        if (roots > 1) {
             throw new IllegalArgumentException("Exact publication has conflicting table roots");
         }
-        if (split.hasPaimonExactTableRoot()) return Optional.of(split.getPaimonExactTableRoot());
-        return split.hasIcebergExactTableRoot() ? Optional.of(split.getIcebergExactTableRoot()) : Optional.empty();
+        if (split.hasPaimonExactTableRoot()) {
+            return Optional.of(new PublicationScope(ConnectorFormat.PAIMON, split.getPaimonExactTableRoot()));
+        }
+        if (split.hasLanceExactTableRoot()) {
+            return Optional.of(new PublicationScope(ConnectorFormat.LANCE, split.getLanceExactTableRoot()));
+        }
+        return split.hasIcebergExactTableRoot()
+                ? Optional.of(new PublicationScope(ConnectorFormat.ICEBERG, split.getIcebergExactTableRoot()))
+                : Optional.empty();
+    }
+
+    /** Returns the original format-specific publication root carried by a serving split. */
+    public static Optional<String> publicationRoot(DataSplit split) {
+        return publicationScope(split).map(PublicationScope::tableRoot);
+    }
+
+    /** Interpret the canonical selected format at the protocol boundary. */
+    public static ExactSourceLocatorKind locatorKind(String format) {
+        return switch (ConnectorFormat.fromFormatName(format)) {
+            case ICEBERG, PAIMON -> ExactSourceLocatorKind.OBJECT_REVISION;
+            case LANCE -> ExactSourceLocatorKind.MANIFEST_PARTITION;
+        };
+    }
+
+    /**
+     * Private physical-locator planning cohort, bound to the original immutable whole-object
+     * receipt. A version-aware reader alone does not establish a stable physical row locator.
+     * No public Dataset capability or Native execution authority follows from this record.
+     */
+    public record PhysicalLocatorPublication(ConnectorFormat format, StorageType provider, String scopeProfile,
+            String tableRoot, String scopeSha256) {
+        public PhysicalLocatorPublication {
+            var domain = PhysicalLocatorDomain.forFormat(format);
+            var scope = new PublicationScope(domain.format(), tableRoot);
+            if (provider != StorageType.S3 || !scope.scopeProfile().equals(scopeProfile)
+                    || !Sha256Digests.isSha256Hex(scopeSha256)) {
+                throw new IllegalArgumentException("Unsupported physical-locator publication cohort");
+            }
+            URI root = StorageObjectScope.canonical(provider.name().toLowerCase(Locale.ROOT), tableRoot);
+            if (root.getPath().length() <= 1 || tableRoot.endsWith("/")) {
+                throw new IllegalArgumentException("Physical locator requires the exact publication table root");
+            }
+        }
+
+        /** Restore the same private physical-locator cohort from an immutable retained logical source. */
+        public static PhysicalLocatorPublication forSelectedSource(String format, String tableRoot,
+                String scopeSha256) {
+            var typedFormat = ConnectorFormat.fromFormatName(format);
+            var scope = new PublicationScope(typedFormat, tableRoot);
+            return new PhysicalLocatorPublication(typedFormat, StorageType.S3, scope.scopeProfile(),
+                    tableRoot, scopeSha256);
+        }
+
+        /** Resolve the original immutable revision and whole-object row domain before committing a member. */
+        public ExactObjectRevision requireReceipt(DataSplit split) {
+            var revision = require(split);
+            var domain = PhysicalLocatorDomain.forFormat(format);
+            if (revision.provider() != provider || !scopeSha256.equals(revision.scopeSha256())
+                    || !publicationScope(split).filter(
+                            new PublicationScope(domain.format(), tableRoot)::equals).isPresent()) {
+                throw new IllegalArgumentException("Physical split differs from its qualified publication");
+            }
+            if (isPaimonLogicalRead(split)) {
+                throw new IllegalArgumentException("Paimon logical merge has no stable physical row locator");
+            }
+            // require() already validated the domain's canonical whole-file shape.
+            return revision;
+        }
     }
 
     /** Existing unqualified split identities remain byte-for-byte unchanged. */
@@ -97,18 +205,79 @@ public final class ExactSourceReadContract {
         return split.getSplitId();
     }
 
-    /** The S3 whole-file read consumes its original Iceberg publication receipt under a local Worker lease. */
+    /** Logical MOR uses complete, canonical immutable members, not a physical row locator. */
+    public static boolean isPaimonMerge(DataSplit split) {
+        return PaimonMergeExactSourceFileContract.isMerge(split);
+    }
+
+    /** A retained MOW file is logically filtered and is not an independently exportable physical locator. */
+    public static boolean isPaimonMow(DataSplit split) {
+        return PaimonMowExactSourceFileContract.isMow(split);
+    }
+
+    public static boolean isPaimonLogicalRead(DataSplit split) {
+        return isPaimonMerge(split) || isPaimonMow(split);
+    }
+
+    /** Exact member receipts in the original canonical order; ordinary whole-file receipts remain singletons. */
+    public static java.util.List<ExactObjectRevision> memberRevisions(DataSplit split) {
+        var primary = require(split);
+        if (isPaimonMow(split)) {
+            var scan = split.getFileDetail().getPhysicalFileScan();
+            return scan.hasDeletionVector() ? java.util.List.of(primary,
+                    ObjectRevisionCodec.decode(scan.getDeletionVector().getExactRevision()))
+                    : java.util.List.of(primary);
+        }
+        if (!isPaimonMerge(split)) return java.util.List.of(primary);
+        return split.getFileDetail().getPaimon().getLsmLevelsList().stream()
+                .flatMap(level -> level.getFilesList().stream())
+                .map(file -> ObjectRevisionCodec.decode(file.getExactRevision())).toList();
+    }
+
+    /** The same original order as memberRevisions, including a retained MOW dependent sidecar when present. */
+    public static java.util.List<String> memberLocations(DataSplit split) {
+        require(split);
+        if (isPaimonMow(split)) {
+            var scan = split.getFileDetail().getPhysicalFileScan();
+            return scan.hasDeletionVector() ? java.util.List.of(split.getOpaqueLocation(),
+                    scan.getDeletionVector().getOpaqueLocation()) : java.util.List.of(split.getOpaqueLocation());
+        }
+        if (isPaimonMerge(split)) {
+            return split.getFileDetail().getPaimon().getLsmLevelsList().stream()
+                    .flatMap(level -> level.getFilesList().stream())
+                    .map(org.pangrova.protocol.v2.PhysicalFileReference::getOpaqueLocation).toList();
+        }
+        return java.util.List.of(split.getOpaqueLocation());
+    }
+
+    /** The qualified S3 whole-file read consumes its original publication receipt under a local Worker lease. */
     public static void requireTaskReaderSupported(DataSplit split, TaskKind kind) {
-        if (kind == TaskKind.TASK_KIND_READ && publicationRoot(split).isPresent()) {
+        if (kind == TaskKind.TASK_KIND_READ && publicationScope(split)
+                .filter(scope -> scope.format() != ConnectorFormat.LANCE).isPresent()) {
             if (require(split).provider() == StorageType.S3) return;
         }
         requireOrdinaryReaderSupported(split);
     }
 
+    /** Whether the selected descriptor requires an original immutable file reader. */
+    public static boolean requiresExactFileReader(DataSplit split) {
+        return publicationRoot(split).isPresent() || split.hasExactSourceRevision()
+                || split.getSplitId().startsWith(ID_PREFIX)
+                || PaimonMergeExactSourceFileContract.hasMemberRevisions(split)
+                || PaimonMowExactSourceFileContract.hasSidecarRevision(split);
+    }
+
+    /** Exact selected partition metadata remains distinct from an ordinary unqualified Lance scan. */
+    public static boolean requiresRetainedPartitionReader(DataSplit split) {
+        if (!split.hasFileDetail() || !split.getFileDetail().hasScanPartition()) return false;
+        var partition = split.getFileDetail().getScanPartition();
+        return partition.hasExactReadReceipts() || (partition.hasAcceptedSnapshot()
+                && !partition.getAcceptedSnapshot().getExactRevisionScopeSha256().isEmpty());
+    }
+
     /** Path-only readers, including prefetch, must never open an exact split. */
     public static void requireOrdinaryReaderSupported(DataSplit split) {
-        if (publicationRoot(split).isPresent() || split.hasExactSourceRevision()
-                || split.getSplitId().startsWith(ID_PREFIX)) {
+        if (requiresExactFileReader(split)) {
             require(split);
             throw new IllegalArgumentException(
                     "Exact source-file revision requires a qualified version-aware Native reader");
@@ -116,30 +285,25 @@ public final class ExactSourceReadContract {
     }
 
     private static void requireShape(DataSplit split, ExactObjectRevision revision) {
-        requireMatchingCatalog(split);
-        var originalRoot = publicationRoot(split);
-        if (originalRoot.isPresent()) {
-            String root = originalRoot.get();
-            if (!split.getConnectorId().equals(split.hasPaimonExactTableRoot() ? "paimon" : "iceberg")
-                    || root.endsWith("/")) {
+        var domain = requireMatchingCatalog(split);
+        var publication = publicationScope(split);
+        if (publication.isPresent()) {
+            var scope = publication.orElseThrow();
+            String root = scope.tableRoot();
+            if (!scope.format().connectorId().equals(split.getConnectorId()) || root.endsWith("/")) {
                 throw new IllegalArgumentException("Exact publication requires its original table root");
             }
             StorageObjectScope.object(revision.provider().name().toLowerCase(Locale.ROOT), root,
                     split.getOpaqueLocation());
         }
-        if ("paimon".equals(split.getConnectorId())) {
-            PaimonExactSourceFileContract.requireShape(split, revision);
-        } else {
-            requireWholeParquet(split, revision);
-        }
+        requireWholeObject(domain, split, revision);
         requireCanonicalUri(split.getOpaqueLocation(), revision);
     }
 
-    private static void requireMatchingCatalog(DataSplit split) {
+    private static PhysicalLocatorDomain requireMatchingCatalog(DataSplit split) {
         var catalog = split.getCatalog();
-        if (!split.hasCatalog() || (!"iceberg".equals(split.getConnectorId())
-                && !"paimon".equals(split.getConnectorId()))
-                || !split.getConnectorId().equals(catalog.getConnectorProvider()) || catalog.getCatalogName().isBlank()
+        if (!split.hasCatalog() || !split.getConnectorId().equals(catalog.getConnectorProvider())
+                || catalog.getCatalogName().isBlank()
                 || catalog.getCatalogIncarnationId().isBlank() || catalog.getCatalogRevision() <= 0
                 || catalog.getConfigurationFingerprint().getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || catalog.getConfigurationFingerprint().getDigest().size() != 32
@@ -148,6 +312,19 @@ public final class ExactSourceReadContract {
                 || !catalog.getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Exact source-file receipt requires its matching catalog deployment");
         }
+        return PhysicalLocatorDomain.forFormat(ConnectorFormat.fromConnectorId(split.getConnectorId()));
+    }
+
+    // Both domains use the already version-aware DWIO whole-file reader. The
+    // Paimon canonical cohort additionally has exactly one append Parquet file,
+    // complete physical rows and immutable schema, without merge/deletes.
+    private static void requireWholeObject(
+            PhysicalLocatorDomain domain, DataSplit split, ExactObjectRevision revision) {
+        BiConsumer<DataSplit, ExactObjectRevision> validator = switch (domain) {
+            case ICEBERG_SNAPSHOT -> ExactSourceReadContract::requireWholeParquet;
+            case PAIMON_APPEND -> PaimonExactSourceFileContract::requireShape;
+        };
+        validator.accept(split, revision);
     }
 
     private static void requireWholeParquet(DataSplit split, ExactObjectRevision revision) {
@@ -188,7 +365,7 @@ public final class ExactSourceReadContract {
         }
     }
 
-    private static void requireCanonicalUri(String location, ExactObjectRevision revision) {
+    static void requireCanonicalUri(String location, ExactObjectRevision revision) {
         var uri = URI.create(location);
         if (!revision.provider().name().toLowerCase(Locale.ROOT).equals(uri.getScheme())
                 || uri.getHost() == null || !uri.getHost().equals(uri.getRawAuthority())
@@ -225,13 +402,15 @@ public final class ExactSourceReadContract {
             field(digest, split.getFileDetail().getIceberg().toByteArray());
             field(digest, split.getFileDetail().getSchemaEvolution().toByteArray());
         }
-        if ("paimon".equals(split.getConnectorId())) {
+        boolean paimon = ConnectorFormat.PAIMON.connectorId().equals(split.getConnectorId());
+        if (paimon) {
             // Preserve the already committed Iceberg v1 identity. Paimon's new private
             // cohort also commits its exact physical schema/row/partition declaration.
-            field(digest, "paimon-append-whole-file-v1");
+            field(digest, isPaimonMerge(split) ? "paimon-primary-key-mor-v1"
+                    : isPaimonMow(split) ? "paimon-primary-key-mow-v1" : "paimon-append-whole-file-v1");
             field(digest, split.getFileDetail().toByteArray());
         }
-        if ("paimon".equals(split.getConnectorId()) || split.hasIcebergExactTableRoot()) {
+        if (paimon || split.hasIcebergExactTableRoot()) {
             field(digest, Integer.toString(split.getPartitionValuesCount()));
             split.getPartitionValuesList().forEach(value -> field(digest, value.toByteArray()));
         }

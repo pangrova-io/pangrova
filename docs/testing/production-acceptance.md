@@ -113,3 +113,32 @@ physical inventory, SQL tenant isolation, write commit uniqueness and physical
 drain, scale efficiency and baseline comparison, external object-store lifecycle,
 seven-day shadow/canary, and signed release/sign-off evidence. This entry point
 does not replace or lower those release gates.
+
+## Independent-process feature evidence
+
+For a local role package, run the relevant client scenarios and record their
+Surefire reports against the same runtime manifest and Native library used to
+launch the processes. Use a new output file for each capture.
+
+```sh
+python3.12 .pangrova/scripts/record-feature-acceptance.py --origin local \
+  --reports pangrova-testing/pangrova-testing-integration-tests/target/surefire-reports \
+  --manifest "$stage/runtime.sha256" --native-library "$native" --output local-features.json
+```
+
+Each mapped row names the client assertion and its storage environment.
+A successful observation requires the selected test method, its report digest
+and distinct CLI, Coordinator and two Worker processes that recorded matching
+manifest and Native library hashes. An OSS wire fixture exercises the real SDK
+against a local service. A public cloud account requires a separate run.
+Absent methods, skipped tests, mismatched runtimes and failed assertions have
+separate outcomes. The report records digests and process IDs and omits raw logs.
+
+For a GitHub Actions image capture, pass `--origin image` and
+`--provenance "$stage/image-provenance.properties"`. Run the tests with
+`-Dpangrova.acceptance.run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-image"`. The capture
+checks the checkout revision and the expected production image ID in
+`PANGROVA_E2E_IMAGE_ID`. For a separately linked OSS artifact use `--origin linked`
+and `--linked-artifact "$linked"` with the parent image provenance and the
+`-linked` run suffix. That row
+identifies the linked Native library and its parent image separately.

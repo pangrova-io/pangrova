@@ -3,6 +3,7 @@ package org.pangrova.protocol.source;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.protocol.CanonicalTaskRequestTestFixture;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
@@ -22,18 +23,71 @@ import org.pangrova.protocol.v2.PhysicalFileReference;
 import org.pangrova.protocol.v2.PhysicalFileScanDetail;
 import org.pangrova.protocol.v2.SchemaEvolution;
 import org.pangrova.protocol.v2.TaskKind;
+import org.pangrova.protocol.v2.ScanPartitionDetail;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 
 class ExactSourceReadContractTest {
     private static final String URI = "s3://bucket/warehouse/file.parquet";
     private static final String KEY = "warehouse/file.parquet";
     private static final String SCOPE = "a".repeat(64);
     private static final long SIZE = 200;
+
+    @Test
+    void typedPublicationScopeSelectsOnlyItsCanonicalProfile() {
+        var ordinary = ExactSourceReadContract.attach(split(URI), revision(StorageType.S3, "version-a"));
+        assertThat(ExactSourceReadContract.publicationScope(ordinary)).isEmpty();
+        var iceberg = ExactSourceReadContract.attachIceberg(split(URI), revision(StorageType.S3, "version-a"),
+                "s3://bucket/warehouse");
+        var paimon = ExactSourceReadContract.attachPaimon(paimonSplit(), revision(StorageType.S3, "version-a"),
+                "s3://bucket/warehouse");
+        // This helper only decodes the typed namespace; it does not qualify a Lance reader.
+        var lance = lanceSplit().toBuilder().setLanceExactTableRoot("s3://bucket/warehouse/dataset").build();
+        assertScope(iceberg, ConnectorFormat.ICEBERG, ExactSourceReadContract.ICEBERG_REVISION_PROFILE);
+        assertScope(paimon, ConnectorFormat.PAIMON, ExactSourceReadContract.PAIMON_REVISION_PROFILE);
+        assertScope(lance, ConnectorFormat.LANCE, ExactSourceReadContract.LANCE_REVISION_PROFILE);
+    }
+
+    @Test
+    void neutralLocatorKindsAndAcceptedPublicationKeepCanonicalIdentity() {
+        assertThat(ExactSourceReadContract.locatorKind("ICEBERG"))
+                .isEqualTo(ExactSourceLocatorKind.OBJECT_REVISION);
+        assertThat(ExactSourceReadContract.locatorKind("PAIMON"))
+                .isEqualTo(ExactSourceLocatorKind.OBJECT_REVISION);
+        assertThat(ExactSourceReadContract.locatorKind("LANCE"))
+                .isEqualTo(ExactSourceLocatorKind.MANIFEST_PARTITION);
+        var split = lanceSplit();
+        var catalog = split.getCatalog();
+        String member = "b".repeat(64);
+        var accepted = new org.pangrova.connector.api.metadata.AcceptedSourceSnapshot(
+                new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lake", "instance", 1),
+                "tenant", "table-5", 1, split.getOpaqueLocation(), 5,
+                "_pangrova/prepared/" + member + ".manifest",
+                new byte[32], new byte[32], 1024, "V2", member, 1, SCOPE);
+        var direct = SourceSnapshotCodec.publication(accepted);
+        var wire = SourceSnapshotCodec.publication(SourceSnapshotCodec.encode(accepted, catalog), catalog);
+        assertThat(wire).isEqualTo(direct);
+        assertThat(wire.tenant()).isEqualTo("tenant");
+        assertThat(wire.tableId()).isEqualTo("table-5");
+        assertThat(wire.datasetUri()).isEqualTo(split.getOpaqueLocation());
+        assertThat(wire.exactRevisionScopeSha256()).isEqualTo(SCOPE);
+        assertThat(wire.identity()).isEqualTo(new SourceSnapshotCodec.PublicationIdentity(
+                5, member, "0".repeat(64), "0".repeat(64)));
+    }
+
+    private static void assertScope(DataSplit split, ConnectorFormat format, String profile) {
+        var scope = ExactSourceReadContract.publicationScope(split).orElseThrow();
+        assertThat(scope.format()).isEqualTo(format);
+        assertThat(scope.scopeProfile()).isEqualTo(profile);
+        assertThat(ExactSourceReadContract.publicationRoot(split)).contains(scope.tableRoot());
+    }
 
     @Test
     void exactVersionIdentityIsDisjointFromLegacyAndCannotBeReplacedOrStripped() {
@@ -190,6 +244,26 @@ class ExactSourceReadContractTest {
     }
 
     @Test
+    void privatePhysicalLocatorRequiresOriginalPaimonWholeFilePublication() {
+        var scope = ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
+                "PAIMON", "s3://bucket/warehouse", SCOPE);
+        var receipt = revision(StorageType.S3, "version-a");
+        var candidate = ExactSourceReadContract.attach(paimonSplit(), receipt);
+        var exact = ExactSourceReadContract.attachPaimon(paimonSplit(), receipt, "s3://bucket/warehouse");
+        assertThat(scope.scopeProfile()).isEqualTo(ExactSourceReadContract.PAIMON_REVISION_PROFILE);
+        assertThat(scope.requireReceipt(exact)).isEqualTo(receipt);
+        assertThat(exact.getFileDetail().getPhysicalFileScan().getPhysicalRows()).isOne();
+        assertThatThrownBy(() -> scope.requireReceipt(candidate)).hasMessageContaining("qualified publication");
+        var iceberg = ExactSourceReadContract.attachIceberg(split(URI), receipt, "s3://bucket/warehouse");
+        assertThatThrownBy(() -> scope.requireReceipt(iceberg)).hasMessageContaining("qualified publication");
+        assertThatThrownBy(() -> ExactSourceReadContract.PhysicalLocatorPublication.forSelectedSource(
+                "LANCE", "s3://bucket/warehouse", SCOPE)).hasMessageContaining("own exact physical-locator domain");
+        assertThatThrownBy(() -> new ExactSourceReadContract.PhysicalLocatorPublication(
+                ConnectorFormat.PAIMON, StorageType.OSS, ExactSourceReadContract.PAIMON_REVISION_PROFILE,
+                "oss://bucket/warehouse", SCOPE)).hasMessageContaining("Unsupported physical-locator");
+    }
+
+    @Test
     void rejectsUnqualifiedPaimonDependentInputsAndReadModes() {
         var legacy = paimonSplit();
         var receipt = revision(StorageType.S3, "version-a");
@@ -220,6 +294,51 @@ class ExactSourceReadContractTest {
         assertThatThrownBy(() -> ExactSourceReadContract.attach(
                 legacy.toBuilder().setCatalog(legacy.getCatalog().toBuilder().setConnectorProvider("iceberg"))
                         .build(), receipt)).hasMessageContaining("matching catalog deployment");
+    }
+
+    @Test
+    void logicalLancePartitionKeepsItsManifestIdentitySeparateFromObjectReceipt() {
+        var partition = lanceSplit();
+        assertThat(partition.getFileDetail().getFileFormat()).isEqualTo(FileFormat.FILE_FORMAT_LANCE);
+        assertThat(partition.getOpaqueLocation()).isEqualTo("s3://bucket/warehouse/dataset");
+        assertThat(partition.getLength()).isZero();
+        assertThat(partition.hasExactSourceRevision()).isFalse();
+        assertThat(ExactSourceReadContract.publicationScope(partition)).isEmpty();
+        assertThat(DataSplitProtoCodec.requireStableSplitId(partition)).isEqualTo(partition.getSplitId());
+    }
+
+    private static DataSplit lanceSplit() {
+        var datasetUri = "s3://bucket/warehouse/dataset";
+        byte[] manifestBytes = new byte[32];
+        manifestBytes[0] = 1;
+        byte[] schemaBytes = new byte[32];
+        schemaBytes[0] = 2;
+        var scan = ScanPartitionDetail.newBuilder()
+                .setPartitionId(1).setPhysicalRows(100)
+                .setManifestSha256(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(manifestBytes)).build())
+                .setPhysicalSchemaSha256(Checksum.newBuilder()
+                        .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(com.google.protobuf.ByteString.copyFrom(schemaBytes)).build())
+                .setAcceptedSnapshot(AcceptedSourceSnapshotRef.newBuilder().build())
+                .build();
+        var detail = FileSplitDetail.newBuilder()
+                .setFileFormat(FileFormat.FILE_FORMAT_LANCE)
+                .setScanPartition(scan).build();
+        var dataObjectId = "table-5:5:1";
+        return DataSplit.newBuilder()
+                .setSplitId(DataSplitProtoCodec.stableSplitId("lance", "lake.db.records",
+                        "5", dataObjectId, datasetUri, 0, 0))
+                .setConnectorId("lance").setSourceId("lake.db.records")
+                .setSourceSnapshot("5")
+                .setDataObjectId(dataObjectId).setOpaqueLocation(datasetUri)
+                .setLength(0)
+                .setCatalog(CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                        .setCatalogIncarnationId("instance").setCatalogRevision(1)
+                        .setConnectorProvider("lance")
+                        .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[32])))
+                .setFileDetail(detail).build();
     }
 
     private static DataSplit paimonSplit() {

@@ -10,6 +10,7 @@ import org.apache.calcite.rex.RexInputRef;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.planner.analysis.SqlCompiler;
 
@@ -94,11 +95,13 @@ class DecimalSqlProtocolTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"DECIMAL(39,18)", "NUMERIC(39,0)", "DECIMAL(0,0)",
-            "DECIMAL(38,39)", "DECIMAL(10,11)", "DECIMAL(2147483647,0)"})
-    void publicSqlRejectsUnsupportedDeclarationInsteadOfProducingAClampedPlan(String declaration) {
+    @CsvSource({"'DECIMAL(39,18)',DECIMAL", "'NUMERIC(39,0)',NUMERIC", "'DECIMAL(0,0)',DECIMAL",
+            "'DECIMAL(38,39)',DECIMAL", "'DECIMAL(10,11)',DECIMAL", "'DECIMAL(2147483647,0)',DECIMAL"})
+    void publicSqlRejectsUnsupportedDeclarationInsteadOfProducingAClampedPlan(String declaration, String keyword) {
         assertThatThrownBy(() -> new SqlCompiler().compile("SELECT CAST(NULL AS " + declaration + ")"))
-                .isInstanceOf(PlannerException.class).hasMessageContaining("DECIMAL");
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("Invalid " + keyword + " declaration")
+                .hasMessageContaining("must be between");
     }
 
     @ParameterizedTest

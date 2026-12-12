@@ -36,6 +36,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 import static org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection.findPage;
 import static org.pangrova.persistence.generation.postgresql.job.PostgresGenerationPageSelection.selectClaimablePage;
@@ -154,6 +155,56 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
+    public Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            loadAuthorizedGeneratedValueSnapshotPin(String tenantId, String jobId) {
+        requireText(tenantId, "tenantId");
+        requireText(jobId, "jobId");
+        return inTransaction("authorize generated value source hold", connection -> {
+            var observed = GeneratedValueSnapshotPinLedger.findForJob(connection, tenantId, jobId);
+            if (observed.isPresent()) {
+                var authority = observed.orElseThrow().reservation().authority();
+                transactionAuthority.requireCurrent(connection, tenantId, authority.principal(),
+                        authority.authorizationScope());
+            }
+            return observed;
+        });
+    }
+
+    @Override
+    public void retainGeneratedValueSnapshotPinForExecution(String tenantId, String jobId, String artifactId,
+            String generation, String sourceId, String sourceSnapshot, String catalogDeploymentSha256,
+            org.pangrova.generation.api.dependency.GenerationDependencySet.NativeSourceIdentity expected,
+            String executionId) {
+        requireText(tenantId, "tenantId");
+        requireText(executionId, "executionId");
+        inTransaction("retain generated value source for execution", connection -> {
+            GeneratedValueSnapshotPinLedger.retainForExecution(connection, tenantId, jobId, artifactId,
+                    generation, sourceId, sourceSnapshot, catalogDeploymentSha256, expected, executionId);
+            return null;
+        });
+    }
+
+    @Override
+    public List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            listGeneratedValueSnapshotPinCleanup(int limit, Instant cutoff, Instant now) {
+        return inTransaction("list drained generated value snapshot holds", connection ->
+                GeneratedValueSnapshotPinLedger.cleanupCandidates(connection, limit, cutoff, now));
+    }
+
+    @Override
+    public Optional<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueSnapshotPin>
+            claimGeneratedValueSnapshotPinCleanup(String tenantId, String pinOwner, Instant cutoff, Instant now) {
+        return inTransaction("claim drained generated value snapshot hold", connection ->
+                GeneratedValueSnapshotPinLedger.claimCleanup(connection, tenantId, pinOwner, cutoff, now));
+    }
+
+    @Override
+    public boolean markGeneratedValueSnapshotPinReleased(String tenantId, String pinOwner, Instant now) {
+        return inTransaction("complete generated value source release", connection ->
+                GeneratedValueSnapshotPinLedger.markReleased(connection, tenantId, pinOwner, now));
+    }
+
+    @Override
     public void createSnapshotPinnedJob(
             GenerationJob job, GenerationDispatchSpec dispatchSpec,
             List<GenerationPage> pages, String pinOwner) {
@@ -268,29 +319,31 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
-    public List<GenerationJobKey> listRunnableJobs(int limit, Instant now) {
-        if (limit <= 0) {
-            throw new IllegalArgumentException("limit must be positive");
+    public List<RunnableJob> listRunnableJobs(int limit, long availableMemoryBytes, Instant now) {
+        if (limit <= 0 || availableMemoryBytes < 0) {
+            throw new IllegalArgumentException("Expected a positive limit and nonnegative Worker capacity");
         }
         Objects.requireNonNull(now, "now must not be null");
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
-                     "SELECT j.tenant_id,j.job_id FROM artifact_build_jobs j "
-                             + "WHERE j.state IN ('QUEUED','RUNNING') AND EXISTS ("
+                     "SELECT j.tenant_id,j.job_id,s.max_memory_bytes FROM artifact_build_jobs j "
+                             + "JOIN artifact_build_dispatch_specs s ON s.tenant_id=j.tenant_id AND s.job_id=j.job_id "
+                             + "WHERE s.max_memory_bytes<=? AND j.state IN ('QUEUED','RUNNING') AND EXISTS ("
                              + "SELECT 1 FROM artifact_build_pages p "
                              + "WHERE p.tenant_id=j.tenant_id AND p.job_id=j.job_id "
                              + "AND ((p.state='PENDING' AND p.next_available_at<=?) "
                              + "OR (p.state='LEASED' AND p.lease_expires_at<?)) "
                              + PostgresGenerationPageSelection.READY_PAGE_INPUTS + ") "
                              + "ORDER BY j.updated_at,j.tenant_id,j.job_id LIMIT ?")) {
-            setInstant(statement, 1, now);
+            statement.setLong(1, availableMemoryBytes);
             setInstant(statement, 2, now);
-            statement.setInt(3, limit);
-            List<GenerationJobKey> jobs = new ArrayList<>();
+            setInstant(statement, 3, now);
+            statement.setInt(4, limit);
+            List<RunnableJob> jobs = new ArrayList<>();
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
-                    jobs.add(new GenerationJobKey(
-                            result.getString(1), result.getString(2)));
+                    jobs.add(new RunnableJob(new GenerationJobKey(result.getString(1), result.getString(2)),
+                            result.getLong(3)));
                 }
             }
             return List.copyOf(jobs);
@@ -390,7 +443,7 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
     }
 
     @Override
-    public boolean renewPage(
+    public Optional<Instant> renewPage(
             GenerationLease lease, Duration leaseDuration, Instant now) {
         Objects.requireNonNull(lease, "lease must not be null");
         requirePositiveDuration(leaseDuration);
@@ -402,12 +455,15 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
                 "UPDATE artifact_build_pages SET lease_expires_at=?, updated_at=? "
                         + "WHERE tenant_id=? AND job_id=? AND page_id=? AND state='LEASED' "
                         + "AND fencing_token=? AND lease_owner=? AND owner_epoch=? "
-                        + "AND lease_expires_at>=?")) {
+                        + "AND lease_expires_at>=? RETURNING lease_expires_at")) {
                 setInstant(statement, 1, now.plus(leaseDuration));
                 setInstant(statement, 2, now);
                 bindLeaseIdentity(statement, 3, lease);
                 setInstant(statement, 9, now);
-                return statement.executeUpdate() == 1;
+                try (ResultSet result = statement.executeQuery()) {
+                    // Retain PostgreSQL's actual timestamp, not the JVM's requested nanosecond expiry.
+                    return result.next() ? Optional.of(getInstant(result, 1)) : Optional.empty();
+                }
             }
         });
     }
@@ -678,6 +734,24 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
         return inTransaction("cancel exact artifact publication claim", connection ->
                 PostgresGenerationRevocation.cancelPublication(
                         connection, claim, owner, ownerEpoch, normalizeFailure(reason), now));
+    }
+
+    @Override
+    public List<org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildStatus>
+            listOwnedGeneratedValueBuilds(
+                    org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target) {
+        return inTransaction("read owned generated jobs", connection ->
+                PostgresGeneratedValueJobControl.status(connection, transactionAuthority, target));
+    }
+
+    @Override
+    public int cancelOwnedGeneratedValueBuilds(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String artifactId, Instant now) {
+        requireText(artifactId, "artifactId");
+        Objects.requireNonNull(now, "now");
+        return inTransaction("cancel owned generated jobs", connection ->
+                PostgresGeneratedValueJobControl.cancel(connection, transactionAuthority, target, artifactId, now));
     }
 
     @Override

@@ -15,6 +15,20 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class StageResourceGrantCodecTest {
+    @Test
+    void preservesTheOriginalFivePartSortAllocationAcrossTheTransport() {
+        var reservation = new org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget(
+                8L << 20, 48L << 20, 16L << 20, 80L << 20, 2);
+        var issued = StageResourceGrant.newBuilder().setGrantId("original:stage").setCpuSlots(2)
+                .setNativeMemoryBytes(56L << 20).setSpillBytes(96L << 20)
+                .setCompactionNativeSort(reservation.toWire()).build();
+        var restored = StageResourceGrantCodec.decode(StageResourceGrantCodec.encode(issued));
+        assertThat(restored).isEqualTo(issued);
+        assertThat(org.pangrova.protocol.maintenance.CompactionWorkerResources.NativeSortBudget.original(restored))
+                .isEqualTo(reservation);
+        assertThat(issued.toBuilder().clearCompactionNativeSort().build().hasCompactionNativeSort()).isFalse();
+    }
+
     @ParameterizedTest(name = "rejects unsigned overflow in {0}")
     @MethodSource("overflowingGrants")
     void rejectsUnsignedValuesOutsideJavaAccounting(String field, StageResourceGrant grant) {

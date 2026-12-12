@@ -128,6 +128,47 @@ class S3ExactVersionReclaimTest {
     }
 
     @Test
+    void independentlyConfirmsVersionAfterLostOrServerErrorDeleteResponseWithoutReplaying() throws Exception {
+        for (boolean drop : List.of(false, true)) {
+            try (var fixture = new Fixture()) {
+                fixture.dropDeleteResponse = drop;
+                fixture.deleteStatus = 503;
+                var revision = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+                var result = fixture.scopedAccessor().reclaimRevisionWithEvidence(fixture.location, revision,
+                        Sha256Digests.sha256Hex(fixture.data));
+                assertThat(result.observation()).isEqualTo(ExactObjectReclaimObservation.AFTER_DELETE_REQUEST);
+                assertThat(result.absenceReason()).isEqualTo(ExactObjectAbsenceReason.NO_SUCH_VERSION);
+                assertThat(fixture.calls).containsExactly("GET versionId=old-version", "DELETE versionId=old-version",
+                        "GET versionId=old-version");
+                assertThat(fixture.replacementExists).isTrue();
+            }
+        }
+    }
+
+    @Test
+    void uncertainButPresentAndDefinitiveDenialRemainFailures() throws Exception {
+        for (int status : List.of(503, 403)) {
+            try (var fixture = new Fixture()) {
+                fixture.ignoreDelete = true;
+                fixture.deleteStatus = status;
+                var revision = fixture.location.exactRevision("data", "old-version", fixture.data.length);
+                assertThatThrownBy(() -> fixture.scopedAccessor().reclaimRevisionWithEvidence(fixture.location,
+                        revision, Sha256Digests.sha256Hex(fixture.data))).hasMessageContaining("Failed to reclaim")
+                        .hasCauseInstanceOf(software.amazon.awssdk.services.s3.model.S3Exception.class);
+                if (status == 503) {
+                    assertThat(fixture.calls).containsExactly("GET versionId=old-version",
+                            "DELETE versionId=old-version", "GET versionId=old-version");
+                } else {
+                    assertThat(fixture.calls).containsExactly("GET versionId=old-version",
+                            "DELETE versionId=old-version");
+                }
+                assertThat(fixture.oldExists).isTrue();
+                assertThat(fixture.replacementExists).isTrue();
+            }
+        }
+    }
+
+    @Test
     void zeroByteRevisionStillRequiresItsChecksumAndExactAbsence() throws Exception {
         try (var fixture = new Fixture(new byte[0])) {
             var receipt = fixture.location.exactRevision("data", "old-version", 0);
@@ -153,6 +194,8 @@ class S3ExactVersionReclaimTest {
         volatile boolean replacementExists = true;
         volatile boolean ignoreDelete;
         volatile boolean getFailure;
+        volatile int deleteStatus = 204;
+        volatile boolean dropDeleteResponse;
         volatile boolean deleteMarker;
         volatile String missingCode = "NoSuchVersion";
 
@@ -182,8 +225,17 @@ class S3ExactVersionReclaimTest {
                         return;
                     }
                     if (method.equals("DELETE")) {
-                        if (!ignoreDelete) oldExists = false;
-                        exchange.sendResponseHeaders(204, -1);
+                        if (!ignoreDelete && deleteStatus != 403) oldExists = false;
+                        if (dropDeleteResponse) return;
+                        if (deleteStatus == 204) {
+                            exchange.sendResponseHeaders(204, -1);
+                        } else {
+                            String code = deleteStatus == 403 ? "AccessDenied" : "InternalError";
+                            byte[] error = ("<Error><Code>" + code + "</Code></Error>")
+                                    .getBytes(StandardCharsets.UTF_8);
+                            exchange.sendResponseHeaders(deleteStatus, error.length);
+                            exchange.getResponseBody().write(error);
+                        }
                     } else if (!oldExists) {
                         if (deleteMarker) exchange.getResponseHeaders().set("x-amz-delete-marker", "true");
                         byte[] error = ("<Error><Code>" + missingCode + "</Code></Error>")

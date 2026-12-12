@@ -32,10 +32,18 @@ profile; they do not prescribe a production transport.
 | `GET` | `/v1/server/info` | Discover current and minimum supported API versions |
 | `POST` | `/v1/query/submit` | Submit a SQL query |
 | `GET` | `/v1/query/{queryId}/state` | Get query execution state |
+| `GET` | `/v1/query-status` | List queries as a bounded page |
+| `GET` | `/v1/query-status/{queryId}` | Detailed status for one query |
+| `GET` | `/v1/query-status/{queryId}/stages` | Stage-level breakdown for one query |
 | `GET` | `/v1/query/{queryId}/receipt-recovery` | Recover the terminal outcome for a signed, keyed receipt |
 | `POST` | `/v1/query/{queryId}/cancel` | Cancel a running query |
 | `GET` | `/v1/query/profile/{queryId}` | Get query flame graph (SVG) |
 | `GET` | `/v1/query/profile/{queryId}/json` | Get audit totals and retained Native task-attempt counters |
+| `GET` | `/v1/lineage/query` | Query lineage for a query you submitted |
+| `GET` | `/v1/lineage/source` | Your queries that read a dataset |
+| `GET` | `/v1/lineage/target` | Your queries that wrote a dataset |
+| `GET` | `/v1/lance/snapshots` | List registered external Lance snapshot metadata |
+| `POST` | `/v1/lance/snapshots` | Register external Lance snapshot metadata |
 | `GET` | `/v1/health` | Health check (`503` when not ready) |
 
 #### Internal control-plane endpoints
@@ -71,7 +79,7 @@ import org.pangrova.client.http.enums.QueryProfileSource;
 try (var client = PangrovaRestClient.builder().coordinatorHost("localhost").build()) {
     var profile = client.queryDiagnostics().profile(
             queryId, QueryProfileSource.DURABLE_HISTORY);
-    System.out.println(profile.timing().totalWallMs());
+    System.out.println(profile.totals().wallTimeMs());
     System.out.println(profile.taskAttempts().size());
 }
 ```
@@ -116,8 +124,10 @@ are independent of the adapter's admitted byte grant.
 A successfully delivered Native `OUTPUT` attempt reports `nativeResultDelivery`.
 It includes `payloadBatches`, `firstPayloadNanos`, `producerEofNanos`, and
 `transportCompleteNanos`. The three times are measured from opening the
-Worker Flight reader. An empty result has no first-payload time. Transport
-completion is recorded when the server commits the stream after writing EOF.
+Worker Flight reader, so an attempt that was detached and resumed reports
+the batches of the reader that ended it. An empty result has no
+first-payload time. Transport completion is recorded when the server commits
+the stream after writing EOF.
 Client receive time and physical query release use their own observations.
 
 
@@ -308,6 +318,10 @@ Submit → QUEUED → PLANNING → SCHEDULING → RUNNING → FINISHING → FINI
 ```
 
 States `FAILED` and `CANCELLED` can be reached from any non-terminal state.
+The `state` field carries these values exactly, in upper case. The bundled Java
+clients expose them as `org.pangrova.common.client.enums.QueryLifecycleState`,
+whose `terminal()`, `streamReadable()`, and `unsuccessful()` predicates are the
+same facts the wait loops use, so a client never compares a spelling of its own.
 
 ### Get Query State
 
@@ -325,15 +339,121 @@ Response:
   "result_disposition": "STREAM",
   "version": 7,
   "drained": false,
-  "stats": { "elapsed_time_ms": 1234, "queued_time_ms": 12, "rows_returned": 100 },
+  "stats": {
+    "elapsed_time_ms": 1234, "queued_time_ms": 12, "rows_returned": 100,
+    "rows_written": null, "affected_rows": null
+  },
   "result_endpoint": { "host": "worker-1", "port": 9090, "ticket": "...", "protocol": "grpc" }
 }
 ```
 
+Every counter inside `stats` is a value the engine proved for this query, and
+`null` means it proved nothing — never zero, which a caller would read as
+evidence that nothing was matched or written. A resultless DML publishes
+`rows_written` and `affected_rows` from the catalog commit itself, counting the
+files that commit published. An append-shaped write proves both numbers because
+it publishes exactly the rows the statement supplied. A rewrite-shaped DML
+(`DELETE`, `UPDATE`, `MERGE`, overwrite) publishes survivors and rebuilt rows, so
+its `affected_rows` stays `null`: the rows the rewrite touched are not the rows
+that left the table. Counts are never summed from per-task reports, because a
+speculative or abandoned attempt's rows never entered the published files.
+
 Absent optional `error`, `stats`, and `result_endpoint` fields are omitted from
-live state responses rather than serialized as null. `result_disposition`,
+live state responses rather than serialized as null. When `stats` is present,
+every counter key is serialized, so an unproven count is visible as `null`
+instead of disappearing. `result_disposition`,
 `version`, and `drained` are mandatory for live state responses. Field availability
 otherwise depends on the current query state and retained execution evidence.
+
+### Query Listing
+
+`GET /v1/query-status` returns a bounded page of the Coordinator's local query
+membership. The page is ordered newest first, with the query id as tie-break. The
+token is a live offset, not a snapshot: repeated calls on an unchanged registry
+return the same projection, but a query submitted, finished, or filtered out by a
+state change between two pages can shift the offset, so a page may repeat or skip
+an entry. Callers that need a stable traversal must re-list and reconcile instead
+of assuming cross-page snapshot isolation.
+
+```bash
+curl "http://localhost:8080/v1/query-status?pageSize=2&pageToken=0&state=RUNNING"
+```
+
+| Parameter | Default | Meaning |
+|-----------|---------|---------|
+| `pageToken` | `0` | Zero-based offset into the ordered projection. Must be within `0..10000`; any other value is rejected with HTTP 400. |
+| `pageSize` | `50` | Requested page size, clamped to `1..200`. |
+| `state` | absent | Optional case-insensitive state filter, for example `RUNNING`. |
+
+```json
+{
+  "queries": [
+    {
+      "queryId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "state": "RUNNING",
+      "createdAt": "2026-12-05T04:25:57.019Z",
+      "elapsedMs": 1234,
+      "tenantId": "tenant-a",
+      "terminal": false
+    }
+  ],
+  "totalCount": 7,
+  "nextPageToken": "2"
+}
+```
+
+`totalCount` counts every query that matches the filter, independent of the page.
+`nextPageToken` is present only while more matches remain after the returned page.
+
+`GET /v1/query-status/{queryId}` returns the same identity with error code, error
+message, and stage count, and `GET /v1/query-status/{queryId}/stages` returns the
+stage breakdown sorted by stage id. Both return HTTP 404 for a query the Coordinator
+does not hold locally.
+
+The Web UI listing `GET /api/queries` uses the same bounded projection, restricted to
+the queries owned by the authenticated principal. It returns a bare JSON array and
+reports paging through response headers:
+
+| Header | Meaning |
+|--------|---------|
+| `X-Total-Count` | Number of queries owned by the calling principal. |
+| `X-Next-Page-Token` | Offset of the next page; absent on the last page. |
+
+Both listings reject a `pageToken` outside `0..10000` with HTTP 400, and
+`GET /api/queries/{queryId}/profile` answers `503` when the profiling service is not
+wired and `404` when no stored profile is visible to the caller. Each of these
+rejections carries the same flat `error_code`/`error_type`/`message` body as every
+other Coordinator route (`REST_BAD_REQUEST`, `REST_SERVICE_UNAVAILABLE`,
+`REST_NOT_FOUND`), so a Web UI client needs no separate error parser. The Coordinator
+retains only `pageToken + pageSize` candidates while projecting a page, so a listing
+request never materializes the whole registry.
+
+### Query lineage
+
+`GET /v1/lineage/query?query_id=...`, `/source?dataset=...`, and `/target?dataset=...`
+return facts from the durable lineage outbox only for queries submitted by the
+authenticated principal in its active tenant. Ownership comes from the durable query
+audit record, so the rule still applies after the live query is evicted: another
+principal or tenant receives `404` for a query lookup and an empty result list for a
+dataset search. A deployment without tenant resolution denies lineage reads. Omitting
+`query_id` or `dataset` is rejected with HTTP 400, and every rejection uses the same flat
+`error_code`/`message` body as the other Coordinator routes.
+
+### External Lance snapshot registration
+
+`POST /v1/lance/snapshots` records an immutable external Lance snapshot declaration
+(`datasetUri`, `version`, `manifestPath`, `manifestSha256`, `schemaSha256`).
+Both digests must be 64 lowercase hexadecimal characters. This declaration does not
+by itself register a governed table, change its head, or make it queryable.
+`GET /v1/lance/snapshots?dataset=...` lists declarations by version. Repeating
+an identical registration returns the original stored receipt. Reusing the same dataset
+URI and version with different manifest or schema digests returns `409` and leaves the
+stored registration unchanged. A missing `dataset` parameter or an invalid declaration returns
+`400`. Both rejections use the flat `error_code`/`error_type`/`message` body described above
+(`REST_BAD_REQUEST`, `REST_CONFLICT`), so a client classifies them like any other route.
+Registration is a deployment-scoped producer operation:
+it requires a trusted authenticated producer and is not yet bound to a governed table
+identity or tenant allowlist, so do not expose it to untrusted tenants.
 
 ### Cancel a Query
 
@@ -358,7 +478,7 @@ All error responses use a consistent format:
 
 ```json
 {
-  "error_code": "NOT_FOUND",
+  "error_code": "REST_NOT_FOUND",
   "error_type": "USER_ERROR",
   "message": "Query not found: invalid-id"
 }
@@ -366,11 +486,56 @@ All error responses use a consistent format:
 
 | HTTP Status | Error Code | Meaning |
 |-------------|-----------|---------|
-| 400 | `BAD_REQUEST` | Malformed request (missing query field) |
-| 404 | `NOT_FOUND` | Query ID not found |
-| 409 | `CONFLICT` | Unregistered worker (registration conflict) |
-| 422 | `API_VERSION_UNSUPPORTED` | Invalid or unsupported API version on a version-checked endpoint |
-| 500 | `INTERNAL_ERROR` | Server-side failure |
+| 400 | `REST_BAD_REQUEST` | Malformed request (missing query field) |
+| 401 | `REST_AUTHENTICATION_REQUIRED` | Authentication is required |
+| 403 | `REST_ACCESS_DENIED` | Access denied |
+| 404 | `REST_NOT_FOUND` | Query ID not found |
+| 405 | `REST_METHOD_NOT_ALLOWED` | HTTP method not supported |
+| 406 | `REST_NOT_ACCEPTABLE` | Request media type not acceptable |
+| 409 | `REST_CONFLICT` | Unregistered worker (registration conflict) |
+| 413 | `REST_PAYLOAD_TOO_LARGE` | Request payload exceeds limit |
+| 415 | `REST_UNSUPPORTED_MEDIA_TYPE` | Request media type not supported |
+| 422 | `REST_API_VERSION_UNSUPPORTED` | Invalid or unsupported API version |
+| 429 | `REST_RATE_LIMITED` | Rate limit exceeded |
+| 500 | `REST_INTERNAL_ERROR` | Server-side failure |
+| 503 | `REST_SERVICE_UNAVAILABLE` | Service temporarily unavailable |
+
+SQL session lifecycle errors use the `SESSION_*` family:
+
+| HTTP Status | Error Code | Meaning |
+|-------------|-----------|---------|
+| 404 | `SESSION_UNAVAILABLE` | Session does not exist or has expired |
+| 409 | `SESSION_REVISION_CONFLICT` | Session revision conflict |
+| 409 | `SESSION_MUTATION_CONFLICT` | Session mutation conflict |
+| 409 | `SESSION_OPEN_CONFLICT` | Session open conflict |
+| 409 | `SESSION_REVISION_LIMIT` | Session revision limit exceeded |
+| 429 | `SESSION_ACTIVE_QUOTA` | Session active quota exceeded |
+| 410 | `SESSION_RECEIPT_EXPIRED` | Session receipt has expired |
+
+A query that fails after acceptance is a different channel: `HTTP 200` status carries the failure in
+its `error` object, whose `error_code` is the Coordinator domain code rather than one of the values
+above. `COORDINATOR-0001` means no active Worker served the required capability and can converge on a
+later attempt, while a governance or catalog refusal such as `AI-0001` or `AI-0009` is permanent for
+that query. See
+[Model Resolution and Failure Semantics](../../sql-reference/functions/ai-functions.md#model-resolution-and-failure-semantics).
+
+The Java HTTP SDK maps each body to a typed exception. A flat `ErrorDetail` body
+raises `PangrovaClientException` for 4xx and `PangrovaServerException` for 5xx,
+carrying `error_code` as `errorCode()`. An Iceberg REST catalog error body
+(`{"error":{"message","type","code"}}`) raises `PangrovaClientException` whose
+`errorCode()` is the published `type`, such as `NoSuchTableException` or
+`NotAuthorizedException`, so a caller classifies on the catalog contract instead
+of the status alone. A catalog body missing `type` or `message` is malformed and
+raises `PangrovaProtocolException` with `UNEXPECTED_HTTP_STATUS`, whose `httpStatusCode()` reports the
+status that arrived. A failure the client detects on its own side
+carries a code from the shared client failure catalog on every HTTP channel, retried control request and
+bounded file, Dataset and diagnostic transfer alike: `REQUEST_TIMEOUT` when a per-request deadline expires,
+`CONNECTION_TIMEOUT` when a connection does not establish, `CONNECTION_REFUSED`, `DNS_RESOLUTION_FAILED`,
+`INTERRUPTED`, `CONNECTION_INTERRUPTED` and `CONNECTION_FAILED`. The channel is named in the message, for
+example `Dataset read request deadline expired`, rather than being invented as a code the catalog cannot
+resolve, so a caller branches on one taxonomy no matter which SDK method it called. The JDBC driver reports
+the timeout codes as `SQLTimeoutException` (SQLSTATE `HYT00`) and treats the connection codes as the
+endpoint's fault.
 
 ### Authentication Headers
 
@@ -378,8 +543,8 @@ All error responses use a consistent format:
 |--------|-------------|
 | `Authorization: Bearer <jwt-token>` | JWT authentication |
 | `Authorization: Basic <base64(user:password)>` | Base64-encoded UTF-8 credentials for password authentication; use TLS |
-| `X-Pangrova-Api-Version` | Clients send their API version. The response advertises the server’s current version. |
-| `X-Pangrova-Request-Id` | Client-generated request ID for tracing and idempotent retries |
+| `X-Pangrova-Api-Version` | Client's REST contract version. Send `2`. An omitted header is served at the current version; a value outside the supported range, or a non-integer, is rejected with HTTP 422 and `API_VERSION_UNSUPPORTED`. The response always advertises the server's current version. |
+| `X-Pangrova-Request-Id` | Client-generated request ID. The Coordinator does not read it today; only `Idempotency-Key` deduplicates retries. |
 | `Idempotency-Key` | Deduplicates retried `POST /v1/query/submit` requests |
 
 ### Health Check
@@ -497,6 +662,19 @@ and read values with zero-based `value(column)`. The cursor decodes values
 from the active Flight batch and returned values can outlive the batch.
 After closing the cursor at EOF, use the query ID to confirm the terminal
 outcome before reporting success.
+
+To hand an unfinished result back to the worker instead of cancelling it, call
+`detach()` on the cursor and keep the returned `DetachedResult`, then open a
+reader that continues from the first batch the worker has not handed out with
+`client.resumeResult(authority)`. A resume never repeats a batch it has
+already released, but batches the transport had delivered to the reader
+process that the application had not surfaced are discarded when `detach()`
+closes the stream, so a detach does not preserve an exactly-once position. An
+authority is bound to its detach generation, so a superseded authority cannot
+resume a later detach, a detach requested after the attempt delivered its last
+batch is refused, and a resume after the worker's retention deadline fails
+explicitly. Closing a cursor that was never detached keeps cancelling the
+attempt.
 
 For the Java REST client, `useTls(true)` with `trustStorePath` loads the configured
 JKS/PKCS12 trust store into the HTTPS context. A store requires HTTPS; an orphan
@@ -814,7 +992,7 @@ The Java REST SDK exposes this exact observation through the existing
 authenticated client owner:
 
 ```java
-import org.pangrova.common.client.metadata.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionId;
 
 var status = client.trainingDatasets().versionStatus(
         new DatasetVersionId("lakehouse", "training", "samples", 7));
@@ -831,7 +1009,7 @@ For a published, unexpired **materialized** version, the typed Java SDK also
 discovers a nonempty bounded prefix without opening a read:
 
 ```java
-import org.pangrova.common.client.metadata.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
 
 var request = new DatasetRangeRequest(status, 0, Math.min(status.rowCount(), 1000),
         java.util.List.of("id"));
@@ -846,6 +1024,22 @@ prefix, with up to 256 referenced objects and 64 MiB of full referenced object
 bytes, not the bytes of a projected Arrow batch. The SDK checks the exact
 range echo, retention timestamp and counters in one bounded request; it does
 not retry the observation, follow object paths or acquire a read lease.
+To plan all pages of the logical range under a single deadline, use the
+single-consumer lazy metadata iterator (the same planner used internally by
+the logical-range row cursor and Arrow IPC exporter):
+
+```java
+var pages = client.trainingDatasets().iteratePages(
+        request, java.time.Duration.ofMinutes(5));
+while (pages.hasNext()) {
+    var planned = pages.next();
+    System.out.println(planned.request().start() + ":" + planned.request().stop());
+    System.out.println(planned.fullObjectBytes());
+}
+```
+
+Only `next()` makes a metadata request; no data stream or read lease is
+opened, and planning does not acknowledge application consumption.
 Actual data reads remain a separate operation. Use the returned exact page
 to open one bounded row cursor:
 
@@ -872,6 +1066,32 @@ or close is not replayed. Successful completion includes the actual accepted
 close intent and the independently observed drain flag, not an inferred
 physical drain. Application consumption and checkpoint advancement remain
 the caller's responsibility.
+
+For a complete nonempty logical materialized range, an application can also
+stream all its pages into one native Arrow IPC draft without decoding Java
+rows or collecting an Arrow Table:
+
+```java
+try (var draft = java.nio.channels.FileChannel.open(
+        java.nio.file.Path.of("dataset.arrow.draft"),
+        java.nio.file.StandardOpenOption.CREATE_NEW, java.nio.file.StandardOpenOption.WRITE)) {
+    long rows = client.trainingDatasets().exportLogicalRangeArrowIpc(
+            request, draft, java.time.Duration.ofMinutes(5));
+    draft.force(true);
+    System.out.println(rows);
+}
+// Publish the caller-owned draft only after successful export and file close.
+```
+
+The SDK keeps one reusable Arrow writer/schema and bounded native result
+buffers. Each exact admitted page reaches terminal FINISHED and accepted
+close before the next plan. Dictionary values, nulls, and field/schema
+metadata are preserved across pages. To export only the planned page, use
+`exportRangeArrowIpc(page.request(), draft, timeout)`; a logical snapshot uses
+`exportSnapshotArrowIpc(status, draft, timeout)` and reports only observed rows.
+These methods do not close the output or commit an application checkpoint.
+Discard an unpublished draft whenever reading, writing or completing its
+read lifecycle fails.
 
 | Strategy | Capability | Published manifest | Physical fields |
 | --- | --- | --- | --- |

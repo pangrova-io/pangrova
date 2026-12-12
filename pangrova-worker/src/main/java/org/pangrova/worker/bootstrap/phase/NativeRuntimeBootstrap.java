@@ -35,22 +35,14 @@ public final class NativeRuntimeBootstrap {
     public static void initialize(WorkerBootstrapConfig config, WorkerComponentRefs refs,
                                   NativeCacheConfig cacheConfig) {
         byte[] configBytes = buildNativeInitConfigBytes(config, cacheConfig);
-        // Task 148: use the shared MemoryArbitrator from refs so native and
-        // Java memory accounting share a single unified budget.
-        org.pangrova.worker.resource.memory.MemoryArbitrator sharedArbitrator = refs.memoryArbitrator();
+        var sharedArbitrator = java.util.Objects.requireNonNull(refs.memoryArbitrator(), "Worker memory arbitrator");
+        var nodePool = java.util.Objects.requireNonNull(refs.nodeMemoryPool(), "Worker node memory pool");
         // Ask the Native arbitrator to reclaim operator memory on an allocation denial.
         var spillController = new org.pangrova.worker.memory.NativeSpillController(
                 NativeRuntime::nativeRequestReclaim);
         spillController.setSpillEnabled(isEngineSpillConfigured(config));
-        var listener = sharedArbitrator != null
-                ? new org.pangrova.worker.memory.NativeMemoryCoordinator(
-                        config.resourceConfig().memoryBudgetBytes(), sharedArbitrator,
-                        refs.nodeMemoryPool(), spillController)
-                : new org.pangrova.worker.memory.NativeMemoryCoordinator(
-                        config.resourceConfig().memoryBudgetBytes(),
-                        new org.pangrova.worker.resource.memory.MemoryArbitrator(
-                                config.resourceConfig().memoryBudgetBytes(), 0),
-                        spillController);
+        var listener = new org.pangrova.worker.memory.NativeMemoryCoordinator(
+                config.resourceConfig().memoryBudgetBytes(), sharedArbitrator, nodePool, spillController);
         NativeRuntime.initNativeRuntime(configBytes, listener);
         refs.setNativeAllocationListener(NativeRuntime.activeAllocationListener());
         refs.setNativeAvailable(true);

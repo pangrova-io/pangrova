@@ -12,6 +12,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
+import org.pangrova.filesystem.api.object.ObjectStoreProviders;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.filesystem.api.blob.BlobStorage;
 
@@ -53,6 +54,22 @@ class FileSystemObjectProviderIsolationTest {
             }
             for (String name : unavailable) {
                 assertThatThrownBy(() -> loader.loadClass(name)).isInstanceOf(ClassNotFoundException.class);
+            }
+        }
+    }
+
+    @Test
+    void sharedFilesystemContractUsesInstalledProcessProviderWithoutPluginCopies() throws Exception {
+        ClassLoader host = ObjectStoreProviders.class.getClassLoader();
+        try (var isolated = new URLClassLoader(new URL[0], host)) {
+            assertThat(isolated.loadClass(ObjectStoreProviders.class.getName())).isSameAs(ObjectStoreProviders.class);
+            assertThat(isolated.loadClass(ObjectStoreAccessorProvider.class.getName()))
+                    .isSameAs(ObjectStoreAccessorProvider.class);
+            try (var provider = ObjectStoreProviders.open(StorageType.LOCAL)) {
+                assertThat(provider.getClass()).isEqualTo(LocalObjectStoreAccessorProvider.class);
+                var profile = new StorageProfile("local", StorageType.LOCAL, directory.toString(),
+                        "", "", "", Map.of(), Map.of());
+                assertThat(provider.accessor(profile).storageType()).isEqualTo(StorageType.LOCAL);
             }
         }
     }

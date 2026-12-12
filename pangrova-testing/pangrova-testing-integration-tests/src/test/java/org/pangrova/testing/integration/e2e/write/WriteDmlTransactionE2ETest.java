@@ -2,20 +2,20 @@ package org.pangrova.testing.integration.e2e.write;
 
 import org.pangrova.types.value.ColumnValue;
 import org.pangrova.types.value.TypedRow;
+import org.pangrova.parser.format.AstPrinter;
+import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.testing.testkit.E2ETest;
 import org.pangrova.testing.integration.e2e.PangrovaE2ETestBase;
 import org.pangrova.testing.integration.e2e.config.ConnectorTestConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInfo;
 
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.catalog.TableIdentifier;
 
-import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -28,9 +28,9 @@ import static org.assertj.core.api.Assertions.assertThat;
  * T01: Write/DML Transaction Correctness — 8 E2E scenarios.
  *
  * <p>Validates the complete write path through the Pangrova engine:
- * INSERT → native execution → Iceberg commit → SELECT verification.
+ * INSERT → native execution → Iceberg commit → SELECT verification.</p>
  *
- * <p>Scenarios:
+ * <p>Scenarios:</p>
  * <ol>
  *   <li>INSERT/SELECT/CTAS round-trip</li>
  *   <li>UPDATE/DELETE/MERGE correctness</li>
@@ -99,6 +99,42 @@ class WriteDmlTransactionE2ETest extends PangrovaE2ETestBase {
 
             List<TypedRow> rows = executeQuery("SELECT * FROM " + dst + " ORDER BY id");
             assertThat(rows).hasSize(2);
+        }
+
+        @Test
+        @DisplayName("Canonical CTAS creates the declared destination with exact source rows")
+        void canonicalCtasRetainsTargetAndSourceRows() {
+            String src = fqn();
+            executeDdl("CREATE TABLE " + src + " (id BIGINT, val VARCHAR)");
+            executeDml("INSERT INTO " + src + " VALUES (1, 'x'), (2, 'y')");
+            String dst = FQN_PREFIX + tableName + "_ctas";
+            String sql = "CREATE TABLE IF NOT EXISTS " + dst + " AS SELECT id, val FROM " + src;
+            String canonical = new AstPrinter().print(new AntlrSqlParser().parse(sql));
+            executeDdl(canonical);
+            executeDdl(canonical);
+            List<TypedRow> rows = executeQuery("SELECT id, val FROM " + dst + " ORDER BY id");
+            assertThat(rows.stream().map(row -> List.of(row.getLong("id"), row.getString("val"))))
+                    .containsExactly(List.of(1L, "x"), List.of(2L, "y"));
+        }
+
+        @Test
+        void sourceVersionSurvivesCtasAndInsertSelect() {
+            String src = fqn();
+            String dst = src + "_copy";
+            executeDdl("CREATE TABLE " + src + " (id BIGINT)");
+            executeDml("INSERT INTO " + src + " VALUES (7)");
+            long snapshot = executeQuery("SELECT snapshot_id FROM " + src + "$snapshots").get(0)
+                    .getLong("snapshot_id");
+            executeDdl("ALTER TABLE " + src + " CREATE TAG frozen");
+            executeDml("INSERT INTO " + src + " VALUES (99)");
+
+            String historical = "SELECT id FROM " + src + " FOR VERSION AS OF " + snapshot;
+            assertThat(executeExpectingError("CREATE TABLE " + dst + " AS " + historical
+                    + " UNION ALL SELECT id FROM " + src)).contains("Multiple source snapshots");
+            executeDdl("CREATE TABLE " + dst + " AS " + historical);
+            executeDml("INSERT INTO " + dst + " (id) SELECT id FROM " + src + " VERSION AS OF TAG 'frozen'");
+            assertThat(executeQuery("SELECT id FROM " + dst)).extracting(row -> row.getLong("id"))
+                    .containsExactly(7L, 7L);
         }
 
         @Test

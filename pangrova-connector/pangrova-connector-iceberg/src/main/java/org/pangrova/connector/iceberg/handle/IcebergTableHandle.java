@@ -1,5 +1,8 @@
 package org.pangrova.connector.iceberg.handle;
 
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionSpecParser;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.util.PropertyUtil;
 
@@ -7,6 +10,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import org.pangrova.connector.api.metadata.table.DeclaredPartitionField;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 
 import static org.pangrova.common.validation.Preconditions.requireText;
@@ -25,6 +29,7 @@ import static org.pangrova.common.validation.Preconditions.requireText;
  *   <li>{@code schemaJson} - JSON serialization of the Iceberg schema</li>
  *   <li>{@code partitionSpecJson} - JSON serialization of the partition spec</li>
  *   <li>{@code formatVersion} - Iceberg table format version (1 or 2)</li>
+ *   <li>{@code metadataFileLocation} - Metadata file of the exact metadata this handle captured</li>
  * </ul>
  *
  * <p>Read mode fields (for incremental / time-travel queries):</p>
@@ -46,7 +51,9 @@ public record IcebergTableHandle(
         String readMode,
         long fromSnapshotId,
         long toSnapshotId,
-        long pushedLimit) implements ConnectorTableHandle {
+        long pushedLimit,
+        String metadataFileLocation,
+        String formatMetadataJson) implements ConnectorTableHandle {
 
     /** No limit pushed down. */
     public static final long NO_LIMIT = 0L;
@@ -96,6 +103,8 @@ public record IcebergTableHandle(
         snapshotId = snapshotId == null ? Optional.empty() : snapshotId;
         properties = properties == null ? Map.of() : Map.copyOf(properties);
         readMode = readMode == null ? READ_MODE_FULL : readMode;
+        metadataFileLocation = metadataFileLocation == null ? "" : metadataFileLocation;
+        formatMetadataJson = formatMetadataJson == null ? "" : formatMetadataJson;
     }
 
     /** Returns the scan range target captured with the table declaration. */
@@ -109,12 +118,58 @@ public record IcebergTableHandle(
                 ? RETAINED_READ_CAPABILITIES : CAPABILITIES;
     }
 
+    @Override
+    public java.util.OptionalInt declaredFormatVersion() {
+        return java.util.OptionalInt.of(formatVersion);
+    }
+
+    @Override
+    public Optional<String> declaredMetadataLocation() {
+        return metadataFileLocation.isBlank() ? Optional.empty() : Optional.of(metadataFileLocation);
+    }
+
+    @Override
+    public Optional<String> declaredFormatMetadataJson() {
+        return formatMetadataJson.isBlank() ? Optional.empty() : Optional.of(formatMetadataJson);
+    }
+
+    @Override
+    public java.util.OptionalInt declaredSchemaId() {
+        return java.util.OptionalInt.of(SchemaParser.fromJson(schemaJson).schemaId());
+    }
+
+    @Override
+    public java.util.OptionalInt declaredPartitionSpecId() {
+        return partitionSpec()
+                .map(spec -> java.util.OptionalInt.of(spec.specId()))
+                .orElseGet(java.util.OptionalInt::empty);
+    }
+
+    @Override
+    public java.util.List<DeclaredPartitionField> declaredPartitionFields() {
+        return partitionSpec()
+                .map(spec -> spec.fields().stream()
+                        .map(field -> new DeclaredPartitionField(field.sourceId(), field.fieldId(),
+                                field.name(), field.transform().toString()))
+                        .toList())
+                .orElseGet(java.util.List::of);
+    }
+
+    /** An absent spec is never replaced by an invented unpartitioned spec. */
+    private Optional<PartitionSpec> partitionSpec() {
+        if (partitionSpecJson.isBlank() || "{}".equals(partitionSpecJson.trim())) {
+            return Optional.empty();
+        }
+        return Optional.of(PartitionSpecParser.fromJson(SchemaParser.fromJson(schemaJson), partitionSpecJson));
+    }
+
     /** Retains the read-only capability across immutable snapshot and limit selectors. */
     public IcebergTableHandle asRetainedReadOnly() {
         var retained = new java.util.LinkedHashMap<>(properties);
         retained.put(RETAINED_READ_ONLY_PROPERTY, "true");
         return new IcebergTableHandle(schemaName, tableName, tableLocation, snapshotId, schemaJson,
-                partitionSpecJson, formatVersion, retained, readMode, fromSnapshotId, toSnapshotId, pushedLimit);
+                partitionSpecJson, formatVersion, retained, readMode, fromSnapshotId, toSnapshotId, pushedLimit,
+                metadataFileLocation, formatMetadataJson);
     }
 
     /**
@@ -128,7 +183,7 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 Optional.of(targetSnapshotId), schemaJson, partitionSpecJson,
                 formatVersion, selectorProperties(),
-                READ_MODE_TIME_TRAVEL, 0L, 0L, pushedLimit);
+                READ_MODE_TIME_TRAVEL, 0L, 0L, pushedLimit, metadataFileLocation, formatMetadataJson);
     }
 
     /**
@@ -141,7 +196,7 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 Optional.empty(), schemaJson, partitionSpecJson,
                 formatVersion, selectorProperties(),
-                READ_MODE_FULL, 0L, 0L, pushedLimit);
+                READ_MODE_FULL, 0L, 0L, pushedLimit, metadataFileLocation, formatMetadataJson);
     }
 
     /**
@@ -156,7 +211,8 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 Optional.of(endSnapshotId), schemaJson, partitionSpecJson,
                 formatVersion, selectorProperties(),
-                READ_MODE_INCREMENTAL, startSnapshotId, endSnapshotId, pushedLimit);
+                READ_MODE_INCREMENTAL, startSnapshotId, endSnapshotId, pushedLimit,
+                metadataFileLocation, formatMetadataJson);
     }
 
     private Map<String, String> selectorProperties() {
@@ -176,7 +232,7 @@ public record IcebergTableHandle(
                 schemaName, tableName, tableLocation,
                 snapshotId, schemaJson, partitionSpecJson,
                 formatVersion, properties,
-                readMode, fromSnapshotId, toSnapshotId, limit);
+                readMode, fromSnapshotId, toSnapshotId, limit, metadataFileLocation, formatMetadataJson);
     }
 
     /**

@@ -16,6 +16,7 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.connector.api.enums.RetainedReadContract;
 import org.pangrova.connector.api.exception.MaterializationSourceException;
 import org.pangrova.connector.api.materialization.RetainedReadRelease;
 import org.pangrova.connector.api.materialization.SourceRef;
@@ -67,6 +68,8 @@ class IcebergRetainedReadReleaseTest {
                     IcebergTableHandleFactory.fromTable("db", "events", table), null);
             var snapshot = provider.describeOriginalRetainedFull(SOURCE, "fixture", selected, "fixture-policy")
                     .orElseThrow();
+            assertThat(provider.originalRetainedReadContract())
+                    .contains(RetainedReadContract.ORIGINAL_ICEBERG_ROLE_HOLDS_V1);
             assertThat(provider.recognizesExactReadToken(snapshot)).isTrue();
             var pin = provider.pin(SOURCE, "fixture", snapshot,
                     "materialization-retained-v1:" + UUID.randomUUID() + ":TARGET");

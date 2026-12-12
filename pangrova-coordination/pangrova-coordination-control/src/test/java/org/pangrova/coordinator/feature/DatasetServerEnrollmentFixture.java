@@ -318,7 +318,7 @@ final class DatasetServerEnrollmentFixture {
                         + "SET snapshot_manifest_sha256=repeat('0',64)" + where))
                         .isInstanceOf(java.sql.SQLException.class);
                 assertThatThrownBy(() -> sqlStatement.executeUpdate("UPDATE training_dataset_lifecycle "
-                        + "SET public_snapshot_vector=FALSE" + where)).isInstanceOf(java.sql.SQLException.class);
+                        + "SET public_source_vector=FALSE" + where)).isInstanceOf(java.sql.SQLException.class);
             }
             assertThat(restarted.retire(key, caller).state()).isEqualTo(TrainingDatasetState.RETIRING);
             assertThat(store.claimSourceReleases(key, now)).isEmpty();

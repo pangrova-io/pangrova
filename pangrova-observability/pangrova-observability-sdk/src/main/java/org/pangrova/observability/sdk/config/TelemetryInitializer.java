@@ -1,6 +1,6 @@
 package org.pangrova.observability.sdk.config;
 
-import org.pangrova.observability.sdk.enums.SamplingStrategy;
+import org.pangrova.observability.sdk.tracing.enums.SamplingStrategy;
 
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;

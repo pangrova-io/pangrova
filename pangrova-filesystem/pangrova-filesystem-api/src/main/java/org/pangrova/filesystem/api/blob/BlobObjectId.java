@@ -10,7 +10,7 @@ public record BlobObjectId(String tenantScope, String checksum, long size) {
         requireDigest(tenantScope, "tenantScope");
         requireDigest(checksum, "checksum");
         if (size < 0) throw new IllegalArgumentException("Blob size must not be negative");
-        if (size == 0 && !EMPTY_SHA256.equals(checksum)) {
+        if (size == 0 && !Sha256Digests.equalSha256(EMPTY_SHA256, checksum)) {
             throw new IllegalArgumentException("Empty blob must have the canonical SHA-256 of empty content");
         }
     }

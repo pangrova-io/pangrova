@@ -15,7 +15,6 @@ import java.util.List;
 import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.audit.QueryLineageCapture;
-import org.pangrova.coordinator.query.audit.QueryLineageInfo;
 import org.pangrova.coordinator.query.execution.dispatch.StatementDispatcher;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.dispatch.dag.DAGDispatchContext;
@@ -33,6 +32,8 @@ import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.coordinator.task.TaskCancelRetrier;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.observability.tracing.QueryTracer;
 import org.pangrova.observability.api.tracing.TracingProvider;
 import org.pangrova.shuffle.api.ShuffleCleanupRecovery;
@@ -70,9 +71,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     private final QueryLineageCapture lineageCapture;
     private final CoordinatorTaskTracker taskTracker;
     private final TaskDispatcher dispatcher;
+    private final TaskCancelRetrier cancelRetrier;
     private final DefaultWorkerSelector workerSelector;
     private final WriteAuthorityResolver writeAuthorityResolver;
     private final ShuffleLifecycleManager shuffleLifecycleManager;
+    private volatile java.util.concurrent.Executor realtimeCreateCompletionExecutor;
+    private final org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts;
 
     public QueryDispatcher(QueryDispatcherContext deps,
                            StatementDispatcher preBuiltDispatcher) {
@@ -94,19 +98,28 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                            StatementDispatcher preBuiltDispatcher,
                            TracingProvider tracingProvider,
                            WriteAuthorityResolver writeAuthorityResolver) {
+        this(deps, preBuiltDispatcher, tracingProvider, writeAuthorityResolver, java.util.Optional.empty());
+    }
+
+    /** Explicit original-SDK deployment is independent of the ordinary connector write path. */
+    public QueryDispatcher(QueryDispatcherContext deps, StatementDispatcher preBuiltDispatcher,
+            TracingProvider tracingProvider, WriteAuthorityResolver writeAuthorityResolver,
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
         checkNotNull(deps, "deps must not be null");
 
         this.lineageCapture = new QueryLineageCapture();
         this.taskTracker = deps.taskTracker();
         this.dispatcher = deps.dispatcher();
         this.shuffleLifecycleManager = deps.shuffleLifecycleManager();
+        this.nativeReadReceipts = deps.nativeReadReceiptPorts();
 
         var securityApplier = createSecurityApplier(deps);
         var queryTracer = tracingProvider != null
                 ? new QueryTracer(tracingProvider) : null;
         this.workerSelector = createWorkerSelector(deps);
         this.writeAuthorityResolver = writeAuthorityResolver;
-        var dagEngine = createDagEngine(deps);
+        this.cancelRetrier = new TaskCancelRetrier(dispatcher, taskTracker);
+        var dagEngine = createDagEngine(deps, lineageCapture, cancelRetrier::cancelWithRetry);
         long dagDispatchTimeoutMs = deps.taskTimeoutSeconds() > 0
                 ? deps.taskTimeoutSeconds() * 1000L : DEFAULT_DAG_DISPATCH_TIMEOUT_MS;
 
@@ -116,17 +129,16 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                         deps.workerManager(), deps.taskTracker(),
                         deps.catalogRegistry(),
                         deps.indexAwareSplitFetcher(),
-                        dagDispatchTimeoutMs), writeAuthorityResolver);
+                        dagDispatchTimeoutMs), writeAuthorityResolver, originalSdkWrites);
 
         this.pipelineExecutor = new QueryPipelineExecutor(
                 securityApplier, preBuiltDispatcher,
                 queryTracer, lineageCapture,
-                schedulingEngine,
-                deps.catalogRegistry());
+                schedulingEngine, deps.catalogRegistry(), deps.nativeReadReceiptPorts());
 
         this.ownershipTracker = new QueryOwnershipTracker(
                 deps.taskTracker(), deps.workerManager(),
-                deps.catalogRegistry(), dagEngine.cancelRetrier());
+                deps.catalogRegistry(), cancelRetrier::cancelWithRetry);
         this.ownershipTracker.initFromContext(
                 deps.haService(), deps.coordinatorId());
     }
@@ -159,6 +171,11 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
             ResourceCloser.closeAll(failure, operation::close);
             throw failure;
         }
+    }
+
+    /** Authorizes the selected source and derives the CTAS schema before any target is created. */
+    public org.pangrova.planner.analysis.PlannedQuery compileCtasSource(String sql, QuerySession session) {
+        return pipelineExecutor.compileCtasSource(sql, session);
     }
 
     /** Compiles a protected read relation using this dispatcher's current query authority. */
@@ -197,6 +214,32 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
         return trackExecution(session.queryId(), () -> pipelineExecutor.startDmlStatement(sm, stmt, authorizedSession));
     }
 
+    /** Actual original CREATE provenance is not accepted on the ordinary DML route. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<DispatchResult> startRealtimeCreate(QueryStateMachine state, QuerySession session,
+            org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission) {
+        var authorized = bindConnectorAuthority(state, session);
+        admission.requireOwner(authorized);
+        var completionExecutor = java.util.Objects.requireNonNull(realtimeCreateCompletionExecutor,
+                "Original realtime CREATE requires the bounded query executor");
+        return trackExecution(session.queryId(),
+                () -> pipelineExecutor.startRealtimeCreate(state, authorized, admission))
+                .thenCompose(result -> schedulingEngine.awaitRealtimeInitialWriteDrain(
+                        state, authorized, admission, result, completionExecutor));
+    }
+
+    /** Reuses the existing original bounded query executor for realtime control work after the actual drain. */
+    @org.pangrova.common.api.annotation.Internal
+    public void setRealtimeCreateCompletionExecutor(java.util.concurrent.Executor executor) {
+        realtimeCreateCompletionExecutor = java.util.Objects.requireNonNull(executor);
+    }
+
+    /** Rejects pending and future private control continuations before closing their shared executor. */
+    @org.pangrova.common.api.annotation.Internal
+    public void stopRealtimeCreateCompletions() {
+        taskTracker.closeRealtimeInitialWrites();
+    }
+
     /** Internal CTAS entry only; the ordinary client DML route has no admission argument. */
     public CompletionStage<DispatchResult> startMaterializationInsert(QueryStateMachine sm,
             org.pangrova.parser.api.ast.Statement stmt, QuerySession session,
@@ -209,8 +252,29 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 java.util.Optional.of(admission)));
     }
 
-    public QueryLineageInfo removeLineageInfo(String queryId) {
-        return lineageCapture.removeLineageInfo(queryId);
+    /** Explicit private original-input write; ordinary SQL dispatch cannot create its admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QueryDispatchOutcome> startOriginalInputInsert(QueryStateMachine sm,
+            org.pangrova.parser.api.ast.Statement statement, QuerySession session,
+            org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission admission) {
+        if (!sm.tryTransition(org.pangrova.query.api.enums.QueryState.PLANNING)) {
+            return java.util.concurrent.CompletableFuture.completedFuture(dispatchOutcome(sm));
+        }
+        var authorized = bindConnectorAuthority(sm, session);
+        return trackExecution(session.queryId(),
+                () -> pipelineExecutor.startOriginalInputInsert(sm, statement, authorized, admission))
+                .thenApply(ignored -> dispatchOutcome(sm));
+    }
+
+    /** Releases the lineage ledger of a query whose terminal audit fact was emitted. */
+    public void releaseLineage(String queryId) {
+        lineageCapture.releaseLineage(queryId);
+    }
+
+    /** Attaches the source revisions the dispatched splits pinned to the lineage captured for this query. */
+    public org.pangrova.query.api.lineage.QueryLineageMetadata lineageWithObservedSnapshots(
+            String queryId, org.pangrova.query.api.lineage.QueryLineageMetadata metadata) {
+        return lineageCapture.withObservedSnapshots(queryId, metadata);
     }
 
     private QuerySession bindConnectorAuthority(QueryStateMachine state,
@@ -375,11 +439,17 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
 
     @Override
     public void retryPendingCancels() {
-        cancelRetrier().retryPendingCancels();
+        cancelRetrier.retryPendingCancels();
     }
 
-    public TaskCancelRetrier cancelRetrier() {
-        return ownershipTracker.cancelRetrier();
+    /** Issue an exact task cancellation through the single query-owned retry queue. */
+    public void cancelExactTask(String queryId, String taskId, String workerHost, int httpPort) {
+        cancelRetrier.cancelWithRetry(queryId, taskId, workerHost, httpPort);
+    }
+
+    /** Enqueue release of the original acknowledged direct read; the regular scheduler drains it. */
+    public void requestDirectReadRelease(SubmitTaskRequest request, WorkerInfo worker) {
+        cancelRetrier.requestDirectReadRelease(request, worker);
     }
 
     // ── Construction factory methods ──
@@ -397,6 +467,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     /** Returns the dispatcher used for task transport. */
     public TaskDispatcher taskDispatcher() { return dispatcher; }
 
+    /** Borrows the same exact Native receipt authority as ordinary dispatched reads. */
+    public Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> nativeReadReceipts(
+            org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {
+        return nativeReadReceipts == null ? Optional.empty() : nativeReadReceipts.forCatalog(catalog);
+    }
+
     /** Returns the write authority resolver fixed for this dispatcher lifetime. */
     public WriteAuthorityResolver writeAuthorityResolver() { return writeAuthorityResolver; }
 
@@ -406,12 +482,20 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.workerManager(), deps.taskScheduler(), deps.cacheAffinityAssigner(),
                 deps.spillBudget() != null
                         ? deps.spillBudget() : new SpillBudget(0),
-                deps.embeddingModelRegistry(), deps.taskTracker()::placementLoad,
+                deps.embeddingModelRegistry(), modelAuthority(deps), deps.taskTracker()::placementLoad,
                 deps.taskTracker()::preparedWorkerGrants, deps.taskTracker()::retainsWorkerGrant);
     }
 
-    private static DAGDispatchEngine createDagEngine(
+    /** Without an access-control enforcer no governed model can be placed. */
+    private static org.pangrova.security.api.authorization.ModelAccessControl modelAuthority(
             QueryDispatcherContext deps) {
+        var enforcer = deps.accessControlEnforcer();
+        return enforcer == null ? null : enforcer.modelAuthority();
+    }
+
+    private static DAGDispatchEngine createDagEngine(
+            QueryDispatcherContext deps, QueryLineageCapture lineageCapture,
+            TaskCancelRetrier.CancelTask cancelTask) {
         return new DAGDispatchEngine(new DAGDispatchContext(
                 deps.dispatcher(), deps.taskTracker(),
                 deps.lineageEmitter(), deps.catalogRegistry(),
@@ -420,9 +504,12 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 deps.speculativeStageHandler(),
                 deps.workerManager().requiresLocalShuffle() ? PipelineConfig.LOCAL : PipelineConfig.ENABLED,
                 deps.shuffleLifecycleManager(),
-                deps.resilienceRegistry(), deps.stateJournal()),
+                deps.resilienceRegistry(), deps.stateJournal(),
+                deps.nativeReadReceiptPorts(),
+                lineageCapture),
                 buildStageHandlers(deps),
-                deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(), deps.generatedValueReadResolver());
+                deps.indexAwareSplitFetcher(), deps.artifactBindingResolver(),
+                deps.generatedValueReadResolver(), cancelTask);
     }
 
     private static List<org.pangrova.coordinator.query.execution.dispatch

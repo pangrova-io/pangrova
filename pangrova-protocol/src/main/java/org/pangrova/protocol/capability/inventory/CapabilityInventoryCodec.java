@@ -248,6 +248,13 @@ public final class CapabilityInventoryCodec {
                 throw new IllegalArgumentException(
                         "Model availability has an incomplete capability output contract");
             }
+            if (contract.getBindingContractSha256().equals(
+                    availability.getModel().getSignatureSha256())) {
+                throw new IllegalArgumentException(
+                        "Model capability binding contract repeats the model signature instead of "
+                                + "committing to an exact serving deployment: "
+                                + contract.getCapability().getCapabilityId());
+            }
             var capability = contract.getCapability();
             String capabilityIdentity = refIdentity(capability);
             if (!modelCapabilities.add(capabilityIdentity)) {
@@ -265,6 +272,12 @@ public final class CapabilityInventoryCodec {
                 VectorLogicalType.requireDimension(contract.getOutputType());
             }
         }
+    }
+
+    /** A capability that places an exact model deployment is model-governed. */
+    private static boolean requiresModelPrivilege(CapabilityKind kind) {
+        return kind == CapabilityKind.CAPABILITY_KIND_MODEL_INVOCATION
+                || kind == CapabilityKind.CAPABILITY_KIND_RERANK;
     }
 
     private static boolean hasCompleteContract(ModelCapabilityContract contract) {
@@ -294,6 +307,12 @@ public final class CapabilityInventoryCodec {
                 || descriptor.getRequiredPrivilege().isBlank()) {
             throw new IllegalArgumentException(
                     "Capability has an incomplete execution contract: " + identity);
+        }
+        if (requiresModelPrivilege(descriptor.getKind())
+                && !BuiltInCapabilityIdentifiers.AI_MODEL_USAGE_PRIVILEGE.equals(
+                        descriptor.getRequiredPrivilege())) {
+            throw new IllegalArgumentException("Governed model capability must declare "
+                    + BuiltInCapabilityIdentifiers.AI_MODEL_USAGE_PRIVILEGE + ": " + identity);
         }
         Set<String> formats = new HashSet<>();
         for (ArtifactFormatRef format : descriptor.getSupportedArtifactFormatsList()) {

@@ -55,7 +55,7 @@ final class PaimonRetainedNativeSplit {
                 .clearPartitionValues().addAllPartitionValues(ordered).build(), revision);
     }
 
-    private static CatalogExecutionBinding catalog(PaimonRetainedPublication.Root root,
+    static CatalogExecutionBinding catalog(PaimonRetainedPublication.Root root,
             SourceCatalogDeclaration declaration) {
         var deployment = root.deployment();
         if (!root.deployment().equals(declaration.deployment()) || !"paimon".equals(declaration.provider())

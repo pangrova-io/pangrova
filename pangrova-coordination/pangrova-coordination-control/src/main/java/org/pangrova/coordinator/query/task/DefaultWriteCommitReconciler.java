@@ -61,8 +61,15 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
 
     private final CatalogResolver catalogResolver;
     private final WriteCommitJournal journal;
+    private final Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites;
 
     public DefaultWriteCommitReconciler(WriteCommitJournal journal, CatalogResolver catalogResolver) {
+        this(journal, catalogResolver, Optional.empty());
+    }
+
+    public DefaultWriteCommitReconciler(WriteCommitJournal journal, CatalogResolver catalogResolver,
+            Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites) {
+        this.originalSdkWrites = java.util.Objects.requireNonNull(originalSdkWrites);
         this.journal = checkNotNull(journal, "journal must not be null");
         this.catalogResolver = checkNotNull(catalogResolver, "catalogResolver must not be null");
     }
@@ -72,9 +79,12 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         if (entry.state() != WriteCommitState.ABORTED || entry.publication() != null) {
             throw new IllegalArgumentException("Observed staging cleanup requires an unpublished abort");
         }
+        if (org.pangrova.security.codec.authorization.OriginalCreateAuthorizationReceiptCodec.MODE
+                .equals(entry.writeMode())) return false;
         SchemaTableName table = parseTable(entry.tableName());
         if (table == null || catalog == null) return false;
         var handle = decodeExactHandle(entry, table, catalog);
+        if (handle.requiresOriginalSdkPublication()) return false;
         var session = new RecoveryConnectorSession(entry.catalogName(), table.schema(), entry.tenantId(),
                 entry.principal());
         return catalog.getMetadata(session) instanceof DistributedWriteStagingCleanup reclaim
@@ -107,20 +117,48 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         ConnectorMetadata metadata = null;
         ConnectorOutputTableHandle handle = null;
         try {
+            if (org.pangrova.security.codec.authorization.OriginalCreateAuthorizationReceiptCodec.MODE
+                    .equals(entry.writeMode())) {
+                var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog.getDescriptor(),
+                        entry.tenantId()) && value.supportsCreateRecovery(catalog.getDescriptor(), entry));
+                return runtime.isEmpty() ? WriteRecoveryOutcome.QUARANTINED
+                        : runtime.orElseThrow().recoverCreate(catalog.getDescriptor(), entry, claimedToken);
+            }
             metadata = catalog.getMetadata(session);
-            if (entry.cdcSource() != null && !"INSERT".equals(entry.writeMode())
+            boolean realtime = org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE
+                    .equals(entry.writeMode());
+            if (realtime && entry.cdcSource() == null) {
+                throw new IllegalArgumentException("Realtime event publication has no original CDC source");
+            }
+            if (!realtime && entry.cdcSource() != null && !"INSERT".equals(entry.writeMode())
                     && !metadata.supportsCdcMutations()) {
                 LOG.error("event=write_commit_reconcile queryId={} table={} outcome=QUARANTINED "
                         + "reason=cdc_mutation_sink_unavailable", entry.queryId(), table);
                 return WriteRecoveryOutcome.QUARANTINED;
             }
             handle = decodeExactHandle(entry, table, catalog);
+            if (handle.requiresOriginalSdkPublication()) {
+                if (entry.copyFile() != null) return WriteRecoveryOutcome.QUARANTINED;
+                var runtime = originalSdkWrites.filter(value -> value.qualifies(catalog.getDescriptor(),
+                        entry.tenantId()));
+                if (entry.cdcSource() != null && (runtime.isEmpty()
+                        || !runtime.orElseThrow().supportsCdcRecovery(catalog.getDescriptor(), handle, entry))) {
+                    return WriteRecoveryOutcome.QUARANTINED;
+                }
+                return runtime.isEmpty() ? WriteRecoveryOutcome.DEFERRED
+                        : runtime.orElseThrow().recover(catalog.getDescriptor(), handle, entry, claimedToken);
+            }
             if (recorded.isPresent()) {
                 confirmRecordedCopyPublication(metadata, session, handle, entry, recorded.orElseThrow());
                 return WriteRecoveryOutcome.COMMITTED;
             }
-            RequiredWritePublication.commit(journal, metadata, session, handle, entry, claimedToken,
-                    journal.requiresPublication(entry));
+            if (realtime) {
+                org.pangrova.coordinator.streaming.RealtimeCdcPublication.publish(
+                        journal, metadata, session, handle, entry, claimedToken);
+            } else {
+                RequiredWritePublication.commit(journal, metadata, session, handle, entry, claimedToken,
+                        journal.requiresPublication(entry));
+            }
             if (entry.copyFile() != null) {
                 if (!(metadata instanceof CopyFilePublicationMetadata copyMetadata)) {
                     throw new IllegalStateException("COPY target connector cannot prove snapshot publication");
@@ -140,7 +178,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
                     + "reason=connector_cannot_decode", entry.queryId(), table);
             return WriteRecoveryOutcome.QUARANTINED;
         } catch (RuntimeException e) {
-            if (handle != null && mayConfirmOrdinaryAbort(entry, e)) {
+            if (handle != null && !handle.requiresOriginalSdkPublication() && mayConfirmOrdinaryAbort(entry, e)) {
                 return confirmAbort(metadata, session, handle, entry, claimedToken);
             }
             LOG.error("event=write_commit_reconcile queryId={} table={} outcome=QUARANTINED "
@@ -217,7 +255,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
         ConnectorOutputHandleCodec codec = catalog.getOutputHandleCodec();
         byte[] payload = outputBinding.getPayload().toByteArray();
         if (!codec.typeUrl().equals(outputBinding.getTypeUrl())
-                || codec.codecVersion() != outputBinding.getCodecVersion()
+                || !codec.supportsDecodeVersion(outputBinding.getCodecVersion())
                 || !ProtocolChecksums.sha256(payload)
                         .equals(outputBinding.getPayloadChecksum())) {
             throw new IllegalArgumentException("Connector output handle codec or checksum differs");
@@ -230,12 +268,22 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
 
     private static void validateDecodedHandle(WriteCommitEntry entry, SchemaTableName table,
             ConnectorCatalogHandle catalog, WriteOutputBinding binding, ConnectorOutputTableHandle handle) {
-        // Rebuilding the complete binding verifies the payload, columns and native allocation together.
+        var canonical = ConnectorWriteBindingFactory.create(catalog, handle);
+        var input = binding.getLance().getOriginalInputAllocation();
+        if (input.hasRetainedMedia()) {
+            var media = input.getRetainedMedia();
+            if (!entry.queryId().equals(media.getExecutionId())) {
+                throw new IllegalArgumentException("Retained media belongs to a different write execution");
+            }
+            // The host selects the held cell after the connector has allocated the sink.
+            // Reapply the original parent, field and range checks against the decoded allocation.
+            canonical = org.pangrova.protocol.write.OriginalArrowInputAllocationCodec.attachRetainedMedia(
+                    canonical, media);
+        }
         if (!handle.targetTable().equals(Optional.of(table))
                 || !handle.writeMode().equals(entry.writeMode())
                 || handle.writeBaseSnapshotId().orElse(-1L) != entry.baseSnapshotId()
-                || !ConnectorWriteBindingFactory
-                        .create(catalog, handle).equals(binding)) {
+                || !canonical.equals(binding)) {
             throw new IllegalArgumentException("Decoded output allocation differs from durable write intent");
         }
     }
@@ -253,7 +301,7 @@ public final class DefaultWriteCommitReconciler implements WriteCommitReconciler
                         new CatalogDeploymentResponse(
                                 descriptor.name(), descriptor.provider(),
                                 descriptor.incarnationId(), descriptor.revision(),
-                                descriptor.properties(), descriptor.allowedTenants()))) {
+                                descriptor.properties(), descriptor.allowedTenants(), descriptor.storageContract()))) {
             throw new IllegalArgumentException("Catalog deployment differs from durable write binding");
         }
     }

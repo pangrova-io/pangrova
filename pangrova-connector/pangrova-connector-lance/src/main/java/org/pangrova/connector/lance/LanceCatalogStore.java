@@ -1,6 +1,9 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.protocol.catalog.LanceSourceDefinitions;
 import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 
 import org.pangrova.connector.api.metadata.SourceTableKey;
 
@@ -18,9 +21,15 @@ import java.util.Optional;
 /** Format codec over the sole metadata source authority; this connector never opens a JDBC connection. */
 final class LanceCatalogStore {
     private final ManagedSourceCatalog authority;
+    private final int pageBound;
 
     LanceCatalogStore(ManagedSourceCatalog authority) {
+        this(authority, ManagedSourceCatalog.MAX_LISTING_PAGE);
+    }
+
+    LanceCatalogStore(ManagedSourceCatalog authority, int pageBound) {
         this.authority = java.util.Objects.requireNonNull(authority);
+        this.pageBound = ManagedSourceCatalog.requireListingPage(pageBound);
     }
 
     void createSchema(String catalog, String tenant, String schema) {
@@ -29,19 +38,102 @@ final class LanceCatalogStore {
         authority.createSchema(tenant, schema);
     }
 
-    List<String> listSchemas(String catalog, String tenant) {
+    boolean createSchemaIfAbsent(String catalog, String tenant, String schema) {
         requireCatalog(catalog);
-        return authority.listSchemas(tenant);
+        requireSchema(schema);
+        return authority.createSchemaIfAbsent(tenant, schema);
     }
 
-    List<SchemaTableName> list(String catalog, String tenant) {
+    void dropSchema(String catalog, String tenant, String schema) {
         requireCatalog(catalog);
-        return authority.listTables(tenant);
+        requireSchema(schema);
+        authority.dropSchema(tenant, schema);
+    }
+
+    /** Reads every schema page without ever holding more than one bounded page per authority read. */
+    List<String> listSchemas(String catalog, String tenant) {
+        requireCatalog(catalog);
+        List<String> values = new java.util.ArrayList<>();
+        String after = "";
+        while (true) {
+            List<String> page = authority.listSchemas(tenant, after, pageBound);
+            values.addAll(page);
+            if (page.size() < pageBound) {
+                return List.copyOf(values);
+            }
+            after = page.get(page.size() - 1);
+        }
+    }
+
+    boolean schemaExists(String catalog, String tenant, String schema) {
+        requireCatalog(catalog);
+        requireSchema(schema);
+        return authority.schemaExists(tenant, schema);
+    }
+
+    /** Reads every table page, pushing the optional schema restriction into the authority read. */
+    List<SchemaTableName> list(String catalog, String tenant, Optional<String> schema) {
+        requireCatalog(catalog);
+        List<SchemaTableName> values = new java.util.ArrayList<>();
+        SchemaTableName after = new SchemaTableName("", "");
+        while (true) {
+            List<SchemaTableName> page = authority.listTables(tenant, schema, after, pageBound);
+            values.addAll(page);
+            if (page.size() < pageBound) {
+                return List.copyOf(values);
+            }
+            after = page.get(page.size() - 1);
+        }
     }
 
     void create(LanceTableHandle table) {
         requireCatalog(table.catalog());
         authority.create(state(table));
+    }
+
+    void createOriginalBlob(LanceTableHandle table,
+            org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation input,
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        requireCatalog(table.catalog());
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
+            throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
+        }
+        original.createInitialOssBlobDefinition(scope, state(table), input);
+    }
+
+    LanceTableHandle loadOriginalOssBlobDefinition(
+            org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
+            throw new IllegalStateException("Private initial OSS Blob definition owner is unavailable");
+        }
+        var append = original.loadOriginalOssBlobAppendDefinition(scope);
+        var table = append.map(value -> decode(value.table())).orElseGet(() ->
+                original.loadInitialOssBlobDefinition(scope).map(LanceCatalogStore::decode).orElse(null));
+        if (table != null) {
+            LanceManagedBlobDeclaration.qualifiedWriteColumns(table.properties(), table.columns());
+        }
+        return table;
+    }
+
+    Snapshot originalOssBlobAppendDefinition(org.pangrova.connector.api.metadata.OriginalInputDefinitionScope scope,
+            LanceTableHandle table) {
+        requireCatalog(scope.table().catalog());
+        if (!(authority instanceof LanceSourceDefinitions.Blob original)) {
+            throw new IllegalStateException("Private original OSS Blob APPEND definition owner is unavailable");
+        }
+        var accepted = original.loadOriginalOssBlobAppendDefinition(scope).orElseThrow();
+        var base = accepted.table();
+        var expected = state(table);
+        if (!base.key().equals(expected.key()) || !base.tableId().equals(expected.tableId())
+                || !base.datasetUri().equals(expected.datasetUri()) || base.version() != expected.version()
+                || base.generation() != expected.generation() || base.revision() != expected.revision()
+                || base.rows() != expected.rows() || !java.security.MessageDigest.isEqual(
+                        base.schemaSha256(), expected.schemaSha256())
+                || !java.security.MessageDigest.isEqual(expected.payload(), base.payload())) {
+            throw new IllegalArgumentException("Original OSS Blob APPEND definition is no longer current");
+        }
+        return new Snapshot(decode(accepted.table()), accepted.reference());
     }
 
     void replaceUnpublishedDefinition(LanceTableHandle expected, LanceTableHandle next) {
@@ -68,6 +160,36 @@ final class LanceCatalogStore {
         var snapshot = authority.snapshot(state(selector));
         return new Snapshot(decode(snapshot.table()), snapshot.reference());
     }
+    Snapshot loadRealtimeInitializationSource(LanceTableHandle selector, String executionId, String principal,
+            byte[] authorizationScope) {
+        requireCatalog(selector.catalog());
+        if (!(authority instanceof LanceSourceDefinitions.RealtimeInitialization event)) {
+            throw new UnsupportedOperationException("Original realtime initialization owner is not installed");
+        }
+        var snapshot = event.reopenRealtimeInitializationSource(state(selector), executionId, principal,
+                authorizationScope);
+        return new Snapshot(decode(snapshot.table()), snapshot.reference());
+    }
+
+    LanceSourceDefinitions.AppendBase ordinaryAppendBase(LanceTableHandle base) {
+        requireCatalog(base.catalog());
+        if (!(authority instanceof LanceSourceDefinitions.OrdinaryAppend ordinary)) {
+            throw new UnsupportedOperationException("Original ordinary APPEND requires its catalog authority");
+        }
+        return ordinary.reopenOrdinaryAppendBase(state(base));
+    }
+
+    Optional<SourceSchemaEvolutionIntent> reopenSchemaEvolutionIntent(String executionId, Snapshot snapshot) {
+        requireCatalog(snapshot.table().catalog());
+        return authority.reopenSchemaEvolutionIntent(executionId,
+                new SourceSnapshot(state(snapshot.table()), snapshot.reference()));
+    }
+
+    void recordSchemaEvolutionIntent(SourceSchemaEvolutionIntent intent) {
+        requireCatalog(intent.base().reference().deployment().catalog());
+        authority.recordSchemaEvolutionIntent(intent);
+    }
+
     Optional<Snapshot> accepted(
             LanceOutputHandle output, List<byte[]> fragments,
             DistributedWriteCommitContext context) {

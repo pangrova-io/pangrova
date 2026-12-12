@@ -1,10 +1,11 @@
 #include "engine/resource/TaskBudgetReadFile.h"
 #include "engine/resource/ExactRangePlan.h"
-#include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/TaskBudgetFileRanges.h"
 #include "engine/resource/TaskReadBuffer.h"
+#include "engine/resource/TaskPayloadReadRanges.h"
+#include "engine/resource/TaskVectorReadRanges.h"
 
 #include <array>
-#include <cstring>
 #include <exception>
 #include <limits>
 #include <span>
@@ -90,13 +91,9 @@ void TaskBudgetReadFile::verifySha256(std::string_view expected, uint64_t declar
   // Verification either admits the complete original length or performs no
   // backend read. This owner stays through the final digest; only actual
   // joined ranges report returned bytes and calls. No nested pread admission.
-  auto verification = budget_->begin(declaredLength);
-  copyExactFileRanges(identity, buffer,
+  copyAdmittedFileRanges(identity, buffer, *budget_,
       [&](uint64_t offset, std::span<char> window) {
-        verification.startCall();
-        const auto bytes = input_->pread(offset, window.size(), window.data(), s3_context ? *s3_context : context);
-        verification.completeCall(bytes.size());
-        return bytes;
+        return input_->pread(offset, window.size(), window.data(), s3_context ? *s3_context : context);
       }, [](std::string_view) {}, [&] { checkpoint(cancellation_, *budget_); });
   checkpoint(cancellation_, *budget_);
 }
@@ -106,11 +103,24 @@ std::string_view TaskBudgetReadFile::pread(uint64_t offset, uint64_t length,
   checkpoint(cancellation_, *budget_);
   addLength(offset, length);
   const auto s3_context = s3ReadContext(context);
-  auto attempt = budget_->beginCall(length);
-  auto output = input_->pread(offset, length, buffer, s3_context ? *s3_context : context);
-  attempt.completeCall(output.size());
-  checkpoint(cancellation_, *budget_);
-  return output;
+  const auto& read_context = s3_context ? *s3_context : context;
+  if (length <= kExactReadRangeBytes) {
+    // Ordinary small reads retain one admission/start and native result view.
+    auto attempt = budget_->beginCall(length);
+    auto output = input_->pread(offset, length, buffer, read_context);
+    attempt.completeCall(output.size());
+    checkpoint(cancellation_, *budget_);
+    return output;
+  }
+  requireExactReadRange(size_, offset, length);
+  if (!buffer || length > SIZE_MAX) throw std::invalid_argument("Invalid task backend read destination");
+  auto attempt = budget_->begin(length);
+  const auto destination = std::span<char>(static_cast<char*>(buffer), static_cast<size_t>(length));
+  readBoundedTaskPayload(offset, destination, attempt,
+      [&](uint64_t start, std::span<char> window) {
+        return input_->pread(start, window.size(), window.data(), read_context);
+      }, [&] { checkpoint(cancellation_, *budget_); });
+  return {destination.data(), destination.size()};
 }
 
 uint64_t TaskBudgetReadFile::preadv(uint64_t offset,
@@ -120,11 +130,21 @@ uint64_t TaskBudgetReadFile::preadv(uint64_t offset,
   const auto bytes = requested(buffers);
   addLength(offset, bytes);
   const auto s3_context = s3ReadContext(context);
-  auto attempt = budget_->beginCall(bytes);
-  const auto output = input_->preadv(offset, buffers, s3_context ? *s3_context : context);
-  attempt.completeCall(output);
-  checkpoint(cancellation_, *budget_);
-  return output;
+  const auto& read_context = s3_context ? *s3_context : context;
+  if (bytes <= kExactReadRangeBytes) {
+    auto attempt = budget_->beginCall(bytes);
+    const auto output = input_->preadv(offset, buffers, read_context);
+    attempt.completeCall(output);
+    checkpoint(cancellation_, *budget_);
+    return output;
+  }
+  // The pinned ReadFile borrowed-vector contract permits a short EOF read.
+  // Retain that backend result rather than converting the span into an exact region.
+  auto attempt = budget_->begin(bytes);
+  return readBoundedTaskVector(offset, buffers, attempt,
+      [&](uint64_t start, const std::vector<folly::Range<char*>>& window) {
+        return input_->preadv(start, window, read_context);
+      }, [&] { checkpoint(cancellation_, *budget_); });
 }
 
 uint64_t TaskBudgetReadFile::preadv(
@@ -159,18 +179,10 @@ uint64_t TaskBudgetReadFile::preadv(
       continue;
     }
     auto owner = std::make_unique<TaskReadBuffer>(region_pool_, region.length);
-    forEachBoundedReadRange(region.offset, region.length, [&](uint64_t offset, uint64_t count) {
-      checkpoint(cancellation_, *budget_);
-      char* destination = owner->data() + (offset - region.offset);
-      attempt.startCall();
-      const auto read = input_->pread(offset, count, destination, s3_context ? *s3_context : context);
-      attempt.completeCall(read.size());
-      if (read.size() != count || !read.data()) {
-        throw std::runtime_error("Task backend returned a truncated admitted region");
-      }
-      if (read.data() != destination) std::memmove(destination, read.data(), read.size());
-      checkpoint(cancellation_, *budget_);
-    });
+    readBoundedTaskPayload(region.offset, {owner->data(), owner->size()}, attempt,
+        [&](uint64_t offset, std::span<char> window) {
+          return input_->pread(offset, window.size(), window.data(), s3_context ? *s3_context : context);
+        }, [&] { checkpoint(cancellation_, *budget_); });
     completed.push_back(takeTaskReadBuffer(std::move(owner)));
   }
   // The final pre-publication checkpoint is this successful batch's
@@ -192,6 +204,10 @@ folly::SemiFuture<uint64_t> TaskBudgetReadFile::preadvAsync(uint64_t offset,
     }
     const auto bytes = requested(buffers);
     addLength(offset, bytes);
+    if (bytes > kExactReadRangeBytes) {
+      // Borrowed destinations never outlive this synchronous bounded transfer.
+      return folly::SemiFuture<uint64_t>(preadv(offset, buffers, context));
+    }
     // SDK hasPreadvAsync=false guarantees this branch is synchronous. Never
     // delegate a native async read whose caller-owned buffers may be released.
     const auto s3_context = s3ReadContext(context);

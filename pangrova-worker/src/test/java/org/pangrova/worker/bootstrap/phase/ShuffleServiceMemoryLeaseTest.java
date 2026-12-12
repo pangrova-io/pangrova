@@ -22,7 +22,8 @@ class ShuffleServiceMemoryLeaseTest {
         assertThat(lease.bytes()).isEqualTo(500);
         assertThat(node.getUsedBytes()).isEqualTo(500);
         assertThat(arbitrator.getUsedMemory()).isEqualTo(500);
-        assertThat(arbitrator.evictStaleAllocations()).isZero();
+        assertThat(arbitrator.snapshot()).containsEntry(node.getName(), 500L);
+        assertThat(arbitrator.queryAllocationsSnapshot()).isEmpty();
         lease.close();
         lease.close();
         assertThat(node.getUsedBytes()).isZero();

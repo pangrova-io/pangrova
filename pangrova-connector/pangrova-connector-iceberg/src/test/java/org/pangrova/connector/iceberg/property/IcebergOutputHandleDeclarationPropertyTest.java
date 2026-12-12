@@ -60,6 +60,23 @@ class IcebergOutputHandleDeclarationPropertyTest {
         assertThatThrownBy(() -> handle(Map.of())).isInstanceOf(IllegalArgumentException.class);
     }
 
+    @org.junit.jupiter.api.Test
+    void alreadyIssuedOrdinaryV5RetainsExactBytesWhileV6OriginalIsExplicit() {
+        var ordinary = handle(IcebergDeclarationProperties.capture(
+                Map.of("pangrova.vector.dimension.embedding", "8")));
+        byte[] original = codec.serializeVersion(ordinary, IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION);
+        assertThat(codec.deserialize(IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION, original))
+                .isEqualTo(ordinary);
+        assertThat(codec.serializeVersion(codec.deserialize(IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION,
+                original), IcebergOutputHandleCodec.ISSUED_ORDINARY_VERSION)).isEqualTo(original);
+        var accepted = new IcebergOutputTableHandle(ordinary.schemaName(), ordinary.tableName(), ordinary.tableUuid(),
+                ordinary.tableLocation(), ordinary.schemaJson(), ordinary.partitionSpecJson(), 2, 7,
+                ordinary.writeMode(), ordinary.overwriteScope(), ordinary.staticPartitions(),
+                ordinary.declarationProperties()).asOriginalPublication();
+        assertThat(codec.deserialize(codec.codecVersion(), codec.serialize(accepted))).isEqualTo(accepted);
+        assertThat(codec.serialize(accepted)).isNotEqualTo(original);
+    }
+
     @Provide
     Arbitrary<Integer> dimensions() { return Arbitraries.integers().between(1, 65534); }
 

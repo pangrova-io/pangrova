@@ -260,7 +260,7 @@ class DispatchContextEnricherTest {
 
     private static DispatchContextEnricher enricher(IndexMetadataStore store) {
         return new DispatchContextEnricher(new IndexAwareSplitFetcher(
-                null, null, store));
+                null, null, store, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator()));
     }
 
     private static DispatchQueryContext context(String sql) {

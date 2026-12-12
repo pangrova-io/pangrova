@@ -1,5 +1,9 @@
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.result.ResultBatch;
+import org.pangrova.transport.client.schema.VectorDeclaration;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
+import org.pangrova.transport.client.schema.enums.VectorElementType;
 import org.pangrova.transport.client.exception.TransportException;
 
 import org.apache.arrow.memory.RootAllocator;
@@ -21,7 +25,6 @@ import org.apache.arrow.vector.util.Text;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
-import org.pangrova.protocol.type.VectorLogicalType;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.channels.Channels;
@@ -29,6 +32,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -64,11 +68,12 @@ class ArrowBatchDecoderVectorTest {
     void fullSchemaControlsCoordinatesForBothLayoutsEvenWhenTheBatchIsEmpty(
             boolean doublePrecision, boolean fixed, boolean parentNullable, boolean childNullable) throws Exception {
         Field field = vectorField(doublePrecision, fixed, parentNullable, childNullable);
-        var expectedType = VectorLogicalType.create(3,
-                doublePrecision ? VectorLogicalType.FLOAT64 : VectorLogicalType.FLOAT32, parentNullable, childNullable);
+        var expectedType = new VectorDeclaration(3, doublePrecision
+                ? VectorElementType.FLOAT64 : VectorElementType.FLOAT32,
+                parentNullable, childNullable);
         ResultBatch empty = ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(field))));
         assertThat(empty.rows()).isEmpty();
-        assertThat(empty.columns().get(0).logicalType()).contains(expectedType);
+        assertThat(empty.columns().get(0).vector()).contains(expectedType);
         try (RootAllocator allocator = new RootAllocator();
              VectorSchemaRoot root = VectorSchemaRoot.create(new Schema(List.of(field)), allocator)) {
             root.allocateNew();
@@ -115,19 +120,49 @@ class ArrowBatchDecoderVectorTest {
         }
     }
 
+    /**
+     * A driver must compile and read results without the Coordinator's wire schema on its classpath,
+     * so no descriptor accessor may expose a generated protocol or Substrait type.
+     */
+    @Test
+    void descriptorSurfaceExposesNoWireSchemaTypes() {
+        for (var apiClass : List.of(ColumnDescriptor.class, ResultBatch.class)) {
+            for (var component : apiClass.getRecordComponents()) {
+                assertThat(component.getType().getName())
+                        .as("%s record component %s", apiClass.getSimpleName(), component.getName())
+                        .doesNotStartWith("org.pangrova.protocol.")
+                        .doesNotStartWith("io.substrait.");
+            }
+        }
+    }
+
+    @Test
+    void declarationsRejectDimensionsOutsideTheStorageContract() {
+        assertThatThrownBy(() -> new VectorDeclaration(0, VectorElementType.FLOAT32, true, false))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("dimension");
+        assertThatThrownBy(() -> new VectorDeclaration(65_536, VectorElementType.FLOAT32, true, false))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("dimension");
+        assertThatThrownBy(() -> new VectorDeclaration(3, null, true, false))
+                .isInstanceOf(NullPointerException.class);
+        assertThat(new VectorDeclaration(3, VectorElementType.FLOAT64, true, false).canonicalSql())
+                .isEqualTo("VECTOR(3,DOUBLE)");
+        assertThat(new VectorDeclaration(3, VectorElementType.FLOAT32, true, true).canonicalSql())
+                .isEqualTo("VECTOR(3)");
+    }
+
     @Test
     void descriptorsRejectDetachedOrInconsistentLogicalDeclarations() {
-        var logical = VectorLogicalType.create(3, VectorLogicalType.FLOAT64, false, true);
+        var declaration = new VectorDeclaration(3, VectorElementType.FLOAT64, false, true);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 3, 0, false,
-                java.util.Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+                Optional.empty(), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3)", 3, 0, false,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 2, 0, false,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.DOUBLE, "VECTOR(3,DOUBLE)", 3, 0, false,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new ColumnDescriptor("v", Types.ARRAY, "VECTOR(3,DOUBLE)", 3, 0, true,
-                java.util.Optional.of(logical))).isInstanceOf(IllegalArgumentException.class);
+                Optional.of(declaration), Optional.empty())).isInstanceOf(IllegalArgumentException.class);
     }
 
     @ParameterizedTest
@@ -228,7 +263,7 @@ class ArrowBatchDecoderVectorTest {
         var descriptor = result.columns().get(0);
         assertThat(descriptor.name()).isEqualTo("col");
         assertThat(descriptor.sqlType()).isEqualTo(Types.VARCHAR);
-        assertThat(descriptor.logicalType()).isEmpty();
+        assertThat(descriptor.vector()).isEmpty();
         assertThat(descriptor.vectorArrayClass()).isEmpty();
         assertThat(result.rows()).isEmpty();
     }
@@ -365,6 +400,42 @@ class ArrowBatchDecoderVectorTest {
         byte[] ipc = emptyBatch(new Schema(List.of(vector)));
         assertThatThrownBy(() -> ArrowBatchDecoder.decode(ipc))
                 .isInstanceOf(TransportException.class).hasMessageContaining("maximum 65535");
+    }
+
+    /**
+     * Physical storage cannot represent a Pangrova logical type, so a declaration the client does not
+     * interpret must refuse rather than reach a driver as storage under the promised column name.
+     */
+    @Test
+    void unknownPangrovaExtensionIsRefusedBeforeRowsAreRead() throws Exception {
+        Field blob = new Field("payload", new FieldType(true, new ArrowType.LargeBinary(), null,
+                Map.of("ARROW:extension:name", "pangrova.blob")), null);
+        assertThatThrownBy(() -> ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(blob)))))
+                .isInstanceOf(TransportException.class)
+                .hasMessageContaining("pangrova.blob")
+                .satisfies(failure -> assertThat(((TransportException) failure).transportErrorCode())
+                        .isEqualTo("TRANSPORT_RESULT_SCHEMA_MISMATCH"));
+    }
+
+    /** A nested declaration is the same contract breach, so the guard cannot stop at top level. */
+    @Test
+    void unknownPangrovaExtensionIsRefusedInsideANestedField() throws Exception {
+        Field child = new Field("shape", new FieldType(true, new ArrowType.Int(32, true), null,
+                Map.of("ARROW:extension:name", "pangrova.geometry")), null);
+        Field row = new Field("geom_row", FieldType.nullable(new ArrowType.Struct()), List.of(child));
+        assertThatThrownBy(() -> ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(row)))))
+                .isInstanceOf(TransportException.class)
+                .hasMessageContaining("pangrova.geometry");
+    }
+
+    /** Arrow's extension contract lets a reader fall back to storage outside the Pangrova namespace. */
+    @Test
+    void foreignExtensionStillDecodesThroughItsStorageLayout() throws Exception {
+        Field blob = new Field("payload", new FieldType(true, new ArrowType.LargeBinary(), null,
+                Map.of("ARROW:extension:name", "lance.blob.v2")), null);
+        ResultBatch result = ArrowBatchDecoder.decode(emptyBatch(new Schema(List.of(blob))));
+        assertThat(result.columns()).hasSize(1);
+        assertThat(result.rows()).isEmpty();
     }
 
     private static byte[] listBatch(

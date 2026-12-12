@@ -32,7 +32,8 @@ public record CoordinatorBootstrapConfig(
         String indexBasePath,
         IndexingConfig indexingConfig,
         org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
-        org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings) {
+        org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
+        long trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget realtimeEventIoBudget) {
 
     public CoordinatorBootstrapConfig {
         if (core == null) {
@@ -56,9 +57,55 @@ public record CoordinatorBootstrapConfig(
         if (artifactPublicationSettings == null) {
             throw new IllegalArgumentException("artifactPublicationSettings must not be null");
         }
+        if (trainingDatasetSourceReadBytesPerTask < 0) {
+            throw new IllegalArgumentException("Dataset compute source read budget must not be negative");
+        }
+        java.util.Objects.requireNonNull(realtimeEventIoBudget, "Realtime event I/O budget");
         // metadataJdbcConfig, securityConfig, observabilityBootstrapConfig are
         // nullable — they are only required when the corresponding feature flag
         // is enabled. Callers must check featureFlags before accessing them.
+    }
+
+    /** Separate explicit event transport budget, never derived from JVM or Native memory. */
+    public record RealtimeEventIoBudget(long readBytes, long writeBytes) {
+        public RealtimeEventIoBudget {
+            long maximum = 256L * 1024 * 1024;
+            if (readBytes < 0 || writeBytes < 0 || readBytes > maximum || writeBytes > maximum
+                    || (readBytes == 0) != (writeBytes == 0)) {
+                throw new IllegalArgumentException(
+                        "Realtime event staging requires both explicit I/O budgets or neither");
+            }
+        }
+        public static RealtimeEventIoBudget disabled() { return new RealtimeEventIoBudget(0, 0); }
+        public boolean enabled() { return readBytes > 0 && writeBytes > 0; }
+        public void apply(org.pangrova.protocol.v2.StageResourceGrant.Builder grant) {
+            if (!enabled()) throw new IllegalStateException("Realtime event object I/O is not enrolled");
+            grant.setObjectStoreReadBytes(readBytes).setObjectStoreWriteBytes(writeBytes);
+        }
+    }
+
+    public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
+            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
+            String indexBasePath, IndexingConfig indexingConfig,
+            org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
+            org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings,
+            long trainingDatasetSourceReadBytesPerTask) {
+        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+                observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
+                artifactPublicationSettings, trainingDatasetSourceReadBytesPerTask, RealtimeEventIoBudget.disabled());
+    }
+
+    /** Default unqualified retained source I/O for existing bootstrap callers. */
+    public CoordinatorBootstrapConfig(CoreConfig core, FeatureFlags featureFlags, QueryConfig query,
+            TransportConfig transport, WorkerHealthConfig workerHealth, MetadataJdbcConfig metadataJdbcConfig,
+            SecurityConfig securityConfig, ObservabilityConfig observabilityBootstrapConfig,
+            String indexBasePath, IndexingConfig indexingConfig,
+            org.pangrova.coordinator.generation.DurableGenerationDispatcher.Settings artifactDispatchSettings,
+            org.pangrova.coordinator.generation.DurableGenerationPublisher.PollSettings artifactPublicationSettings) {
+        this(core, featureFlags, query, transport, workerHealth, metadataJdbcConfig, securityConfig,
+                observabilityBootstrapConfig, indexBasePath, indexingConfig, artifactDispatchSettings,
+                artifactPublicationSettings, 0);
     }
 
     /** Creates a configuration with indexing and artifact maintenance unconfigured. */
@@ -130,6 +177,11 @@ public record CoordinatorBootstrapConfig(
     public boolean indexingEnabled() { return featureFlags.indexing(); }
     public boolean embeddingEnabled() {
         return featureFlags.embedding();
+    }
+
+    /** Deployment-only qualification switch; ordinary Dataset capabilities remain unchanged. */
+    public boolean physicalDatasetQualificationEnabled() {
+        return Boolean.getBoolean("pangrova.dataset.physical-qualification.enabled");
     }
 
     /**
@@ -304,7 +356,8 @@ public record CoordinatorBootstrapConfig(
     public record QueryConfig(
             long queryTimeoutSeconds, long timeoutCheckIntervalSeconds, long taskTimeoutSeconds,
             long queryRetentionSeconds, long queryCleanupIntervalSeconds,
-            SpillBudget spillBudget, int workerMaxRetry, String placementProvider) {
+            SpillBudget spillBudget, int workerMaxRetry, String placementProvider,
+            boolean adaptiveQueryEnabled) {
 
         public static final long DEFAULT_QUERY_TIMEOUT_SECONDS = 300;
         public static final long DEFAULT_TIMEOUT_CHECK_INTERVAL_SECONDS = 10;
@@ -330,7 +383,7 @@ public record CoordinatorBootstrapConfig(
             this(queryTimeoutSeconds, timeoutCheckIntervalSeconds, taskTimeoutSeconds,
                     DEFAULT_QUERY_RETENTION_SECONDS, DEFAULT_QUERY_CLEANUP_INTERVAL_SECONDS,
                     SpillBudget.DISABLED, DEFAULT_WORKER_MAX_RETRY,
-                            CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue());
+                            CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue(), true);
         }
 
         /** Uses disabled task spilling. */
@@ -339,7 +392,7 @@ public record CoordinatorBootstrapConfig(
                            long queryCleanupIntervalSeconds) {
             this(queryTimeoutSeconds, timeoutCheckIntervalSeconds, taskTimeoutSeconds,
                     queryRetentionSeconds, queryCleanupIntervalSeconds, SpillBudget.DISABLED,
-                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue());
+                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue(), true);
         }
 
         /** Returns the default query execution configuration. */
@@ -351,7 +404,7 @@ public record CoordinatorBootstrapConfig(
                     DEFAULT_QUERY_RETENTION_SECONDS,
                     DEFAULT_QUERY_CLEANUP_INTERVAL_SECONDS,
                     SpillBudget.DISABLED,
-                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue());
+                    DEFAULT_WORKER_MAX_RETRY, CoordinatorOptions.PLACEMENT_PROVIDER.defaultValue(), true);
         }
     }
 
@@ -360,13 +413,21 @@ public record CoordinatorBootstrapConfig(
             int port,
             long allocatorLimitBytes,
             String advertisedHost,
-            ShuffleTlsConfig shuffleTls) {
+            ShuffleTlsConfig shuffleTls, Optional<Path> fileCustodyPeerRoster) {
+        public TransportConfig(int port, long allocatorLimitBytes, String advertisedHost, ShuffleTlsConfig shuffleTls) {
+            this(port, allocatorLimitBytes, advertisedHost, shuffleTls, Optional.empty());
+        }
         public static final int DEFAULT_PORT = 0;
         private static final int MAX_PORT = 65_535;
         public static final long DEFAULT_ALLOCATOR_LIMIT_BYTES = 256L * 1024 * 1024;
         public static final String DEFAULT_ADVERTISED_HOST = "localhost";
 
         public TransportConfig {
+            java.util.Objects.requireNonNull(fileCustodyPeerRoster);
+            if (fileCustodyPeerRoster.isPresent() && (shuffleTls == null
+                    || !fileCustodyPeerRoster.orElseThrow().isAbsolute())) {
+                throw new IllegalArgumentException("File custody requires existing mutual TLS and an absolute roster");
+            }
             if (port < 0 || port > MAX_PORT) {
                 throw new IllegalArgumentException("transport port must be in 0..65535");
             }
@@ -514,6 +575,10 @@ public record CoordinatorBootstrapConfig(
     /** Returns the spill budget derived from query config, defaulting to disabled. */
     public SpillBudget spillBudget() {
         return query.spillBudget();
+    }
+
+    public boolean adaptiveQueryEnabled() {
+        return query.adaptiveQueryEnabled();
     }
 
     // -- Legacy constants for backward compatibility in tests --

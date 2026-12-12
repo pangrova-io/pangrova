@@ -41,7 +41,10 @@ def pom_artifacts() -> dict[str, dict]:
 
     poms = []
     for directory, children, files in os.walk(ROOT, onerror=fail_walk):
-        children[:] = sorted(name for name in children if name not in {"target", ".git", "node_modules"})
+        # A hidden directory is never a reactor module; pruning it keeps a nested checkout or agent
+        # worktree under the repository root from being read as a second copy of the module tree.
+        children[:] = sorted(name for name in children
+                             if not name.startswith('.') and name not in {"target", "node_modules"})
         if "pom.xml" in files:
             poms.append(Path(directory) / "pom.xml")
     for pom in sorted(poms):

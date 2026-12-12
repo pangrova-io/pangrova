@@ -356,13 +356,22 @@ void IvfPqIndex::buildPrepared(const float* vectors, int64_t count, int64_t dime
 
 std::vector<IvfPqCandidate> IvfPqIndex::search(
     const float* query, int64_t limit, int64_t probes) const {
-  if (query == nullptr || limit <= 0 || probes <= 0 ||
+  const auto result = search(query, limit, probes, resource::standaloneHeapResource(), [] {});
+  return {result.begin(), result.end()};
+}
+
+resource::OwnerVector<IvfPqCandidate> IvfPqIndex::search(
+    const float* query, int64_t limit, int64_t probes,
+    resource::OwnerMemoryResource& owner, const std::function<void()>& checkpoint) const {
+  if (!checkpoint || query == nullptr || limit <= 0 || probes <= 0 ||
       probes > config_.coarse_clusters || node_ids_.empty()) {
     throw std::invalid_argument("IVF-PQ search configuration is outside safe bounds");
   }
-  std::vector<std::pair<double, int64_t>> coarse;
+  checkpoint();
+  resource::OwnerVector<std::pair<double, int64_t>> coarse(&owner);
   coarse.reserve(static_cast<size_t>(config_.coarse_clusters));
   for (int64_t cluster = 0; cluster < config_.coarse_clusters; ++cluster) {
+    checkpoint();
     coarse.emplace_back(
         metricDistance(config_.metric, query,
                        coarse_centroids_.data() + cluster * config_.dimension,
@@ -375,52 +384,82 @@ std::vector<IvfPqCandidate> IvfPqIndex::search(
   struct CandidateLess {
     bool operator()(const IvfPqCandidate& left,
                     const IvfPqCandidate& right) const {
-      return left.distance < right.distance;
+      // The heap must retain the same canonical prefix that the final
+      // rank reports. PQ codes commonly tie; traversal/list order must
+      // not decide which tied graph ordinal survives truncation.
+      return left.distance < right.distance ||
+          (left.distance == right.distance && left.node_id < right.node_id);
     }
   };
+  const CandidateLess better;
   std::priority_queue<
-      IvfPqCandidate, std::vector<IvfPqCandidate>, CandidateLess> best;
+      IvfPqCandidate, resource::OwnerVector<IvfPqCandidate>, CandidateLess> best{
+      better, resource::OwnerVector<IvfPqCandidate>(&owner)};
   const size_t lookup_size = static_cast<size_t>(
       config_.pq_subvectors * codebook_size_);
-  std::vector<double> lookup(lookup_size);
-  std::vector<double> norms(
-      config_.metric == DistanceMetric::COSINE ? lookup_size : 0);
+  resource::OwnerVector<double> lookup(lookup_size, &owner);
+  resource::OwnerVector<double> norms(
+      config_.metric == DistanceMetric::COSINE ? lookup_size : 0, &owner);
   double query_norm = 0;
   for (int64_t dim = 0; dim < config_.dimension; ++dim) {
     query_norm += static_cast<double>(query[dim]) * query[dim];
   }
   for (int64_t selected = 0; selected < probes; ++selected) {
+    checkpoint();
     const int64_t cluster = coarse[static_cast<size_t>(selected)].second;
-    for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
+    const uint64_t begin = list_offsets_[static_cast<size_t>(cluster)];
+    const uint64_t end = list_offsets_[static_cast<size_t>(cluster + 1)];
+    if (begin == end) continue;
+
+    const auto fill_lookup = [&](int64_t subvector, int64_t code) {
+      checkpoint();
       const int64_t offset = subvector * subvector_dimension_;
-      for (int64_t code = 0; code < codebook_size_; ++code) {
-        const float* centroid = pq_codebooks_.data() +
-            (subvector * codebook_size_ + code) * subvector_dimension_;
-        double value = 0;
-        double norm = 0;
-        for (int64_t dim = 0; dim < subvector_dimension_; ++dim) {
-          const double reconstructed = static_cast<double>(centroid[dim]) +
-              coarse_centroids_[static_cast<size_t>(
-                  cluster * config_.dimension + offset + dim)];
-          const double query_value = query[offset + dim];
-          if (config_.metric == DistanceMetric::L2) {
-            const double delta = query_value - reconstructed;
-            value += delta * delta;
-          } else {
-            value += query_value * reconstructed;
-            norm += reconstructed * reconstructed;
-          }
+      const float* centroid = pq_codebooks_.data() +
+          (subvector * codebook_size_ + code) * subvector_dimension_;
+      double value = 0;
+      double norm = 0;
+      for (int64_t dim = 0; dim < subvector_dimension_; ++dim) {
+        const double reconstructed = static_cast<double>(centroid[dim]) +
+            coarse_centroids_[static_cast<size_t>(
+                cluster * config_.dimension + offset + dim)];
+        const double query_value = query[offset + dim];
+        if (config_.metric == DistanceMetric::L2) {
+          const double delta = query_value - reconstructed;
+          value += delta * delta;
+        } else {
+          value += query_value * reconstructed;
+          norm += reconstructed * reconstructed;
         }
-        const size_t ordinal = static_cast<size_t>(subvector * codebook_size_ + code);
-        lookup[ordinal] = config_.metric == DistanceMetric::INNER_PRODUCT
-            ? -value : value;
-        if (config_.metric == DistanceMetric::COSINE) {
-          norms[ordinal] = norm;
+      }
+      const size_t ordinal = static_cast<size_t>(subvector * codebook_size_ + code);
+      lookup[ordinal] = config_.metric == DistanceMetric::INNER_PRODUCT ? -value : value;
+      if (config_.metric == DistanceMetric::COSINE) {
+        norms[ordinal] = norm;
+      }
+    };
+
+    // A short list needs only the codes its rows actually use. Even with
+    // duplicates, this evaluates at most one quarter of a complete lookup.
+    // Every code read by the rank loop is refreshed for this list; unused
+    // scratch cells are never consulted. Retain the same task owner.
+    if (end - begin <= static_cast<uint64_t>(codebook_size_ / 4)) {
+      for (uint64_t position = begin; position < end; ++position) {
+        for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
+          const uint8_t code = codes_[static_cast<size_t>(
+              position * config_.pq_subvectors + subvector)];
+          fill_lookup(subvector, code);
+        }
+      }
+    } else {
+      for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
+        for (int64_t code = 0; code < codebook_size_; ++code) {
+          fill_lookup(subvector, code);
         }
       }
     }
     for (uint64_t position = list_offsets_[static_cast<size_t>(cluster)];
          position < list_offsets_[static_cast<size_t>(cluster + 1)]; ++position) {
+      if (position % kCheckpointRows == 0) checkpoint();
       double score = 0;
       double norm = 0;
       for (int64_t subvector = 0; subvector < config_.pq_subvectors; ++subvector) {
@@ -443,26 +482,25 @@ std::vector<IvfPqCandidate> IvfPqIndex::search(
           node_ids_[static_cast<size_t>(position)], score};
       if (best.size() < static_cast<size_t>(limit)) {
         best.push(candidate);
-      } else if (candidate.distance < best.top().distance) {
+      } else if (better(candidate, best.top())) {
         best.pop();
         best.push(candidate);
       }
     }
   }
-  std::vector<IvfPqCandidate> result;
+  resource::OwnerVector<IvfPqCandidate> result(&owner);
   result.reserve(best.size());
   while (!best.empty()) {
     result.push_back(best.top());
     best.pop();
   }
-  std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
-    return left.distance < right.distance ||
-        (left.distance == right.distance && left.node_id < right.node_id);
-  });
+  std::sort(result.begin(), result.end(), better);
+  checkpoint();
   return result;
 }
 
-bool IvfPqIndex::save(const std::string& path) const {
+bool IvfPqIndex::save(const std::string& path, const std::function<void()>& checkpoint) const {
+  checkpoint();
   std::ofstream output(path, std::ios::binary | std::ios::trunc);
   if (!output || node_ids_.empty()) {
     return false;
@@ -477,14 +515,15 @@ bool IvfPqIndex::save(const std::string& path) const {
            static_cast<uint64_t>(config_.metric)}) {
     ann::writeUint64(output, value);
   }
-  if (!ann::writeLittleEndianArray<float>(output, coarse_centroids_) ||
-      !ann::writeLittleEndianArray<float>(output, pq_codebooks_) ||
-      !ann::writeLittleEndianArray<uint64_t>(output, list_offsets_) ||
-      !ann::writeLittleEndianArray<int64_t>(output, node_ids_) ||
-      !ann::writeLittleEndianArray<uint8_t>(output, codes_)) {
+  if (!ann::writeLittleEndianArray<float>(output, coarse_centroids_, checkpoint) ||
+      !ann::writeLittleEndianArray<float>(output, pq_codebooks_, checkpoint) ||
+      !ann::writeLittleEndianArray<uint64_t>(output, list_offsets_, checkpoint) ||
+      !ann::writeLittleEndianArray<int64_t>(output, node_ids_, checkpoint) ||
+      !ann::writeLittleEndianArray<uint8_t>(output, codes_, checkpoint)) {
     return false;
   }
-  output.flush();
+  checkpoint();
+  output.close();
   return output.good();
 }
 
@@ -608,7 +647,7 @@ IvfPqIndexCache& IvfPqIndexCache::instance() {
 
 std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
     const std::string& path, int64_t dimension) {
-  return artifact::ParsedArtifactCache::instance().getOrLoad<IvfPqIndex>(
+  return resource::ParsedArtifactCache::instance().getOrLoad<IvfPqIndex>(
       "ivfpq:" + path,
       [path, dimension] {
         return IvfPqIndex::residentBytesFromDisk(path, dimension).value_or(0);
@@ -619,7 +658,7 @@ std::shared_ptr<IvfPqIndex> IvfPqIndexCache::getOrLoad(
         if (!value->load(path, reservation)) {
           value.reset();
         }
-        return artifact::ParsedArtifactCache::LoadedArtifact<IvfPqIndex>{
+        return resource::ParsedArtifactCache::LoadedArtifact<IvfPqIndex>{
             value, value ? value->memoryBytes() : 0};
       });
 }

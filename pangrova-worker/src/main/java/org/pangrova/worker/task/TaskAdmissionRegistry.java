@@ -344,6 +344,13 @@ final class TaskAdmissionRegistry {
     }
 
     /** Permanently seals new reservations/publication without joining the current callback. */
+    /** Read-only observation; actual admission still owns the checked reservation. */
+    boolean acceptingAdmissions() {
+        synchronized (entries) {
+            return !closed;
+        }
+    }
+
     void closeAdmissions() {
         synchronized (entries) {
             closed = true;

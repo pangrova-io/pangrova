@@ -59,6 +59,8 @@ public enum SharedPackagePolicy {
             "org.pangrova.function.api",
             "org.pangrova.governance.api.lineage",
             "org.pangrova.indexing.api",
+            "org.pangrova.protocol.catalog.enums",
+            "org.pangrova.protocol.source.enums",
             "org.pangrova.protocol.v2",
             "org.pangrova.query.api",
             "org.pangrova.security.api",
@@ -68,21 +70,97 @@ public enum SharedPackagePolicy {
 
     /** Signature dependencies outside the dedicated API packages. Includes their nested value types. */
     public static final Set<String> SPI_TYPES = Set.of(
+            "org.pangrova.common.cdc.CdcSourceIncarnation",
+            "org.pangrova.common.cdc.CdcSourceInventory",
+            "org.pangrova.common.cdc.CdcWatermarkPolicy",
             "org.pangrova.common.client.result.ResultEndpoint",
             "org.pangrova.common.concurrency.NotThreadSafe",
             "org.pangrova.common.concurrency.ThreadSafe",
+            "org.pangrova.common.enums.ExactObjectAbsenceReason",
+            "org.pangrova.common.enums.ExactObjectReclaimObservation",
             "org.pangrova.common.enums.PangrovaErrorCode",
+            "org.pangrova.common.enums.StorageAddressingMode",
             "org.pangrova.common.enums.StorageType",
             "org.pangrova.common.exception.PangrovaException",
             "org.pangrova.common.exception.StaleEpochException",
             "org.pangrova.common.file.CopyFileCommitClaim",
             "org.pangrova.common.file.CopyFilePublication",
+            "org.pangrova.common.file.ExactObjectReclaimEvidence",
+            "org.pangrova.common.file.ExactObjectRevision",
             "org.pangrova.common.session.SessionContext",
             "org.pangrova.execution.api.identity.QueryId",
             "org.pangrova.governance.api.enums.ColumnDerivationKind",
+            "org.pangrova.governance.api.enums.LineageDeliveryMode",
+            "org.pangrova.governance.api.enums.LineageEventType",
             "org.pangrova.observability.api.tracing.ExecutionTraceContext",
             "org.pangrova.observability.api.tracing.Scope",
-            "org.pangrova.protocol.execution.AiTaskLifecycle");
+            "org.pangrova.protocol.catalog.AcceptedSourceClosure",
+            "org.pangrova.protocol.catalog.CatalogObjectMembership",
+            "org.pangrova.protocol.catalog.CatalogWriteObjectReservation",
+            "org.pangrova.protocol.catalog.CompactionPlanningRequest",
+            "org.pangrova.protocol.catalog.CompactionStageLocator",
+            "org.pangrova.protocol.catalog.CompactionStageRequest",
+            "org.pangrova.protocol.catalog.IcebergCatalogPublication",
+            "org.pangrova.protocol.catalog.IcebergCdcIssuedWrite",
+            "org.pangrova.protocol.catalog.IcebergCdcReadParent",
+            "org.pangrova.protocol.catalog.IcebergCompactionAdmission",
+            "org.pangrova.protocol.catalog.IcebergCompactionFinalizationFormat",
+            "org.pangrova.protocol.catalog.IcebergCompactionPlanningFormat",
+            "org.pangrova.protocol.catalog.IcebergCompactionTerminalEvidence",
+            "org.pangrova.protocol.catalog.IcebergInitialSeed",
+            "org.pangrova.protocol.catalog.IcebergIssuedWrite",
+            "org.pangrova.protocol.catalog.IcebergOriginalSdkWriteFormat",
+            "org.pangrova.protocol.catalog.IcebergOriginalWriteIntent",
+            "org.pangrova.protocol.catalog.IcebergOriginalWriteParent",
+            "org.pangrova.protocol.catalog.IcebergTaskReadAccess",
+            "org.pangrova.protocol.catalog.LanceCompactionAuthority",
+            "org.pangrova.protocol.catalog.LanceCompactionCatalogFormat",
+            "org.pangrova.protocol.catalog.LanceSourceDefinitions",
+            "org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority",
+            "org.pangrova.protocol.catalog.NativeLanceRewriteLease",
+            "org.pangrova.protocol.catalog.OriginalSdkWriteAdmission",
+            "org.pangrova.protocol.catalog.OriginalSdkWriteIssuance",
+            "org.pangrova.protocol.catalog.PaimonAcceptedRequest",
+            "org.pangrova.protocol.catalog.PaimonAppendAuthority",
+            "org.pangrova.protocol.catalog.PaimonAppendSelection",
+            "org.pangrova.protocol.catalog.PaimonCatalogCommit",
+            "org.pangrova.protocol.catalog.PaimonCatalogFormat",
+            "org.pangrova.protocol.catalog.PaimonCatalogProposal",
+            "org.pangrova.protocol.catalog.PaimonCompactionAuthority",
+            "org.pangrova.protocol.catalog.PaimonFixedIssuedOutputs",
+            "org.pangrova.protocol.catalog.PaimonFixedWorkerWriteReceipt",
+            "org.pangrova.protocol.catalog.PaimonInitialSchema",
+            "org.pangrova.protocol.catalog.PaimonIssuedWrite",
+            "org.pangrova.protocol.catalog.PaimonObjectReservationAuthority",
+            "org.pangrova.protocol.catalog.PaimonRetainedFileRead",
+            "org.pangrova.protocol.catalog.PaimonRetainedPublication",
+            "org.pangrova.protocol.catalog.PaimonServingCatalog",
+            "org.pangrova.protocol.catalog.PaimonStageOutputCommitment",
+            "org.pangrova.protocol.catalog.PaimonStagedObject",
+            "org.pangrova.protocol.catalog.PaimonTaskReadAccess",
+            "org.pangrova.protocol.catalog.PaimonWorkerWriteReceipt",
+            "org.pangrova.protocol.catalog.RecordedCompactionPlanningFactory",
+            "org.pangrova.protocol.catalog.enums.CatalogWriteObjectState",
+            "org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind",
+            "org.pangrova.protocol.execution.AiTaskLifecycle",
+            "org.pangrova.protocol.maintenance.CompactionCatalogFormat",
+            "org.pangrova.protocol.maintenance.CompactionStageCodec",
+            "org.pangrova.protocol.maintenance.CompactionWorkerResources",
+            "org.pangrova.protocol.source.CanonicalConnectorSplit",
+            "org.pangrova.protocol.source.PaimonOssLogicalReadContract");
+
+    /** The exact same interface roots used when resolving parent-first signature dependencies. */
+    public static boolean isExplicitSpiType(String name) {
+        int nested = name.indexOf('$');
+        String topLevel = nested >= 0 ? name.substring(0, nested) : name;
+        return SPI_TYPES.contains(topLevel);
+    }
+
+    /** Existing parent-first SPI identity, also used to preserve host port capabilities. */
+    public static boolean isSpiType(String name) {
+        return isExplicitSpiType(name) || SPI_PACKAGES.stream()
+                .anyMatch(prefix -> name.startsWith(prefix.endsWith(".") ? prefix : prefix + "."));
+    }
 
     /** Packages shared by both BROAD and NARROW (engine data-plane essentials). */
     public static final Set<String> BASELINE_SHARED_PACKAGES = Set.of(

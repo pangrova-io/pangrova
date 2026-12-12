@@ -75,14 +75,13 @@ class IcebergCompactionEvolutionTest {
                     var file = new org.apache.hadoop.fs.Path(task.file().location());
                     var partition = task.spec().partitionToPath(task.file().partition());
                     assertThat(Path.of(file.toUri().getPath()).getParent()).isEqualTo(output.resolve(partition));
-                    if (task.file().specId() == previousSpec) compacted.add(task.file());
+                    if (task.file().specId() == currentSpec) compacted.add(task.file());
                 }
             }
-            assertThat((long) compacted.size()).isEqualTo(summary.filesProduced() - 1);
+            assertThat((long) compacted.size()).isEqualTo(summary.filesProduced());
             assertThat(compacted).hasSizeGreaterThan(1);
-            assertThat(compacted.stream().mapToLong(DataFile::recordCount).sum()).isEqualTo(ROWS);
+            assertThat(compacted.stream().mapToLong(DataFile::recordCount).sum()).isEqualTo(ROWS + 2);
             for (DataFile file : compacted) {
-                assertThat(file.partition().get(0, Object.class).toString()).isEqualTo("old");
                 try (var reader = ParquetFileReader.open(HadoopInputFile.fromPath(
                         new org.apache.hadoop.fs.Path(file.location()), new Configuration()))) {
                     assertThat(reader.getFooter().getBlocks()).allSatisfy(block ->

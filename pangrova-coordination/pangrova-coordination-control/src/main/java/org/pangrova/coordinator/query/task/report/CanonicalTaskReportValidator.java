@@ -66,6 +66,19 @@ public final class CanonicalTaskReportValidator {
         CanonicalExecutionDrainReports.validateOrigin(status);
         CdcEventTimeReceipts.validate(
                 expectedRequest == null ? null : expectedRequest.taskRequest(), status);
+        var request = expectedRequest == null ? null : expectedRequest.taskRequest();
+        boolean compact = request != null
+                && request.getTaskKind() == org.pangrova.protocol.v2.TaskKind.TASK_KIND_COMPACT_STAGE;
+        if (status.hasCompactionStageReceipt() || compact && status.getState() == TaskState.TASK_STATE_FINISHED
+                && status.getExecutionDrainState() == ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED) {
+            org.pangrova.protocol.maintenance.CompactionStageCodec.requireStageReport(request, status);
+        }
+        if (compact && status.getExecutionDrainState() != ExecutionDrainState.EXECUTION_DRAIN_STATE_UNSPECIFIED) {
+            // A separate compact receipt retains only physical exit, never the stage output.
+            CanonicalExecutionDrainReports.decode(encoded.toByteArray(), request.getAttempt());
+            PhysicalWriteTaskReportValidator.validate(status, report, expectedRequest);
+            return Optional.of(status);
+        }
         validateCoverage(status, expectedRequest);
         validateTaskUsage(status, expectedRequest);
         validateNativeObjectReads(status);
@@ -532,6 +545,7 @@ public final class CanonicalTaskReportValidator {
             case TASK_KIND_BACKGROUND_VALIDATE -> "BACKGROUND_VALIDATE";
             case TASK_KIND_BACKGROUND_EXPORT -> "BACKGROUND_EXPORT";
             case TASK_KIND_CDC_INGEST -> "CDC_INGEST";
+            case TASK_KIND_COMPACT_STAGE -> "COMPACT_STAGE";
             default -> throw invalid("unknown canonical task kind");
         };
     }

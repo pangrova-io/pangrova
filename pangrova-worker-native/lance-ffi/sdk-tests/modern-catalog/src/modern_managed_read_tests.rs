@@ -22,6 +22,8 @@ impl Drop for Isolated {
 fn ordinary_catalog_dataset_reads_original_sdk_partition_and_row_addresses() {
     verify_original_dataset("legacy-dataset", 1, false);
     verify_original_dataset("legacy-deleted-dataset", 2, true);
+    #[cfg(all(feature = "official-candidate", feature = "qualification"))]
+    crate::modern_selected_read_ffi::tests::actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close();
 }
 
 fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bool) {
@@ -131,6 +133,9 @@ fn verify_original_dataset(name: &str, expected_version: u64, positions_only: bo
     let partition = page.partitions.into_iter().next().unwrap();
     assert_eq!(partition.partition_id, fragment_id);
     assert_eq!(partition.physical_rows, physical_rows);
+    // The original external-deletion fixture cannot claim manifest-only
+    // visibility, while the deletion-free manifest independently proves it.
+    assert_eq!(partition.visible_rows, if positions_only { None } else { Some(physical_rows) });
     assert_eq!(partition.manifest_sha256, source.manifest_sha256);
     let split = FileSplitDetail {
         file_format: FileFormat::Lance as i32,

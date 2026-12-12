@@ -601,21 +601,31 @@ esac
         boost.mkdir(parents=True)
         self.executable(boost / 'bootstrap.sh', 'printf "%s\\n" "$@" > "$BOOTSTRAP_TRACE"')
         self.executable(boost / 'b2', 'printf "%s\\n" "$@" > "$TRACE"; exit "$BUILD_EXIT"')
+        prepare = self.root / 'prepare-boost-source.sh'
+        self.executable(prepare, 'printf "%s\\n" "$@" > "$PREPARE_TRACE"; exit "$PREPARE_EXIT"')
         env = dict(self.env, BOOST_VERSION='boost-1.84.0', DEPENDENCY_DIR=str(boost.parent),
+                   PANGROVA_BOOST_PREPARE_SCRIPT=str(prepare), PREPARE_TRACE=str(self.root / 'prepare-trace'),
                    INSTALL_PREFIX=str(self.root / 'install prefix'), NPROC='2', SUDO='',
                    TRACE=str(self.root / 'b2-trace'), BOOTSTRAP_TRACE=str(self.root / 'bootstrap-trace'))
         for exit_code in (0, 37):
             with self.subTest(exit_code=exit_code):
                 result = subprocess.run(
-                    ['/bin/bash', '-c', 'set -euo pipefail\nwget_and_untar() { :; }\n' +
-                     installer + '\ninstall_boost\n'], env=dict(env, BUILD_EXIT=str(exit_code)),
+                    ['/bin/bash', '-c', 'set -euo pipefail\n' +
+                     installer + '\ninstall_boost\n'], env=dict(env, BUILD_EXIT=str(exit_code), PREPARE_EXIT='0'),
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+                self.assertEqual((self.root / 'prepare-trace').read_text().splitlines(),
+                                 ['boost-1.84.0', str(boost.parent)])
                 self.assertEqual((self.root / 'bootstrap-trace').read_text().splitlines(),
                                  [f'--prefix={self.root / "install prefix"}'])
                 self.assertEqual((self.root / 'b2-trace').read_text().splitlines(),
                                  ['-j2', '-d0', 'install', 'threading=multi', '--without-python',
                                   '--without-log'])
+        (self.root / 'bootstrap-trace').unlink()
+        result = subprocess.run(['/bin/bash', '-c', 'set -euo pipefail\n' + installer + '\ninstall_boost\n'],
+                                env=dict(env, BUILD_EXIT='0', PREPARE_EXIT='7'), capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'bootstrap-trace').exists())
 
     def test_macos_bootstrap_patches_folly_sources_before_configure(self):
         source = BOOTSTRAP.read_text()

@@ -229,12 +229,17 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
     void aiEmbedFailsClosedForWrongModelCapability() {
         long before = embeddingRequestCount();
 
+        // Both names are absent from the embedding catalog, which is a permanent condition the
+        // caller must be able to tell apart from a transient worker absence it could retry past.
         assertThat(executeExpectingError(
                 "SELECT AI_EMBED('unadvertised-model', 'must not run')"))
-                .containsIgnoringCase("model");
+                .containsIgnoringCase("unadvertised-model")
+                .doesNotContainIgnoringCase("no active worker");
         assertThat(executeExpectingError(
                 "SELECT AI_EMBED('" + LOGICAL_MODEL + "', 'must not run')"))
-                .containsIgnoringCase("not registered in the catalog");
+                .containsIgnoringCase("embedding model not found")
+                .containsIgnoringCase(LOGICAL_MODEL)
+                .doesNotContainIgnoringCase("no active worker");
         assertThat(embeddingRequestCount()).isEqualTo(before);
     }
 
@@ -333,6 +338,40 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             assertThat(visible).hasSize(1);
             assertEmbedding(visible.get(0).get("embedding"), expected);
             assertThat(generatedPublicationReads() - queries).as("generated projection publication reads").isOne();
+        } finally {
+            executeDdl("DROP TABLE " + qualified);
+        }
+    }
+
+    @Test
+    @DisplayName("Two generated columns preserve the same commit and independently publish and overlay their own input")
+    void independentGeneratedColumnsShareOneCommittedSourceAndReadTheirOwnVectors() throws Exception {
+        String table = "async_multi_" + java.util.UUID.randomUUID().toString().replace("-", "");
+        String qualified = "default.default." + table;
+        String title = "Pangrova title about a red apple";
+        String body = "Pangrova body about a blue ocean";
+        float[] titleExpected = directEmbedding(DOCUMENT_PREFIX + title);
+        float[] bodyExpected = directEmbedding(DOCUMENT_PREFIX + body);
+        long before = embeddingRequestCount();
+        executeDdl("CREATE TABLE " + qualified + " (id BIGINT, title VARCHAR, body VARCHAR, title_vector VECTOR("
+                + EMBEDDING_DIMENSION + ") GENERATED ALWAYS AS (AI_EMBED('" + EMBEDDING_LOGICAL_MODEL
+                + "', title)) EMBEDDING MODE ASYNC, body_vector VECTOR(" + EMBEDDING_DIMENSION
+                + ") GENERATED ALWAYS AS (AI_EMBED('" + EMBEDDING_LOGICAL_MODEL + "', body)) EMBEDDING MODE ASYNC)");
+        try {
+            executeDml("INSERT INTO " + qualified + " (id, title, body) VALUES (1, '" + title + "', '" + body + "')");
+            await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(200)).untilAsserted(() -> {
+                var first = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                        stateStoreDataSource(), table, "title_vector");
+                var second = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                        stateStoreDataSource(), table, "body_vector");
+                assertThat(first).isEqualTo(second);
+                assertThat(embeddingRequestCount()).isGreaterThan(before);
+            });
+            var result = executeQuery("SELECT id, title_vector, body_vector FROM " + qualified + " WHERE id=1");
+            assertThat(result).hasSize(1);
+            assertThat(ColumnValue.toRaw(result.get(0).get("id"))).isEqualTo(1L);
+            assertEmbedding(result.get(0).get("title_vector"), titleExpected);
+            assertEmbedding(result.get(0).get("body_vector"), bodyExpected);
         } finally {
             executeDdl("DROP TABLE " + qualified);
         }

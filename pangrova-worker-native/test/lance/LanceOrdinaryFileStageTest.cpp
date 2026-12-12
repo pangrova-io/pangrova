@@ -1,0 +1,197 @@
+#include "TestTempDirectory.h"
+#include "engine/columnar/ArrowCData.h"
+#include "engine/resource/FileContentIdentity.h"
+#include "lance/LanceDatasetPublication.h"
+#include "lance/LanceBlobCandidateVersion.h"
+#include "lance/LanceOrdinaryFileStage.h"
+#include "pangrova/protocol/v2/task.pb.h"
+
+#include <arrow/api.h>
+#include <arrow/c/bridge.h>
+#include <array>
+#include <chrono>
+#include <gtest/gtest.h>
+
+namespace pangrova::lance {
+namespace {
+namespace pb = protocol::v2;
+
+// Positive SDK staging/transaction metadata test. The separate V311
+// integration exercises actual provider receipts; this fixture proves the
+// official local encoder and deterministic canonical uncommitted transaction.
+TEST(LanceOrdinaryFileStageTest, ProducesOneDeterministicOfficialTransactionFromClosedData) {
+  pangrova::test::TestTempDirectory spill;
+  auto schema = arrow::schema({arrow::field("id", arrow::int32())});
+  columnar::ArrowCData schemaData;
+  ASSERT_TRUE(arrow::ExportSchema(*schema, &schemaData.schema).ok());
+  const auto fingerprint = LanceDatasetPublication::schemaFingerprint(schemaData.schema);
+  pb::TaskAttemptId attempt;
+  attempt.set_query_or_job_id("ordinary-original");
+  attempt.set_task_id("ordinary-original-1");
+  attempt.set_stage_id(1);
+  attempt.set_plan_epoch(1);
+  attempt.set_fencing_token(1);
+  attempt.set_control_epoch(1);
+  attempt.mutable_execution_owner()->set_owner_id("original-owner");
+  attempt.mutable_execution_owner()->set_owner_incarnation("original-owner-incarnation");
+  attempt.mutable_execution_owner()->set_fencing_token(1);
+  const auto attemptBytes = attempt.SerializeAsString();
+  resource::FileContentDigest attemptDigest;
+  attemptDigest.append(attemptBytes);
+  const auto hash = attemptDigest.finish().sha256;
+  constexpr char hex[] = "0123456789abcdef";
+  std::string name = "attempt-";
+  for (unsigned char byte : hash) { name += hex[byte >> 4]; name += hex[byte & 15]; }
+
+  pb::LanceWriteBinding binding;
+  binding.set_dataset_uri("oss://bucket/warehouse/table.lance");
+  binding.set_operation(pb::LANCE_WRITE_OPERATION_CREATE);
+  binding.set_write_id("ordinary-write");
+  binding.set_generation("ordinary-generation");
+  binding.set_allocation_staging_prefix("_pangrova/write-staging/original");
+  binding.set_transaction_staging_prefix(binding.allocation_staging_prefix() + "/" + name);
+  binding.add_write_column_names("id");
+  binding.mutable_catalog()->set_catalog_name("lake");
+  binding.mutable_schema_fence_sha256()->set_algorithm(pb::Checksum::ALGORITHM_SHA256);
+  binding.mutable_schema_fence_sha256()->set_digest(fingerprint.data(), fingerprint.size());
+  auto* file = binding.mutable_ordinary_file();
+  *file->mutable_task_attempt() = attempt;
+  file->set_data_uri(binding.dataset_uri() + "/data/" + name + ".lance");
+  file->set_maximum_file_bytes(64ULL * 1024 * 1024);
+  file->set_maximum_transaction_bytes(1024 * 1024);
+  file->set_writer_cache_bytes(4 * 1024 * 1024);
+  const auto bytes = binding.SerializeAsString();
+  const auto directory = spill.path().string();
+  const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  LanceCOrdinaryFileOptions options{};
+  options.binding = reinterpret_cast<const uint8_t*>(bytes.data());
+  options.binding_len = bytes.size();
+  options.task_attempt = reinterpret_cast<const uint8_t*>(attemptBytes.data());
+  options.task_attempt_len = attemptBytes.size();
+  options.spill_directory = directory.c_str();
+  options.spill_bytes = file->maximum_file_bytes();
+  options.native_memory_bytes = file->writer_cache_bytes();
+  options.object_read_bytes = file->maximum_file_bytes() + file->maximum_transaction_bytes();
+  options.object_write_bytes = options.object_read_bytes;
+  options.deadline_epoch_ms = now + 60000;
+  struct Close {
+    LanceOrdinaryFileStage& owner;
+    ~Close() { try { owner.close(); } catch (...) {} }
+  };
+  // Real zero-row official SDK closure yields transaction metadata only.
+  // No DATA stream, version or receipt is manufactured by this stage.
+  {
+    LanceOrdinaryFileStage empty(options, schemaData.schema);
+    Close closeEmpty{empty};
+    const auto facts = empty.finish();
+    ASSERT_EQ(facts.rows, 0u);
+    ASSERT_EQ(facts.bytes, 0u);
+    ASSERT_EQ(facts.file_count, 0u);
+    const auto transaction = empty.prepareTransaction({});
+    ASSERT_FALSE(transaction.empty());
+    EXPECT_LE(transaction.size(), file->maximum_transaction_bytes());
+    EXPECT_EQ(empty.prepareTransaction({}), transaction);
+    ASSERT_NO_THROW(empty.close());
+  }
+  LanceOrdinaryFileStage stage(options, schemaData.schema);
+  Close cleanup{stage};
+
+  arrow::Int32Builder data;
+  constexpr uint32_t rows = 65537;
+  uint32_t value = 31;
+  for (uint32_t row = 0; row < rows; ++row) {
+    value ^= value << 13; value ^= value >> 17; value ^= value << 5;
+    ASSERT_TRUE(data.Append(static_cast<int32_t>(value)).ok());
+  }
+  auto record = arrow::RecordBatch::Make(schema, rows, {data.Finish().ValueOrDie()});
+  columnar::ArrowCData encoded;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*record, &encoded.array, &encoded.schema).ok());
+  stage.write(encoded.array, encoded.schema);
+  const auto facts = stage.finish();
+  ASSERT_EQ(facts.rows, rows);
+  ASSERT_GT(facts.bytes, 64 * 1024u);
+  ASSERT_EQ(facts.file_count, 1u);
+  const auto fileFacts = stage.fileFacts(0);
+  ASSERT_EQ(fileFacts.rows, facts.rows);
+  ASSERT_EQ(fileFacts.bytes, facts.bytes);
+  ASSERT_TRUE(stage.matchesOriginalBinding(bytes));
+  std::array<char, 64 * 1024> scratch{};
+  const auto content = resource::inspectFileContent(stage.stream(0), scratch);
+  ASSERT_EQ(content.size, facts.bytes);
+  ASSERT_EQ(content.sha256, std::string(reinterpret_cast<const char*>(fileFacts.sha256), sizeof(fileFacts.sha256)));
+  // Fixture exact receipt for official metadata preparation, not a claimed
+  // provider transaction. The true provider proof is separate and unchanged.
+  pb::ExactObjectRevisionRef receipt;
+  receipt.set_provider(pb::ExactObjectRevisionRef::PROVIDER_OSS);
+  receipt.set_scope_sha256(std::string(32, 's'));
+  receipt.set_object_key("warehouse/table.lance/data/" + name + ".lance");
+  receipt.set_size_bytes(facts.bytes);
+  receipt.set_version_id("original-fixture-version");
+  const std::array<LanceOrdinaryFileStage::VerifiedData, 1> verified{{
+      {receipt.SerializeAsString(), content.sha256}}};
+  const auto first = stage.prepareTransaction(verified);
+  ASSERT_FALSE(first.empty());
+  EXPECT_LE(first.size(), file->maximum_transaction_bytes());
+  EXPECT_EQ(stage.prepareTransaction(verified), first);
+  ASSERT_NO_THROW(stage.close());
+
+  // Actual bounded multi-file encoder over the same input rows. The fixture
+  // refers only to local exact completed bytes, never claims provider PUTs.
+  file->set_maximum_files(5);
+  file->set_maximum_file_bytes(128 * 1024);
+  file->set_writer_cache_bytes(32 * 1024);
+  file->add_data_uris(file->data_uri());
+  for (unsigned ordinal = 1; ordinal < 5; ++ordinal) {
+    file->add_data_uris(binding.dataset_uri() + "/data/" + name + "-00" + std::to_string(ordinal) + ".lance");
+  }
+  const auto multiBytes = binding.SerializeAsString();
+  options.binding = reinterpret_cast<const uint8_t*>(multiBytes.data());
+  options.binding_len = multiBytes.size();
+  options.spill_bytes = file->maximum_file_bytes() * file->data_uris_size();
+  options.object_read_bytes = options.spill_bytes + file->maximum_transaction_bytes();
+  options.object_write_bytes = options.object_read_bytes;
+  LanceOrdinaryFileStage multi(options, schemaData.schema);
+  Close cleanupMulti{multi};
+  columnar::ArrowCData multiInput;
+  ASSERT_TRUE(arrow::ExportRecordBatch(*record, &multiInput.array, &multiInput.schema).ok());
+  multi.write(multiInput.array, multiInput.schema);
+  const auto multiFacts = multi.finish();
+  ASSERT_EQ(multiFacts.rows, rows);
+  ASSERT_GT(multiFacts.file_count, 1u);
+  ASSERT_LE(multiFacts.file_count, 5u);
+  ASSERT_LE(multiFacts.bytes, options.spill_bytes);
+  uint64_t totalRows = 0, totalBytes = 0;
+  std::vector<LanceOrdinaryFileStage::VerifiedData> multiReceipts;
+  for (uint32_t ordinal = 0; ordinal < multiFacts.file_count; ++ordinal) {
+    const auto facts = multi.fileFacts(ordinal);
+    ASSERT_LE(facts.bytes, file->maximum_file_bytes());
+    const auto actual = resource::inspectFileContent(multi.stream(ordinal), scratch);
+    ASSERT_EQ(actual.size, facts.bytes);
+    ASSERT_EQ(actual.sha256, std::string(reinterpret_cast<const char*>(facts.sha256), sizeof(facts.sha256)));
+    auto exact = receipt;
+    const auto uri = file->data_uris(static_cast<int>(ordinal));
+    exact.set_object_key(uri.substr(std::string("oss://bucket/").size()));
+    exact.set_version_id("local-fixture-ordinal-" + std::to_string(ordinal));
+    exact.set_size_bytes(facts.bytes);
+    multiReceipts.push_back({exact.SerializeAsString(), actual.sha256});
+    totalRows += facts.rows;
+    totalBytes += facts.bytes;
+  }
+  EXPECT_EQ(totalRows, multiFacts.rows);
+  EXPECT_EQ(totalBytes, multiFacts.bytes);
+  const auto transaction = multi.prepareTransaction(multiReceipts);
+  ASSERT_FALSE(transaction.empty());
+  EXPECT_EQ(multi.prepareTransaction(multiReceipts), transaction);
+  ASSERT_NO_THROW(multi.close());
+}
+}  // namespace
+}  // namespace pangrova::lance
+
+
+TEST(LanceBlobCandidateVersionTest, OriginalCreateAndAcceptedAppendUseTheirExactNextVersion) {
+  using pangrova::lance::originalBlobCandidateVersionMatches;
+  EXPECT_TRUE(originalBlobCandidateVersionMatches(1, false, 0));
+  EXPECT_TRUE(originalBlobCandidateVersionMatches(2, true, 1));
+  EXPECT_TRUE(originalBlobCandidateVersionMatches(3, true, 2));
+}

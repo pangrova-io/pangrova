@@ -5,6 +5,7 @@ import org.pangrova.parser.syntax.TimeTravelSqlClauses.Analysis;
 import org.pangrova.planner.api.exception.PlannerException;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.planner.cost.CostModelConfig;
+import org.pangrova.planner.cost.IndexCostFactor;
 import org.pangrova.planner.type.PlannerTypeFactory;
 import org.apache.calcite.jdbc.CalciteSchema;
 import org.apache.calcite.plan.RelOptCluster;
@@ -103,8 +104,11 @@ public final class PangrovaPlanner {
                 typeFactory, rootSchema, defaultSchemaPath);
         var hepProgram = PlannerComponentFactory.buildHepProgram();
         this.statisticsCollector = deps.statisticsCollector();
+        IndexCostFactor indexCostFactor = deps.indexAvailabilityProvider() != null
+                ? new IndexCostFactor(deps.indexAvailabilityProvider()) : null;
         this.costEstimator = deps.statisticsCollector() != null
-                ? new StatisticsBasedCostEstimator(deps.statisticsCollector())
+                ? new StatisticsBasedCostEstimator(deps.statisticsCollector(),
+                        deps.indexStatisticsProvider(), indexCostFactor)
                 : null;
         var mvCatalog = deps.materializedViewCatalog();
         this.materializedViewRewritePass = new MaterializedViewRewritePass(
@@ -122,14 +126,15 @@ public final class PangrovaPlanner {
                         dynamicTableAstRewriter);
         this.versionPinner = deps.metadataVersionProvider() != null
                 ? new CrossCatalogVersionPinner(deps.metadataVersionProvider()) : null;
-        // CBO disabled by default: Calcite RelDecorrelator hits internal assertion
-        // errors (allLessThan) on correlated subqueries under CBO. Enable via
-        // explicit CboConfig once the Calcite decorator issue is resolved.
+        // Production supplies CboConfig.DEFAULT through SqlCompilerFactory; this fallback only
+        // covers planners built without dependencies. Decorrelation runs through
+        // PlannerDecorrelator, which catches Throwable and skips instead of propagating assertions.
         var cboConfig = deps.cboConfig() != null ? deps.cboConfig() : org.pangrova.planner.cost.CboConfig.DISABLED;
         var selectedCostModel = deps.costModelConfig() != null ? deps.costModelConfig() : CostModelConfig.SSD_DEFAULT;
         this.costModelConfig = selectedCostModel;
         this.cboEnabled = cboConfig.enabled();
-        var optimizationContext = new OptimizationContext(cboConfig, selectedCostModel, this.costEstimator);
+        var optimizationContext = new OptimizationContext(
+                cboConfig, selectedCostModel, this.costEstimator, indexCostFactor);
         this.optimizationRunner = new PlanOptimizationRunner(
                 List.of(
                         new HepOptimizationPass(hepProgram),

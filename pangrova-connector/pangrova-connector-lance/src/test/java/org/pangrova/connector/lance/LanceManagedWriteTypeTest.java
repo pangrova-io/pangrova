@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.types.ArrayType;
 import org.pangrova.types.MapType;
+import org.pangrova.types.NullOnlyType;
 import org.pangrova.types.RowField;
 import org.pangrova.types.RowType;
 import org.pangrova.types.Type;
@@ -45,6 +46,20 @@ class LanceManagedWriteTypeTest {
             var column = column(type);
             assertThatCode(column::requireManagedWriteSupported).doesNotThrowAnyException();
             assertThat(column.metadata().parameterizedType()).isEqualTo(type);
+        }
+    }
+
+    @Test
+    void nullOnlyColumnsRetainTheirConcreteLogicalTypeThroughStoredNestedMetadata() {
+        for (Type type : List.of(NullOnlyType.INSTANCE, new ArrayType(NullOnlyType.INSTANCE),
+                new RowType(List.of(new RowField("missing", NullOnlyType.INSTANCE),
+                        new RowField("samples", new ArrayType(NullOnlyType.INSTANCE)))))) {
+            var column = column(type);
+            column.requireManagedWriteSupported();
+            var reopened = column.metadata();
+            assertThat(reopened.type()).isEqualTo(PangrovaTypeConverter.toPangrovaType(type));
+            assertThat(reopened.parameterizedType()).isEqualTo(type);
+            assertThat(reopened.parameterizedType().getTypeSignature()).isEqualTo(column.signature());
         }
     }
 

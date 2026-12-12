@@ -43,8 +43,7 @@ class WorkerBootstrapDeregistrationTest {
         try (var client = new WorkerRegistrationClient(
                 "http://127.0.0.1:" + server.getAddress().getPort())) {
             String inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
-                    org.pangrova.protocol.v2.CapabilityInventory.parseFrom(
-                            org.pangrova.testing.testkit.function.ActualNativeCatalogue.bytes()));
+                    org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory());
             var request = new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest(
                     "startup-rollback", "127.0.0.1", 0, 0, 0, 2,
                     null, java.util.List.of(), null, inventory,
@@ -169,8 +168,7 @@ class WorkerBootstrapDeregistrationTest {
 
     private static void register(WorkerRegistrationClient client, String workerId) throws Exception {
         String inventory = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.encode(
-                org.pangrova.protocol.v2.CapabilityInventory.parseFrom(
-                        org.pangrova.testing.testkit.function.ActualNativeCatalogue.bytes()));
+                org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory());
         client.register(new org.pangrova.protocol.rest.worker.WorkerRegistrationRequest(
                 workerId, "127.0.0.1", 0, 0, 0, 2, null, java.util.List.of(), null, inventory,
                 new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(

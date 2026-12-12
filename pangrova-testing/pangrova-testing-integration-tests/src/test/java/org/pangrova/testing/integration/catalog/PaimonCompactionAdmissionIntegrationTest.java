@@ -8,15 +8,23 @@ import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import java.nio.file.Path;
 
-/** Official SDK publication and real PG maintenance admission; no physical rewrite is admitted. */
+/** Official SDK stage, independent in-process Worker drain and exact PostgreSQL publication. */
 class PaimonCompactionAdmissionIntegrationTest {
     @TempDir Path scratch;
 
     @ParameterizedTest
     @EnumSource(value = StorageType.class, names = {"S3", "OSS"})
-    void inspectsExactPublishedServingHeadAndOriginalRun(StorageType provider) throws Exception {
+    void publishesExactCompletedRetainedCompaction(StorageType provider) throws Exception {
         var db = MigratedPostgres.create();
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         PaimonSdkSessionTests.exerciseCompactionAdmission(db, scratch, provider);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = StorageType.class, names = {"S3", "OSS"})
+    void publishesExactCompactionAcrossIndependentlyDrainedPages(StorageType provider) throws Exception {
+        var db = MigratedPostgres.create();
+        PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
+        PaimonSdkSessionTests.exercisePagedCompactionAdmission(db, scratch, provider);
     }
 }

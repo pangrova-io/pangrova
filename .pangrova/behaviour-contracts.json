@@ -1,0 +1,122 @@
+{
+  "version": 1,
+  "behaviours": [
+    {
+      "id": "coordination.process-incarnation-ownership",
+      "doc": "docs/architecture/resilience.md",
+      "tests": [
+        "pangrova-common/src/test/java/org/pangrova/common/lifecycle/ProcessIncarnationStoreTest.java",
+        "pangrova-worker/src/test/java/org/pangrova/worker/task/WorkerIncarnationCrashIntegrationTest.java"
+      ]
+    },
+    {
+      "id": "index.build-claim-ownership",
+      "doc": "docs/architecture/indexing.md",
+      "tests": [
+        "pangrova-persistence/pangrova-persistence-indexing-postgresql/src/test/java/org/pangrova/persistence/indexing/postgresql/build/JdbcIndexBuildClaimOwnershipTest.java"
+      ]
+    },
+    {
+      "id": "index.schema-eligibility",
+      "doc": "docs/indexing/index.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/indexing/IndexSchemaGuardTest.java",
+        "pangrova-indexing/pangrova-indexing-api/src/test/java/org/pangrova/indexing/api/descriptor/IndexSchemaFingerprintTest.java"
+      ]
+    },
+    {
+      "id": "lineage.backend-selection",
+      "doc": "docs/architecture/query-lineage.md",
+      "tests": [
+        "pangrova-server/pangrova-server-coordinator/src/test/java/org/pangrova/server/coordinator/bootstrap/LineageBackendConfigurationTest.java"
+      ]
+    },
+    {
+      "id": "lineage.query-event-cardinality",
+      "doc": "docs/architecture/query-lineage.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/query/QueryManagerLineageTest.java",
+        "pangrova-governance/pangrova-governance-lineage-openlineage/src/test/java/org/pangrova/governance/lineage/openlineage/LineageQueryEventListenerTest.java"
+      ]
+    },
+    {
+      "id": "lineage.source-revision-identity",
+      "doc": "docs/architecture/data-governance.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/query/audit/QueryLineageCaptureSnapshotTest.java",
+        "pangrova-governance/pangrova-governance-lineage-openlineage/src/test/java/org/pangrova/governance/lineage/openlineage/OpenLineageHttpTransportTest.java",
+        "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/connector/IcebergSourceRevisionLineageE2ETest.java"
+      ]
+    },
+    {
+      "id": "query.stage-retry-ownership",
+      "doc": "docs/architecture/resilience.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/query/execution/dispatch/dag/handler/StageRetryOwnershipTest.java",
+        "pangrova-server/pangrova-server-coordinator/src/test/java/org/pangrova/server/coordinator/bootstrap/DeadWorkerTaskRetryIntegrationTest.java"
+      ]
+    },
+    {
+      "id": "result.detach-reopen",
+      "doc": "docs/architecture/native-execution.md",
+      "tests": [
+        "pangrova-transport/pangrova-transport-client/src/test/java/org/pangrova/transport/client/FlightResultCursorTest.java",
+        "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/result/DetachedResultE2ETest.java",
+        "pangrova-worker-native/test/engine/result/ResultOwnershipStateTest.cpp",
+        "pangrova-worker-native/test/engine/result/ResultFlightStreamTest.cpp"
+      ]
+    },
+    {
+      "id": "storage.canonical-object-key",
+      "doc": "docs/architecture/file-storage.md",
+      "tests": [
+        "pangrova-common/src/test/java/org/pangrova/common/file/ExactObjectRevisionTest.java",
+        "pangrova-filesystem/pangrova-filesystem-s3/src/test/java/org/pangrova/filesystem/s3/object/S3ExactConditionalCreateTest.java",
+        "pangrova-filesystem/pangrova-filesystem-local/src/test/java/org/pangrova/filesystem/local/object/LocalObjectConcurrencyTest.java"
+      ]
+    },
+    {
+      "id": "storage.reserved-object-write",
+      "doc": "docs/architecture/file-storage.md",
+      "tests": [
+        "pangrova-filesystem/pangrova-filesystem-s3/src/test/java/org/pangrova/filesystem/s3/object/S3ExactConditionalCreateTest.java"
+      ]
+    },
+    {
+      "id": "streaming.cdc-offset-acknowledgement",
+      "doc": "docs/architecture/distributed-writes.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/streaming/CdcCommittedOffsetReceiptIntegrationTest.java"
+      ]
+    },
+    {
+      "id": "streaming.cdc-write-authority",
+      "doc": "docs/sql-reference/streaming.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/streaming/CdcWriteAuthorityTest.java"
+      ]
+    },
+    {
+      "id": "versioning.branch-session-isolation",
+      "doc": "docs/sql-reference/versioning.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/property/branch/BranchIsolationPropertyTest.java",
+        "pangrova-testing/pangrova-testing-integration-tests/src/test/java/org/pangrova/testing/integration/e2e/sql/BranchTagE2ETest.java"
+      ]
+    },
+    {
+      "id": "write.commit-journal-idempotency",
+      "doc": "docs/architecture/distributed-writes.md",
+      "tests": [
+        "pangrova-coordination/pangrova-coordination-control/src/test/java/org/pangrova/coordinator/query/task/WriteCommitJournalIdempotencyTest.java"
+      ]
+    },
+    {
+      "id": "write.table-identity-fence",
+      "doc": "docs/architecture/distributed-writes.md",
+      "tests": [
+        "pangrova-connector/pangrova-connector-paimon/src/test/java/org/pangrova/connector/paimon/PaimonTableIdentityFenceTest.java"
+      ]
+    }
+  ]
+}

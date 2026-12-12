@@ -186,7 +186,7 @@ TEST(BTreeIndexReaderTest, JavaCompositeArtifactPreservesRowCorrelationAndExactT
       "02fffffffd0380000000000000000b00000003010006eda080edb08002fffffffd037fff"
       "ffffffffffff0b00000003010003ee808002fffffffd0380000000000000000000000100"
       "00000500000001000000047c9bf870");
-  const auto bytes = artifact.substr(16, artifact.size() - 20);
+  const auto bytes = std::string_view(artifact).substr(16, artifact.size() - 20);
   EXPECT_EQ(BTreeIndexReader::Result::kMayMatch,
             BTreeIndexReader::evaluate(bytes, equalComposite("a", 1, 10)));
   EXPECT_EQ(BTreeIndexReader::Result::kProvenAbsent,
@@ -394,6 +394,26 @@ TEST(BTreeIndexReaderTest, FloatEqualityInListAndRangeUseSqlOrdering) {
   const auto nan = payload({page<float>({std::numeric_limits<float>::quiet_NaN()})});
   EXPECT_EQ(BTreeIndexReader::Result::kMayMatch,
             BTreeIndexReader::evaluate(nan, predicate));
+}
+
+TEST(BTreeIndexReaderTest, InListMatchesUnorderedDuplicateValuesWithoutChangingPageValidation) {
+  std::vector<int64_t> evenKeys;
+  std::vector<int64_t> oddProbes;
+  for (int64_t i = 0; i < 256; ++i) {
+    evenKeys.push_back(2 * i);
+    oddProbes.push_back(2 * (255 - i) + 1);
+    oddProbes.push_back(oddProbes.back());
+  }
+  const auto bytes = payload({page<int64_t>(evenKeys)});
+  EXPECT_EQ(BTreeIndexReader::Result::kProvenAbsent,
+            BTreeIndexReader::evaluate(bytes, inListInt64(oddProbes)));
+  oddProbes.push_back(0);
+  EXPECT_EQ(BTreeIndexReader::Result::kMayMatch,
+            BTreeIndexReader::evaluate(bytes, inListInt64(oddProbes)));
+  // A hit in the first page does not qualify an out-of-order second page.
+  const auto unordered = payload({page<int64_t>(evenKeys), page<int64_t>({1})});
+  EXPECT_EQ(BTreeIndexReader::Result::kUnknown,
+            BTreeIndexReader::evaluate(unordered, inListInt64(oddProbes)));
 }
 
 TEST(BTreeIndexReaderTest, Int32KeysUseTheirExactWireType) {

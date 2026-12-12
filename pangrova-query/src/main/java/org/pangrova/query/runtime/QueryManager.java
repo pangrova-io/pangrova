@@ -58,7 +58,7 @@ import org.pangrova.query.api.submission.QuerySubmissionResult;
 import org.pangrova.observability.api.metrics.LongCounter;
 import org.pangrova.observability.api.metrics.MetricsProvider;
 import org.pangrova.observability.api.tracing.Span;
-import org.pangrova.observability.api.enums.SpanKind;
+import org.pangrova.observability.api.tracing.enums.SpanKind;
 import org.pangrova.observability.api.tracing.Scope;
 import org.pangrova.observability.api.tracing.TracingProvider;
 
@@ -151,7 +151,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 createCounter(deps.metricsProvider(), "pangrova.coordinator.queries.completed",
                         "Total queries completed", "queries"),
                 createCounter(deps.metricsProvider(), "pangrova.coordinator.queries.failed",
-                        "Total queries failed", "queries"));
+                        "Total queries failed", "queries"),
+                lifecycleMetrics);
     }
 
     private static LongCounter createCounter(MetricsProvider provider,
@@ -237,13 +238,21 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return startSubmission(queryId, diagnosticLabel, session, null, read).receipt().minimalCompletionStage();
     }
 
-    private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
-            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedRead read) {
-        return startSubmission(queryId, sql, session, acceptance, read, null);
+    /** Internal server-authored write through ordinary tenant, journal and query ownership admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public CompletionStage<QuerySubmissionResult> submitAdmittedWrite(String queryId, String diagnosticLabel,
+            QuerySession session, QueryExecutionPort.AdmittedWrite write) {
+        java.util.Objects.requireNonNull(write, "write");
+        return startSubmission(queryId, diagnosticLabel, session, null, write).receipt().minimalCompletionStage();
     }
 
     private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
-            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedRead read,
+            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation) {
+        return startSubmission(queryId, sql, session, acceptance, admittedOperation, null);
+    }
+
+    private QueryAsyncSubmission.Pending startSubmission(String queryId, String sql, QuerySession session,
+            QueryAcceptanceRequest acceptance, QueryExecutionPort.AdmittedOperation admittedOperation,
             SqlSessionState.Selection sqlSession) {
         checkNotNull(queryId, "queryId must not be null");
         checkNotNull(sql, "sql must not be null");
@@ -274,7 +283,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                 if (sqlSession == null) {
                     auditBridge.prepareSubmittedLineage(queryId, stateMachine.getSql(), submittedSession, stateMachine);
                 }
-                started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance, read, sqlSession);
+                started = executeQuery(queryId, sql, submittedSession, stateMachine, acceptance,
+                        admittedOperation, sqlSession);
             } finally {
                 LogContext.restore(previousLogContext);
             }
@@ -377,8 +387,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     }
 
     private StartedSubmission executeQuery(String queryId, String sql, QuerySession session,
-            QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest, QueryExecutionPort.AdmittedRead read,
-            SqlSessionState.Selection sqlSession) {
+            QueryStateMachine sm, QueryAcceptanceRequest acceptanceRequest,
+            QueryExecutionPort.AdmittedOperation admittedOperation, SqlSessionState.Selection sqlSession) {
         QuerySession enriched;
         boolean registered = false;
         QueryAcceptanceAdmission acceptanceAdmission = null;
@@ -444,6 +454,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             applyPendingCancellation(queryId, sm);
             acquireAdmissionHealthProbe(sm);
             incrementCounter(querySubmitCounter);
+            lifecycleMetrics.observeRunningStart(sm);
             LOG.info("event=query_submitted queryId={}", queryId);
             auditBridge.emitAuditSubmitted(queryId, sm.getSql(), enriched, sm);
         } catch (RuntimeException | Error failure) {
@@ -487,8 +498,8 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                         null);
             }
             QueryAsyncSubmission.Pending pending = asyncSubmission != null
-                    ? asyncSubmission.start(queryId, sql, enriched, sm, read)
-                    : executeQuerySync(queryId, sql, enriched, sm, read);
+                    ? asyncSubmission.start(queryId, sql, enriched, sm, admittedOperation)
+                    : executeQuerySync(queryId, sql, enriched, sm, admittedOperation);
             return new StartedSubmission(pending, operation, null);
         } catch (RuntimeException | Error failure) {
             ResourceCloser.closeAll(failure, operation::close,
@@ -523,9 +534,9 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     }
 
     private QueryAsyncSubmission.Pending executeQuerySync(String queryId, String sql,
-            QuerySession session, QueryStateMachine state, QueryExecutionPort.AdmittedRead read) {
-        QueryDispatchOutcome result = read == null ? queryDispatcher.dispatch(state, sql, session)
-                : read.dispatch(state, session).toCompletableFuture().join();
+            QuerySession session, QueryStateMachine state, QueryExecutionPort.AdmittedOperation admittedOperation) {
+        QueryDispatchOutcome result = admittedOperation == null ? queryDispatcher.dispatch(state, sql, session)
+                : admittedOperation.dispatch(state, session).toCompletableFuture().join();
         applyDispatchResult(queryId, state, result, false);
         return QueryAsyncSubmission.Pending.completed(
                 buildResponse(queryId, state, queryDispatcher.removeColumnNames(queryId)));
@@ -653,7 +664,13 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
             boolean completeFinished) {
         java.util.Objects.requireNonNull(result, "dispatch outcome");
         switch (result.resultDisposition()) {
-            case STREAM -> sm.setResultEndpoint(result.resultEndpoint());
+            case STREAM -> {
+                sm.setResultEndpoint(result.resultEndpoint());
+                if (sm.takeDeferredDatasetFlightCompletion() && queries.get(queryId) == sm) {
+                    onAllTasksFinished(queryId);
+                    return;
+                }
+            }
             case NONE -> sm.markNoResult();
             case PENDING -> { }
             default -> throw new IllegalArgumentException(
@@ -823,6 +840,11 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return queries.snapshot();
     }
 
+    /** Returns a bounded newest-first page of local query membership without copying the registry. */
+    public QueryRegistry.QueryPage pageStateMachines(Predicate<QueryStateMachine> filter, int offset, int limit) {
+        return queries.page(filter, offset, limit);
+    }
+
     public int cleanupTerminalQueries(Duration retention) {
         return cleanupScheduler.cleanupTerminalQueries(retention);
     }
@@ -852,7 +874,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
     /** Applies logical completion after all task and write effects are ready. */
     public void onAllTasksFinished(String queryId) {
         QueryStateMachine sm = queries.get(queryId);
-        if (sm == null) {
+        if (sm == null || sm.deferDatasetFlightCompletion()) {
             return;
         }
         if (sm.getState() == QueryState.FINISHED) {

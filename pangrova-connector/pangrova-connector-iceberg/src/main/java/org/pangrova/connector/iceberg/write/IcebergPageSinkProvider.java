@@ -95,6 +95,9 @@ public class IcebergPageSinkProvider implements ConnectorPageSinkProvider {
      * Resolves a live Iceberg Table from the catalog using handle metadata.
      */
     private Table resolveTable(IcebergOutputTableHandle handle) {
+        if (handle.requiresOriginalSdkPublication()) {
+            throw new IllegalStateException("Original Iceberg output requires its explicit issued task owner");
+        }
         TableIdentifier id = TableIdentifier.of(handle.schemaName(), handle.tableName());
         Table table = catalog.loadTable(id);
         table.refresh();

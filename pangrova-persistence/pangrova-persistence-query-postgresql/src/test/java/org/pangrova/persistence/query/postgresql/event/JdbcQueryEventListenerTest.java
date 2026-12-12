@@ -11,7 +11,6 @@ import org.pangrova.query.api.event.QueryCompletedEvent;
 import org.pangrova.query.api.event.QueryCreatedEvent;
 import org.pangrova.query.api.event.QueryEventListener;
 import org.pangrova.query.api.event.QueryStatistics;
-import org.pangrova.query.api.event.SplitCompletedEvent;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -23,7 +22,6 @@ import org.pangrova.query.event.QueryEventDispatcher;
  * Validates the durable EventListener contract (#181): a completed query fired through
  * {@link JdbcQueryEventListener} is persisted to {@code query_events} and read back
  * across a fresh connection, and {@link QueryEventDispatcher} fault-isolates listeners.
- * Also validates per-query profile persistence (#180) via split profiles.
  */
 class JdbcQueryEventListenerTest {
 
@@ -75,6 +73,23 @@ class JdbcQueryEventListenerTest {
         assertThat(e.succeeded()).isFalse();
         assertThat(e.finalState()).isEqualTo(QueryState.FAILED);
         assertThat(e.failureMessage()).contains("table not found");
+    }
+
+    @Test
+    void unmeasuredCountersPersistAsAbsentRatherThanZero() {
+        // The Coordinator proves only its own wall time here; storing 0 would claim the query consumed
+        // no CPU and returned no rows, which no later reader can distinguish from a real measurement.
+        QueryCompletedEvent event = new QueryCompletedEvent(
+                "q-absent", "SELECT * FROM wide", "carol", QueryState.FINISHED,
+                3_000L, 3_250L, QueryStatistics.wallTimeOnly(250L), Optional.empty());
+
+        listener.queryCompleted(event);
+
+        QueryStatistics restored = listener.findByQueryId("q-absent").orElseThrow().statistics();
+        assertThat(restored.wallTimeMillis()).isEqualTo(250L);
+        assertThat(restored.cpuTimeMillis()).isNull();
+        assertThat(restored.totalRows()).isNull();
+        assertThat(restored.totalBytes()).isNull();
     }
 
     @Test
@@ -139,97 +154,6 @@ class JdbcQueryEventListenerTest {
         assertThat(captured[0].principal()).isEqualTo("dave");
     }
 
-    // ── Split profile persistence tests (Task 180) ──
-
-    @Test
-    void persistsAndReadsBackSplitProfile() {
-        SplitCompletedEvent split = new SplitCompletedEvent(
-                "q-split-1", "stage-0", "split-0", "iceberg",
-                1_000L, 1_050L, 500L, 4_096L, Optional.empty());
-
-        listener.splitCompleted(split);
-
-        List<SplitCompletedEvent> splits = listener.findSplitsByQueryId("q-split-1");
-        assertThat(splits).hasSize(1);
-        SplitCompletedEvent s = splits.get(0);
-        assertThat(s.queryId()).isEqualTo("q-split-1");
-        assertThat(s.stageId()).isEqualTo("stage-0");
-        assertThat(s.splitId()).isEqualTo("split-0");
-        assertThat(s.catalogName()).isEqualTo("iceberg");
-        assertThat(s.processedRows()).isEqualTo(500L);
-        assertThat(s.processedBytes()).isEqualTo(4_096L);
-        assertThat(s.succeeded()).isTrue();
-        assertThat(s.failureMessage()).isEmpty();
-    }
-
-    @Test
-    void persistsMultipleSplitsForSameQuery() {
-        listener.splitCompleted(new SplitCompletedEvent(
-                "q-multi", "stage-0", "split-0", "iceberg",
-                1_000L, 1_050L, 100L, 1_024L, Optional.empty()));
-        listener.splitCompleted(new SplitCompletedEvent(
-                "q-multi", "stage-0", "split-1", "iceberg",
-                1_050L, 1_100L, 200L, 2_048L, Optional.empty()));
-        listener.splitCompleted(new SplitCompletedEvent(
-                "q-multi", "stage-1", "split-0", "paimon",
-                1_100L, 1_200L, 300L, 3_072L, Optional.of("timeout")));
-
-        List<SplitCompletedEvent> splits = listener.findSplitsByQueryId("q-multi");
-        assertThat(splits).hasSize(3);
-        // Ordered by stage_id, split_id
-        assertThat(splits.get(0).stageId()).isEqualTo("stage-0");
-        assertThat(splits.get(0).splitId()).isEqualTo("split-0");
-        assertThat(splits.get(2).succeeded()).isFalse();
-        assertThat(splits.get(2).failureMessage()).contains("timeout");
-    }
-
-    @Test
-    void findSplitsReturnsEmptyWhenNoSplits() {
-        assertThat(listener.findSplitsByQueryId("nonexistent")).isEmpty();
-    }
-
-    // ── Split completed dispatcher test (Task 181) ──
-
-    @Test
-    void dispatcherFiresSplitCompletedEvent() {
-        SplitCompletedEvent[] captured = new SplitCompletedEvent[1];
-        QueryEventListener capturing = new QueryEventListener() {
-            @Override
-            public void splitCompleted(SplitCompletedEvent event) {
-                captured[0] = event;
-            }
-        };
-        QueryEventDispatcher.of(capturing).fireSplitCompleted(
-                new SplitCompletedEvent("q-s", "stage-0", "split-0", "iceberg",
-                        1_000L, 1_050L, 500L, 4_096L, Optional.empty()));
-        assertThat(captured[0]).isNotNull();
-        assertThat(captured[0].queryId()).isEqualTo("q-s");
-        assertThat(captured[0].splitId()).isEqualTo("split-0");
-    }
-
-    @Test
-    void dispatcherFaultIsolatesSplitCompletedThrowingListener() {
-        SplitCompletedEvent[] captured = new SplitCompletedEvent[1];
-        QueryEventListener throwing = new QueryEventListener() {
-            @Override
-            public void splitCompleted(SplitCompletedEvent event) {
-                throw new IllegalStateException("boom");
-            }
-        };
-        QueryEventListener capturing = new QueryEventListener() {
-            @Override
-            public void splitCompleted(SplitCompletedEvent event) {
-                captured[0] = event;
-            }
-        };
-        QueryEventDispatcher dispatcher = QueryEventDispatcher.of(throwing, capturing);
-        dispatcher.fireSplitCompleted(
-                new SplitCompletedEvent("q-iso-s", "s0", "sp1", "iceberg",
-                        1000, 1050, 500, 2048, Optional.empty()));
-        assertThat(captured[0]).isNotNull();
-        assertThat(captured[0].queryId()).isEqualTo("q-iso-s");
-    }
-
     // ── Security denial routing test (Task 181) ──
 
     @Test
@@ -251,33 +175,18 @@ class JdbcQueryEventListenerTest {
         assertThat(captured[0].failureMessage()).contains("Table access denied");
     }
 
-    // ── Full profile persistence end-to-end test (Task 180) ──
-
     @Test
-    void fullQueryProfilePersistence() {
-        // Persist a query event + its split profiles (simulates post-mortem replay data)
+    void fullQueryHistoryPersistence() {
         QueryStatistics stats = new QueryStatistics(200L, 150L, 5_000L, 20_480L);
-        QueryCompletedEvent queryEvent = new QueryCompletedEvent(
+        listener.queryCompleted(new QueryCompletedEvent(
                 "q-profile", "SELECT * FROM orders", "alice",
-                QueryState.FINISHED, 1_000L, 1_200L, stats, Optional.empty());
-        listener.queryCompleted(queryEvent);
+                QueryState.FINISHED, 1_000L, 1_200L, stats, Optional.empty()));
 
-        listener.splitCompleted(new SplitCompletedEvent(
-                "q-profile", "stage-0", "split-0", "iceberg",
-                1_000L, 1_100L, 2_500L, 10_240L, Optional.empty()));
-        listener.splitCompleted(new SplitCompletedEvent(
-                "q-profile", "stage-0", "split-1", "iceberg",
-                1_050L, 1_150L, 2_500L, 10_240L, Optional.empty()));
-
-        // Read back the full profile
-        Optional<QueryCompletedEvent> queryRead = listener.findByQueryId("q-profile");
-        assertThat(queryRead).isPresent();
-        assertThat(queryRead.get().statistics().wallTimeMillis()).isEqualTo(200L);
-        assertThat(queryRead.get().statistics().totalRows()).isEqualTo(5_000L);
-
-        List<SplitCompletedEvent> splitRead = listener.findSplitsByQueryId("q-profile");
-        assertThat(splitRead).hasSize(2);
-        long totalSplitRows = splitRead.stream().mapToLong(SplitCompletedEvent::processedRows).sum();
-        assertThat(totalSplitRows).isEqualTo(5_000L);
+        QueryCompletedEvent restored = listener.findByQueryId("q-profile").orElseThrow();
+        assertThat(restored.sql()).isEqualTo("SELECT * FROM orders");
+        assertThat(restored.statistics().wallTimeMillis()).isEqualTo(200L);
+        assertThat(restored.statistics().cpuTimeMillis()).isEqualTo(150L);
+        assertThat(restored.statistics().totalRows()).isEqualTo(5_000L);
+        assertThat(restored.statistics().totalBytes()).isEqualTo(20_480L);
     }
 }

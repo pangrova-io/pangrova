@@ -17,6 +17,7 @@ import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService
 import org.pangrova.coordinator.indexing.IndexAwareSplitFetcher;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.query.execution.QueryDispatcher;
+import org.pangrova.coordinator.query.execution.dispatch.task.CtasTask;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.dag.binding.CopySourceTaskBinder;
@@ -49,6 +50,15 @@ import org.slf4j.LoggerFactory;
  * to keep bootstrap wiring under the 500-line quality gate.
  */
 final class QueryExecutionBootstrap {
+
+    private org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceiptPorts =
+            new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts();
+
+    /** Binds the late Native exact read-receipt authority before the dispatcher is built. */
+    void setNativeReadReceiptPorts(
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts ports) {
+        this.nativeReadReceiptPorts = java.util.Objects.requireNonNull(ports, "ports must not be null");
+    }
 
     private static final Logger LOG = LoggerFactory.getLogger(QueryExecutionBootstrap.class);
 
@@ -144,6 +154,14 @@ final class QueryExecutionBootstrap {
         this.auditEmitter = auditEmitter;
     }
 
+    private java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> originalSdkWrites =
+            java.util.Optional.empty();
+
+    void setOriginalSdkWrites(
+            java.util.Optional<org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime> runtime) {
+        originalSdkWrites = java.util.Objects.requireNonNull(runtime);
+    }
+
     QueryDispatcher buildQueryDispatcher(
             WorkerManager wm, CoordinatorTaskTracker tt, SqlCompiler compilerTemplate,
             TaskScheduler taskScheduler, IndexAwareSplitFetcher indexedReads,
@@ -170,6 +188,11 @@ final class QueryExecutionBootstrap {
                 cb != null ? cb : CircuitBreakerPolicy.noOp(), tracingProvider,
                 config.internalAuthSecret());
         rtd.setRecoveryWorkers(wm::getActiveWorkers);
+        if (metadataBootstrap != null && metadataBootstrap.catalogRegistry() != null) {
+            var originalInputStorage = new org.pangrova.coordinator.metadata.OriginalArrowInputStorageAuthority(
+                    metadataBootstrap.catalogRegistry());
+            rtd.setOriginalInputStorageResolver(originalInputStorage::resolve);
+        }
         if (config.shuffleTlsConfig() != null) {
             rtd.configureCopyTaskTls(config.shuffleTlsConfig());
         }
@@ -208,28 +231,27 @@ final class QueryExecutionBootstrap {
                 metadataBootstrap == null ? null : metadataBootstrap.catalogRegistry(),
                 moduleBootstrap != null ? moduleBootstrap.getLineageEmitter() : null,
                 config.effectiveTaskTimeoutSeconds(),
-                org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED,
+                config.adaptiveQueryEnabled()
+                        ? org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.ENABLED
+                        : org.pangrova.planner.adaptivequery.AdaptiveQueryConfig.DISABLED,
                 shuffleSession, coordinationService,
                 coordinationService != null ? config.coordinatorId() : null,
                 stateJournal,
                 indexedReads,
-                embeddingModelRegistry, publishedReads, generatedValueReads);
+                embeddingModelRegistry, publishedReads, generatedValueReads,
+                nativeReadReceiptPorts);
         // Late-binding reference: MERGE and INSERT SELECT dispatch functions need
         // QueryDispatcher, but QueryDispatcher needs StatementDispatcher. Resolve
         // via AtomicReference populated after QueryDispatcher construction.
         var queryDispatcherRef = new AtomicReference<QueryDispatcher>();
         if (generatedValueMaterialization != null) {
-            generatedValueMaterialization.bindSourceCompiler((sql, actor) -> {
-                QueryDispatcher dispatcher = queryDispatcherRef.get();
-                if (dispatcher == null) {
-                    throw new IllegalStateException("QueryDispatcher not initialized for generated input compilation");
-                }
-                return dispatcher.compileAuthorizedRelation(sql, actor);
-            });
+            generatedValueMaterialization.bindSourceCompiler(
+                    org.pangrova.coordinator.ai.embedding.GeneratedSourceCompiler.fromDispatcher(
+                            queryDispatcherRef::get));
         }
         var dispatcher = buildStatementDispatcher(
                 scopedCompiler, tt, deps, queryDispatcherRef, this.resultService);
-        var qd = new QueryDispatcher(deps, dispatcher, tracingProvider, writeAuthoritySupplier);
+        var qd = new QueryDispatcher(deps, dispatcher, tracingProvider, writeAuthoritySupplier, originalSdkWrites);
         if (writeCommitTracker != null) {
             qd.setWriteCommitTracker(writeCommitTracker);
         }
@@ -258,7 +280,8 @@ final class QueryExecutionBootstrap {
 
         var ddlExecutor = new org.pangrova.coordinator.query.statement.DdlExecutor(
                 catalog, null,
-                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder::invalidateTableCaches);
+                org.pangrova.planner.metadata.catalog.MetadataSchemaBuilder::invalidateTableCaches,
+                generatedValueMaterialization);
         ddlExecutor.setMetadataService(metadataBootstrap.metadataService());
         if (indexing != null && indexing.getSchemaEvolutionHandler() != null) {
             ddlExecutor.setSchemaEvolutionHandler(indexing.getSchemaEvolutionHandler());
@@ -272,11 +295,11 @@ final class QueryExecutionBootstrap {
         var showDescribeExecutor = new org.pangrova.coordinator.query.statement.ShowDescribeExecutor(catalog);
         var maintenancePolicyService =
                 catalog.tableMaintenance();
-        var controlledMaintenance =
-                new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
-                        catalog, maintenancePolicyService,
-                        moduleBootstrap != null ? moduleBootstrap.getDistributedLease() : null,
-                        config.coordinatorId(), new OtelExecutionTraceContextFactory());
+        var controlledMaintenance = moduleBootstrap != null
+                ? moduleBootstrap.controlledMaintenance(catalog, config.coordinatorId())
+                : new org.pangrova.coordinator.query.statement.ControlledTableMaintenance(
+                        catalog, maintenancePolicyService, null, config.coordinatorId(),
+                        new OtelExecutionTraceContextFactory());
         if (config.internalAuthSecret() != null && !config.internalAuthSecret().isBlank()) {
             controlledMaintenance.setReclusterDispatcher(
                     new org.pangrova.coordinator.clustering.WorkerReclusterDispatcher(
@@ -300,9 +323,13 @@ final class QueryExecutionBootstrap {
 
         // 2-Factory architecture: MetadataExecutionFactory (direct metadata ops)
         // + PlanExecutionFactory (compilation + DAG dispatch).
+        var ctas = new CtasTask(ddlExecutor, dmlDispatch, (sql, session) ->
+                Objects.requireNonNull(queryDispatcherRef.get(), "QueryDispatcher not initialized")
+                        .compileCtasSource(sql, session));
         this.metadataFactory = buildMetadataFactory(
-                ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance, catalog, dmlDispatch);
-        registerOptionalMetadataTasks(indexing, dmlDispatch, ddlExecutor, queryDispatcherRef);
+                ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance,
+                catalog, dmlDispatch, ctas);
+        registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
         SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
         registerStorageProfileTasks(metadataFactory, accessControl, metadataDataSource);
@@ -349,19 +376,20 @@ final class QueryExecutionBootstrap {
 
     private static org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction nativeDmlDispatch(
             AtomicReference<QueryDispatcher> dispatcherRef) {
-        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withMaterialization(
+        return org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction.withInternalRoutes(
                 (state, session, statement) -> Objects.requireNonNull(dispatcherRef.get(),
                                 "QueryDispatcher not initialized")
                         .startDmlStatement(state, statement, session),
                 (state, session, statement, admission) -> Objects.requireNonNull(dispatcherRef.get(),
                                 "QueryDispatcher not initialized")
-                        .startMaterializationInsert(state, statement, session, admission));
+                        .startMaterializationInsert(state, statement, session, admission),
+                (state, session, admission) -> Objects.requireNonNull(dispatcherRef.get(),
+                                "QueryDispatcher not initialized")
+                        .startRealtimeCreate(state, session, admission));
     }
 
     /** Registers metadata tasks whose wiring depends on optional modules. */
-    private void registerOptionalMetadataTasks(IndexingBootstrap indexing,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch,
-            org.pangrova.coordinator.query.statement.DdlExecutor ddlExecutor,
+    private void registerOptionalMetadataTasks(IndexingBootstrap indexing, CtasTask ctas,
             AtomicReference<QueryDispatcher> queryDispatcherRef) {
         if (semanticViewStore != null) {
             registerSemanticViewTasks(metadataFactory, semanticViewStore);
@@ -400,7 +428,7 @@ final class QueryExecutionBootstrap {
         }
         if (metadataBootstrap.materializationRepository() != null && accessControl != null
                 && coordinationService != null && metadataDataSource != null) {
-            registerDynamicTableTasks(metadataFactory, ddlExecutor, dmlDispatch);
+            registerDynamicTableTasks(metadataFactory, ctas);
         }
     }
 
@@ -415,16 +443,20 @@ final class QueryExecutionBootstrap {
             org.pangrova.coordinator.query.statement.MaintenanceExecutor maintenanceExecutor,
             org.pangrova.coordinator.query.statement.ControlledTableMaintenance controlledMaintenance,
             CatalogRegistry catalogRegistry,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch) {
+            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch, CtasTask ctas) {
         var tasks = new java.util.HashMap<Class<? extends org.pangrova.parser.api.ast.Statement>,
                 MetadataTask<?>>();
         // DDL
-        var createTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.CreateTableTask(ddlExecutor);
+        var createTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.CreateTableTask(
+                ddlExecutor, originalSdkWrites, dmlDispatch);
         var dropTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.DropTableTask(ddlExecutor);
         var alterTableTask = new org.pangrova.coordinator.query.execution.dispatch.task.AlterTableTask(ddlExecutor);
         var createSchemaTask = new CreateSchemaTask(ddlExecutor);
         tasks.put(org.pangrova.parser.api.ast.statement.CreateTableStatement.class, createTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.DropTableStatement.class, dropTableTask);
+        var external = new org.pangrova.coordinator.query.execution.dispatch.task.ExternalTableTask(ddlExecutor);
+        tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Register.class, external);
+        tasks.put(org.pangrova.parser.api.ast.statement.ExternalTableStatement.Unregister.class, external);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.AddColumn.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.DropColumn.class, alterTableTask);
         tasks.put(org.pangrova.parser.api.ast.statement.AlterTableStatement.RenameColumn.class, alterTableTask);
@@ -444,9 +476,7 @@ final class QueryExecutionBootstrap {
         tasks.put(SetSessionStatement.class,
                 sqlSessions == null ? new SetSessionTask() : new SetSessionTask(sqlSessions));
         // CTAS: create table from derived schema, then INSERT SELECT via native DML pipeline
-        tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class,
-                new org.pangrova.coordinator.query.execution.dispatch.task.CtasTask(
-                        ddlExecutor, dmlDispatch, this::compiler));
+        tasks.put(org.pangrova.parser.api.ast.statement.CreateTableAsSelectStatement.class, ctas);
         // SHOW / DESCRIBE
         tasks.put(org.pangrova.parser.api.ast.ShowSchemasStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.catalog.ShowSchemasTask(
@@ -460,6 +490,10 @@ final class QueryExecutionBootstrap {
                 new org.pangrova.coordinator.query.execution.dispatch.task.DescribeTableTask(showDescribeExecutor));
         tasks.put(org.pangrova.parser.api.ast.statement.ShowCatalogsStatement.class,
                 new ShowCatalogsTask(showDescribeExecutor));
+        if (generatedValueMaterialization != null && accessControl != null) {
+            org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks.register(
+                    tasks, generatedValueMaterialization, accessControl);
+        }
         // Maintenance
         tasks.put(org.pangrova.parser.api.ast.statement.maintenance.CompactStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CompactTask(maintenanceExecutor));
@@ -517,9 +551,7 @@ final class QueryExecutionBootstrap {
     }
 
     private void registerDynamicTableTasks(
-            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory,
-            org.pangrova.coordinator.query.statement.DdlExecutor ddlExecutor,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch) {
+            org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory factory, CtasTask ctas) {
         org.pangrova.coordinator.materialization.MaterializationKernelFactory kernels =
                 org.pangrova.server.coordinator.assembly.materialization.MaterializationDdlRegistrar.register(
                         factory,
@@ -528,8 +560,7 @@ final class QueryExecutionBootstrap {
                         metadataBootstrap.catalogRegistry(),
                         Objects.requireNonNull(coordinationService,
                                 "Materialization execution authority"),
-                        ddlExecutor,
-                        dmlDispatch,
+                        ctas,
                         this::compiler,
                         metadataDataSource,
                         accessControl);

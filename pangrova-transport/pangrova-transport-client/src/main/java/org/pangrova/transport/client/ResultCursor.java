@@ -13,6 +13,7 @@
  */
 package org.pangrova.transport.client;
 
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 import java.util.List;
 
 /**

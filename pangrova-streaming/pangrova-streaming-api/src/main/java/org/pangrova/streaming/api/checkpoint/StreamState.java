@@ -1,6 +1,7 @@
 package org.pangrova.streaming.api.checkpoint;
 
 import org.pangrova.streaming.api.enums.StreamLifecycleState;
+import org.pangrova.common.enums.CdcTargetKind;
 
 import java.time.Instant;
 import java.util.Map;
@@ -61,6 +62,7 @@ public record StreamState(
     /** Hard upper bound and default for the admitted offset width of one partition per publication. */
     public static final int MAX_BATCH_OFFSETS_PER_PARTITION = 1_000;
     private static final String BATCH_SIZE_PROPERTY = "batch_size";
+    public static final String TARGET_KIND_PROPERTY = CdcTargetKind.PROPERTY;
 
     public StreamState {
         Objects.requireNonNull(streamName, "streamName must not be null");
@@ -79,6 +81,16 @@ public record StreamState(
         Objects.requireNonNull(updatedAt, "updatedAt must not be null");
         sourceProperties = Map.copyOf(sourceProperties);
         streamProperties = streamProperties != null ? Map.copyOf(streamProperties) : Map.of();
+        targetKind(streamProperties);
+    }
+
+    /** Explicit immutable sink semantics; ordinary streams do not silently become event tables. */
+    public CdcTargetKind targetKind() {
+        return targetKind(streamProperties);
+    }
+
+    private static CdcTargetKind targetKind(Map<String, String> properties) {
+        return CdcTargetKind.fromProperties(properties);
     }
 
     /**

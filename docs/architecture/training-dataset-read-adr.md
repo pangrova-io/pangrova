@@ -9,6 +9,9 @@ Status: architectural direction and draft implementation, not production
 qualification. The current draft separates explicit materialized reads from
 ordinary reference snapshot SQL reads for retained Iceberg, accepted managed Lance,
 or accepted Paimon snapshots in a serving Pangrova catalog on versioned S3.
+A read-only Dataset source query can combine authorized scans with a top-level
+`UNION ALL`. Publication compiles every branch under the query owner and checks
+the resulting scans against the declared source snapshots.
 The Paimon multi-source path now requires exact accepted publication and retained
 owner evidence for each member. The independent mixed-format Flight test remains
 a qualification gate. External Lance registration remains unqualified. The reproducible
@@ -16,11 +19,121 @@ within-split streaming cursor below remains a target, not an enabled contract.
 This decision supersedes the requirement that every Dataset publication copy
 its projected rows into Arrow IPC.
 
+For a receipt-backed Iceberg table, retention records the Dataset owner against the accepted
+publication. The connector verifies the exact snapshot, table identity, and catalog session before
+pinning or releasing it. The Dataset lifecycle selects the Dataset source-hold provider after
+checking enrollment. General snapshot pins retain their separate contract. For Paimon, both the independently inspected and planned selections must
+identify the same physical owner, schema and snapshot, including when planning wraps a read handle.
+
 Snapshot reads pin the physical source incarnation and exact version. Managed Lance
 binds the accepted membership and manifest digest; compilation and split enumeration
 must agree. A same-name replacement cannot satisfy the original read. Retiring the
 original Dataset can release only that incarnation’s hold, after its retention and
 reader-drain barriers. Session/clock-dependent SQL does not qualify for replay.
+
+A materialized Dataset has an order only for the rows of its published export.
+The durable export must match the complete enrolled source-version map, every
+confirmed retention owner, the protected dispatch, and the exact output schema.
+Range reads resume within the immutable output objects; they do not concatenate
+the physical rows of the input tables. This storage contract does **not** open
+public multi-source `MATERIALIZED` creation or read leases. Those routes still
+require independent Native Worker and Flight qualification.
+
+The internal materialized qualification entry now enrolls a canonical vector of
+two to sixteen inputs through the ordinary serving catalog and the existing
+selected-snapshot MATERIALIZATION_INPUT SPI. The immutable MATERIALIZED
+definition with multiple members is private; public syntax, description,
+publication and range admission remain unqualified. Each source's current
+authorization, exact declaration and connector-retention owner is checked
+before the ordinary Native export is bound to its generic generation job.
+Restarted scheduler validation and publication reconciliation recheck every
+confirmed member, not just the canonical primary input. This is the same
+generation lifecycle used for a single-source export, not a second scheduler.
+The current ordinary connector capability limits still apply: a direct-read
+Lance declaration or a specialized Paimon snapshot metadata path does not
+authorize materialization. Actual independent Native completion and ordered
+Flight serving must qualify separately before these public gates can move.
+
+The completed candidate's ordered output can now enter the same Native
+materialized range reader through an internal, process-selected admission
+mode. Page planning reopens the exact generation manifest, validates the
+complete retained input vector, current storage authority and bounded object
+ranges, then builds the normal TrainingReadDetail leaf. V290 introduces an explicit private materialized-data lease purpose. It reuses
+the ordinary data-reader state transitions, Worker resource grant, result
+acknowledgement and physical drain lifecycle; public multi-source leases and
+metadata-only qualification leases remain distinct and unchanged. SQL/REST/Python public routes cannot select that internal mode.
+A real PostgreSQL and Arrow IPC component fixture exercises generic output
+publication, immutable page planning and ordinary read-lease transitions;
+the fixture's Worker report is not evidence of independently executed Native
+relational operators or Flight delivery.
+
+The independent Native CI qualification now selects
+`IndependentMaterializedDatasetE2ETest`. It uses the verified packaged role
+classpath and a test-only Coordinator launcher, real Iceberg snapshots, the
+ordinary generation workflow, two independent Native Worker processes and the
+real Flight client. It compares the complete result against a retained four-row
+input vector, reopens a bounded ordinal range from the same output digest, and
+observes physical DRAINED receipts including an unconsumed stream close. The
+ordinary public route remains unavailable for the private vector. This is an
+acceptance scenario, not a claim of a successful run on every provider or a
+public materialized-vector capability.
+
+V292 adds an independent, bounded data-reader expiry sweep. A new
+Coordinator does not require the original process's in-memory reader map:
+it discovers due PREPARING/ACTIVE data leases by immutable deadline and
+read identity, repeats the exact version-and-read lock order, and persists
+CLOSING before requesting ordinary cancellation where no local registration
+is available. Public and private materialized data readers share this normal
+lifecycle; metadata-only qualification remains separate. Expiry is not a
+physical drain receipt and cannot release a retained source or generation.
+
+Ordered output metadata also has an explicit typed-provider candidate
+contract. An OSS candidate retains its original OSS route/key/version
+receipt through the canonical ordered generation report and durable page
+acceptance. It does not reuse the S3 version field. The Native ordered
+writer projects the original scoped provider acknowledgement, and the
+Training Read operator uses the same typed authority and existing scoped
+artifact cache. A published empty materialization carries the same top-level field metadata as a Flight result,
+including each projected column's zero-based `pangrova:result:ordinal`.
+The cache binds the complete original receipt, generation
+root and catalog scope before exact-version read or reuse. Typed OSS
+artifacts use the existing bounded provider transfer rather than an
+unversioned filesystem read. The private materialized-vector planner
+binds output storage to the explicit Dataset destination catalog, independently
+of the canonically ordered source vector. The target must have its own current
+tenant-authorized serving deployment; its configured artifact root must be a
+strict child of the target warehouse. Deferred authorization retains target
+ALTER and each compiled source SELECT. The source vector, split enrollment and
+snapshot pins remain bound to the independent source deployments. Existing
+issued authorities can only reopen the exact recorded catalog, not adopt a
+new destination. The ordinary public materialized path keeps its existing
+source-warehouse contract; no new source or public capability is admitted.
+For a local warehouse, the Worker resolves the original tenant and catalog revision for artifact output and direct range reads. It checks each generation root against that warehouse and each object against the generation root before JNI. Source scans and connector writes still acquire their own catalog binding.
+Its durable report sink reopens the exact terminal binding before
+projecting the original receipt; its range plan preserves the same typed
+version through the direct-read carrier. The private Worker owner must be
+installed explicitly in-process and leases only the declared artifact
+route, never an ordinary OSS source or connector write. The ordinary
+bootstrap and public Dataset path remain unchanged. Independent Native
+SDK execution uses a separate Linux Release qualification build with the pinned
+official OSS SDK linked. The isolated test Worker installs the existing private
+artifact owner before startup, retaining ordinary source gates. It reads the
+published version through actual Flight after an independently observed newer
+object revision is written by the official Java SDK. The fixture verifies the
+original Native output receipt, exact bounded historical GET and physical reader
+drain. The test's ephemeral HTTPS CA is provided only through the Worker-process
+deployment trust bundle, preserving mandatory peer/hostname verification.
+The isolated classifier and its runtime manifest are not the production image
+or its ordinary serving admission. Hosted execution must still pass. The typed artifact
+retirement path joins the existing immutable output seal and retains the
+provider's exact absence observation. It requires both source releases
+and reader/execution drain after the retention deadline, uses bounded
+provider digest verification and exact historical-version deletion, and
+never synthesizes an OSS version into the S3 field. Unpublished successful
+page receipts retain their original ordered report. Local official SDK/TLS
+and PostgreSQL retirement qualification preserve a separately written
+replacement version, but they do not prove the independent Native writer,
+real cloud capacity or full Dataset serving path.
 
 ## What a retained source receipt proves
 
@@ -166,28 +279,112 @@ version set.
 
 ### Stable physical locator page qualification
 
-Whole-file Iceberg Parquet is the first narrow internal planning cohort. It
-requires a provider-acknowledged exact object version for the entire file, the
-same authorized storage root/bucket, a current retained source selection and
-a deterministic single-source projection/filter. Byte ranges, deletes lacking
-their own immutable version receipts, Paimon and unresolved Lance object
-memberships are rejected. A physical cursor never treats an Iceberg path,
-Lance manifest counter or estimated row count as a provider version.
+The private physical-locator candidate uses whole-file Iceberg snapshot
+Parquet and authoritative append-only Paimon whole-file Parquet on S3.
+It requires a provider-acknowledged exact object version for the entire file,
+the same authorized storage root/bucket, a current retained source selection,
+and a deterministic single-source projection/filter. Paimon must provide its
+original accepted membership, exact selected schema and full physical row domain;
+merge, deletion vectors, schema evolution and dependent sidecars are outside this
+cohort. Byte ranges, unresolved Lance logical partition memberships and OSS
+physical cursors remain outside it. This does not activate public resumable reads
+or assert independently completed Native/Flight qualification. A physical
+cursor never treats a file path, Lance manifest counter or estimated row count as
+a provider version.
 
 The complete candidate split plan is content-addressed from the immutable
 Dataset manifest/schema/protected plan, selected catalog/source, exact object
-versions and full deterministic typed split bytes. The coordinator embeds the
-accepted revision in the shared exact-source descriptor before committing the
-plan. Its version-scoped split identity cannot be restored as a path-only
+versions and full deterministic typed split bytes. The retained connector
+supplies the shared exact-source descriptor with its original publication
+receipt and table root already attached. The coordinator
+validates and preserves that descriptor against the immutable source table root
+before committing the plan, including an empty enumeration. The protocol owns
+the narrow physical-locator receipt cohort; the coordinator binds the same
+non-secret filesystem scope and source selection without hardcoding a format.
+The planner cannot mint a revision from a current object lookup. Its version-scoped split identity cannot be restored as a path-only
 descriptor or change to another revision. Candidate plan commitments created
-before this typed identity are not reusable checkpoints. It reuses ordinary guarded
-whole-object enumeration; list order cannot change identity, while a changed
+before this typed identity are not reusable checkpoints. It reuses guarded
+whole-object enumeration and the authoritative retained Paimon visitor. Paimon
+metadata coverage preserves the existing candidate transcript; physical
+enrollment consumes the rooted submission descriptor from the accepted member.
+List order cannot change identity, while a changed
 version, schema mapping, split descriptor or source selection changes it. It
 has explicit descriptor, member count and metadata byte budgets. Preparation
-visits admitted connector splits in bounded batches, qualifying and charging each
-exact receipt before retaining it. The plan is sealed only after enumeration
-and connector close succeed; exceeding the budget cannot trigger resolution of
-the remaining source receipts or publish a partial plan.
+visits admitted connector splits in bounded batches, validating and charging each
+exact receipt before retaining it. Internal metadata discovery pages expose at
+most 256 opaque ordered member identities and an exact-plan continuation; these
+are distinct from application-confirmed row checkpoints. The plan is sealed only
+after enumeration and connector close succeed; exceeding the budget cannot
+continue qualification of the remaining source receipts or publish a partial
+plan.
+
+The private descriptor manifest contract uses the same canonical GenerationSplit
+bytes and member identities, not another export generation. Sealed plans emit
+exact ordered pages of at most 256 members and 1 MiB of retained descriptor
+metadata. Pages carry the plan digest, ordinal, previous member identity and a
+content digest; reopening checks the entire sequence, exact member descriptors,
+total count and original plan commitment under a previously admitted source.
+The in-memory total planning budget remains 64 MiB.
+
+V282 separates whole-object and accepted-manifest partition identities during
+private descriptor staging and durable replay. Whole-object commitments and
+bytes retain their original domain. A partition belongs instead to the selected
+Lance publication, physical partition ID and recorded row extent; the complete
+canonical descriptor binds the manifest, catalog deployment and physical
+schema. Several partitions can share an underlying carrier without aliasing
+their locator identities. The persisted descriptor is unhydrated: projection
+specific SDK requirements and original retained receipt selection remain
+runtime operations. Durable preparation alone grants neither an execution
+lease nor public partition cursor admission. The current public/private
+whole-object serving cohort is unchanged.
+
+The private Coordinator partition plan now uses the original managed-source
+filesystem namespace and the same guarded retained connector iterator. Its
+durable lookup, page-chain verification and metadata cursor are shared with
+the whole-object plan. Preparing one partition page uses the current protected
+projection/filter/keyset plan with the physical row-position field and asks
+the existing Native partition receipt port for exactly the format-derived
+carrier set. The candidate charges the original manifest and selected object
+versions independently of unselected carriers, while retaining the same
+logical partition identity. It neither persists the projection-specific
+carrier subset nor advances consumer checkpoints. The connector's retained-
+publication SPI returns the original accepted managed manifest independently
+of its partition enumeration. The Coordinator
+rechecks its selected source, schema, immutable manifest identity and filesystem
+scope under the same held owner. A zero-partition accepted publication may
+therefore seal an empty inventory without deriving a provider route from
+absence of descriptors or issuing a read task.
+
+The internal partition read now uses the same normal admitted query owner,
+durable PREPARING lease, Worker issuance journal and cancellation/retirement
+owner as the whole-object read. The page resolves the already bound Native
+receipt authority, qualifies the live grant against the selected manifest
+and object bytes, submits a normal read-only direct-result task, and activates
+the original lease only after its actual Flight endpoint acknowledgement.
+Closing or losing the endpoint preserves the retained source until ordinary
+query retirement proves drain. No application-consumed position is inferred
+from issuance, acknowledgement or retirement. The existing explicitly enabled
+deployment-qualification endpoints choose the physical locator domain from
+the authenticated retained source, rather
+than requiring a second public cursor API. Their configuration remains
+disabled by default; ordinary Dataset capability metadata remains unchanged.
+
+V253 binds descriptor pages and their immutable manifest header to the original
+published scalar Dataset row, logical manifest and durable source owner. Page
+insertions and the complete header seal commit in one lifecycle transaction:
+no incomplete preparation becomes visible. A deferred count/ordinal/keyset
+chain check backs the Java canonical descriptor and digest verification.
+Reopened pages use the exact sealed plan digest and previous member identity
+under the existing lifecycle lock and authorization. No provider HEAD,
+secondary retention authority or new read lease is introduced. Metadata remains
+until the original source release is acknowledged after its ordinary read/drain
+proof. V193's qualification receipt is still a coverage commitment and artifact
+generation pages still belong to export jobs.
+
+The private coordinator helper can persist and restore this bounded plan from
+durable pages. It is not a public dispatch route; restoration still materializes
+the bounded plan, and distributed large-scale planning, stable physical row
+locator execution, Native/Flight acceptance and public capability remain separate.
 
 Within one exact admitted object, the private plan prepends the Native physical
 locator, applies an exclusive keyset predicate, and requests an ascending
@@ -207,6 +404,22 @@ before returning a candidate checkpoint (memory is at most one bounded page
 plus a bounded incoming Flight batch); the application still owns committing
 that checkpoint. A crash before consumer commit safely replays the page.
 
+The private Python qualification helpers also support bounded external data
+supply: a dispatcher lazily enumerates `iter_physical_member_pages`, commits
+assigned member starts and its separate metadata continuation, and releases
+the client before each page is exposed. Consumers use
+`consume_physical_member` with an explicit page budget and their independently
+saved checkpoint. A fresh client is obtained per page; only a fully verified
+Flight page enters the application callback. The callback must durably commit
+its application result and next position together, including an empty terminal
+page. A consumer can reopen from that durable state without retaining an
+earlier batch or live client. An exhausted member has no further network work.
+These helpers neither define a training topology nor own any framework,
+checkpoint store or automatic retries. Real local HTTP/Arrow Flight and
+SQLite consumer transactions exercise bounded dispatch, interrupted/resumed
+member consumption and empty EOF; this is transport/client evidence, not
+independent Pangrova Native qualification or a new public serving contract.
+
 The internal page planner consumes the original retained file descriptor. Its
 in-process position is the split plan digest, a member index in the committed
 order, and the last confirmed physical row position within that member. For
@@ -214,6 +427,29 @@ example, a full page ending at position 17 resumes on the same file with
 `position > 17`; a successful short or empty page starts the next member.
 Preparing a page does not dispatch it or persist progress. No public snapshot
 checkpoint or row order is promised.
+
+For ordinary scans in a Native stage with qualified table names, each incoming
+split is assigned by its complete source ID. Two catalogs may both have an
+`events` table without sharing their scans. Repeated ordinary reads of the same
+source each get their own occurrence of its assigned splits; scan-specific
+overrides keep their own assignments. This routing rule does not grant an
+independent physical paging cursor for multi-source queries.
+
+Ordinary retained Lance snapshot stages derive each selected partition's
+physical projection from its own final named ReadRel, not the overall query
+output schema. A bounded stage-local qualified-source map covers existing
+relational joins, set operations, aggregates and typed Exchange input leaves.
+Upstream exchange rows do not contribute provider read columns for a local
+scan. The Coordinator validates all applicable source projections before
+receipt hydration and the Worker reconstructs that same map once across
+its admitted catalog deployments. Repeated source occurrences still need
+their own explicit occurrence identity. A retained Dataset with an applicable
+original-receipt scan cannot silently use an unhydrated path when its exact
+planner or receipt authority is unavailable. Other ordinary query modes,
+unsupported provider/shape qualifications and public capability admission
+remain unchanged. Actual Calcite stage planning and the scoped Worker
+receipt contract are component evidence; packaged Native/Flight still
+requires end-to-end qualification.
 
 The retained Iceberg connector converts official SDK file-plan batches on
 demand, keeping the exact original file view alive until enumeration ends.
@@ -398,6 +634,15 @@ intent, a terminal result or the loss of only one of those durable records is
 not sufficient evidence of drain. Concurrent Coordinators may discover the
 same receipt; identical reconciliation is idempotent.
 
+The local read-maintenance owner scans a fair ordered page of at most 256
+admitted read identities per poll, with a soft 250 ms reconciliation budget and
+a frozen upper key for each sweep. It obtains current public lease observations
+for exact tenant/read keys in one bounded PostgreSQL query. Failed batch
+lookups fall back to individually bounded observations; a failed or slow reader
+does not restart every later reader at the beginning of the list. Independent
+durable retirement recovery still runs every poll. Observed state does not
+replace the exact query or physical task drain proof.
+
 Marking that receipt DRAINED does not retire a published Dataset, release a
 source pin, delete data or authorize a new read. Materialized reads still need
 their exact physical task-drain proof, and private qualification receipts retain
@@ -493,3 +738,20 @@ rewriting existing receipts. The only read handoff is the private PREPARING
 metadata lease under the existing whole-query retirement. Public publication,
 Native/Flight admission and physical GC remain gated; ordinary single-source
 Iceberg and Lance qualification is unchanged.
+
+### Private independent source-vector locator qualification
+
+A retained UNION ALL can independently page distinct named source occurrences only when the original
+protected wire plan proves a single-stage, linear row-local branch for each source and an identical
+output schema. Expressions without a structural replay proof, repeated named sources, nested sets,
+joins and aggregates remain outside this private locator cohort. Ordinary SQL and materialized output
+retain their respective roles.
+
+Each physical occurrence is committed in compiler traversal order, independently of the retention lock
+order: source revision, original catalog deployment and read identity, retained owner, exact storage
+scope and protected one-branch plan hash. The existing durable manifest root commits this complete
+vector, including empty sources. V312 qualifies staging uniqueness by occurrence ID while retaining the
+real locator domain, key and revision. The ordinary scalar member format and commitment do not change.
+The existing bounded member index and application-confirmed checkpoint select exactly one original
+occurrence; the real Native whole-object or selected partition path forms its result task under the
+original retained read lease. This is a private qualification path, not a public capability promotion.

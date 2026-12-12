@@ -44,6 +44,15 @@ class NamedStructPlanTest {
         assertThat(plan.plan().getRowType().getFieldNames()).containsExactly("Spec ID", "snap\"id");
     }
 
+    @Test void nestedQueryOutputRetainsDelimitedStructFieldsThroughDeclarationParsing() {
+        var plan = new org.pangrova.planner.analysis.SqlCompiler().compileToPlannedQuery(
+                "SELECT ARRAY[ROW(\"Spec ID\" => 1, \"snap\"\"id\" => CAST(2 AS BIGINT))] AS value");
+        var declaration = org.pangrova.parser.build.type.RawSqlTypeParser.parse(
+                plan.queryOutputColumnTypeNames().get(0));
+        assertThat(declaration.toCanonicalString()).isEqualTo(
+                "ARRAY(STRUCT(\"Spec ID\" INTEGER, \"snap\"\"id\" BIGINT))");
+    }
+
     @Test void simpleAndSearchedCaseUseBooleanConditionsInCalcite() throws Exception {
         for (String expression : java.util.List.of("CASE spec WHEN 1 THEN id ELSE 0 END",
                 "CASE WHEN spec = 1 THEN id ELSE 0 END", "CASE id WHEN NULL THEN 1 ELSE 2 END")) {

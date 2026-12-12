@@ -97,6 +97,7 @@ public class PaimonPageSinkProvider implements ConnectorPageSinkProvider {
         }
         var table = PaimonTableIdentity.requireSame(fresh, handle.tableUuid(), handle.tableLocation(),
                 handle.schemaFingerprint(), "Paimon write");
+        PaimonOrdinaryBucketWriteLayout.require(table);
         var staged = handle.stagedFileNames();
         return table.copy(Map.of(CoreOptions.DATA_FILE_PREFIX.key(), staged.dataPrefix(),
                 CoreOptions.CHANGELOG_FILE_PREFIX.key(), staged.changelogPrefix()));

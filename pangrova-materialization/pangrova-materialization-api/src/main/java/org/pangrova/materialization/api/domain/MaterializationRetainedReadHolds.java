@@ -72,6 +72,22 @@ public record MaterializationRetainedReadHolds(Scope scope, List<Selection> sele
         }
     }
 
+    /** A fresh logical observation may change its time, never its original token, identity or read policy. */
+    public boolean sameObservedInterval(MaterializationRetainedReadHolds original) {
+        if (scope.base().isEmpty() || !scope.equals(original.scope())) return false;
+        if (!selection(RetainedReadRole.TARGET).equals(original.selection(RetainedReadRole.TARGET))
+                || !selection(RetainedReadRole.BEFORE).equals(original.selection(RetainedReadRole.BEFORE))) {
+            return false;
+        }
+        var offered = selection(RetainedReadRole.BASE_PHYSICAL);
+        var previous = original.selection(RetainedReadRole.BASE_PHYSICAL);
+        var token = offered.snapshot();
+        var exact = new SourceSnapshotRef(token.connectorId(), token.snapshotToken(), token.schemaFingerprint(),
+                token.policyFingerprint(), previous.snapshot().observedAt(), token.pinnable());
+        return previous.equals(new Selection(offered.role(), offered.source(), exact, offered.selectedSnapshot(),
+                offered.sourceIdentity(), offered.identity(), offered.readRelationKey()));
+    }
+
     /** Membership describes the request, not a permit; the execution authority must verify the durable HELD receipt. */
     public void requireExecutionInput(RefreshAttempt attempt, List<PinnedSource> held) {
         var target = selection(RetainedReadRole.TARGET);

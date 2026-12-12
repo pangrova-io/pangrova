@@ -7,6 +7,7 @@ import org.pangrova.server.coordinator.http.CoordinatorHttpServerContext;
 import org.pangrova.server.coordinator.http.endpoint.QueryPeerRouting;
 import org.pangrova.server.coordinator.http.endpoint.SqlSessionResource;
 import org.pangrova.common.lifecycle.ResourceCloser;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcLanceSnapshotRegistry;
 import org.pangrova.query.runtime.QueryManager;
 import org.pangrova.coordinator.query.task.TaskStatusReceiver;
 import org.pangrova.coordinator.worker.WorkerManager;
@@ -45,6 +46,10 @@ final class HttpBootstrap {
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource;
     private final org.pangrova.server.coordinator.http.endpoint.file.StageImportSourceResource
             stageImportSourceResource;
+    private final org.pangrova.security.tenant.TenantResolver tenantResolver;
+    private final org.pangrova.security.api.authorization.AccessControl accessControl;
+    private final org.pangrova.server.coordinator.http.endpoint.LineageResource lineageResource;
+    private final org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource lanceSnapshotResource;
 
     private CoordinatorHttpServer httpServer;
     private QueryPeerRouting queryPeers;
@@ -73,6 +78,14 @@ final class HttpBootstrap {
         this.sqlSessionResource = queryBootstrap.sqlSessionResource();
         this.stageImportsResource = queryBootstrap.stageImportsResource();
         this.stageImportSourceResource = queryBootstrap.stageImportSourceResource();
+        this.tenantResolver = queryBootstrap.tenantResolver();
+        this.accessControl = queryBootstrap.accessControl();
+        this.lineageResource = queryBootstrap.lineageResource();
+        var snapshotDataSource = coordinatorBootstrap.metadataDataSource();
+        this.lanceSnapshotResource = snapshotDataSource != null
+                ? new org.pangrova.server.coordinator.http.endpoint.LanceSnapshotResource(
+                        new JdbcLanceSnapshotRegistry(snapshotDataSource))
+                : null;
     }
 
     int bind() {
@@ -88,14 +101,28 @@ final class HttpBootstrap {
                     coordinatorBootstrap::currentCoordinatorEpoch,
                     coordinatorBootstrap.copySourceReadResource(),
                     coordinatorBootstrap.fileSpaceFilesResource(), metricsProvider, trainingDatasetsResource,
-                    stageImportsResource, stageImportSourceResource, sqlSessionResource);
+                    stageImportsResource, stageImportSourceResource, sqlSessionResource,
+                    tenantResolver, accessControl, lineageResource, lanceSnapshotResource);
             String peerKey = config.securityConfig() == null ? null : config.securityConfig().queryPeerKey();
             if (peerKey != null) {
                 queryPeers = new QueryPeerRouting(peerKey);
             }
             httpServer = new CoordinatorHttpServer(
                     new java.net.InetSocketAddress(config.httpHost(), config.httpPort()), httpDeps,
-                    coordinatorBootstrap::queryOwnerEndpoint, queryPeers);
+                    coordinatorBootstrap::queryOwnerEndpoint, queryPeers,
+                    config.transport().fileCustodyPeerRoster().map(path -> {
+                        if (authenticationManager == null || config.internalAuthSecret() == null
+                                || config.internalAuthSecret().isBlank()
+                                || coordinatorBootstrap.metadataDataSource() == null) {
+                            throw new IllegalStateException("Ordinary custody requires authenticated durable owners");
+                        }
+                        return OrdinaryFileDeployment.load(path, config.transport().shuffleTls(),
+                                new org.pangrova.persistence.coordination.postgresql.membership.JdbcWorkerRegistry(
+                                        coordinatorBootstrap.metadataDataSource()), config.workerHealth(),
+                                coordinatorBootstrap.ordinaryFileExchange(),
+                                coordinatorBootstrap.originalPaimonReadExchange(),
+                                coordinatorBootstrap.originalIcebergReadExchange());
+                    }));
             httpServer.bind();
             return httpServer.getPort();
         } catch (Exception e) {

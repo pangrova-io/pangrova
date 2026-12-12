@@ -1,5 +1,6 @@
 package org.pangrova.materialization.usecase;
 
+import org.pangrova.materialization.api.enums.RetainedReadRole;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -27,6 +28,7 @@ import org.pangrova.materialization.api.domain.Principal;
 import org.pangrova.materialization.api.domain.ReaderId;
 import org.pangrova.materialization.api.domain.ReaderPin;
 import org.pangrova.materialization.api.domain.RefreshAttempt;
+import org.pangrova.materialization.api.enums.AttemptState;
 import org.pangrova.materialization.api.enums.RefreshKind;
 import org.pangrova.materialization.api.domain.RefreshPlan;
 import org.pangrova.materialization.api.domain.SourcePin;
@@ -105,7 +107,7 @@ final class MaterializationAttemptExecutor {
         MaterializationWriteCapability capability =
                 ports.authorizer().issueWriteCapability(attempt, generationId);
         SourceRetentionMode retention = selectRetention(attempt);
-        List<SourcePin> pins = retention == SourceRetentionMode.ORIGINAL_FULL_TARGET ? List.of()
+        List<SourcePin> pins = retention != SourceRetentionMode.ATTEMPT_SOURCE_PINS ? List.of()
                 : sourceVector.snapshots().entrySet().stream()
                     .map(entry -> SourcePin.acquired(attemptId, entry.getKey(), entry.getValue(),
                             now.plus(sourcePinTtl)))
@@ -118,12 +120,21 @@ final class MaterializationAttemptExecutor {
         List<PinnedSource> held = new ArrayList<>();
         Optional<MaterializationRetainedReadHolds> retained = Optional.empty();
         ReaderId baseReader = kind.isIncremental() ? ReaderId.refreshAttempt(attemptId) : null;
+        ExecutionRequest request;
         try {
-            if (retention == SourceRetentionMode.ORIGINAL_FULL_TARGET) {
+            if (retention != SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
                 // V203 owns the role reservation only after the exact attempt is BUILDING.
                 // The existing V230 statement/owner fence closes pre-dispatch allocation.
                 attempt = markBuilding(attempt);
-                var acquired = ports.sourcePinning().acquireOriginalFull(attempt);
+                MaterializationRetainedReadHolds.Acquired acquired;
+                if (retention == SourceRetentionMode.ORIGINAL_INTERVAL_ROLES) {
+                    var base = resolution.base().orElseThrow();
+                    var reader = new ReaderPin(base.id(), baseReader,
+                            "materialization-attempt:" + attempt.id().value(), now.plus(sourcePinTtl), now);
+                    acquired = ports.sourcePinning().acquireOriginalInterval(attempt, base, reader);
+                } else {
+                    acquired = ports.sourcePinning().acquireOriginalFull(attempt);
+                }
                 var originalHeld = acquired.heldSources();
                 acquired.reservation().requireExecutionInput(attempt, originalHeld);
                 retained = Optional.of(acquired.reservation());
@@ -131,30 +142,22 @@ final class MaterializationAttemptExecutor {
             } else {
                 acquireOrdinary(attempt, resolution, held, baseReader, now);
             }
+            var plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
+                    planned.partitionAlignment(), retained);
+            if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
+                attempt = markBuilding(attempt);
+            }
+            request = new ExecutionRequest(attempt, definition, capability, sessionProperties,
+                    Optional.of(plan), held, retained);
         } catch (RuntimeException failure) {
             failBeforeExecution(attempt, generation, failure);
             releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
             throw failure;
-        }
-
-        RefreshPlan plan;
-        try {
-            plan = resolvePlan(definition, resolution, sourceVector, candidate, held,
-                    planned.partitionAlignment());
-        } catch (RuntimeException failure) {
-            failBeforeExecution(attempt, generation, failure);
-            releaseOrdinaryPins(retention, held, attemptId, baseReader, failure);
-            throw failure;
-        }
-
-        if (retention == SourceRetentionMode.ATTEMPT_SOURCE_PINS) {
-            attempt = markBuilding(attempt);
         }
 
         ExecutionResult result;
         try {
-            result = ports.execution().execute(new ExecutionRequest(
-                    attempt, definition, capability, sessionProperties, Optional.of(plan), held, retained));
+            result = ports.execution().execute(request);
         } catch (RuntimeException failure) {
             quarantine(attempt, generation, failure);
             // A logical failure or lease expiry cannot establish that issued readers exited.
@@ -196,6 +199,13 @@ final class MaterializationAttemptExecutor {
                 || attempt.baseGeneration().isPresent() || attempt.sourceVector().snapshots().size() != 1)) {
             throw MaterializationException.capabilityUnavailable(
                     "Original retained FULL requires one source without a base");
+        }
+        if (retention == SourceRetentionMode.ORIGINAL_INTERVAL_ROLES && (attempt.baseGeneration().isEmpty()
+                || attempt.sourceVector().snapshots().size() != 1
+                || (attempt.refreshKind() != RefreshKind.INCREMENTAL_APPEND_ONLY
+                        && attempt.refreshKind() != RefreshKind.INCREMENTAL_PARTITION_REPLACE))) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Original retained interval requires one source, its base and a proven strategy");
         }
         return retention;
     }
@@ -248,7 +258,7 @@ final class MaterializationAttemptExecutor {
      */
     private RefreshPlan resolvePlan(DefinitionRevision definition, RefreshResolution resolution,
             SourceVector sourceVector, PhysicalTableRef candidate, List<PinnedSource> held,
-            PartitionAlignment alignment) {
+            PartitionAlignment alignment, Optional<MaterializationRetainedReadHolds> retained) {
         if (!resolution.kind().isIncremental()) {
             return resolution.strategy().plan(
                     new RefreshContext(definition, Optional.empty(), sourceVector, candidate));
@@ -269,9 +279,9 @@ final class MaterializationAttemptExecutor {
                         "source " + source.canonicalName()
                                 + " was materialized from an empty snapshot and has no change-set interval");
             }
-            PinnedSource fromPin = hold(held, source, from);
-            PinnedSource toPin = hold(held, source, entry.getValue());
-            ChangeSetPlan changeSet = planChangeSet(fromPin, toPin, mode);
+            PinnedSource fromPin = intervalHold(retained, RetainedReadRole.BEFORE, held, source, from);
+            PinnedSource toPin = intervalHold(retained, RetainedReadRole.TARGET, held, source, entry.getValue());
+            ChangeSetPlan changeSet = planChangeSet(fromPin, toPin, mode, alignment);
             if (proof != null) {
                 throw MaterializationException.incrementalUnsupported(
                         "incremental refresh supports exactly one source change set");
@@ -284,20 +294,27 @@ final class MaterializationAttemptExecutor {
                     "incremental refresh resolved no source change set");
         }
         RefreshContext context = new RefreshContext(definition, Optional.of(base), sourceVector,
-                candidate, changeSets, Optional.of(proof), alignment);
+                candidate, changeSets, Optional.of(proof), alignment, retained.flatMap(value -> value.scope().base()));
         StrategyCompatibility compatibility = resolution.strategy().validate(context);
         if (!compatibility.compatible()) {
             throw MaterializationException.incrementalUnsupported(compatibility.reason());
         }
         RefreshPlan plan = resolution.strategy().plan(context);
+        // SQL generation belongs to the strategy, but only the connector supplied and verified
+        // the actual held interval, changed partitions, or exact typed key membership.
+        if (plan.kind() != resolution.kind() || !context.changeSets().equals(plan.changeSets())) {
+            throw MaterializationException.requestRejected(
+                    "refresh strategy did not retain the admitted connector change sets");
+        }
         resolution.strategy().verify(plan, proof);
         return plan;
     }
 
-    private ChangeSetPlan planChangeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode) {
+    private ChangeSetPlan planChangeSet(PinnedSource from, PinnedSource to, ChangeSetMode mode,
+            PartitionAlignment alignment) {
         ChangeSetPlan plan;
         try {
-            plan = ports.sourcePinning().changeSet(from, to, mode);
+            plan = ports.sourcePinning().changeSet(from, to, mode, alignment);
         } catch (MaterializationSourceException failure) {
             throw MaterializationException.capabilityUnavailable(
                     "cannot plan a " + mode + " change set for " + from.source().canonicalName()
@@ -315,14 +332,13 @@ final class MaterializationAttemptExecutor {
     }
 
     private static ChangeSetMode changeSetMode(RefreshKind kind) {
-        if (kind == RefreshKind.INCREMENTAL_APPEND_ONLY) {
-            return ChangeSetMode.APPEND_ONLY;
-        }
-        if (kind == RefreshKind.INCREMENTAL_PARTITION_REPLACE) {
-            return ChangeSetMode.PARTITION_REPLACE;
-        }
-        throw MaterializationException.incrementalUnsupported(
-                "refresh kind " + kind + " has no change-set mode");
+        return switch (kind) {
+            case FULL -> throw new IllegalArgumentException("FULL refresh has no change-set mode");
+            case INCREMENTAL_APPEND_ONLY -> ChangeSetMode.APPEND_ONLY;
+            case INCREMENTAL_PARTITION_REPLACE -> ChangeSetMode.PARTITION_REPLACE;
+            case INCREMENTAL_AFFECTED_KEY -> ChangeSetMode.AFFECTED_KEY;
+            case INCREMENTAL_CDC -> ChangeSetMode.CDC;
+        };
     }
 
     private ChangeProof verifyChangeSet(PinnedSource from, PinnedSource to, ChangeSetPlan plan) {
@@ -343,6 +359,17 @@ final class MaterializationAttemptExecutor {
                             + plan.source().canonicalName());
         }
         return proof;
+    }
+
+    private static PinnedSource intervalHold(Optional<MaterializationRetainedReadHolds> retained,
+            RetainedReadRole role, List<PinnedSource> held, SourceRef source, SourceSnapshotRef expected) {
+        if (retained.isEmpty()) return hold(held, source, expected);
+        var set = retained.orElseThrow();
+        var pin = set.selection(role).expectedPin(set.scope());
+        if (!pin.source().equals(source) || !pin.snapshot().equals(expected) || !held.contains(pin)) {
+            throw MaterializationException.evidenceMismatch("Incremental refresh requires its original role hold");
+        }
+        return pin;
     }
 
     private static PinnedSource hold(List<PinnedSource> held, SourceRef source, SourceSnapshotRef expected) {
@@ -424,8 +451,17 @@ final class MaterializationAttemptExecutor {
             RefreshAttempt attempt, Generation generation, RuntimeException failure) {
         try {
             Instant failedAt = ports.clock().now();
-            RefreshAttempt failed = attempt.fail(failure.getClass().getSimpleName(), failedAt);
-            ports.repository().settleAttempt(attempt, failed, generation.collect(),
+            // markAttemptBuilding may commit before its caller observes an exception. Settle
+            // against the recorded state under CAS, never regress a concurrently settled attempt.
+            RefreshAttempt recorded = ports.repository().findAttempt(attempt.id())
+                    .orElseThrow(() -> MaterializationException.repositoryFailure(
+                            "reserved attempt disappeared: " + attempt.id().value(), null));
+            if (recorded.state() != AttemptState.PREPARING && recorded.state() != AttemptState.BUILDING) {
+                throw MaterializationException.concurrentPublication(
+                        "attempt is no longer preparing for dispatch: " + attempt.id().value());
+            }
+            RefreshAttempt failed = recorded.fail(failure.getClass().getSimpleName(), failedAt);
+            ports.repository().settleAttempt(recorded, failed, generation.collect(),
                     MaterializationEvents.of(MaterializationEventType.ATTEMPT_FAILED,
                             attempt.object(), attempt.requesting(), attempt.definer(),
                             Optional.empty(), Optional.of(attempt.id()),

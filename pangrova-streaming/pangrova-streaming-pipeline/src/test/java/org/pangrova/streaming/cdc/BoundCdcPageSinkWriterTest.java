@@ -9,6 +9,13 @@ import org.pangrova.connector.api.data.ConnectorPageSink;
 import org.pangrova.connector.api.data.ConnectorPageSinkProvider;
 import org.pangrova.connector.api.enums.CdcRowKind;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
+import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column;
+import org.pangrova.common.cdc.CdcSourceIncarnation;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.streaming.api.cdc.CdcDeclaredSourceEvidence;
+import org.pangrova.streaming.api.enums.CdcSourceScalarType;
+import org.pangrova.streaming.api.source.SourceRecord;
+import org.pangrova.types.enums.PangrovaType;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
@@ -19,6 +26,7 @@ import org.pangrova.types.value.TypedRow;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -40,6 +48,37 @@ class BoundCdcPageSinkWriterTest {
         assertThat(fragments).containsExactly(new byte[]{2});
         assertThat(provider.insertSink.pages).singleElement().satisfies(page ->
                 assertThat(page.getPositionCount()).isEqualTo(2));
+    }
+
+    @Test
+    void evolvedSourceRowsKeepTheirActualFieldsAndTypeWithoutReopeningTheSink() {
+        var provider = new FakeProvider("INSERT");
+        var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
+        var added = new LinkedHashMap<String, Object>();
+        added.put("id", 2);
+        added.put("annotation", "present");
+        var reordered = new LinkedHashMap<String, Object>();
+        reordered.put("annotation", null);
+        reordered.put("id", 3);
+        var fragments = writer.writeBatch(List.of(envelope(CdcOperation.INSERT, null, row(1)),
+                envelope(CdcOperation.INSERT, null, CdcRow.of(added)),
+                envelope(CdcOperation.INSERT, null, CdcRow.of(reordered)),
+                envelope(CdcOperation.INSERT, null, row(4))));
+
+        assertThat(provider.insertHandles).containsExactly(provider.handle);
+        assertThat(fragments).containsExactly(new byte[]{2});
+        assertThat(provider.insertSink.pages).hasSize(3);
+        var first = provider.insertSink.pages.get(0);
+        var evolved = provider.insertSink.pages.get(1);
+        var last = provider.insertSink.pages.get(2);
+        assertThat(first.columns()).containsExactly("id");
+        assertThat(first.rows().get(0).containsColumn("annotation")).isFalse();
+        assertThat(evolved.columns()).containsExactly("id", "annotation");
+        assertThat(evolved.rows()).extracting(row -> row.getInt("id")).containsExactly(2, 3);
+        assertThat(evolved.rows()).extracting(row -> row.getString("annotation")).containsExactly("present", null);
+        assertThat(evolved.rows().get(1).containsColumn("annotation")).isTrue();
+        assertThat(last.columns()).containsExactly("id");
+        assertThat(last.rows().get(0).getInt("id")).isEqualTo(4);
     }
 
     @ParameterizedTest
@@ -76,6 +115,80 @@ class BoundCdcPageSinkWriterTest {
         assertThat(provider.cdcSink.finished).isTrue();
         assertThat(provider.cdcSink.closed).isTrue();
         assertThat(provider.cdcSink.aborted).isFalse();
+    }
+
+    @Test
+    void orderedSessionWritesAllPollsIntoOneExactSinkAndFinishesOnlyOnRequest() {
+        var provider = new FakeProvider("MERGE");
+        provider.cdcSink = new RecordingCdcSink();
+        var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
+        List<byte[]> fragments;
+        try (var range = writer.openOrderedRange().orElseThrow()) {
+            range.append(List.of(envelope(CdcOperation.INSERT, null, row(1))));
+            assertThat(provider.cdcSink.rows).containsExactly(new Mutation(CdcRowKind.INSERT, 1));
+            assertThat(provider.cdcSink.finished).isFalse();
+            range.append(List.of(envelope(CdcOperation.UPDATE, row(1), row(2))));
+            fragments = range.finish();
+        }
+        assertThat(provider.cdcHandles).containsExactly(provider.handle);
+        assertThat(provider.cdcSink.rows).containsExactly(new Mutation(CdcRowKind.INSERT, 1),
+                new Mutation(CdcRowKind.UPDATE_BEFORE, 1), new Mutation(CdcRowKind.UPDATE_AFTER, 2));
+        assertThat(fragments).containsExactly(new byte[]{3});
+        assertThat(provider.cdcSink.finished).isTrue();
+        assertThat(provider.cdcSink.aborted).isFalse();
+        assertThat(provider.cdcSink.closed).isTrue();
+    }
+
+    @Test
+    void orderedTypedTransportUsesTheExactDestinationKeyWithoutChangingOtherImages() {
+        var provider = new FakeProvider("MERGE");
+        provider.cdcSink = new RecordingCdcSink();
+        provider.cdcSink.targetKey = List.of(new Column("id", PangrovaType.BIGINT));
+        var writer = ScopedCdcRangeWriter.restrict(
+                new BoundCdcPageSinkWriter(provider, new Session(), provider.handle), operation -> true);
+        try (var ordered = writer.openOrderedRange().orElseThrow()) {
+            var positioned = (PositionedCdcRangeWriter.PositionedOrderedRange) ordered;
+            assertThat(positioned.observesDeclaredKeys()).isTrue();
+            assertThat(positioned.observesImageSchemas()).isFalse();
+            positioned.appendPositioned(List.of(positioned(10, 7,
+                    envelope(CdcOperation.INSERT, null, row(7))),
+                    positioned(11, 7, envelope(CdcOperation.UPDATE, row(7), row(7))),
+                    positioned(12, 7, envelope(CdcOperation.DELETE, row(7), null))));
+            // A normal key-changing record still uses both original ordered images.
+            positioned.appendPositioned(List.of(positioned(13, 7,
+                    envelope(CdcOperation.UPDATE, row(7), row(8)))));
+            assertThat(ordered.finish()).containsExactly(new byte[]{6});
+        }
+        assertThat(provider.cdcHandles).containsExactly(provider.handle);
+        assertThat(provider.cdcSink.rows).containsExactly(new Mutation(CdcRowKind.INSERT, 7L),
+                new Mutation(CdcRowKind.UPDATE_BEFORE, 7L), new Mutation(CdcRowKind.UPDATE_AFTER, 7L),
+                new Mutation(CdcRowKind.DELETE, 7L), new Mutation(CdcRowKind.UPDATE_BEFORE, 7),
+                new Mutation(CdcRowKind.UPDATE_AFTER, 8));
+    }
+
+    private static CdcPositionedRecord positioned(long offset, int key, CdcEnvelope envelope) {
+        byte[] encoded = {(byte) key};
+        String sha256 = Sha256Digests.sha256Hex(encoded);
+        var transport = new CdcDeclaredSourceEvidence.TransportKey(Optional.empty(), sha256, sha256,
+                List.of(new CdcDeclaredSourceEvidence.KeyField("id", CdcSourceScalarType.INT32, false, key)));
+        return CdcPositionedRecord.observed(new CdcSourceIncarnation("fixture", "source"),
+                new SourceRecord("orders", 0, offset, encoded, new byte[]{1}, 0), List.of(envelope),
+                Optional.empty(), new CdcDeclaredSourceEvidence(Optional.of(transport), Optional.empty()));
+    }
+
+    @Test
+    void orderedSessionAbortsAndClosesOnNormalCancellation() {
+        var provider = new FakeProvider("MERGE");
+        provider.cdcSink = new RecordingCdcSink();
+        var writer = new BoundCdcPageSinkWriter(provider, new Session(), provider.handle);
+        try (var range = writer.openOrderedRange().orElseThrow()) {
+            range.append(List.of(envelope(CdcOperation.INSERT, null, row(1))));
+        }
+        assertThat(provider.cdcHandles).containsExactly(provider.handle);
+        assertThat(provider.cdcSink.finished).isFalse();
+        assertThat(provider.cdcSink.aborted).isTrue();
+        assertThat(provider.cdcSink.closed).isTrue();
+        assertThat(provider.cdcSink.rows).isEmpty();
     }
 
     @Test
@@ -142,9 +255,15 @@ class BoundCdcPageSinkWriterTest {
 
     private static final class RecordingCdcSink implements ConnectorCdcPageSink {
         private final List<Mutation> rows = new ArrayList<>();
+        private List<Column> targetKey = List.of();
         private boolean finished;
         private boolean aborted;
         private boolean closed;
+
+        @Override
+        public List<Column> targetKeyColumns() {
+            return targetKey;
+        }
 
         @Override
         public void appendRow(TypedRow row, CdcRowKind kind) {
@@ -221,7 +340,12 @@ class BoundCdcPageSinkWriterTest {
         }
     }
 
-    private record FakeHandle(String writeMode) implements ConnectorOutputTableHandle {}
+    private record FakeHandle(String writeMode) implements ConnectorOutputTableHandle {
+        @Override
+        public boolean requiresSingleCdcRange() {
+            return "MERGE".equals(writeMode);
+        }
+    }
 
     private static final class FakeSink implements ConnectorPageSink {
         private final byte fragment;

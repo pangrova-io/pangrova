@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.plugin.Connector;
 import org.pangrova.connector.api.plugin.ConnectorContext;
 import org.pangrova.connector.api.plugin.ConnectorFactory;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
@@ -29,10 +30,13 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     private final CatalogDeploymentClient deployments;
     private final ConnectorPluginInventory plugins;
     private final SecretResolver secrets;
+    private final int maxCachedCatalogRevisions;
     private final Object catalogLock = new Object();
 
+    private record CacheKey(CatalogRevisionKey revision, boolean ordinaryFileOutput) {}
+
     /** Access-ordered cache; all accesses are guarded by catalogLock. */
-    private final LinkedHashMap<CatalogRevisionKey, CatalogEntry> catalogs =
+    private final LinkedHashMap<CacheKey, CatalogEntry> catalogs =
             new LinkedHashMap<>(16, 0.75f, true);
 
     /** Eviction transfers ownership here until shutdown actually completes. */
@@ -47,9 +51,16 @@ final class WorkerCatalogRegistry implements AutoCloseable {
             CatalogDeploymentClient deployments,
             ConnectorPluginInventory plugins,
             SecretResolver secrets) {
+        this(deployments, plugins, secrets, MAX_CACHED_CATALOG_REVISIONS);
+    }
+
+    WorkerCatalogRegistry(CatalogDeploymentClient deployments, ConnectorPluginInventory plugins,
+            SecretResolver secrets, int maxCachedCatalogRevisions) {
         this.deployments = java.util.Objects.requireNonNull(deployments, "deployments");
         this.plugins = plugins;
         this.secrets = java.util.Objects.requireNonNull(secrets, "secrets");
+        if (maxCachedCatalogRevisions <= 0) throw new IllegalArgumentException("Invalid catalog cache bound");
+        this.maxCachedCatalogRevisions = maxCachedCatalogRevisions;
         if (plugins.registry().names().isEmpty()) {
             throw new IllegalStateException("No Worker connector plugins are installed");
         }
@@ -115,31 +126,70 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     CatalogEntry acquireCatalog(CatalogExecutionBinding binding, String tenantId) {
-        CatalogRevisionKey key = CatalogRevisionKey.from(binding, tenantId);
+        return acquireCatalog(binding, tenantId, false);
+    }
+
+    // Metadata-only output connectors must never become ordinary scan/control entries in the LRU.
+    CatalogEntry acquireCatalog(CatalogExecutionBinding binding, String tenantId, boolean ordinaryFileOutput) {
+        var key = new CacheKey(CatalogRevisionKey.from(binding, tenantId), ordinaryFileOutput);
         CatalogEntry entry;
         CatalogEntry evicted = null;
-        boolean created = false;
-        synchronized (catalogLock) {
-            requireOpen();
-            entry = catalogs.get(key);
-            if (entry == null) {
-                if (!retiringCatalogs.isEmpty()) {
-                    throw new IllegalStateException(
-                            "Worker catalog shutdown requires retry before new admission");
+        boolean retried = false;
+        while (true) {
+            CatalogEntry retry;
+            synchronized (catalogLock) {
+                requireOpen();
+                entry = catalogs.get(key);
+                if (entry != null) {
+                    entry.leases++;
+                    return entry;
                 }
-                if (catalogs.size() >= MAX_CACHED_CATALOG_REVISIONS) {
-                    evicted = evictIdleCatalog();
+                if (retiringCatalogs.isEmpty()) {
+                    if (catalogs.size() >= maxCachedCatalogRevisions) {
+                        evicted = evictIdleCatalog();
+                    }
+                    entry = new CatalogEntry();
+                    entry.leases++;
+                    catalogs.put(key, entry);
+                    break;
                 }
-                entry = new CatalogEntry();
-                catalogs.put(key, entry);
-                created = true;
+                // Only one subsequent miss may claim the failed idle owner's retry.
+                // A retirement still in progress or a second retry in this call cannot
+                // make room for another connector until the actual drain has settled.
+                retry = retried ? null : claimRetirementRetry();
+                if (retry == null) {
+                    throw new IllegalStateException("Worker catalog shutdown requires retry before new admission");
+                }
             }
-            entry.leases++;
+            retireCatalog(retry);
+            retried = true;
         }
-        if (created) {
-            initializeCatalog(key, entry, evicted, binding, tenantId);
-        }
+        initializeCatalog(key, entry, evicted, binding, tenantId);
         return entry;
+    }
+
+    /** Called only under catalogLock; an in-flight retirement cannot be claimed. */
+    private CatalogEntry claimRetirementRetry() {
+        for (CatalogEntry candidate : retiringCatalogs) {
+            if (candidate.retirementRetryable) {
+                candidate.retirementRetryable = false;
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    /** The same retired connector remains owned until its actual plugin shutdown succeeds. */
+    private void retireCatalog(CatalogEntry entry) {
+        try {
+            entry.shutdown.shutdown();
+            removeClosedEntry(entry);
+        } catch (RuntimeException failure) {
+            synchronized (catalogLock) {
+                if (retiringCatalogs.contains(entry)) entry.retirementRetryable = true;
+            }
+            throw failure;
+        }
     }
 
     /** Removes the least-recently-used unleased entry without closing it under the lock. */
@@ -157,17 +207,16 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     private void initializeCatalog(
-            CatalogRevisionKey key,
+            CacheKey key,
             CatalogEntry entry,
             CatalogEntry evicted,
             CatalogExecutionBinding binding,
             String tenantId) {
         try {
             if (evicted != null) {
-                evicted.shutdown.shutdown();
-                removeClosedEntry(evicted);
+                retireCatalog(evicted);
             }
-            CatalogRuntime runtime = loadCatalog(entry, binding, tenantId);
+            CatalogRuntime runtime = loadCatalog(entry, binding, tenantId, key.ordinaryFileOutput());
             entry.shutdown.initializationComplete();
             entry.ready.complete(runtime);
         } catch (RuntimeException | Error failure) {
@@ -213,8 +262,21 @@ final class WorkerCatalogRegistry implements AutoCloseable {
     }
 
     private CatalogRuntime loadCatalog(
-            CatalogEntry entry, CatalogExecutionBinding binding, String tenantId) {
-        ResolvedDeclaration selected = resolveDeclaration(binding, tenantId);
+            CatalogEntry entry, CatalogExecutionBinding binding, String tenantId, boolean ordinaryFileOutput) {
+        var verified = verifyDeclaration(binding, tenantId);
+        if (ordinaryFileOutput) {
+            var raw = verified.declaration().properties();
+            if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(verified.storageContract(), raw)) {
+                throw new IllegalArgumentException("The installed catalog does not require a Native storage route");
+            }
+            var provider = org.pangrova.common.file.StorageObjectScope.requireRemoteProvider(raw.get("warehouse"));
+            if (provider == org.pangrova.common.enums.StorageType.S3) {
+                CatalogStorageRoutingContract.requireS3Routing(raw);
+            } else {
+                CatalogStorageRoutingContract.ordinaryOssWriteOptions(raw);
+            }
+        }
+        var selected = resolveDeclaration(verified, tenantId);
         var deployment = selected.declaration().deployment();
         ConnectorFactory factory = selected.factory();
         Map<String, String> resolved = selected.resolved();
@@ -222,25 +284,58 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         Connector connector =
                 factory.create(deployment.catalog(), resolved, new WorkerConnectorContext());
         entry.shutdown.attach(connector);
-        String provider = selected.declaration().provider();
-        boolean nativeStorage = java.util.Set.of("lance", "paimon").contains(provider)
-                || ("iceberg".equals(provider) && resolved.getOrDefault("warehouse", "").startsWith("s3://"));
-        var storage = nativeStorage ? NativeObjectStoreBindingFactory.create(binding, tenantId, resolved) : null;
-        return new CatalogRuntime(connector, storage);
+        var declaration = selected.declaration();
+        if (ordinaryFileOutput) {
+            return new CatalogRuntime(connector, null, dataset -> NativeStorageScopeResolver.ordinaryWrite(
+                    binding, tenantId, dataset, declaration.properties(), resolved));
+        }
+        boolean nativeStorage = CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                selected.storageContract(), declaration.properties());
+        var storage = nativeStorage ? NativeStorageScopeResolver.create(binding, tenantId, resolved) : null;
+        return new CatalogRuntime(connector, storage, null);
     }
 
     /** Borrow the exact current request declaration without opening a mutable connector. */
     DeclarationLease acquirePrivateDeclaration(CatalogExecutionBinding binding, String tenantId) {
-        synchronized (catalogLock) {
-            requireOpen();
-            privateDeclarations = Math.incrementExact(privateDeclarations);
-        }
+        return acquirePrivateDeclaration(binding, tenantId, declaration -> {});
+    }
+
+    /** Hold tenant and catalog identity for pure Native schema work without resolving any storage credentials. */
+    CatalogControlLease leaseSchema(CatalogExecutionBinding binding, String tenant) {
+        enterPrivateDeclaration();
         try {
-            var selected = resolveDeclaration(binding, tenantId);
-            return new DeclarationLease(selected);
+            var verified = verifyDeclaration(binding, tenant);
+            if (!CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                    verified.storageContract(), verified.declaration().properties())) {
+                throw new IllegalArgumentException("Catalog does not own Native dataset schemas");
+            }
+            var identity = org.pangrova.protocol.v2.ObjectStoreExecutionBinding.newBuilder()
+                    .setCatalog(binding).setTenantId(tenant).build();
+            return new CatalogControlLease(this::releasePrivateDeclaration, identity);
         } catch (RuntimeException | Error failure) {
             releasePrivateDeclaration();
             throw failure;
+        }
+    }
+
+    /** Qualify the immutable raw declaration before any secret resolution or physical access. */
+    DeclarationLease acquirePrivateDeclaration(CatalogExecutionBinding binding, String tenantId,
+            java.util.function.Consumer<SourceCatalogDeclaration> qualify) {
+        enterPrivateDeclaration();
+        try {
+            var accepted = verifyDeclaration(binding, tenantId);
+            qualify.accept(accepted.declaration());
+            return new DeclarationLease(resolveDeclaration(accepted, tenantId));
+        } catch (RuntimeException | Error failure) {
+            releasePrivateDeclaration();
+            throw failure;
+        }
+    }
+
+    private void enterPrivateDeclaration() {
+        synchronized (catalogLock) {
+            requireOpen();
+            privateDeclarations = Math.incrementExact(privateDeclarations);
         }
     }
 
@@ -250,7 +345,22 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         }
     }
 
-    private ResolvedDeclaration resolveDeclaration(CatalogExecutionBinding binding, String tenantId) {
+    private ResolvedDeclaration resolveDeclaration(VerifiedDeclaration accepted, String tenantId) {
+        var declaration = accepted.declaration();
+        var resolved = resolveSecrets(declaration.providerProperties(), tenantId);
+        CatalogStorageRoutingContract.validateResolved(accepted.storageContract(), declaration.properties(), resolved);
+        return new ResolvedDeclaration(declaration, resolved, accepted.factory(), accepted.storageContract());
+    }
+
+    /** Metadata-only preflight. Never resolve a tenant secret or create a connector just to recognize a request. */
+    SourceCatalogDeclaration inspectDeclaration(CatalogExecutionBinding binding, String tenantId) {
+        synchronized (catalogLock) {
+            requireOpen();
+        }
+        return verifyDeclaration(binding, tenantId).declaration();
+    }
+
+    private VerifiedDeclaration verifyDeclaration(CatalogExecutionBinding binding, String tenantId) {
         CatalogDeploymentResponse deployment =
                 deployments.fetch(
                         binding.getCatalogName(),
@@ -261,19 +371,22 @@ final class WorkerCatalogRegistry implements AutoCloseable {
         var factory = plugins.registry().find(deployment.connectorProvider()).orElseThrow(
                 () -> new IllegalStateException(
                         "Connector plugin is not installed: " + deployment.connectorProvider()));
-        CatalogStorageRoutingContract.validateRaw(deployment.connectorProvider(), deployment.properties());
-        Map<String, String> resolved = resolveSecrets(deployment.properties(), tenantId);
-        CatalogStorageRoutingContract.validateResolved(
-                deployment.connectorProvider(), deployment.properties(), resolved);
+        var storage = CatalogStorageRoutingContract.requireInstalledIdentity(
+                plugins.registry().storageContract(deployment.connectorProvider()), deployment.storageContract());
+        CatalogStorageRoutingContract.validateRaw(storage, deployment.properties());
         var identity = new SourceCatalogDeployment(deployment.catalogName(),
                 deployment.catalogIncarnationId(), deployment.catalogRevision());
         var declaration = new SourceCatalogDeclaration(identity,
-                deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants());
-        return new ResolvedDeclaration(declaration, resolved, factory);
+                deployment.connectorProvider(), deployment.properties(), deployment.allowedTenants(),
+                deployment.storageContract());
+        return new VerifiedDeclaration(declaration, factory, storage);
     }
 
+    private record VerifiedDeclaration(SourceCatalogDeclaration declaration, ConnectorFactory factory,
+            ConnectorStorageContract storageContract) {}
+
     record ResolvedDeclaration(SourceCatalogDeclaration declaration,
-            Map<String, String> resolved, ConnectorFactory factory) {
+            Map<String, String> resolved, ConnectorFactory factory, ConnectorStorageContract storageContract) {
         ResolvedDeclaration { resolved = Map.copyOf(resolved); }
 
         @Override public String toString() { return "ResolvedDeclaration[credentials omitted]"; }
@@ -322,12 +435,17 @@ final class WorkerCatalogRegistry implements AutoCloseable {
 
     record CatalogRuntime(
             Connector connector,
-            org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage) {}
+            org.pangrova.protocol.v2.ObjectStoreExecutionBinding storage,
+            java.util.function.Function<String, org.pangrova.protocol.v2.ObjectStoreExecutionBinding> ordinaryFile) {
+        @Override public String toString() { return "CatalogRuntime[credentials omitted]"; }
+    }
 
     static final class CatalogEntry {
         private final CompletableFuture<CatalogRuntime> ready = new CompletableFuture<>();
         private final CatalogShutdownOwner shutdown = new CatalogShutdownOwner();
         private int leases;
+        // Guarded by catalogLock. Set only after an actual failed idle retirement.
+        private boolean retirementRetryable;
     }
 
     private static final class WorkerConnectorContext implements ConnectorContext {

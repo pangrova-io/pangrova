@@ -45,6 +45,7 @@ class ShuffleEgressExecutor;
 }  // namespace pangrova::shuffle
 
 namespace pangrova::capability { class FunctionCatalogPublication; }
+namespace pangrova::resource { class NativeMultipartJournalFactory; class OrdinaryFileCustody; }
 
 namespace pangrova::executor {
 
@@ -75,6 +76,7 @@ struct WriteConfigInfo {
     pangrova::protocol::v2::LanceWriteOperation operation =
         pangrova::protocol::v2::LANCE_WRITE_OPERATION_UNSPECIFIED;
     uint64_t expected_read_version = 0;
+    bool realtime_event_schema = false;
     std::string accepted_base_snapshot;
     std::array<uint8_t, 32> schema_fence_sha256{};
     std::string write_id;
@@ -84,6 +86,10 @@ struct WriteConfigInfo {
     // Deterministically serialized canonical TaskAttemptId.
     std::vector<uint8_t> task_attempt;
     std::string storage_binding;
+    // A private typed producer host, never an ordinary SDK Dataset sink.
+    std::optional<pangrova::protocol::v2::LanceWriteBinding> original_input;
+    // Serialized exact initial ordinary binding, reused by the original SDK stage.
+    std::optional<std::string> ordinary_file;
   };
 
   struct PhysicalFileWriteTarget {
@@ -208,6 +214,9 @@ struct TaskExecutorConfig {
   // directly from SerializedShuffleQueue, bypassing JNI pull path.
   // Set by Java via START_FLIGHT_SERVER command; reported back to coordinator.
   int flight_shuffle_port = 0;
+  // Process-local callback from the already issued task, never a serialized plan property.
+  std::shared_ptr<const resource::NativeMultipartJournalFactory> multipart_journals;
+  std::shared_ptr<resource::OrdinaryFileCustody> ordinary_file_custody;
 };
 
 // Orchestrator: composes lifecycle, execution driver, and output routing.
@@ -276,9 +285,6 @@ class TaskExecutor {
   // Dynamic filter injection.
   void injectDynamicFilter(const protocol::v2::RuntimeFilterBinding& binding);
 
-  // Memory limit update from Java side — delegates to VeloxMemoryGovernor.
-  void updateMemoryLimit(int64_t new_limit_bytes);
-
   // Set trace ID for observability propagation (called before start).
   void setTraceId(const std::string& trace_id);
 
@@ -301,6 +307,7 @@ class TaskExecutor {
   std::optional<protocol::v2::NativeTaskStats> collectTaskStats() const;
   bool hasFinalTaskStats() const;
   std::optional<protocol::v2::NativeObjectReadStats> objectReadStats() const;
+  std::optional<std::string> writeOutputMetadataDigest() const;
 
   // Access the active VeloxTaskRunner (may be null if not yet started).
   // Used by StatusSerializer to collect Velox TaskStats.
@@ -310,6 +317,7 @@ class TaskExecutor {
   void startDeadlineWatchdog();
   void stopDeadlineWatchdog();
   void failDeadline();
+  void stopExecution();
   void releaseInternal();
   void sealShuffleStarts();
   shuffle::ShuffleControlGate::Lease acquireExecutionStart();

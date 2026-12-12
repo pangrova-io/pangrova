@@ -1,6 +1,7 @@
 package org.pangrova.persistence.query.postgresql.coordination;
 
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.query.postgresql.transaction.JdbcWriteCommitJournal;
 
 import java.sql.Connection;
@@ -10,11 +11,8 @@ import java.sql.SQLException;
 
 /** Exact execution retirement in the transaction owned by its caller. */
 public final class JdbcExecutionRetirement {
-    private static final int ACQUISITION_LOCK_NAMESPACE = 0x5047414E;
-
-    private static final String ADMISSION_LOCK =
-            "SELECT pg_advisory_xact_lock(?, hashtext('execution_anchor'::regclass::oid::text || ':' || ?))";
-    private static final String RELEASE_LOCK = "WITH admission AS MATERIALIZED (" + ADMISSION_LOCK + ") "
+    private static final String RELEASE_LOCK =
+            "WITH admission AS MATERIALIZED (" + JdbcExecutionIdentityLock.SQL + ") "
             + "SELECT 1 FROM admission CROSS JOIN execution_anchor a WHERE a.execution_id = ? "
             + "AND a.owner_id = ? AND a.owner_incarnation = ? AND a.fencing_token = ? FOR UPDATE OF a";
 
@@ -156,17 +154,12 @@ public final class JdbcExecutionRetirement {
         // Row locks cannot serialize an absent identifier. Hold this transaction-scoped lock
         // before allocating a token so another owner cannot acquire and release the same ID
         // while this transaction is paused between sequence allocation and INSERT.
-        try (var statement = connection.prepareStatement(ADMISSION_LOCK)) {
-            statement.setInt(1, ACQUISITION_LOCK_NAMESPACE);
-            statement.setString(2, executionId);
-            statement.execute();
-        }
+        JdbcExecutionIdentityLock.lock(connection, executionId);
     }
 
     static boolean lockRetirement(Connection connection, ExecutionAnchor anchor) throws SQLException {
         try (var statement = connection.prepareStatement(RELEASE_LOCK)) {
-            statement.setInt(1, ACQUISITION_LOCK_NAMESPACE);
-            statement.setString(2, anchor.executionId());
+            JdbcExecutionIdentityLock.bind(statement, anchor.executionId());
             bindOwner(statement, 3, anchor);
             try (var rows = statement.executeQuery()) {
                 return rows.next();

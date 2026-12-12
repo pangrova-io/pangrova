@@ -54,6 +54,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         GcResult result = gc.runGc();
 
+        assertThat(result.started()).isFalse();
         assertThat(result.orphanedCount()).isZero();
         assertThat(result.purgedCount()).isZero();
         assertThat(env.store.listStaleCallCount.get())
@@ -72,6 +73,7 @@ class IndexGarbageCollectorLeaderGateTest {
 
         GcResult result = gc.runGc();
 
+        assertThat(result.started()).isTrue();
         assertThat(env.store.listStaleCallCount.get())
                 .as("runGc must query stale mappings when leader")
                 .isPositive();
@@ -164,8 +166,6 @@ class IndexGarbageCollectorLeaderGateTest {
                 findActiveIndexGeneration(String id) { return Optional.empty(); }
         @Override public Optional<IndexDescriptor> findIndex(String id) { return Optional.empty(); }
         @Override public List<IndexDescriptor> findIndexesByTable(String tenantId, String c, String s, String t) { return List.of(); }
-        @Override public List<IndexDescriptor> findReadyIndexesForColumns(
-                String tenantId, String c, String s, String t, List<String> cols, boolean includeStale) { return List.of(); }
         @Override public void dropIndex(String id, Instant t) {}
         @Override public void purgeIndex(String id) {}
         @Override public void batchRegisterIndexFiles(String owner, List<IndexFileMapping> m) {}
@@ -179,16 +179,12 @@ class IndexGarbageCollectorLeaderGateTest {
         @Override public void markOrphanedByDataFiles(String id, List<String> paths) {}
 
         @Override
-        public List<IndexFileMapping> listStaleFileMappings(long ms) {
+        public StaleMappingPage loadStaleMappingPage(long ms, Instant createdBefore, int limit) {
             listStaleCallCount.incrementAndGet();
-            return List.of();
+            return new StaleMappingPage(0, 0, 0, 0, List.of(), true);
         }
 
-        @Override
-        public List<IndexFileMapping> listStaleFileMappings(long ms, Instant createdBefore) {
-            listStaleCallCount.incrementAndGet();
-            return List.of();
-        }
+        @Override public boolean completeStaleMappingPage(StaleMappingPage page) { return true; }
 
         @Override public void updateLastVerifiedAt(String id, String path, long ts) {}
         @Override public List<IndexDescriptor> findIndexesByColumn(

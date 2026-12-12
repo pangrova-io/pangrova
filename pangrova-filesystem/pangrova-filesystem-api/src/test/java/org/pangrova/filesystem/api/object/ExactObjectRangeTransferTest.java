@@ -168,6 +168,29 @@ class ExactObjectRangeTransferTest {
     }
 
     @Test
+    void exactWindowSupportsBothBufferedAndStreamedConsumersWithoutChangingOwnership() throws IOException {
+        var fixture = new Readback(new byte[]{1, 2, 3, 4, 5, 6});
+        byte[] buffer = new byte[5];
+        try (var window = ExactObjectRangeWindow.open(fixture, fixture.location, fixture.receipt, 1, 3)) {
+            window.readFully(buffer, 1, 3);
+            assertThat(buffer).containsExactly(0, 2, 3, 4, 0);
+            assertThat(window.complete()).isTrue();
+            assertThat(fixture.closes).isZero();
+        }
+        assertThat(fixture.closes).isOne();
+        try (var window = ExactObjectRangeWindow.open(fixture, fixture.location, fixture.receipt, 3, 2)) {
+            assertThat(window.read(buffer, 1, 1)).isOne();
+            assertThat(window.complete()).isFalse();
+            assertThat(window.read(buffer, 2, 3)).isOne();
+            assertThat(window.complete()).isTrue();
+            assertThat(window.read(buffer, 0, buffer.length)).isEqualTo(-1);
+            assertThat(buffer).containsExactly(0, 4, 5, 4, 0);
+        }
+        assertThat(fixture.offsets).containsExactly(1L, 3L);
+        assertThat(fixture.closes).isEqualTo(2);
+    }
+
+    @Test
     void verifiesBoundedMetadataBeforeReturningItsOriginalBytes() throws IOException {
         byte[] payload = new byte[ExactObjectRangeTransfer.MAX_RANGE_BYTES];
         for (int i = 0; i < payload.length; i++) payload[i] = (byte) i;
@@ -256,6 +279,43 @@ class ExactObjectRangeTransferTest {
         assertThat(fixture.closes).isEqualTo(3);
         assertThat(fixture.lastReadBuffer.length).isEqualTo(Math.min(window, 64 * 1024));
         assertThat(fixture.largestRead).isEqualTo(Math.min(window, 64 * 1024));
+    }
+
+    @Test
+    void streamsExactSourceToBorrowedSinkWithOneScratchAndIndependentByteAdmissions() throws IOException {
+        int window = 96 * 1024;
+        byte[] content = new byte[2 * window + 17];
+        for (int i = 0; i < content.length; i++) content[i] = (byte) (i % 251);
+        var fixture = new Readback(content);
+        var received = new ObservedSink();
+        var scratch = new AtomicReference<byte[]>();
+        var readAdmission = new ArrayList<Long>();
+        var outputAdmission = new java.util.concurrent.atomic.AtomicLong();
+        var sink = new OutputStream() {
+            @Override public void write(int value) { throw new AssertionError("Expected bounded body chunk"); }
+            @Override public void write(byte[] bytes, int offset, int length) {
+                if (scratch.get() == null) scratch.set(bytes);
+                assertThat(bytes).isSameAs(scratch.get()).isSameAs(fixture.lastReadBuffer);
+                assertThat(bytes.length).isLessThanOrEqualTo(64 * 1024);
+                assertThat(outputAdmission).hasValue((long) received.size() + length);
+                received.write(bytes, offset, length);
+            }
+            @Override public void close() { received.close(); }
+            @Override public void flush() { received.flush(); }
+        };
+        String digest = ExactObjectRangeTransfer.streamRevisionTo(fixture, fixture.location, fixture.receipt,
+                window, sink, length -> {
+                    assertThat(fixture.closes).isEqualTo(readAdmission.size());
+                    readAdmission.add(length);
+                }, outputAdmission::addAndGet, () -> {});
+        assertThat(digest).isEqualTo(Sha256Digests.sha256Hex(content));
+        assertThat(received.toByteArray()).containsExactly(content);
+        assertThat(received.closes).hasValue(0);
+        assertThat(received.flushes).hasValue(0);
+        assertThat(fixture.stats).isZero(); // The caller already selected the immutable metadata.
+        assertThat(readAdmission).containsExactly((long) window, (long) window, 17L);
+        assertThat(outputAdmission).hasValue(content.length);
+        assertThat(fixture.closes).isEqualTo(3);
     }
 
     private static void assertReadback(Readback fixture, long size, String digest, List<Long> offsets) throws IOException {

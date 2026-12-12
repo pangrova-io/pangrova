@@ -1,4 +1,6 @@
 #include "lance/LanceDatasetPublication.h"
+#include "lance/LanceBlobCandidateVersion.h"
+#include "lance/LanceOssBlobRead.h"
 #include "lance/LanceStorageContext.h"
 
 #include <algorithm>
@@ -274,6 +276,58 @@ std::vector<std::string> validatePublication(const proto::PrepareDistributedWrit
   return prefixes;
 }
 
+// The Worker compares selected object paths in UTF-16 code-unit order, so the
+// same ordering is enforced here rather than a byte-wise approximation.
+std::u16string utf16(const std::string& value) {
+  std::u16string units;
+  units.reserve(value.size());
+  size_t index = 0;
+  while (index < value.size()) {
+    const auto lead = static_cast<unsigned char>(value[index]);
+    size_t extra = 0;
+    uint32_t code = lead;
+    if (lead >= 0xF0) { extra = 3; code = lead & 0x07u; }
+    else if (lead >= 0xE0) { extra = 2; code = lead & 0x0Fu; }
+    else if (lead >= 0xC0) { extra = 1; code = lead & 0x1Fu; }
+    else if (lead >= 0x80) { throw std::invalid_argument("Selected object path is not valid UTF-8"); }
+    if (index + extra >= value.size()) {
+      throw std::invalid_argument("Selected object path is not valid UTF-8");
+    }
+    for (size_t offset = 1; offset <= extra; ++offset) {
+      const auto continuation = static_cast<unsigned char>(value[index + offset]);
+      if ((continuation & 0xC0) != 0x80) {
+        throw std::invalid_argument("Selected object path is not valid UTF-8");
+      }
+      code = (code << 6) | (continuation & 0x3Fu);
+    }
+    index += extra + 1;
+    if (code >= 0x10000) {
+      code -= 0x10000;
+      units.push_back(static_cast<char16_t>(0xD800 + (code >> 10)));
+      units.push_back(static_cast<char16_t>(0xDC00 + (code & 0x3FF)));
+    } else {
+      units.push_back(static_cast<char16_t>(code));
+    }
+  }
+  return units;
+}
+
+void requireAscendingObjects(
+    const google::protobuf::RepeatedPtrField<proto::LancePartitionObjectRequirement>& objects,
+    const std::string& manifestPath) {
+  require(objects.size() <= 256, "Selected partition objects exceed their bound");
+  bool first = true;
+  std::u16string previous;
+  for (const auto& object : objects) {
+    require(text(object.relative_path(), 2048) && object.relative_path() != manifestPath,
+        "Selected partition object violates its canonical contract");
+    const auto units = utf16(object.relative_path());
+    require(first || previous < units, "Selected partition objects are not strictly ascending");
+    previous = units;
+    first = false;
+  }
+}
+
 void ensureRuntime() {
   if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION ||
       lance_ffi_runtime_init() != 0) {
@@ -334,6 +388,7 @@ void validateStorageVector(const proto::LogicalType& logical) {
   }
   require(has_dimension && has_element, "Dataset VECTOR dimension or element constraint is missing");
 }
+
 }  // namespace
 
 void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFingerprintRequest& request) {
@@ -346,6 +401,24 @@ void LanceDatasetPublication::validateSchemaRequest(const proto::DatasetSchemaFi
       schema.struct_().types_size() > 0 && schema.struct_().types_size() <= 4096 &&
       schema.names_size() <= 65536 && request.column_types_size() == schema.struct_().types_size(),
       "Dataset schema requires bounded physical and logical column types");
+  const bool vectorProfile = request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_ORDINARY_VECTOR;
+  require(request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD ||
+      ((request.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_REALTIME_EVENT || vectorProfile) &&
+       request.managed_blob_columns().empty()), "Invalid Native dataset schema profile");
+  if (vectorProfile) {
+    require(std::any_of(request.column_types().begin(), request.column_types().end(), [](const auto& column) {
+      return column.canonical_sql().starts_with("VECTOR(");
+    }), "Original ordinary VECTOR schema lacks its exact declaration");
+  }
+  if (!request.managed_blob_columns().empty()) {
+    require(request.include_input_arrow_schema() && request.managed_blob_columns_size() <= request.column_types_size(),
+        "Managed Blob fields require a bounded logical input observation");
+    std::unordered_set<std::string> seen;
+    for (const auto& name : request.managed_blob_columns()) {
+      require(!name.empty() && name.size() <= 1024 && name.find('\0') == std::string::npos &&
+              seen.insert(name).second, "Managed Blob requires distinct explicit field names");
+    }
+  }
   substrait::Type root;
   *root.mutable_struct_() = schema.struct_();
   int position = 0;
@@ -368,6 +441,31 @@ std::array<uint8_t, 32> LanceDatasetPublication::schemaFingerprint(const ArrowSc
   if (lance_ffi_schema_fingerprint(&schema, result.data(), result.size()) != 0) {
     const char* error = lance_ffi_last_error();
     throw std::runtime_error(std::string("Dataset physical schema fingerprint failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  return result;
+}
+
+std::array<uint8_t, 32> LanceDatasetPublication::realtimeEventTableSchema(
+    const ArrowSchema& input, ArrowSchema& exact) {
+  ensureRuntime();
+  std::array<uint8_t, 32> result{};
+  if (lance_ffi_realtime_event_table_schema(&input, &exact, result.data(), result.size()) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::invalid_argument(std::string("Realtime event schema observation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  return result;
+}
+
+std::array<uint8_t, 32> LanceDatasetPublication::managedBlobInputSchema(
+    const ArrowSchema& input, const std::vector<const char*>& columns, ArrowSchema& logical) {
+  ensureRuntime();
+  std::array<uint8_t, 32> result{};
+  if (lance_ffi_managed_blob_fields_input_schema(&input, columns.data(), columns.size(), &logical,
+      result.data(), result.size()) != 0) {
+    const char* error = lance_ffi_last_error();
+    throw std::invalid_argument(std::string("Managed Blob target schema observation failed: ") +
         (error ? error : "no FFI diagnostic"));
   }
   return result;
@@ -459,6 +557,95 @@ proto::CleanupSourceObjectsResult LanceDatasetPublication::cleanupObjects(
   validateKnownFields(result); return result;
 }
 
+proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead(
+    const proto::DatasetPlanPartitionReadRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  const bool blob = request.has_blob_field_id();
+  require(request.has_manifest_partition() && request.metadata_budget_bytes() > 0 &&
+      (blob ? request.blob_field_id() >= 0 && request.physical_projection_size() == 0 &&
+              request.metadata_budget_bytes() <= 8 * 1024 * 1024
+            : request.physical_projection_size() > 0 && request.physical_projection_size() <= 256),
+      "Partition read planning requires a bounded accepted partition request");
+  const auto& partition = request.manifest_partition();
+  const auto& accepted = partition.accepted_snapshot();
+  require(partition.has_accepted_snapshot() && partition.has_exact_read_receipts() &&
+      canonical(accepted.catalog()) == canonical(request.catalog()) &&
+      accepted.tenant_id() == request.security().tenant_id() && accepted.table_generation() > 0 &&
+      text(accepted.table_id()) && text(accepted.dataset_uri(), 8192) && accepted.size_bytes() > 0 &&
+      checksum(accepted.manifest_sha256()) && checksum(accepted.physical_schema_sha256()) &&
+      canonical(partition.manifest_sha256()) == canonical(accepted.manifest_sha256()) &&
+      canonical(partition.physical_schema_sha256()) == canonical(accepted.physical_schema_sha256()),
+      "Partition read planning requires its exact accepted catalog membership");
+  const auto& receipts = partition.exact_read_receipts();
+  require(receipts.has_manifest() && receipts.objects_size() == 0 && receipts.physical_projection_size() == 0 &&
+      text(receipts.manifest().relative_path()) &&
+      receipts.manifest().relative_path() == accepted.manifest_relative_path() &&
+      canonical(receipts.manifest().content_sha256()) == canonical(accepted.manifest_sha256()),
+      "Partition read planning requires its original manifest-only selection");
+  std::unordered_set<std::string> columns;
+  for (const auto& column : request.physical_projection()) {
+    require(text(column, 8192) && columns.insert(column).second,
+        "Partition read planning requires a unique bounded physical projection");
+  }
+  ensureRuntime();
+  const auto bytes = canonical(request);
+  proto::DatasetPlanPartitionReadResult result;
+  bool parsed = false;
+  if (request.has_original_oss_blob_owner()) {
+    const auto& owner = request.original_oss_blob_owner();
+    require(blob && accepted.dataset_uri().starts_with("oss://") && text(owner.execution_id())
+        && owner.has_execution_owner() && owner.execution_owner().fencing_token() > 0
+        && owner.control_epoch() > 0 && owner.has_target() && text(owner.target().worker_id())
+        && owner.target().has_worker() && text(owner.target().worker().admission_domain_id())
+        && text(owner.target().worker().incarnation_id()),
+        "Original OSS Blob manifest requires its current execution and registered read owner");
+    const auto& receipt = partition.exact_read_receipts().manifest();
+    const std::vector<const proto::LanceReadObjectReceipt*> members{&receipt};
+    const auto response = runQualifiedOssBlobRead(accepted, members, request.security(),
+        request.deadline_epoch_ms(), request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding,
+        [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+          if (count != 1) return int32_t{-1};
+          return lance_ffi_plan_oss_blob_manifest_from_joined(input, len, owners, output);
+        });
+    parsed = result.ParseFromString(response);
+  } else {
+    require(!accepted.dataset_uri().starts_with("oss://"),
+        "Original OSS Blob manifest must use its independent read owner");
+    LanceStorageContext storage(storageBinding);
+    LanceCBuffer planned{};
+    const auto rc = lance_ffi_plan_partition_read(storage.get(),
+        reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &planned);
+    if (rc != 0) {
+      lance_ffi_buffer_free(planned);
+      const char* error = lance_ffi_last_error();
+      throw std::runtime_error(std::string("Partition read planning failed: ") +
+          (error ? error : "no FFI diagnostic"));
+    }
+    parsed = planned.len <= kMaxMetadataBytes && result.ParseFromArray(planned.data, planned.len);
+    lance_ffi_buffer_free(planned);
+  }
+  require(parsed && result.sdk_joined() &&
+      canonical(result.manifest_partition()) == canonical(request.manifest_partition()) &&
+      result.physical_projection_size() == request.physical_projection_size() && result.has_blob_field() == blob,
+      "Partition read plan result violates the bounded accepted contract");
+  if (blob) {
+    const auto& field = result.blob_field();
+    require(field.has_field_id() && field.field_id() == request.blob_field_id() &&
+        checksum(field.semantic_schema_v3_sha256()) && result.objects_size() > 0 && result.objects_size() <= 3,
+        "Blob plan lacks its matched semantic field or bounded descriptor dependencies");
+  }
+  for (int index = 0; index < request.physical_projection_size(); ++index) {
+    require(result.physical_projection(index) == request.physical_projection(index),
+        "Partition read plan result differs from the requested physical projection");
+  }
+  validateKnownFields(result);
+  requireAscendingObjects(result.objects(), accepted.manifest_relative_path());
+  return result;
+}
+
 proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     const proto::DatasetScanPartitionsRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
@@ -475,20 +662,61 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       accepted.size_bytes() > 0 && checksum(accepted.manifest_sha256()) &&
       canonical(accepted.physical_schema_sha256()) == canonical(request.physical_schema_sha256()),
       "Dataset scan requires its exact accepted catalog membership");
-  ensureRuntime();
-  LanceStorageContext storage(storageBinding);
-  const auto bytes = canonical(request);
-  LanceCBuffer page{};
-  const auto rc = lance_ffi_scan_partitions(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()),
-                                          bytes.size(), &page);
-  if (rc != 0) {
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(std::string("Dataset partition enumeration failed: ") +
-                             (error ? error : "no FFI diagnostic"));
+  const bool retained = !accepted.exact_revision_scope_sha256().empty();
+  require(request.has_retained_manifest() == retained &&
+      (retained ? request.metadata_budget_bytes() > 0 && request.metadata_budget_bytes() <= 8 * 1024 * 1024
+                : request.metadata_budget_bytes() == 0),
+      "Retained partition listing requires its original manifest receipt and bounded grant");
+  require(!request.include_original_fields() || (retained && accepted.dataset_uri().starts_with("s3://")
+        && !request.has_original_oss_blob_owner() && request.page_size() == 1
+        && !request.has_cursor() && request.after_partition_id() == 0),
+        "Original field observation requires its retained first S3 manifest page");
+  if (retained) {
+    const auto& receipt = request.retained_manifest();
+    require(receipt.relative_path() == accepted.manifest_relative_path() &&
+        canonical(receipt.content_sha256()) == canonical(accepted.manifest_sha256()) &&
+        receipt.has_revision() && receipt.revision().has_size_bytes() &&
+        receipt.revision().size_bytes() == accepted.size_bytes() &&
+        receipt.revision().scope_sha256() == accepted.exact_revision_scope_sha256(),
+        "Retained partition listing differs from its original manifest identity");
   }
+  ensureRuntime();
+  const auto bytes = canonical(request);
   proto::DatasetScanPartitionsResult result;
-  const bool parsed = page.len <= kMaxMetadataBytes && result.ParseFromArray(page.data, page.len);
-  lance_ffi_buffer_free(page);
+  bool parsed = false;
+  if (request.has_original_oss_blob_owner()) {
+    const auto& owner = request.original_oss_blob_owner();
+    require(retained && accepted.dataset_uri().starts_with("oss://") && request.page_size() == 1
+        && text(owner.execution_id()) && owner.has_execution_owner() && owner.execution_owner().fencing_token() > 0
+        && owner.control_epoch() > 0 && owner.has_target() && text(owner.target().worker_id())
+        && owner.target().has_worker() && text(owner.target().worker().admission_domain_id())
+        && text(owner.target().worker().incarnation_id()),
+        "Original OSS held-media scan requires its registered read owner");
+    const std::vector<const proto::LanceReadObjectReceipt*> members{&request.retained_manifest()};
+    uint64_t consumed = 0;
+    const auto response = runQualifiedOssBlobRead(accepted, members, request.security(),
+        request.deadline_epoch_ms(), request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding,
+        [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+          if (count != 1) return int32_t{-1};
+          return lance_ffi_scan_oss_blob_manifest_from_joined(input, len, owners, output);
+        }, &consumed);
+    parsed = result.ParseFromString(response) && !result.has_retained_metadata_read_bytes();
+    if (parsed) result.set_retained_metadata_read_bytes(consumed);
+  } else {
+    require(!accepted.dataset_uri().starts_with("oss://") || !retained,
+        "Original retained OSS discovery requires its independent read owner");
+    LanceStorageContext storage(storageBinding);
+    LanceCBuffer page{};
+    const auto rc = lance_ffi_scan_partitions(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()),
+                                            bytes.size(), &page);
+    if (rc != 0) {
+      const char* error = lance_ffi_last_error();
+      throw std::runtime_error(std::string("Dataset partition enumeration failed: ") +
+                               (error ? error : "no FFI diagnostic"));
+    }
+    parsed = page.len <= kMaxMetadataBytes && result.ParseFromArray(page.data, page.len);
+    lance_ffi_buffer_free(page);
+  }
   if (!parsed || result.partitions_size() > static_cast<int>(request.page_size()) ||
       result.version() != request.version() || !checksum(result.manifest_sha256()) ||
       canonical(result.accepted_snapshot()) != canonical(request.accepted_snapshot()) ||
@@ -496,6 +724,489 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       canonical(result.physical_schema_sha256()) != canonical(request.physical_schema_sha256())) {
     throw std::runtime_error("Dataset partition result violates the bounded manifest contract");
   }
+  validateKnownFields(result);
+  require(request.include_original_fields() ? result.original_fields_size() > 0 &&
+            result.original_fields_size() <= 256 : result.original_fields_size() == 0,
+        "Original field observation differs from its bounded request");
+  std::unordered_set<int32_t> fieldIds;
+  std::unordered_set<std::string> fieldNames;
+  for (const auto& field : result.original_fields()) {
+    require(field.has_field_id() && field.field_id() >= 0 && text(field.name(), 1024)
+        && fieldIds.insert(field.field_id()).second && fieldNames.insert(field.name()).second,
+        "Original manifest field identity is invalid or duplicated");
+  }
+  const bool visibility = result.partitions_size() != 0 && result.partitions(0).has_visible_rows();
+  for (const auto& part : result.partitions()) {
+    require(part.has_visible_rows() == visibility &&
+        (!visibility || part.visible_rows() <= part.physical_rows()),
+        "Partition listing requires consistent bounded logical visibility");
+  }
+  require(result.has_retained_manifest() == retained &&
+      (!retained || canonical(result.retained_manifest()) == canonical(request.retained_manifest())),
+      "Partition listing differs from its joined original manifest receipt");
+  require(result.has_retained_metadata_read_bytes() == retained &&
+      (!retained || (result.retained_metadata_read_bytes() >= accepted.size_bytes() &&
+          result.retained_metadata_read_bytes() <= request.metadata_budget_bytes())),
+      "Partition listing lacks its actual bounded joined read receipt");
+  if (retained) {
+    require(result.total_partitions() >= static_cast<uint64_t>(result.partitions_size()) &&
+        (!result.has_more() || result.partitions_size() == static_cast<int>(request.page_size())) &&
+        (result.has_more() || result.next_partition_id() == 0),
+        "Retained partition continuation is inconsistent with its bounded page");
+    bool havePrevious = request.has_cursor();
+    uint64_t previous = request.after_partition_id();
+    for (const auto& part : result.partitions()) {
+      require((!havePrevious || part.partition_id() > previous) && !part.has_exact_read_receipts() &&
+          canonical(part.accepted_snapshot()) == canonical(accepted) &&
+          canonical(part.manifest_sha256()) == canonical(accepted.manifest_sha256()) &&
+          canonical(part.physical_schema_sha256()) == canonical(accepted.physical_schema_sha256()),
+          "Retained partition coordinates differ from their frozen source");
+      previous = part.partition_id();
+      havePrevious = true;
+    }
+    require(!result.has_more() || (havePrevious && result.next_partition_id() == previous),
+        "Retained partition continuation is not the last returned fragment");
+  }
+  return result;
+}
+
+namespace {
+template <typename Request, typename Result>
+void validateMutationCandidate(const Request& request, const Result& result) {
+  validateKnownFields(result);
+  const auto& candidate = result.candidate();
+  constexpr size_t kMaxCandidateBytes = 8 * 1024 * 1024;
+  require(result.has_candidate() && result.sdk_joined() &&
+      result.new_version() == request.version() + 1 &&
+      checksum(result.manifest_sha256()) && checksum(candidate.source_manifest_sha256()) &&
+      checksum(candidate.candidate_manifest_sha256()) && checksum(candidate.transaction_sha256()) &&
+      canonical(result.manifest_sha256()) == canonical(request.manifest_sha256()) &&
+      canonical(candidate.source_manifest_sha256()) == canonical(request.manifest_sha256()) &&
+      canonical(candidate.intent()) == canonical(request.source().intent()) &&
+      !result.transaction_bytes().empty() && !candidate.candidate_manifest_bytes().empty() &&
+      result.transaction_bytes().size() + candidate.candidate_manifest_bytes().size() <= kMaxCandidateBytes &&
+      result.transaction_bytes().size() + candidate.candidate_manifest_bytes().size() <=
+          request.source().metadata_budget_bytes() &&
+      equal(sha256(result.transaction_bytes()), candidate.transaction_sha256().digest()) &&
+      equal(sha256(candidate.candidate_manifest_bytes()), candidate.candidate_manifest_sha256().digest()) &&
+      candidate.source_manifest_sha256().digest() != candidate.candidate_manifest_sha256().digest() &&
+      candidate.transaction_relative_path() == "_transactions/" +
+          std::to_string(request.version()) + "-" + request.source().intent().transaction_uuid() + ".txn",
+      "Mutation result violates the exact bounded candidate contract");
+}
+
+template <typename Request>
+void validateMutationSource(const Request& request) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.version() > 0 && request.version() < std::numeric_limits<uint64_t>::max() &&
+      text(request.dataset_uri(), 8192) && checksum(request.manifest_sha256()) &&
+      text(request.execution_id()) && request.has_source() &&
+      request.source().has_accepted_snapshot() && request.source().has_exact_receipts() &&
+      request.source().has_intent() && request.source().metadata_budget_bytes() > 0 &&
+      request.source().metadata_budget_bytes() <= 8 * 1024 * 1024 &&
+      request.source().physical_row_budget() > 0 && request.source().physical_row_budget() <= 4096 &&
+      request.source().decoded_byte_budget() > 0 &&
+      request.source().decoded_byte_budget() <= 64 * 1024 * 1024,
+      "Mutation requires its original bounded exact retained source and owner");
+}
+} // namespace
+
+proto::PrepareRowDeleteResult LanceDatasetPublication::prepareRowDelete(
+    const proto::PrepareRowDeleteRequest& request, const std::string& storageBinding) {
+  validateMutationSource(request);
+  require(request.stable_row_ids_size() > 0 && request.stable_row_ids_size() <= 4096,
+      "Row deletion requires its bounded stable row selection");
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const int32_t rc = lance_ffi_prepare_row_delete(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Row deletion failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::PrepareRowDeleteResult result;
+  const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "Row deletion returned an invalid candidate envelope");
+  validateMutationCandidate(request, result);
+  return result;
+}
+
+proto::PrepareSchemaEvolutionResult LanceDatasetPublication::prepareSchemaEvolution(
+    const proto::PrepareSchemaEvolutionRequest& request, const std::string& storageBinding) {
+  validateMutationSource(request);
+  require(request.has_rename_field() || request.has_drop_field() ||
+      (request.has_add_nullable_field() &&
+       request.operation() == proto::SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN &&
+       request.column_names_size() == 1 && request.new_field_schema().empty()),
+      "Schema mutation requires a qualified typed field change");
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const int32_t rc = lance_ffi_prepare_schema_evolution(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Schema mutation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::PrepareSchemaEvolutionResult result;
+  const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "Schema mutation returned an invalid candidate envelope");
+  validateMutationCandidate(request, result);
+  return result;
+}
+
+namespace {
+template <typename Request, typename Result, typename Observe>
+Result observeMutation(const Request& request, const std::string& storageBinding, Observe observe) {
+  validateKnownFields(request);
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.has_preparation() && request.has_candidate_manifest() &&
+      request.has_candidate_transaction() && checksum(request.joined_response_sha256()),
+      "Mutation observation requires its original joined intent and exact candidate");
+  const auto& original = request.preparation();
+  // The prior command may be expired. Only the fresh observation deadline
+  // governs this independently admitted read-only operation.
+  validateCatalog(original.catalog());
+  validateSecurity(original.security());
+  require(original.has_source() && original.source().has_exact_receipts() &&
+      original.source().has_intent() && text(original.dataset_uri(), 8192) &&
+      original.version() > 0 && original.version() < std::numeric_limits<uint64_t>::max() &&
+      request.candidate_version() == original.version() + 1 &&
+      checksum(original.manifest_sha256()) &&
+      checksum(request.candidate_manifest().content_sha256()) &&
+      checksum(request.candidate_transaction().content_sha256()),
+      "Mutation observation requires the original exact retained snapshot");
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const int32_t rc = observe(storage.get(),
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Mutation observation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  Result result;
+  const bool parsed = response.len <= 8 * 1024 * 1024 &&
+      result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "Mutation observation returned an invalid bounded envelope");
+  validateKnownFields(result);
+  const auto& base = result.base();
+  const auto& candidate = result.candidate();
+  require(result.has_base() && result.has_candidate() && result.sdk_joined() &&
+      base.version() == original.version() && candidate.version() == request.candidate_version() &&
+      base.fields_size() > 0 && base.fields_size() <= 4096 &&
+      candidate.fields_size() > 0 && candidate.fields_size() <= 4096 &&
+      base.members_size() <= 256 && candidate.members_size() <= base.members_size() &&
+      checksum(base.schema_sha256()) && checksum(candidate.schema_sha256()) &&
+      checksum(base.field_codec_sha256()) && checksum(candidate.field_codec_sha256()) &&
+      canonical(base.field_codec_sha256()) == canonical(candidate.field_codec_sha256()) &&
+      canonical(result.joined_response_sha256()) == canonical(request.joined_response_sha256()) &&
+      canonical(base.manifest()) == canonical(original.source().exact_receipts().manifest()) &&
+      canonical(candidate.manifest()) == canonical(request.candidate_manifest()) &&
+      canonical(result.transaction()) == canonical(request.candidate_transaction()),
+      "Mutation observation differs from original exact candidate evidence");
+  return result;
+}
+}  // namespace
+
+proto::ObserveSchemaMutationResult LanceDatasetPublication::observeSchemaMutation(
+    const proto::ObserveSchemaMutationRequest& request, const std::string& storageBinding) {
+  auto result = observeMutation<proto::ObserveSchemaMutationRequest, proto::ObserveSchemaMutationResult>(
+      request, storageBinding, lance_ffi_observe_schema_mutation);
+  const auto& original = request.preparation();
+  require(result.base().rows() == result.candidate().rows() &&
+      result.base().members_size() == result.candidate().members_size() &&
+      ((original.has_rename_field() && result.has_rename_field() &&
+          canonical(result.rename_field()) == canonical(original.rename_field())) ||
+       (original.has_drop_field() && result.has_drop_field() &&
+          canonical(result.drop_field()) == canonical(original.drop_field())) ||
+       (original.has_add_nullable_field() && result.has_add_nullable_field() &&
+          canonical(result.add_nullable_field()) == canonical(original.add_nullable_field()))),
+      "Schema observation differs from its original metadata-only operation");
+  return result;
+}
+
+proto::ObserveRowDeletionResult LanceDatasetPublication::observeRowDeletion(
+    const proto::ObserveRowDeletionRequest& request, const std::string& storageBinding) {
+  auto result = observeMutation<proto::ObserveRowDeletionRequest, proto::ObserveRowDeletionResult>(
+      request, storageBinding, lance_ffi_observe_row_deletion);
+  const auto& original = request.preparation();
+  std::vector<uint64_t> requested(original.stable_row_ids().begin(), original.stable_row_ids().end());
+  std::sort(requested.begin(), requested.end());
+  require(!requested.empty() && requested.size() <= 4096 &&
+      std::adjacent_find(requested.begin(), requested.end()) == requested.end() &&
+      result.removed_stable_ids_size() == static_cast<int>(requested.size()) &&
+      std::equal(requested.begin(), requested.end(), result.removed_stable_ids().begin()) &&
+      result.base().rows() >= requested.size() &&
+      result.candidate().rows() == result.base().rows() - requested.size() &&
+      canonical(result.base().schema_sha256()) == canonical(result.candidate().schema_sha256()),
+      "Row deletion observation differs from its original selected stable visibility");
+  return result;
+}
+
+namespace {
+constexpr uint64_t kMaxBlobPageBytes = 4 * 1024 * 1024;
+
+template <typename Request>
+void validateBlobSelection(const Request& request) {
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  const auto& selection = request.selection();
+  const auto& accepted = selection.accepted_snapshot();
+  const bool oss = accepted.dataset_uri().starts_with("oss://");
+  require(oss == request.has_original_oss_blob_target(),
+      "Original OSS Blob requires its independent registered read target");
+  if (oss) {
+    const auto& target = request.original_oss_blob_target();
+    require(text(target.worker_id()) && target.has_worker()
+        && text(target.worker().admission_domain_id()) && text(target.worker().incarnation_id()),
+        "Original OSS Blob target registration is incomplete");
+  }
+  require(request.has_selection() && selection.has_accepted_snapshot() && selection.has_manifest() &&
+      canonical(accepted.catalog()) == canonical(request.catalog()) &&
+      accepted.tenant_id() == request.security().tenant_id() && text(accepted.dataset_uri(), 8192) &&
+      accepted.version() > 0 && accepted.exact_revision_scope_sha256().size() == 32 &&
+      text(request.execution_id()) && selection.field_id() >= 0 &&
+      selection.descriptor_objects_size() > 0 && selection.descriptor_objects_size() <= 3 &&
+      selection.complete_data_objects() >= static_cast<uint64_t>(selection.descriptor_objects_size()) &&
+      selection.metadata_budget_bytes() > 0 && selection.metadata_budget_bytes() <= 64 * 1024 * 1024 &&
+      selection.decoded_byte_budget() > 0 && selection.decoded_byte_budget() <= 64 * 1024 * 1024 &&
+      selection.object_read_budget_bytes() > 0 && selection.object_read_budget_bytes() <= 128 * 1024 * 1024 &&
+      checksum(selection.semantic_schema_sha256()) && checksum(selection.selected_membership_sha256()) &&
+      checksum(selection.complete_membership_sha256()),
+      "Blob command requires its exact original selected retained scope");
+}
+
+void validateBlobPlan(const proto::LanceBlobSelection& selection, const proto::LanceBlobPlanResult& plan) {
+  validateKnownFields(plan);
+  require(plan.sdk_joined() && checksum(plan.selection_sha256()) &&
+      equal(sha256(canonical(selection)), plan.selection_sha256().digest()) &&
+      plan.is_null() == !plan.has_blob_descriptor(), "Blob plan differs from exact selected identity");
+  if (!plan.has_blob_descriptor()) return;
+  const auto& descriptor = plan.blob_descriptor();
+  require(!descriptor.has_base_id() && text(descriptor.relative_path(), 8192) &&
+      descriptor.placement() >= proto::LANCE_BLOB_PLACEMENT_INLINE &&
+      descriptor.placement() <= proto::LANCE_BLOB_PLACEMENT_MANAGED &&
+      descriptor.length() <= std::numeric_limits<uint64_t>::max() - descriptor.object_offset() &&
+      (!descriptor.has_expected_object_bytes() ||
+       descriptor.object_offset() + descriptor.length() <= descriptor.expected_object_bytes()),
+      "Blob plan returned an unsupported selected range");
+}
+
+template <typename Request, typename Result, typename Call>
+Result blobCommand(const Request& request, const std::string& storageBinding, Call call) {
+  ensureRuntime();
+  LanceStorageContext storage(storageBinding);
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const auto rc = call(storage.get(), reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("Blob command failed: ") + (error ? error : "no FFI diagnostic"));
+  }
+  Result result;
+  const bool parsed = response.len <= kMaxMetadataBytes && result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "Blob command returned an invalid bounded envelope");
+  validateKnownFields(result);
+  return result;
+}
+template <typename Request, typename Result>
+Result ossBlobCommand(const Request& request, const std::string& storageBinding,
+    const proto::LanceReadObjectReceipt* payload, const OssBlobJoinedCall& call) {
+  ensureRuntime();
+  const auto& selection = request.selection();
+  std::vector<const proto::LanceReadObjectReceipt*> members{&selection.manifest()};
+  for (const auto& descriptor : selection.descriptor_objects()) members.push_back(&descriptor);
+  if (payload) {
+    const auto carrier = std::find_if(members.begin(), members.end(),
+        [&](auto* original) { return original->relative_path() == payload->relative_path(); });
+    if (carrier == members.end()) members.push_back(payload);
+    else require(canonical(**carrier) == canonical(*payload),
+        "Original OSS Blob payload differs from its retained descriptor carrier");
+  }
+  const auto bytes = canonical(request);
+  const auto response = runQualifiedOssBlobRead(selection.accepted_snapshot(), members, request.security(),
+      request.deadline_epoch_ms(), selection.object_read_budget_bytes(), bytes, sha256(bytes), storageBinding, call);
+  Result result;
+  require(result.ParseFromString(response), "Original OSS Blob returned an invalid bounded result");
+  validateKnownFields(result);
+  return result;
+}
+} // namespace
+
+proto::LanceBlobPlanResult LanceDatasetPublication::planBlob(
+    const proto::LanceBlobPlanRequest& request, const std::string& storageBinding) {
+  validateBlobSelection(request);
+  auto result = request.has_original_oss_blob_target()
+      ? ossBlobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
+          request, storageBinding, nullptr, lance_ffi_blob_plan_from_joined)
+      : blobCommand<proto::LanceBlobPlanRequest, proto::LanceBlobPlanResult>(
+          request, storageBinding, lance_ffi_blob_plan);
+  validateBlobPlan(request.selection(), result);
+  return result;
+}
+
+proto::LanceBlobReadResult LanceDatasetPublication::readBlob(
+    const proto::LanceBlobReadRequest& request, const std::string& storageBinding) {
+  validateBlobSelection(request);
+  validateBlobPlan(request.selection(), request.original_plan());
+  const auto& descriptor = request.original_plan().blob_descriptor();
+  require(!request.original_plan().is_null() && request.has_payload() &&
+      request.payload().relative_path() == descriptor.relative_path() &&
+      request.range_length() <= kMaxBlobPageBytes &&
+      request.range_length() <= request.selection().decoded_byte_budget() &&
+      request.range_offset() <= descriptor.length() &&
+      request.range_length() <= descriptor.length() - request.range_offset() &&
+      (request.range_length() > 0 || request.range_offset() == descriptor.length()),
+      "Blob range differs from its retained selected descriptor");
+  auto result = request.has_original_oss_blob_target()
+      ? ossBlobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
+          request, storageBinding, &request.payload(), lance_ffi_blob_read_from_joined)
+      : blobCommand<proto::LanceBlobReadRequest, proto::LanceBlobReadResult>(
+          request, storageBinding, lance_ffi_blob_read);
+  require(result.sdk_joined() && checksum(result.selection_sha256()) && checksum(result.plan_sha256()) &&
+      canonical(result.selection_sha256()) == canonical(request.original_plan().selection_sha256()) &&
+      equal(sha256(canonical(request.original_plan())), result.plan_sha256().digest()) &&
+      result.range_offset() == request.range_offset() && result.blob_size() == descriptor.length() &&
+      result.data().size() == request.range_length() &&
+      result.eof() == (request.range_offset() + request.range_length() == descriptor.length()),
+      "Blob range result differs from its exact original plan");
+  return result;
+}
+
+proto::LanceBlobCandidateObserveResult LanceDatasetPublication::observeBlobCandidate(
+    const proto::LanceBlobCandidateObserveRequest& request, const std::string& storageBinding) {
+  validateKnownFields(request);
+  const auto& stage = request.stage();
+  const auto& selection = request.selection();
+  const auto& inventory = selection.inventory();
+  const auto& observer = request.original_observer();
+  require(request.has_original_observer() && observer.has_target_worker() &&
+      text(observer.target_worker().admission_domain_id()) && text(observer.target_worker().incarnation_id()) &&
+      observer.invocation_id().size() == 32 && observer.request_sha256().size() == 32,
+      "Blob observation requires its original independent Worker invocation");
+  auto unissued = request;
+  unissued.mutable_original_observer()->clear_invocation_id();
+  unissued.mutable_original_observer()->clear_request_sha256();
+  require(equal(sha256(canonical(unissued)), observer.request_sha256()),
+      "Blob observation differs from the original canonical observer request");
+  const bool append = selection.has_append_base();
+  require(!append || selection.append_base().has_snapshot(),
+      "Blob APPEND candidate requires its original accepted parent version");
+  const uint64_t baseVersion = append ? selection.append_base().snapshot().version() : 0;
+  validateCatalog(stage.catalog());
+  validateSecurity(stage.security());
+  validateDeadline(stage.deadline_epoch_ms());
+  require(request.has_stage() && request.has_selection() && selection.has_inventory() &&
+      selection.has_manifest() && selection.has_transaction() && text(stage.execution_id()) &&
+      stage.invocation_id().size() == 32 && stage.request_sha256().size() == 32 &&
+      stage.exact_revision_scope_sha256().size() == 32 && stage.control_epoch() > 0 &&
+      stage.has_execution_owner() && !stage.has_input() && stage.retirement_response_sha256().empty() &&
+      stage.publication_intent_sha256() == inventory.publication_intent_sha256() &&
+      inventory.publication_intent_sha256().size() == 32 && inventory.transaction_uuid().size() == 16 &&
+      inventory.inventory_sha256().size() == 32 && inventory.physical_schema_sha256().size() == 32 &&
+      inventory.semantic_schema_sha256().size() == 32 && inventory.blob_field_ids_size() == 1 &&
+      inventory.blob_field_ids(0) >= 0 &&
+      originalBlobCandidateVersionMatches(inventory.version(), append, baseVersion) &&
+      inventory.rows() > 0 && inventory.rows() <= 4096 &&
+      selection.retirement_response_sha256().size() == 32 && selection.metadata_budget_bytes() >= 64 * 1024 &&
+      selection.metadata_budget_bytes() <= 8 * 1024 * 1024 && selection.data_and_media_size() > 0 &&
+      selection.data_and_media_size() <= 256 && inventory.members_size() == selection.data_and_media_size() + 2,
+      "Blob candidate observation requires bounded original retained stage");
+  proto::LanceBlobCandidateObserveResult result;
+  if (stage.dataset_uri().starts_with("oss://")) {
+    ensureRuntime();
+    const auto bytes = canonical(request);
+    const auto response = append ? runQualifiedOssBlobAppendCandidate(request, bytes, storageBinding)
+                                 : runQualifiedOssBlobCandidate(request, bytes, storageBinding);
+    require(result.ParseFromString(response), "Original OSS Blob candidate returned an invalid result");
+    validateKnownFields(result);
+  } else {
+    result = blobCommand<proto::LanceBlobCandidateObserveRequest, proto::LanceBlobCandidateObserveResult>(
+        request, storageBinding, lance_ffi_blob_observe_candidate);
+  }
+  require(result.sdk_joined() && result.has_original_observer() &&
+      canonical(result.original_observer()) == canonical(observer) &&
+      equal(sha256(canonical(selection)), result.selection_sha256()) &&
+      result.inventory_sha256() == inventory.inventory_sha256() &&
+      result.physical_schema_sha256() == inventory.physical_schema_sha256() &&
+      result.semantic_schema_sha256() == inventory.semantic_schema_sha256() &&
+      result.rows() == inventory.rows() && result.field_rows_size() == inventory.blob_field_ids_size() &&
+      result.field_rows(0).has_field_id() && result.field_rows(0).field_id() == inventory.blob_field_ids(0) &&
+      result.field_rows(0).rows_sha256().size() == 32,
+      "Blob candidate observation differs from original exact retained selection");
+  return result;
+}
+
+proto::LanceExternalManifestObservationResult LanceDatasetPublication::observeExternalManifest(
+    const proto::LanceExternalManifestObservationRequest& request) {
+  constexpr size_t kMaxExternalManifest = 8 * 1024 * 1024;
+  constexpr size_t kMaxExternalResponse = 1024 * 1024;
+  validateKnownFields(request);
+  validateCatalog(request.catalog());
+  validateSecurity(request.security());
+  validateDeadline(request.deadline_epoch_ms());
+  require(request.version() > 0 && request.metadata_budget_bytes() > 0 &&
+      request.metadata_budget_bytes() <= kMaxExternalManifest && !request.manifest_bytes().empty() &&
+      request.manifest_bytes().size() <= request.metadata_budget_bytes() &&
+      relativePrefix(request.manifest_relative_path()) && checksum(request.manifest_sha256()) &&
+      equal(sha256(request.manifest_bytes()), request.manifest_sha256().digest()),
+      "External observation requires exact bounded manifest bytes");
+  ensureRuntime();
+  const auto bytes = canonical(request);
+  LanceCBuffer response{};
+  const auto rc = lance_ffi_external_manifest_observe(
+      reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &response);
+  if (rc != 0) {
+    lance_ffi_buffer_free(response);
+    const char* error = lance_ffi_last_error();
+    throw std::runtime_error(std::string("External manifest observation failed: ") +
+        (error ? error : "no FFI diagnostic"));
+  }
+  proto::LanceExternalManifestObservationResult result;
+  const bool parsed = response.len <= kMaxExternalResponse &&
+      result.ParseFromArray(response.data, response.len);
+  lance_ffi_buffer_free(response);
+  require(parsed, "External manifest observation returned invalid metadata");
+  validateKnownFields(result);
+  require(result.version() == request.version() &&
+      result.manifest_relative_path() == request.manifest_relative_path() &&
+      checksum(result.manifest_sha256()) && checksum(result.physical_schema_sha256()) &&
+      equal(result.manifest_sha256().digest(), request.manifest_sha256().digest()) &&
+      result.required_relative_paths_size() > 0 && result.required_relative_paths_size() <= kMaxFragments,
+      "External SDK observation differs from its exact selected manifest");
+  std::string previous;
+  bool includesManifest = false;
+  for (const auto& path : result.required_relative_paths()) {
+    require(relativePrefix(path) && previous < path &&
+        (path == request.manifest_relative_path() || path.starts_with("data/") ||
+         path.starts_with("_transactions/")),
+        "External SDK metadata requires a unique ordered dependency inventory");
+    includesManifest |= path == request.manifest_relative_path();
+    previous = path;
+  }
+  require(includesManifest, "External SDK inventory lacks the observed manifest");
+  validateDeadline(request.deadline_epoch_ms());
   return result;
 }
 

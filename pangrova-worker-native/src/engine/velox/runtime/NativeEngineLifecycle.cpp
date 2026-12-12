@@ -12,9 +12,13 @@
 #include <folly/executors/IOThreadPoolExecutor.h>
 
 #include "lance_c_ffi.h"
+#include "pangrova_fs_ffi.h"
 
 #include "jni/RuntimeInitializer.h"
-#include "capabilities/artifact/ImmutableArtifactCache.h"
+#include "lance/LanceBlobStageOwner.h"
+#include "lance/NativeScalarIndexControl.h"
+#include "lance/NativeOfficialIndexControl.h"
+#include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/BuiltinFunctionRegistration.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
 #include "engine/memory/PangrovaArbitrator.h"
@@ -27,6 +31,7 @@
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "engine/velox/plan/GenerateSeriesOperator.h"
 #include "capabilities/artifact/TrainingReadOperator.h"
+#include "engine/velox/plan/MaintenanceSortInput.h"
 #include "engine/velox/plan/LateralTableFunctionOperator.h"
 #include "engine/velox/plan/RetrievalMergeOperator.h"
 #include "engine/velox/plan/FilteredArtifactRetrievalOperator.h"
@@ -171,6 +176,9 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config,
     throw;
   }
   initialized_.store(true, std::memory_order_release);
+  lance::LanceBlobStageOwner::instance().activate();
+  lance::NativeScalarIndexControl::activate();
+  lance::NativeOfficialIndexControl::activate();
   lock.unlock();
   retirement.retire();
 
@@ -200,6 +208,9 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config, Execut
     throw;
   }
   initialized_.store(true, std::memory_order_release);
+  lance::LanceBlobStageOwner::instance().activate();
+  lance::NativeScalarIndexControl::activate();
+  lance::NativeOfficialIndexControl::activate();
   lock.unlock();
   retirement.retire();
 
@@ -343,9 +354,11 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
   if (!facebook::velox::isRegisteredVectorSerde()) {
     facebook::velox::serializer::presto::PrestoVectorSerde::registerVectorSerde();
   }
+  // Velox spill readers and writers look up their serializer by kind.
+  facebook::velox::serializer::presto::PrestoVectorSerde::tryRegisterNamedVectorSerde();
 #endif
 
-  // The default SDK serde above is used for SDK-internal spill only. Every
+  // The Presto serializer is used for SDK-internal spill. Every
   // Pangrova result and Exchange selects this sole named wire serde; unsupported
   // values fail before payload publication, without another execution path.
   if (!facebook::velox::isRegisteredNamedVectorSerde(
@@ -358,6 +371,7 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
   // Register custom table function operators with Velox's execution framework.
   pangrova::velox::registerGenerateSeriesOperator();
   pangrova::artifact::registerTrainingReadOperator();
+  pangrova::velox::registerMaintenanceSortInputOperator();
   pangrova::velox::registerLateralTableFunctionOperator();
   pangrova::velox::registerRetrievalMergeOperator();
   pangrova::velox::registerFilteredArtifactRetrievalOperator();
@@ -462,16 +476,14 @@ void NativeEngineLifecycle::initAsyncDataCache(
 
   if (config.ssd_cache_bytes > 0 && !config.ssd_cache_path.empty()) {
     std::filesystem::create_directories(config.ssd_cache_path);
-    // A zero checkpoint interval disables checkpointing entirely, so the SSD
-    // index was lost on every restart and previously cached blocks could not be
-    // reused. Checkpoint as the cache grows instead.
-    constexpr uint64_t kSsdCheckpointIntervalBytes = 64ULL * 1024 * 1024;
+    // Consume the canonical Worker settings. The original Native defaults
+    // still apply when absent; an explicit zero interval disables checkpointing.
     facebook::velox::cache::SsdCache::Config ssdConfig(
         config.ssd_cache_path,
         config.ssd_cache_bytes,
-        /*numShards=*/4,
+        config.ssd_shards,
         /*executor=*/executor_.get(),
-        kSsdCheckpointIntervalBytes);
+        config.checkpoint_interval_bytes);
     ssd_cache_ =
         std::make_unique<facebook::velox::cache::SsdCache>(ssdConfig);
   }
@@ -518,11 +530,11 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
   if (lance_ffi_abi_version() != PANGROVA_LANCE_C_FFI_ABI_VERSION) {
     throw std::runtime_error("Lance C FFI ABI version mismatch");
   }
-  if (lance_ffi_runtime_init() != 0) {
-    const char* error = lance_ffi_last_error();
-    throw std::runtime_error(
-        std::string("Lance FFI runtime initialization failed") +
-        (error == nullptr ? "" : std::string(": ") + error));
+  if (pangrova_fs_abi_version() != PANGROVA_FS_ABI_VERSION) {
+    throw std::runtime_error("Native filesystem C FFI ABI version mismatch");
+  }
+  if (pangrova_fs_runtime_init() != 0) {
+    throw std::runtime_error("Native filesystem runtime initialization failed");
   }
 
   if (config.pressure_threshold_low > 0 &&
@@ -570,10 +582,10 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
 
   if (config.cache_enabled) {
     initAsyncDataCache(config);
-    pangrova::artifact::ImmutableArtifactCache::instance().configure(
+    pangrova::resource::ImmutableArtifactCache::instance().configure(
         config.artifact_cache_path,
         static_cast<uint64_t>(config.artifact_cache_bytes));
-    pangrova::artifact::ParsedArtifactCache::instance().configure(
+    pangrova::resource::ParsedArtifactCache::instance().configure(
         static_cast<uint64_t>(config.artifact_index_memory_bytes));
   }
 
@@ -581,6 +593,11 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
 }
 
 void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, ExecutorDrain drain) {
+  // The stage owner must stop admitting local transfers before its executor
+  // handles and the memory bridge that backs them disappear.
+  lance::LanceBlobStageOwner::instance().drain();
+  lance::NativeOfficialIndexControl::drain();
+  lance::NativeScalarIndexControl::drain();
   drain();
 
   // Handle destruction closes exchange sources and cancels their Flight RPCs.
@@ -609,10 +626,10 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   }
   if (udf_registry_) retirement.registries.push_back(std::move(udf_registry_));
 
-  // Handles and executors no longer use Lance. Drop the process-wide Tokio
+  // Handles and executors no longer use the shared Native filesystem. Drop the process-wide Tokio
   // reference before static destruction; any independently open FFI handle
   // retains its own Arc until that handle is closed.
-  lance_ffi_runtime_shutdown();
+  pangrova_fs_runtime_shutdown();
 
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   async_data_cache_ = nullptr;
@@ -628,9 +645,9 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
 #endif
 
   // A previous shutdown may have fenced admissions without yet draining loads.
-  pangrova::artifact::ParsedArtifactCache::instance().shutdown();
-  if (pangrova::artifact::ImmutableArtifactCache::instance().enabled()) {
-    pangrova::artifact::ImmutableArtifactCache::instance().shutdown();
+  pangrova::resource::ParsedArtifactCache::instance().shutdown();
+  if (pangrova::resource::ImmutableArtifactCache::instance().enabled()) {
+    pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   }
 
   if (velox_memory_governor_ && velox_memory_governor_->veloxMemoryManager()) {

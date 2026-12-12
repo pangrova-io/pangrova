@@ -1,5 +1,8 @@
 package org.pangrova.protocol.catalog;
 
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
@@ -158,6 +161,29 @@ class LanceSchemaEvolutionCandidateProofTest {
                 List.of(OLD_FIELDS.get(1), internal), List.of(internal))).hasMessageContaining("non-final user field");
         assertThatThrownBy(() -> new SourceSchemaEvolutionIntent.DropColumn(3, "_pangrova_logical_row_id"))
                 .hasMessageContaining("removable user field");
+    }
+
+    @Test
+    void nullableAdditionPreservesOriginalDataAndAppendsOnlyTheAllocatedUserRoot() {
+        var fixture = fixture();
+        var declaration = new Schema(List.of(Field.nullable("quality", new ArrowType.Int(64, true))));
+        var change = new SourceSchemaEvolutionIntent.AddNullableColumn(7, "quality", declaration.serializeAsMessage());
+        var intent = new SourceSchemaEvolutionIntent(fixture.intent().executionId(), fixture.intent().base(),
+                fixture.intent().target(), change);
+        var root = new FieldEvidence(7, -1, "quality", FIELD);
+        var fields = new java.util.ArrayList<>(OLD_FIELDS);
+        fields.add(root);
+        var manifest = new ManifestEvidence(2, 3, NEW_SCHEMA, fixture.target(), FIELD_CODEC, fields);
+        var proof = LanceSchemaEvolutionCandidateProof.verify(intent, fixture.reservation(), fixture.base(),
+                new CandidateObservation(manifest, fixture.transaction(), change, closure(fixture.data())));
+        assertThat(proof.dataMembershipSha256()).isEqualTo(fixture.admitted().dataMembershipSha256());
+        fields.set(OLD_FIELDS.size(), new FieldEvidence(6, -1, "quality", FIELD));
+        assertThatThrownBy(() -> LanceSchemaEvolutionCandidateProof.requireNullableAdditionLineage(
+                change, OLD_FIELDS, fields)).hasMessageContaining("allocated root");
+        fields.set(OLD_FIELDS.size(), root);
+        fields.set(0, new FieldEvidence(0, -1, "changed", FIELD));
+        assertThatThrownBy(() -> LanceSchemaEvolutionCandidateProof.requireNullableAdditionLineage(
+                change, OLD_FIELDS, fields)).hasMessageContaining("retained field tree");
     }
 
     private static Fixture fixture() {

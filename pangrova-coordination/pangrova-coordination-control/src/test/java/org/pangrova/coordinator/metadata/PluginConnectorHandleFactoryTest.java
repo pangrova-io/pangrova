@@ -7,6 +7,7 @@ import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.api.exception.CatalogProviderNotFoundException;
+import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.secret.resolution.SecretResolverRegistry;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +42,10 @@ class PluginConnectorHandleFactoryTest {
         for (var role : org.pangrova.connector.api.enums.ConnectorRole.values()) {
             var registry = org.pangrova.connector.runtime.discovery.ConnectorFactoryRegistry
                     .discover(getClass().getClassLoader(), role);
+            for (String provider : Set.of("iceberg", "paimon", "lance")) {
+                var storage = registry.storageContract(provider);
+                assertThat(CatalogStorageRoutingContract.requireV1Compatible(storage)).isSameAs(storage);
+            }
             registry.validateConfiguration("iceberg", Map.of("type", "rest", "uri", "http://127.0.0.1:1"));
             registry.validateConfiguration("paimon", Map.of("metastore", "rest", "uri", "http://127.0.0.1:1"));
             registry.validateConfiguration("lance", Map.of("warehouse", "s3://bucket/lance"));
@@ -73,6 +78,10 @@ class PluginConnectorHandleFactoryTest {
         assertThat(handle).isNotNull();
         assertThat(handle.getDescriptor().name()).isEqualTo("iceberg_catalog");
         assertThat(handle.getState()).isEqualTo(CatalogState.ACTIVE);
+        assertThat(handle.getStorageContract()).contains(
+                new org.pangrova.connector.iceberg.IcebergConnectorFactory().storageContract());
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                handle.getStorageContract().orElseThrow(), descriptor.properties())).isFalse();
     }
 
     @Test
@@ -94,6 +103,10 @@ class PluginConnectorHandleFactoryTest {
         assertThat(handle).isNotNull();
         assertThat(handle.getDescriptor().name()).isEqualTo("paimon_catalog");
         assertThat(handle.getState()).isEqualTo(CatalogState.ACTIVE);
+        assertThat(handle.getStorageContract()).contains(
+                new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
+        assertThat(CatalogStorageRoutingContract.requiresNativeExecutionBinding(
+                handle.getStorageContract().orElseThrow(), descriptor.properties())).isTrue();
     }
 
     @Test
@@ -129,6 +142,29 @@ class PluginConnectorHandleFactoryTest {
 
         assertThat(bootstrap.catalogRegistry().listCatalogNames()).contains("test_iceberg");
         bootstrap.shutdown();
+    }
+
+    @Test
+    void catalogRegistrySealsNewRegistrationAndAlterRevisionFromInstalledPaimonRole() {
+        var store = new MetadataBootstrapTest.InMemoryCatalogDeployments();
+        var registry = new org.pangrova.metadata.catalog.registry.CatalogRegistry(memoryTableStores(), store,
+                factory, null, null);
+        var original = connectorDescriptor("sealed_lake", "paimon");
+        try {
+            registry.register(original);
+            var first = store.getCatalogDescriptor(original.name()).orElseThrow();
+            assertThat(first.storageContract()).isEqualTo(
+                    new org.pangrova.connector.paimon.PaimonConnectorFactory().storageContract());
+            assertThat(first.revision()).isEqualTo(1);
+            registry.alterProperties(first.name(), "tenant",
+                    Map.of("warehouse", warehouse.resolve("successor").toString()));
+            var successor = store.getCatalogDescriptor(original.name()).orElseThrow();
+            assertThat(successor.storageContract()).isEqualTo(first.storageContract());
+            assertThat(successor.incarnationId()).isEqualTo(first.incarnationId());
+            assertThat(successor.revision()).isEqualTo(2);
+        } finally {
+            registry.shutdown();
+        }
     }
 
     @Test

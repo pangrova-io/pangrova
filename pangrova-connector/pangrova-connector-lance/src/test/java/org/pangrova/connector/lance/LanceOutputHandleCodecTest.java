@@ -95,6 +95,23 @@ class LanceOutputHandleCodecTest {
         assertThat(codec.serialize(parsed)).containsExactly(current);
     }
 
+    @Test
+    void ordinaryOssFileLimitsReopenFromTheExistingDurableConnectorHandle() {
+        var oss = new LanceTableHandle("lance_catalog", "tenant-1", new SchemaTableName("db", "records"),
+                "table-1", "oss://warehouse/table-1.lance",
+                List.of(LanceColumn.from(new ConnectorTableMetadata.Column("id", PangrovaType.INTEGER))),
+                Map.of(), new byte[32], 0, 1, 0);
+        var codec = new LanceOutputHandleCodec();
+        var original = output(oss);
+        byte[] bytes = codec.serialize(original);
+        var reopened = (LanceOutputHandle) codec.deserialize(1, bytes);
+        assertThat(reopened.nativeDatasetFileLimits()).contains(original.nativeDatasetFileLimits().orElseThrow());
+        assertThat(reopened.nativeDatasetFileLimits().orElseThrow().maximumFileBytes())
+                .isEqualTo(64L * 1024 * 1024);
+        assertThat(codec.serialize(reopened)).containsExactly(bytes);
+        assertThat(output(table("tenant-1", "ordinary")).nativeDatasetFileLimits()).isEmpty();
+    }
+
     static LanceTableHandle table(String tenant, String name) {
         return new LanceTableHandle("lance_catalog", tenant, new SchemaTableName("db", name),
                 java.util.UUID.randomUUID().toString(), "s3://warehouse/" + name + ".lance",

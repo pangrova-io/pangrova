@@ -20,7 +20,7 @@ import org.pangrova.protocol.v2.TaskExecutionOptions;
 import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
 import org.pangrova.worker.result.ResultReadTickets;
-import org.pangrova.protocol.task.ValidatedTaskSubmission;
+import org.pangrova.protocol.rest.task.ValidatedTaskSubmission;
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
 

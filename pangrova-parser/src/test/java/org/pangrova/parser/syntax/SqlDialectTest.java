@@ -1,12 +1,18 @@
 package org.pangrova.parser.syntax;
 
-import org.pangrova.parser.api.enums.IdentifierCaseSensitivity;
-import org.pangrova.parser.api.enums.IdentifierQuotingStyle;
+import org.pangrova.parser.api.syntax.enums.IdentifierCaseSensitivity;
+import org.pangrova.parser.api.syntax.enums.IdentifierQuotingStyle;
 import org.pangrova.parser.api.exception.ParseException;
 import org.pangrova.parser.api.enums.SqlDialect;
 import org.pangrova.parser.api.ast.*;
+import org.pangrova.parser.api.ast.statement.AlterTableStatement;
+import org.pangrova.parser.api.ast.statement.CreateTableStatement;
+import org.pangrova.parser.format.AstPrinter;
+import org.pangrova.parser.api.ast.type.DataTypeSpec;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 
@@ -110,6 +116,108 @@ class SqlDialectTest {
             // PANGROVA default: case preserved
             assertThat(id.parts()).containsExactly("MyColumn");
         }
+    }
+
+    @Test
+    void declarationsAndInsertTargetsUseTheSameDialectAsColumnExpressions() {
+        var ansi = new AntlrSqlParser(SqlDialect.ANSI);
+        var create = (CreateTableStatement) ansi.parse(
+                "CREATE TABLE myTable (myCol STRUCT(nestedName INT))");
+        assertThat(create.tableName().parts()).containsExactly("MYTABLE");
+        assertThat(create.columns().get(0).name()).isEqualTo("MYCOL");
+        var nested = (DataTypeSpec.StructType) create.columns().get(0).type();
+        assertThat(nested.fields().get(0).name()).isEqualTo("NESTEDNAME");
+
+        var spark = new AntlrSqlParser(SqlDialect.SPARK);
+        var insert = (InsertStatement) spark.parse("INSERT INTO myTable (`a``b`) VALUES (1)");
+        assertThat(insert.columns()).contains(List.of("a`b"));
+        assertThatThrownBy(() -> ansi.parse("CREATE TABLE myTable (myCol STRUCT(`bad` INT))"))
+                .isInstanceOf(ParseException.class)
+                .hasMessageContaining("Backtick-quoted identifiers are not allowed in ANSI dialect");
+    }
+
+    @ParameterizedTest
+    @EnumSource(SqlDialect.class)
+    void createCatalogFoldsOnlyItsSqlName(SqlDialect dialect) {
+        var parser = new AntlrSqlParser(dialect);
+        var implicit = (CreateCatalogStatement) parser.parse(
+                "CREATE CATALOG MyLake WITH (connector = 'paimon', MixedOption = 'KeepCase')");
+        assertThat(implicit.name()).isEqualTo(dialect.foldIdentifier("MyLake"));
+        assertThat(implicit.connectorType()).isEmpty();
+        assertThat(implicit.properties()).containsOnly(
+                entry("connector", Literal.ofString("paimon")),
+                entry("MixedOption", Literal.ofString("KeepCase")));
+
+        var explicit = (CreateCatalogStatement) parser.parse(
+                "CREATE CATALOG MyLake USING paimon WITH ('warehouse' = 's3://Lake/MixedPath')");
+        assertThat(explicit.name()).isEqualTo(dialect.foldIdentifier("MyLake"));
+        assertThat(explicit.connectorType()).contains("paimon");
+        assertThat(explicit.properties()).containsOnly(
+                entry("warehouse", Literal.ofString("s3://Lake/MixedPath")));
+    }
+
+    @Test
+    void createCatalogPreservesOpaqueCaseAndUnescapesItsPermittedDelimiters() {
+        var ansi = new AntlrSqlParser(SqlDialect.ANSI);
+        var unquoted = (CreateCatalogStatement) ansi.parse(
+                "CREATE CATALOG MyLake USING MixedProvider WITH ('MixedOption' = 'KeepCase')");
+        assertThat(unquoted.connectorType()).contains("MixedProvider");
+
+        var quoted = (CreateCatalogStatement) ansi.parse(
+                "CREATE CATALOG \"MyLake\" USING \"Mixed\"\"Provider\" WITH (\"Mixed\"\"Option\" = 'KeepCase')");
+        assertThat(quoted.name()).isEqualTo("MyLake");
+        assertThat(quoted.connectorType()).contains("Mixed\"Provider");
+        assertThat(quoted.properties()).containsOnly(entry("Mixed\"Option", Literal.ofString("KeepCase")));
+
+        var spark = new AntlrSqlParser(SqlDialect.SPARK);
+        var backticks = (CreateCatalogStatement) spark.parse(
+                "CREATE CATALOG MyLake USING `Mixed``Provider` WITH (`Mixed``Option` = 'KeepCase')");
+        assertThat(backticks.connectorType()).contains("Mixed`Provider");
+        assertThat(backticks.properties()).containsOnly(entry("Mixed`Option", Literal.ofString("KeepCase")));
+    }
+
+    @Test
+    void createCatalogRejectsDelimitersNotAllowedByItsDialect() {
+        var ansi = new AntlrSqlParser(SqlDialect.ANSI);
+        assertThatThrownBy(() -> ansi.parse("CREATE CATALOG Lake USING `paimon` WITH ('warehouse' = 'fixture')"))
+                .isInstanceOf(ParseException.class).hasMessageContaining("Backtick-quoted identifiers");
+        assertThatThrownBy(() -> ansi.parse("CREATE CATALOG Lake WITH (`connector` = 'paimon')"))
+                .isInstanceOf(ParseException.class).hasMessageContaining("Backtick-quoted identifiers");
+
+        var spark = new AntlrSqlParser(SqlDialect.SPARK);
+        assertThatThrownBy(() -> spark.parse("CREATE CATALOG Lake USING \"paimon\" WITH ('warehouse' = 'fixture')"))
+                .isInstanceOf(ParseException.class).hasMessageContaining("Double-quoted identifiers");
+        assertThatThrownBy(() -> spark.parse("CREATE CATALOG Lake WITH (\"connector\" = 'paimon')"))
+                .isInstanceOf(ParseException.class).hasMessageContaining("Double-quoted identifiers");
+    }
+
+    @ParameterizedTest
+    @EnumSource(SqlDialect.class)
+    void namedPartitionTransformsKeepColumnTokensRoundTrippable(SqlDialect dialect) {
+        var parser = new AntlrSqlParser(dialect);
+        String quote = dialect.allowsBackticks() ? "`" : "\"";
+        String quoted = quote + "MiX" + quote + quote + "Field" + quote;
+        String numericName = quote + "16" + quote;
+        var spec = (AlterTableStatement.SetPartitionSpec) parser.parse(
+                "ALTER TABLE Events SET PARTITION SPEC (Region, day(EventTime), "
+                        + "bucket(UserId, " + quoted + ", 16), truncate(Label, 5), bucket(" + numericName + ", 8))");
+        var transforms = spec.transforms().stream().map(AlterTableStatement.PartitionTransform::arguments).toList();
+        assertThat(transforms).containsExactly(
+                List.of(dialect.foldIdentifier("Region")), List.of(dialect.foldIdentifier("EventTime")),
+                List.of(dialect.foldIdentifier("UserId"), quoted, "16"),
+                List.of(dialect.foldIdentifier("Label"), "5"), List.of(numericName, "8"));
+        assertThat(parser.parse(new AstPrinter().print(spec))).isEqualTo(spec);
+    }
+
+    @Test
+    void namedPartitionTransformsLeaveOtherShapesUnchanged() {
+        var parser = new AntlrSqlParser(SqlDialect.ANSI);
+        var spec = (AlterTableStatement.SetPartitionSpec) parser.parse(
+                "ALTER TABLE Events SET PARTITION SPEC (day(Source.EventTime), day(EventTime+1), "
+                        + "bucket(UserId, \"16\"), custom(OtherColumn))");
+        assertThat(spec.transforms().stream().map(AlterTableStatement.PartitionTransform::arguments))
+                .containsExactly(List.of("Source.EventTime"), List.of("EventTime+1"),
+                        List.of("UserId", "\"16\""), List.of("OtherColumn"));
     }
 
     // ── ANSI dialect ──

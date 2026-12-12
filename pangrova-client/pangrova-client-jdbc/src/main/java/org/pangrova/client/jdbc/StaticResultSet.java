@@ -1,5 +1,8 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.jdbc.value.JdbcScalarValues;
+import org.pangrova.client.jdbc.value.JdbcTemporalValues;
+
 import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;

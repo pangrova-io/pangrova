@@ -1,10 +1,13 @@
 package org.pangrova.client.cli;
 
+import org.pangrova.client.cli.display.TerminalStyle;
+
 import org.pangrova.client.cli.exception.QueryTimeoutException;
 import org.pangrova.client.http.QueryClient;
 import org.pangrova.client.http.QueryExecution;
-import org.pangrova.transport.client.ColumnDescriptor;
-import org.pangrova.transport.client.ResultCursor;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
+import org.pangrova.transport.client.DetachedResult;
+import org.pangrova.transport.client.DetachableResultCursor;
 import org.pangrova.common.client.enums.CancelOutcome;
 import org.pangrova.common.client.error.ErrorDetail;
 import org.pangrova.common.client.exception.PangrovaClientException;
@@ -64,7 +67,7 @@ class SqlShellTimeoutTest {
             }
 
             @Override
-            public ResultCursor openResult(ResultEndpoint result, long deadlineEpochMs) {
+            public DetachableResultCursor openResult(ResultEndpoint result, long deadlineEpochMs) {
                 assertThat(result).isEqualTo(endpoint);
                 throw new PangrovaClientException("TRANSPORT_UNAUTHORIZED", "Flight authority was revoked");
             }
@@ -372,7 +375,7 @@ class SqlShellTimeoutTest {
             }
 
             @Override
-            public ResultCursor openResult(ResultEndpoint result, long deadlineEpochMs) {
+            public DetachableResultCursor openResult(ResultEndpoint result, long deadlineEpochMs) {
                 assertThat(result).isEqualTo(endpoint);
                 opened.set(true);
                 return emptyCursor();
@@ -417,7 +420,7 @@ class SqlShellTimeoutTest {
             }
 
             @Override
-            public ResultCursor openResult(ResultEndpoint result, long deadlineEpochMs) {
+            public DetachableResultCursor openResult(ResultEndpoint result, long deadlineEpochMs) {
                 assertThat(result).isEqualTo(endpoint);
                 opened.set(true);
                 return emptyCursor();
@@ -457,7 +460,7 @@ class SqlShellTimeoutTest {
             }
 
             @Override
-            public ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
+            public DetachableResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
                 throw new AssertionError("A cancelled resultless query must not open Flight");
             }
         };
@@ -472,11 +475,17 @@ class SqlShellTimeoutTest {
         assertThat(cancellations).hasValue(1);
     }
 
-    private static ResultCursor emptyCursor() {
-        return new ResultCursor() {
+    private static DetachableResultCursor emptyCursor() {
+        return new DetachableResultCursor() {
+            @Override
+            public org.pangrova.transport.client.ResultSchemaIdentity schemaIdentity() {
+                throw new AssertionError("SQL timeout fixture does not inspect schema identity");
+            }
+
             @Override
             public List<ColumnDescriptor> columns() {
-                return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, true, Optional.empty()));
+                return List.of(new ColumnDescriptor("value", Types.INTEGER, "INTEGER", 10, 0, true,
+                        Optional.empty(), Optional.empty()));
             }
 
             @Override
@@ -491,6 +500,11 @@ class SqlShellTimeoutTest {
 
             @Override
             public void close() { }
+
+            @Override
+            public DetachedResult detach() {
+                throw new UnsupportedOperationException("This fake never retains a result");
+            }
         };
     }
 
@@ -545,8 +559,13 @@ class SqlShellTimeoutTest {
         }
 
         @Override
-        public ResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
+        public DetachableResultCursor openResult(ResultEndpoint endpoint, long deadlineEpochMs) {
             throw new UnsupportedOperationException("This polling-only test does not execute a result stream");
+        }
+
+        @Override
+        public DetachableResultCursor resumeResult(DetachedResult authority) {
+            throw new UnsupportedOperationException("This polling-only test never detaches a result");
         }
     }
 }

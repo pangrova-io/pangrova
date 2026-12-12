@@ -2,6 +2,7 @@ package org.pangrova.persistence.indexing.api.metadata;
 
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexState;
+import org.pangrova.persistence.indexing.api.enums.MappingRetirementState;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
@@ -13,9 +14,19 @@ public interface IndexCleanup {
     /** Permanently deletes a dropped descriptor only after mappings and pending retirements have drained. */
     void purgeIndex(String indexId);
 
-    /** Atomically retires all observed files under the exact dropped descriptor fence. */
-    default boolean retireDroppedIndexMappings(String indexId, Instant expectedUpdatedAt, int expectedGeneration) {
+    /** Retires one bounded page under the exact dropped descriptor fence. */
+    default DroppedMappingRetirement retireDroppedIndexMappingPage(String indexId, Instant expectedUpdatedAt,
+            int expectedGeneration, int limit) {
         throw new UnsupportedOperationException("Durable dropped index mapping retirement is required");
+    }
+
+    record DroppedMappingRetirement(MappingRetirementState state, int retiredCount) {
+        public DroppedMappingRetirement {
+            java.util.Objects.requireNonNull(state, "state");
+            if (retiredCount < 0 || (state == MappingRetirementState.FENCE_CHANGED && retiredCount != 0)) {
+                throw new IllegalArgumentException("Invalid dropped mapping retirement");
+            }
+        }
     }
 
     /** Removes a single file mapping. */
@@ -63,18 +74,29 @@ public interface IndexCleanup {
     /** Marks mappings as orphaned for GC cleanup. */
     void markOrphanedByDataFiles(String indexId, List<String> dataFilePaths);
 
-    /** Returns mappings where lastVerifiedAt is older than the threshold. */
-    List<IndexFileMapping> listStaleFileMappings(long olderThanMillis);
-
     /**
-     * Returns mappings where lastVerifiedAt is older than the threshold
-     * and createdAt is before the given cutoff. This prevents GC from
-     * deleting recently-created mappings that may still be in-flight.
+     * Loads one bounded primary-key window, returning the stale candidates
+     * and the last visited ID even when all visited rows are ineligible.
      */
-    default List<IndexFileMapping> listStaleFileMappings(long olderThanMillis, Instant createdBefore) {
-        return listStaleFileMappings(olderThanMillis).stream()
-                .filter(mapping -> mapping.createdAt().isBefore(createdBefore))
-                .toList();
+    default StaleMappingPage loadStaleMappingPage(long olderThanMillis, Instant createdBefore, int limit) {
+        throw new UnsupportedOperationException("Durable stale mapping scans are unavailable");
+    }
+
+    /** Advances the durable scan only after handling the page; false indicates earlier advancement. */
+    default boolean completeStaleMappingPage(StaleMappingPage page) {
+        throw new UnsupportedOperationException("Durable stale mapping scans are unavailable");
+    }
+
+    record StaleMappingPage(long revision, long upperMappingId, long lastVisitedId,
+            int visitedCount, List<IndexFileMapping> candidates, boolean exhausted) {
+        public StaleMappingPage {
+            candidates = List.copyOf(candidates);
+            if (revision < 0 || upperMappingId < 0 || lastVisitedId < 0 || lastVisitedId > upperMappingId
+                    || visitedCount < 0 || candidates.size() > visitedCount
+                    || (!exhausted && (visitedCount == 0 || lastVisitedId == 0))) {
+                throw new IllegalArgumentException("Invalid stale mapping scan page");
+            }
+        }
     }
 
     /** Updates lastVerifiedAt for GC scan confirmation. */

@@ -47,6 +47,8 @@ import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.GcHistoryEntry;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.MaterializationStatus;
+import org.pangrova.persistence.materialization.api.lifecycle.GenerationGcPage;
+import org.pangrova.persistence.materialization.api.lifecycle.ReconciliationScanPage;
 import org.pangrova.persistence.materialization.api.lifecycle.MaterializationRepository;
 import org.pangrova.materialization.api.port.PublicationResult;
 import org.pangrova.materialization.api.port.PublishCommand;
@@ -72,6 +74,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     private final DataSource dataSource;
     private final JdbcMaterializationSql sql;
     private final JdbcMaterializationQueries queries;
+    private final JdbcMaterializationGenerationGc generationGc;
+    private final JdbcMaterializationRecoveryScan recoveryScan;
     private final JdbcMaterializationPublications publications;
     private final JdbcMaterializationReaderPins readerPins;
     private final JdbcMaterializationScheduling scheduling;
@@ -88,6 +92,8 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
         this.dataSource = dataSource;
         this.sql = new JdbcMaterializationSql(dataSource);
         this.queries = new JdbcMaterializationQueries(sql);
+        this.generationGc = new JdbcMaterializationGenerationGc(sql);
+        this.recoveryScan = new JdbcMaterializationRecoveryScan(sql);
         this.publications = new JdbcMaterializationPublications(sql, this);
         this.readerPins = new JdbcMaterializationReaderPins(dataSource);
         this.scheduling = new JdbcMaterializationScheduling(sql);
@@ -609,7 +615,9 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                     state = result.getString("state");
                 }
             }
-            if (!expectedState.equals(state) || !collectableUnderLock(connection, generation)) {
+            if (!expectedState.equals(state) || !collectableUnderLock(connection, generation)
+                    || !generation.id().equals(entry.generation())
+                    || !JdbcMaterializationGenerationGc.lockPending(connection, entry)) {
                 return false;
             }
             physicalDrop.run();
@@ -626,7 +634,7 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
             }
             try (PreparedStatement statement = connection.prepareStatement(
                     "UPDATE materialization.gc_ledger SET state='APPLIED', updated_at=? "
-                            + "WHERE entry_id=? AND state<>'APPLIED'")) {
+                            + "WHERE entry_id=? AND state='PENDING'")) {
                 setInstant(statement, 1, event.occurredAt());
                 statement.setObject(2, entry.entryId());
                 statement.executeUpdate();
@@ -784,8 +792,13 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
-    public List<RefreshAttempt> findReconcilableAttempts(Instant observedBefore) {
-        return queries.findReconcilableAttempts(observedBefore);
+    public ReconciliationScanPage scanReconciliationPage(Instant observedBefore, int limit) {
+        return recoveryScan.scan(observedBefore, limit);
+    }
+
+    @Override
+    public boolean completeReconciliationPage(ReconciliationScanPage page) {
+        return recoveryScan.complete(page);
     }
 
     @Override
@@ -860,6 +873,16 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
+    public GenerationGcPage scanGenerationGcPage(Instant now, Instant eligibleBefore, int limit) {
+        return generationGc.scan(now, eligibleBefore, limit);
+    }
+
+    @Override
+    public boolean completeGenerationGcPage(GenerationGcPage page) {
+        return generationGc.complete(page);
+    }
+
+    @Override
     public void recordCommitEvidence(AttemptId attemptId, CommitEvidence evidence, Instant now) {
         publications.recordCommitEvidence(attemptId, evidence, now);
     }
@@ -900,13 +923,23 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
     }
 
     @Override
-    public int purgeExpiredReaderPins(Instant now) {
-        return readerPins.purgeExpiredReaderPins(now);
+    public void renewQueryReaderPins(List<ReaderId> readers, Instant expiresAt, Instant heartbeatAt) {
+        readerPins.renewQueryReaderPins(readers, expiresAt, heartbeatAt);
+    }
+
+    @Override
+    public int purgeExpiredReaderPins(Instant now, int limit) {
+        return readerPins.purgeExpiredReaderPins(now, limit);
     }
 
     @Override
     public void recordGcDecision(GcLedgerEntry entry) {
         readerPins.recordGcDecision(entry);
+    }
+
+    @Override
+    public Optional<GcLedgerEntry> beginGcDecision(Generation generation, GcLedgerEntry proposed) {
+        return generationGc.begin(generation, proposed);
     }
 
     @Override

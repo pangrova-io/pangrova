@@ -1,6 +1,8 @@
 package org.pangrova.client.http;
 
 import org.junit.jupiter.api.DisplayName;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
+import org.pangrova.common.client.enums.ClientFailureCode;
 import org.pangrova.common.client.exception.PangrovaClientException;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 import org.pangrova.common.client.exception.PangrovaProtocolException;
@@ -15,8 +17,11 @@ import java.net.ProxySelector;
 import java.net.SocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -156,6 +161,78 @@ class ClientExceptionClassificationTest {
         }
     }
 
+    // ---- Bounded one-shot exchanges share the same failure taxonomy ----
+
+    @Nested
+    @DisplayName("Bounded exchange failure taxonomy")
+    class BoundedExchangeErrors {
+
+        /**
+         * A bounded channel code has to resolve in the client failure catalog: fail-over, query-deadline
+         * attribution and JDBC SQLSTATE all branch on the resolved constant, so an unresolvable code means
+         * the channel silently opted out of all three.
+         */
+        @Test
+        @DisplayName("Bounded connection codes resolve in the catalog and still name their channel")
+        void boundedCodesResolveInCatalog() {
+            for (HttpExchangePurpose purpose : HttpExchangePurpose.values()) {
+                for (ClientFailureCode code : ClientFailureCode.values()) {
+                    PangrovaConnectionException failure =
+                            purpose.connection(code, "did not complete", new IOException());
+                    assertThat(failure.errorCode()).isEqualTo(code.code());
+                    assertThat(failure.failureCode()).contains(code);
+                    assertThat(failure.getMessage()).contains(purpose.label());
+                    assertThat(failure.getCause()).isInstanceOf(IOException.class);
+                }
+            }
+        }
+
+        /**
+         * A caller raises its own byte budget for one condition and reports a peer defect for the other, so the
+         * two cannot arrive under one code. Each channel also names its own defect, otherwise one broken
+         * contract is indistinguishable from another channel's.
+         */
+        @Test
+        @DisplayName("A limit breach and a contract breach carry different catalog codes")
+        void limitBreachDiffersFromContractBreach() {
+            Set<String> contractCodes = new HashSet<>();
+            for (HttpExchangePurpose purpose : HttpExchangePurpose.values()) {
+                PangrovaProtocolException limit = purpose.limitExceeded();
+                PangrovaProtocolException contract = purpose.invalid("did not satisfy its contract", 200);
+                assertThat(ClientFailureCode.find(limit.errorCode()))
+                        .contains(ClientFailureCode.CONTROL_RESPONSE_LIMIT_EXCEEDED);
+                assertThat(limit.getMessage()).contains(purpose.label());
+                assertThat(contract.errorCode()).isNotEqualTo(limit.errorCode());
+                assertThat(ClientFailureCode.find(contract.errorCode())).isPresent();
+                contractCodes.add(contract.errorCode());
+            }
+            assertThat(contractCodes).hasSize(HttpExchangePurpose.values().length);
+        }
+
+        @Test
+        @DisplayName("A bounded request to a closed port reports the catalog refusal")
+        void boundedRequestClassifiesRefusal() {
+            // Port 1 is almost certainly not listening, and the JDK reports the refusal as the cause.
+            HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:1/dataset"))
+                    .timeout(Duration.ofSeconds(2)).GET().build();
+            assertThatThrownBy(() -> BoundedHttpExchange.bytes(
+                    HttpClient.newHttpClient(), request, 1024, Duration.ofSeconds(2),
+                    HttpExchangePurpose.DATASET_READ))
+                    .isInstanceOf(PangrovaConnectionException.class)
+                    .satisfies(ex -> {
+                        PangrovaConnectionException failure = (PangrovaConnectionException) ex;
+                        assertThat(failure.errorCode()).isIn(
+                                ClientFailureCode.CONNECTION_REFUSED.code(),
+                                ClientFailureCode.CONNECTION_TIMEOUT.code(),
+                                ClientFailureCode.DNS_RESOLUTION_FAILED.code(),
+                                ClientFailureCode.CONNECTION_FAILED.code());
+                        assertThat(failure.failureCode()).isPresent();
+                        assertThat(failure.getCause()).isNotNull();
+                        assertThat(failure.getMessage()).contains("Dataset read request");
+                    });
+        }
+    }
+
     // ---- Server error classification (using a real local HTTP server) ----
 
     @Nested
@@ -225,7 +302,7 @@ class ClientExceptionClassificationTest {
                         .isInstanceOf(PangrovaServerException.class)
                         .satisfies(ex -> {
                             PangrovaServerException serverEx = (PangrovaServerException) ex;
-                            assertThat(serverEx.errorCode()).isEqualTo("SERVER_ERROR");
+                            assertThat(serverEx.errorCode()).isEqualTo("SERVER_ERROR_UNPARSEABLE");
                             assertThat(serverEx.httpStatusCode()).isEqualTo(503);
                         });
 

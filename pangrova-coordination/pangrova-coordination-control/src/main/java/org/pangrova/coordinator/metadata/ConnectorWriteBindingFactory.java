@@ -18,6 +18,8 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteAllocation;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.write.LanceOrdinaryFilePlan;
 
 /** Builds the immutable connector write contract dispatched to Workers. */
 public final class ConnectorWriteBindingFactory {
@@ -36,6 +38,14 @@ public final class ConnectorWriteBindingFactory {
         var serialized = serialize(connectorCatalog.getOutputHandleCodec(), outputHandle);
         var allocation = outputHandle.nativeWriteAllocation();
         var physical = outputHandle.nativePhysicalWriteAllocation();
+        var originalInput = outputHandle.nativeOriginalArrowInputAllocation();
+        var ordinaryFile = outputHandle.nativeDatasetFileLimits();
+        if (ordinaryFile.isPresent() && (allocation.isEmpty() || originalInput.isPresent())) {
+            throw new IllegalArgumentException("Ordinary file requires its own Dataset allocation");
+        }
+        if (originalInput.isPresent() && allocation.isEmpty()) {
+            throw new IllegalArgumentException("Original Arrow input requires its exact Dataset allocation");
+        }
         if (allocation.isPresent() && physical.isPresent()) {
             throw new IllegalArgumentException("One output handle cannot own both Dataset and physical sinks");
         }
@@ -43,8 +53,19 @@ public final class ConnectorWriteBindingFactory {
             return physical(catalogBinding(descriptor), serialized, physical.orElseThrow());
         }
         if (allocation.isPresent()) {
-            return lance(catalogBinding(descriptor), serialized, allocation.orElseThrow(),
-                    outputHandle.acceptedWriteBaseSnapshot());
+            var output = lance(catalogBinding(descriptor), serialized, allocation.orElseThrow(),
+                    outputHandle.acceptedWriteBaseSnapshot(), outputHandle.nativeDatasetSchemaProfile());
+            if (originalInput.isPresent()) {
+                return output.toBuilder().setLance(output.getLance().toBuilder().setOriginalInputAllocation(
+                        OriginalArrowInputAllocationCodec.encode(originalInput.orElseThrow()))).build();
+            }
+            if (ordinaryFile.isPresent()) {
+                return output.toBuilder().setLance(output.getLance().toBuilder().setOrdinaryFile(
+                        LanceOrdinaryFilePlan.template(ordinaryFile.orElseThrow(), output.getLance(),
+                                outputHandle.nativeDatasetFileBaseRevision())).addAllOrdinaryFileVectors(
+                                org.pangrova.protocol.write.OrdinaryDatasetVectorColumns.encode(outputHandle))).build();
+            }
+            return output;
         }
         return WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
                 .setCatalog(catalogBinding(descriptor)).setOutputHandle(serialized)).build();
@@ -63,7 +84,8 @@ public final class ConnectorWriteBindingFactory {
 
     private static WriteOutputBinding lance(CatalogExecutionBinding catalog,
             SerializedConnectorOutputHandle serialized, NativeWriteAllocation nativeOutput,
-            java.util.Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> baseSnapshot) {
+            java.util.Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> baseSnapshot,
+            org.pangrova.connector.api.enums.NativeDatasetSchemaProfile profile) {
         if (!nativeOutput.writeColumnNames().equals(serialized.getWriteColumnNamesList())) {
             throw new IllegalArgumentException("Native allocation columns differ from connector handle");
         }
@@ -82,8 +104,15 @@ public final class ConnectorWriteBindingFactory {
             case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
             case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
             case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
+            case DELETE -> throw new IllegalArgumentException(
+                    "Row deletion uses the control-plane path, not distributed write binding");
         };
+        if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
+                && operation != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
+            throw new IllegalArgumentException("Realtime event schema is reserved for the original empty CREATE");
+        }
         var binding = LanceWriteBinding.newBuilder()
+                .setSchemaProfile(org.pangrova.protocol.catalog.NativeDatasetSchemaProfiles.encode(profile))
                 .setCatalog(catalog).setOutputHandle(serialized)
                 .setDatasetUri(nativeOutput.datasetUri())
                 .setOperation(operation)

@@ -1,5 +1,7 @@
 package org.pangrova.client.http;
 
+import org.pangrova.common.client.enums.ClientFailureCode;
+import org.pangrova.client.http.enums.HttpExchangePurpose;
 import org.pangrova.common.client.exception.PangrovaConnectionException;
 
 import java.io.IOException;
@@ -59,15 +61,17 @@ public final class FileRangeReader implements AutoCloseable {
             int count = input.read(target, offset, maximum);
             requireLive();
             if (count <= 0) {
-                throw BoundedHttpExchange.invalidResponse("FILE response ended before its exact range", -1);
+                throw BoundedHttpExchange.invalidResponse(HttpExchangePurpose.FILE,
+                        "FILE response ended before its exact range", -1);
             }
             remaining -= count;
             if (remaining == 0) close();
             return count;
         } catch (IOException failure) {
             closeQuietly();
-            if (timedOut) throw BoundedHttpExchange.timeout();
-            throw new PangrovaConnectionException("FILE_STREAM_FAILED", "FILE stream could not complete");
+            if (timedOut) throw BoundedHttpExchange.timeout(HttpExchangePurpose.FILE, failure);
+            throw new PangrovaConnectionException(ClientFailureCode.FILE_STREAM_FAILED.code(),
+                    "FILE stream could not complete", failure);
         } catch (RuntimeException failure) {
             closeQuietly();
             throw failure;
@@ -97,7 +101,7 @@ public final class FileRangeReader implements AutoCloseable {
         if (timedOut || budgetNanos - (System.nanoTime() - startNanos) <= 0
                 || !Instant.now().isBefore(grantExpiry)) {
             expire();
-            throw BoundedHttpExchange.timeout();
+            throw BoundedHttpExchange.timeout(HttpExchangePurpose.FILE);
         }
         if (sealed.get()) throw new IllegalStateException("FILE range is closed");
     }
@@ -119,7 +123,8 @@ public final class FileRangeReader implements AutoCloseable {
                 release.accept(this);
             }
         } catch (IOException failure) {
-            throw new PangrovaConnectionException("FILE_STREAM_CLOSE_FAILED", "FILE stream close failed; retry close");
+            throw new PangrovaConnectionException(ClientFailureCode.FILE_STREAM_CLOSE_FAILED.code(),
+                    "FILE stream close failed; retry close", failure);
         } finally {
             closing.set(false);
         }

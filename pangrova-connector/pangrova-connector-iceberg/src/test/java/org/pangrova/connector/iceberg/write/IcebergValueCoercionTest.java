@@ -12,15 +12,16 @@ import java.util.List;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Checks framework representations for detached columnar values, including nested nulls. */
 class IcebergValueCoercionTest {
 
     @Test
     void unknownAcceptsOnlyNull() {
-        assertThat(IcebergValueCoercion.coerceValue(null, Types.UnknownType.get())).isNull();
+        assertThat(IcebergValueCoercion.coerceValue(null, Types.UnknownType.get(), "future")).isNull();
         org.assertj.core.api.Assertions.assertThatThrownBy(
-                () -> IcebergValueCoercion.coerceValue("unexpected", Types.UnknownType.get()))
+                () -> IcebergValueCoercion.coerceValue("unexpected", Types.UnknownType.get(), "future"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("only NULL");
     }
@@ -41,10 +42,66 @@ class IcebergValueCoercionTest {
     void binaryBytesBecomeBufferWhileFixedBytesRemainArray() {
         byte[] bytes = {0, 1, -1};
 
-        assertThat(IcebergValueCoercion.coerceValue(bytes, Types.BinaryType.get()))
+        assertThat(IcebergValueCoercion.coerceValue(bytes, Types.BinaryType.get(), "raw"))
                 .isEqualTo(ByteBuffer.wrap(bytes));
-        assertThat(IcebergValueCoercion.coerceValue(bytes, Types.FixedType.ofLength(3))).isSameAs(bytes);
-        assertThat(IcebergValueCoercion.coerceValue(null, Types.BinaryType.get())).isNull();
+        assertThat(IcebergValueCoercion.coerceValue(bytes, Types.FixedType.ofLength(3), "digest")).isSameAs(bytes);
+        assertThat(IcebergValueCoercion.coerceValue(null, Types.BinaryType.get(), "raw")).isNull();
+    }
+
+    @Test
+    void timeAndMicroTimestampUseExactSdkPrecisionWithoutChangingNanoType() {
+        var clock = java.time.LocalTime.of(23, 59, 59, 123_456_000);
+        assertThat(IcebergValueCoercion.coerceValue(clock, Types.TimeType.get(), "clock")).isEqualTo(clock);
+        assertThat(IcebergValueCoercion.coerceValue("23:59:59.123456", Types.TimeType.get(), "clock"))
+                .isEqualTo(clock);
+        var subMicro = clock.plusNanos(1);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(subMicro, Types.TimeType.get(), "clock"))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+        var local = java.time.LocalDateTime.of(1969, 12, 31, 23, 59, 59, 999_999_000);
+        assertThat(IcebergValueCoercion.coerceValue(local, Types.TimestampType.withoutZone(), "at"))
+                .isEqualTo(local);
+        var nano = local.plusNanos(1);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(nano, Types.TimestampType.withoutZone(), "at"))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+        assertThat(IcebergValueCoercion.coerceValue(nano, Types.TimestampNanoType.withoutZone(), "at"))
+                .isEqualTo(nano);
+        var offset = nano.atOffset(java.time.ZoneOffset.ofHours(8));
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(offset, Types.TimestampType.withZone(), "at"))
+                .isInstanceOf(ArithmeticException.class).hasMessageContaining("explicit precision conversion");
+        assertThat(IcebergValueCoercion.coerceValue(offset, Types.TimestampNanoType.withZone(), "at"))
+                .isEqualTo(offset.withOffsetSameInstant(java.time.ZoneOffset.UTC));
+    }
+
+    @Test
+    void declaredZonedTimestampsPreserveInstantWhileNaiveTimestampsKeepWallTime() {
+        var wall = java.time.LocalDateTime.of(2026, 12, 9, 4, 5, 6, 123_456_000);
+        var offset = wall.atOffset(java.time.ZoneOffset.ofHours(8));
+        var utc = offset.withOffsetSameInstant(java.time.ZoneOffset.UTC);
+        assertThat(IcebergValueCoercion.coerceValue(offset, Types.TimestampType.withZone(), "at")).isEqualTo(utc);
+        assertThat(IcebergValueCoercion.coerceValue(utc.toLocalDateTime(), Types.TimestampType.withZone(), "at")).isEqualTo(utc);
+        assertThat(IcebergValueCoercion.coerceValue(offset, Types.TimestampType.withoutZone(), "local_at")).isEqualTo(wall);
+        assertThat(IcebergValueCoercion.coerceValue(wall, Types.TimestampType.withoutZone(), "local_at")).isEqualTo(wall);
+    }
+
+    @Test
+    void exactIntegersBecomeSdkDecimalsWithoutChangingDeclaredDecimalPolicy() {
+        var type = Types.DecimalType.of(24, 2);
+        for (Object integral : List.of((byte) 42, (short) 42, 42, 42L, java.math.BigInteger.valueOf(42))) {
+            assertThat(IcebergValueCoercion.coerceValue(integral, type, "amount"))
+                    .isEqualTo(new BigDecimal("42.00"));
+        }
+        assertThat(IcebergValueCoercion.coerceValue(Long.MIN_VALUE, type, "amount"))
+                .isEqualTo(new BigDecimal("-9223372036854775808.00"));
+        assertThat(IcebergValueCoercion.coerceValue(new java.math.BigInteger("18446744073709551615"), type, "amount"))
+                .isEqualTo(new BigDecimal("18446744073709551615.00"));
+        assertThat(IcebergValueCoercion.coerceValue(0.5d, type, "amount")).isEqualTo(new BigDecimal("0.50"));
+        assertThat(IcebergValueCoercion.coerceValue(0x1.0p62, type, "amount"))
+                .isEqualTo(new BigDecimal("4611686018427387904.00"));
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(0.1d, type, "amount"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("amount");
+        var fraction = new BigDecimal("0.125");
+        assertThat(IcebergValueCoercion.coerceValue(fraction, type, "amount")).isSameAs(fraction);
     }
 
     @Test
@@ -56,7 +113,7 @@ class IcebergValueCoercionTest {
         Types.ListType type = Types.ListType.ofOptional(1, item);
         List<?> input = Arrays.asList(Map.of("quantity", -7, "label", "café", "payload", new byte[] {1}), null);
 
-        List<?> result = (List<?>) IcebergValueCoercion.coerceValue(input, type);
+        List<?> result = (List<?>) IcebergValueCoercion.coerceValue(input, type, "line_items");
 
         assertThat(result).hasSize(2);
         GenericRecord first = (GenericRecord) result.get(0);
@@ -64,7 +121,7 @@ class IcebergValueCoercionTest {
         assertThat(first.getField("label")).isEqualTo("café");
         assertThat(first.getField("payload")).isEqualTo(ByteBuffer.wrap(new byte[] {1}));
         assertThat(result.get(1)).isNull();
-        assertThat((List<?>) IcebergValueCoercion.coerceValue(List.of(), type)).isEmpty();
+        assertThat((List<?>) IcebergValueCoercion.coerceValue(List.of(), type, "line_items")).isEmpty();
     }
 
     @Test
@@ -75,7 +132,7 @@ class IcebergValueCoercionTest {
         input.put(-7, Arrays.asList(new BigDecimal("1.2"), null));
         input.put(9, null);
 
-        Map<?, ?> result = (Map<?, ?>) IcebergValueCoercion.coerceValue(input, type);
+        Map<?, ?> result = (Map<?, ?>) IcebergValueCoercion.coerceValue(input, type, "line_items");
 
         assertThat(result).hasSize(2);
         assertThat(result.containsKey(-7L)).isTrue();
@@ -84,7 +141,24 @@ class IcebergValueCoercionTest {
         assertThat(amounts.get(1)).isNull();
         assertThat(result.containsKey(9L)).isTrue();
         assertThat(result.get(9L)).isNull();
-        assertThat((Map<?, ?>) IcebergValueCoercion.coerceValue(Map.of(), type)).isEmpty();
+        assertThat((Map<?, ?>) IcebergValueCoercion.coerceValue(Map.of(), type, "amounts")).isEmpty();
+    }
+
+    @Test
+    void mapKeyNarrowingCannotSilentlyOverwriteAnEntryWithNullValue() {
+        var type = Types.MapType.ofOptional(1, 2, Types.FloatType.get(), Types.StringType.get());
+        Map<Double, String> input = new LinkedHashMap<>();
+        input.put(16_777_216d, null);
+        input.put(16_777_217d, "distinct");
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(input, type, "weights"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("Distinct source MAP keys").hasMessageContaining("weights");
+        input.remove(16_777_217d);
+        input.put(16_777_218d, "distinct");
+        Map<?, ?> converted = (Map<?, ?>) IcebergValueCoercion.coerceValue(input, type, "weights");
+        assertThat(converted).hasSize(2);
+        assertThat(converted.get(16_777_216f)).isNull();
+        assertThat(converted.get(16_777_218f)).isEqualTo("distinct");
     }
 
     @Test
@@ -94,9 +168,52 @@ class IcebergValueCoercionTest {
                 Types.NestedField.optional(2, "label", Types.StringType.get()));
 
         for (Object input : List.of(Map.of("id", -7), List.of(-7))) {
-            GenericRecord record = (GenericRecord) IcebergValueCoercion.coerceValue(input, type);
+            GenericRecord record = (GenericRecord) IcebergValueCoercion.coerceValue(input, type, "line_items");
             assertThat(record.getField("id")).isEqualTo(-7L);
             assertThat(record.getField("label")).isNull();
         }
+    }
+
+    @Test
+    void missingNamedPrimitiveFieldUsesSdkDefaultButPresentNullAndPositionsKeepTheirMeaning() {
+        var field = Types.NestedField.optional("label").withId(2).ofType(Types.StringType.get())
+                .withInitialDefault("initial").withWriteDefault("ready").build();
+        var type = Types.StructType.of(Types.NestedField.required(1, "id", Types.LongType.get()), field);
+
+        var absent = (GenericRecord) IcebergValueCoercion.coerceValue(Map.of("id", 7), type, "profile");
+        assertThat(absent.getField("id")).isEqualTo(7L);
+        assertThat(absent.getField("label")).isEqualTo("ready");
+        var input = new LinkedHashMap<String, Object>();
+        input.put("id", 7);
+        input.put("label", null);
+        var explicit = (GenericRecord) IcebergValueCoercion.coerceValue(input, type, "profile");
+        assertThat(explicit.getField("label")).isNull();
+        input.put("label", "actual");
+        var provided = (GenericRecord) IcebergValueCoercion.coerceValue(input, type, "profile");
+        assertThat(provided.getField("label")).isEqualTo("actual");
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(Map.of("label", "actual"), type, "profile"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> IcebergValueCoercion.coerceValue(Map.of("id", 7, "extra", 3), type, "profile"))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        var list = Types.ListType.ofOptional(3, type);
+        var nested = (List<?>) IcebergValueCoercion.coerceValue(Arrays.asList(Map.of("id", 7), null),
+                list, "profiles");
+        assertThat(((GenericRecord) nested.get(0)).getField("label")).isEqualTo("ready");
+        assertThat(nested.get(1)).isNull();
+        var positional = (GenericRecord) IcebergValueCoercion.coerceValue(List.of(7), type, "profile");
+        assertThat(positional.getField("label")).isNull();
+    }
+
+    /** A nested refusal must reach the operator as the column path, not a bare element type. */
+    @Test
+    void aNestedValueBeyondItsDeclaredTypeNamesItsColumnPath() {
+        Types.ListType type = Types.ListType.ofOptional(1, Types.LongType.get());
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> IcebergValueCoercion.coerceValue(List.of(new BigDecimal("1.5")), type, "quantities"))
+                .isInstanceOf(org.pangrova.connector.api.exception.ConnectorException.class)
+                .hasMessageContaining("quantities[]")
+                .hasMessageContaining("1.5");
     }
 }

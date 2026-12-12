@@ -17,17 +17,33 @@
  */
 package org.pangrova.semantic.api.version;
 
+import org.pangrova.semantic.api.enums.SemanticViewValidationState;
+import org.pangrova.semantic.api.identity.SemanticViewId;
+
+import java.time.Instant;
 import java.util.Objects;
 import java.util.OptionalLong;
 
-/** One immutable Semantic View version plus its tenant-scoped publication state. */
+import static org.pangrova.common.validation.Preconditions.requireText;
+
+/** A definition-free version summary and its tenant-scoped publication state. */
 public record SemanticViewVersionStatus(
-        SemanticViewVersion version,
+        SemanticViewId id,
+        long version,
+        String ownerPrincipal,
+        SemanticViewValidationState validationState,
+        Instant createdAt,
         OptionalLong activeVersion,
         long publicationEpoch) {
 
     public SemanticViewVersionStatus {
-        Objects.requireNonNull(version, "version must not be null");
+        Objects.requireNonNull(id, "id must not be null");
+        if (version <= 0) {
+            throw new IllegalArgumentException("version must be positive");
+        }
+        requireText(ownerPrincipal, "ownerPrincipal");
+        Objects.requireNonNull(validationState, "validationState must not be null");
+        Objects.requireNonNull(createdAt, "createdAt must not be null");
         Objects.requireNonNull(activeVersion, "activeVersion must not be null");
         if (activeVersion.isPresent()) {
             if (activeVersion.getAsLong() <= 0 || publicationEpoch <= 0) {
@@ -40,6 +56,6 @@ public record SemanticViewVersionStatus(
 
     public boolean active() {
         return activeVersion.isPresent()
-                && activeVersion.getAsLong() == version.version();
+                && activeVersion.getAsLong() == version;
     }
 }

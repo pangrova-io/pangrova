@@ -78,7 +78,9 @@ message RuntimeInitConfig {
 enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_UNSPECIFIED = 0;
   RUNTIME_COMMAND_TYPE_GET_CAPABILITIES = 1;
-  RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT = 2;
+  // A task's Native growth limit is fixed by its admitted StageResourceGrant.
+  reserved 2;
+  reserved "RUNTIME_COMMAND_TYPE_UPDATE_RESOURCE_GRANT";
   RUNTIME_COMMAND_TYPE_INJECT_RUNTIME_FILTER = 3;
   RUNTIME_COMMAND_TYPE_PREFETCH_ARTIFACTS = 4;
   RUNTIME_COMMAND_TYPE_EVICT_CACHE = 5;
@@ -101,6 +103,66 @@ enum RuntimeCommandType {
   RUNTIME_COMMAND_TYPE_FINALIZE_FUNCTION_CATALOG = 22;
   RUNTIME_COMMAND_TYPE_CLEANUP_SOURCE_OBJECTS = 23;
   RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ = 24;
+  RUNTIME_COMMAND_TYPE_PREPARE_ROW_DELETE = 25;
+  RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION = 26;
+  RUNTIME_COMMAND_TYPE_OBSERVE_SCHEMA_MUTATION = 27;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN = 28;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ = 29;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_PREPARE = 30;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_OBSERVE = 31;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_RETIRE = 32;
+  // JNI-only shutdown of the process-local stage owner; not an HTTP operation.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_DRAIN_LOCAL = 33;
+  // Coordinator confirms the exact retirement receipt was durably retained.
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_ACK_RETIREMENT = 34;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_PUT = 35;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_OBSERVE = 36;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_STAGE_MEMBER_VERIFY = 37;
+  RUNTIME_COMMAND_TYPE_LANCE_BLOB_CANDIDATE_OBSERVE = 38;
+  RUNTIME_COMMAND_TYPE_OBSERVE_ROW_DELETION = 39;
+  RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX = 40;
+  RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX = 41;
+  RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER = 42;
+  RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX = 43;
+  RUNTIME_COMMAND_TYPE_REALTIME_EVENT_STORE_OBSERVE = 44;
+  RUNTIME_COMMAND_TYPE_REALTIME_EVENT_PUBLISH = 45;
+  // JNI-only local shutdown; never admitted by the HTTP control service.
+  RUNTIME_COMMAND_TYPE_DRAIN_LANCE_SCALAR_INDEX_LOCAL = 46;
+  RUNTIME_COMMAND_TYPE_LANCE_SCALAR_INDEX_READ_PLAN = 47;
+  RUNTIME_COMMAND_TYPE_LANCE_EXTERNAL_MANIFEST_OBSERVE = 48;
+  RUNTIME_COMMAND_TYPE_PREPARE_REALTIME_EVENT_INITIALIZATION = 49;
+  RUNTIME_COMMAND_TYPE_OBSERVE_REALTIME_EVENT_INITIALIZATION = 50;
+  RUNTIME_COMMAND_TYPE_PREPARE_LANCE_OFFICIAL_INDEX = 51;
+  RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_OFFICIAL_INDEX = 52;
+  RUNTIME_COMMAND_TYPE_PUT_LANCE_OFFICIAL_INDEX_MEMBER = 53;
+  RUNTIME_COMMAND_TYPE_RETIRE_LANCE_OFFICIAL_INDEX = 54;
+  RUNTIME_COMMAND_TYPE_LANCE_OFFICIAL_INDEX_READ_PLAN = 55;
+  // Process-local drain only; never an externally admitted control command.
+  RUNTIME_COMMAND_TYPE_DRAIN_LANCE_OFFICIAL_INDEX_LOCAL = 56;
+  RUNTIME_COMMAND_TYPE_LANCE_REALTIME_HISTORY_OBSERVE = 57;
+}
+
+// Read-only format observation of an already selected immutable external manifest.
+// The Coordinator keeps the provider receipt and external namespace authority;
+// this command cannot grant a data read, create a managed source or delete objects.
+message LanceExternalManifestObservationRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  uint64 version = 3;
+  string manifest_relative_path = 4;
+  bytes manifest_bytes = 5;
+  Checksum manifest_sha256 = 6;
+  uint64 metadata_budget_bytes = 7;
+  uint64 deadline_epoch_ms = 8;
+}
+
+message LanceExternalManifestObservationResult {
+  uint64 version = 1;
+  string manifest_relative_path = 2;
+  Checksum manifest_sha256 = 3;
+  Checksum physical_schema_sha256 = 4;
+  uint64 row_count = 5;
+  repeated string required_relative_paths = 6;
 }
 
 // One explicit startup transition, before the Worker accepts any task. This
@@ -175,6 +237,13 @@ message DatasetScanPartitionsRequest {
   bool has_cursor = 8;
   uint64 after_partition_id = 9;
   AcceptedSourceSnapshotRef accepted_snapshot = 10;
+  // Exact retained sources use the accepted immutable manifest revision, not latest or object listing.
+  LanceReadObjectReceipt retained_manifest = 11;
+  uint64 metadata_budget_bytes = 12;
+  // Private held-media source only; the actual registered read Worker joins this exact manifest.
+  LanceOssBlobManifestOwner original_oss_blob_owner = 13;
+  // Private generated-value provenance: only the first exact S3 retained page.
+  bool include_original_fields = 14;
 }
 
 message DatasetScanPartitionsResult {
@@ -186,6 +255,19 @@ message DatasetScanPartitionsResult {
   bool has_more = 6;
   uint64 next_partition_id = 7;
   AcceptedSourceSnapshotRef accepted_snapshot = 8;
+  // Echoed only after the original retained revision was opened, validated and all SDK reads joined.
+  LanceReadObjectReceipt retained_manifest = 9;
+  // Actual provider range bytes charged by the original joined retained scan.
+  // Absent for ordinary scan paths without the exact retained read owner.
+  optional uint64 retained_metadata_read_bytes = 10;
+  // Official SDK top-level field identities of the exact original manifest.
+  repeated LanceOriginalSourceField original_fields = 11;
+}
+
+// A format-owned field identity, never a SQL declaration ordinal.
+message LanceOriginalSourceField {
+  optional int32 field_id = 1;
+  string name = 2;
 }
 
 // Private modern read planning. The original selected envelope contains ONLY
@@ -199,7 +281,59 @@ message DatasetPlanPartitionReadRequest {
   uint64 deadline_epoch_ms = 5;
   // Caller-selected maximum; Worker must reserve it under its actual control owner.
   uint64 metadata_budget_bytes = 6;
+  // Alternative to the ordinary projection: one root-local Blob field in this exact manifest.
+  optional int32 blob_field_id = 7;
+  // Only the explicitly enrolled original OSS Blob read owner uses this.
+  LanceOssBlobManifestOwner original_oss_blob_owner = 8;
 }
+
+// The original current execution authority is reused, not a new grant.
+message LanceOssBlobManifestOwner {
+  string execution_id = 1;
+  ExecutionOwnerIdentity execution_owner = 2;
+  uint64 control_epoch = 3;
+  LanceOssBlobReadTarget target = 4;
+}
+message LanceOssBlobReadTarget {
+  string worker_id = 1;
+  WorkerExecutionIdentity worker = 2;
+}
+// Read-only metadata planning from the original retained query owner. The
+// private qualified Worker receives exactly one frozen manifest, no data,
+// writer stage, alternate query, credentials or publication authority.
+message LanceScalarIndexReadControlRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  LanceScalarIndexReadPlanRequest plan = 6;
+  string target_worker_id = 7;
+  WorkerExecutionIdentity target_worker = 8;
+}
+
+// Private manifest-only scalar metadata command body. The original Worker
+// read owner supplies one immutable manifest, never a discovered path or a
+// query result. A separately hydrated typed selection is consumed later.
+message LanceScalarIndexReadPlanRequest {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  LancePartitionReadReceipts manifest_only = 2;
+  optional int32 field_id = 3;
+  repeated string physical_projection = 4;
+  uint64 deadline_epoch_ms = 5;
+  uint64 metadata_budget_bytes = 6;
+}
+message LanceScalarIndexReadPlanResult {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  uint64 physical_rows = 4;
+  repeated string physical_projection = 5;
+  repeated LancePartitionObjectRequirement objects = 6;
+  bool sdk_joined = 7;
+  string field_name = 8;
+}
+
 message LancePartitionObjectRequirement {
   string relative_path = 1;
   // Absent when the accepted SDK manifest does not record a physical size.
@@ -211,6 +345,13 @@ message DatasetPlanPartitionReadResult {
   repeated LancePartitionObjectRequirement objects = 3;
   // The synchronous metadata owner has joined all entered SDK operations.
   bool sdk_joined = 4;
+  // Only for a Blob plan. objects contains its descriptor and physical row-lineage dependencies.
+  BlobFieldReadRequirements blob_field = 5;
+}
+message BlobFieldReadRequirements {
+  optional int32 field_id = 1;
+  // Official Lance15 semantic V3, recovered from the immutable, verified manifest; never V1/V2.
+  Checksum semantic_schema_v3_sha256 = 2;
 }
 
 // Metadata only. The standard NamedStruct is the same physical schema consumed
@@ -221,9 +362,25 @@ message DatasetSchemaFingerprintRequest {
   substrait.NamedStruct schema = 3;
   repeated LogicalType column_types = 4;
   uint64 deadline_epoch_ms = 5;
+  // Return the same actual Native input Arrow schema, without row payload.
+  bool include_input_arrow_schema = 6;
+  // Private format-owned declaration; returns official logical Blob input
+  // metadata and its separate immutable target manifest schema fence.
+  reserved 7;
+  reserved "managed_blob_column";
+  // Explicit top-level fields, in this exact schema's order. Not permission to publish.
+  repeated string managed_blob_columns = 8;
+  LanceDatasetSchemaProfile schema_profile = 9;
 }
 
-message DatasetSchemaFingerprintResult { Checksum physical_schema_sha256 = 1; }
+message DatasetSchemaFingerprintResult {
+  Checksum physical_schema_sha256 = 1;
+  bytes input_arrow_schema_ipc = 2;
+  Checksum input_arrow_schema_sha256 = 3;
+  // Only the explicit managed Blob schema observation can establish this
+  // target digest. The ordinary Native input fingerprint above is unchanged.
+  Checksum managed_blob_target_schema_sha256 = 4;
+}
 
 // Each winner is exact task-attempt evidence, not a row payload. sha256 covers
 // commit_metadata; the Native sink validates its own typed metadata contract.
@@ -251,6 +408,10 @@ message PrepareDistributedWriteRequest {
   string after_object_path = 15;
   uint32 object_page_size = 16;
   string invocation_id = 17;
+  // Private initial ordinary publication: the actual registered target is
+  // frozen in the original issuance SHA before choosing its nonce.
+  WorkerExecutionIdentity ordinary_target_worker = 18;
+  string ordinary_target_worker_id = 19;
 }
 
 message SourcePublicationReservation {
@@ -275,6 +436,9 @@ message PreparedSourceObject {
   SourceObjectPurpose purpose = 3;
   // Write-response evidence, covered by the page, total membership and cleanup hashes.
   string s3_version_id = 4;
+  // Same original typed revision as the winning transaction reference. This is
+  // a data fact for the private qualification cohort, not a cleanup grant.
+  ExactObjectRevisionRef exact_revision = 5;
 }
 
 message PreparedSourcePublication {
@@ -422,12 +586,6 @@ message RuntimeCommandResponse {
   ExecutionError error = 3;
 }
 
-// Process-local resource updates are expressed with the same grant contract
-// used at task admission; there is no separate "memory limit" wire shape.
-message UpdateResourceGrantRequest {
-  StageResourceGrant resource_grant = 1;
-}
-
 // Cache prefetch consumes canonical v2 DataSplit locations and typed file details.
 message PrefetchArtifactsRequest {
   repeated DataSplit splits = 1;
@@ -551,3 +709,464 @@ message StartShuffleServerResponse {
 }
 
 message CapabilityResponse { CapabilityInventory inventory = 1; }
+
+// Exact accepted source for bounded, private SDK mutation preparation. All
+// retained members are required by this initial cohort; a partial receipt set
+// must not be promoted to a complete mutation input. The SDK must independently
+// validate the manifest's actual dependencies before preparing a candidate.
+message LanceMutationSource {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  LancePartitionReadReceipts exact_receipts = 2;
+  uint64 metadata_budget_bytes = 3;
+  uint64 physical_row_budget = 4;
+  uint64 decoded_byte_budget = 5;
+  LanceMutationIntent intent = 6;
+}
+
+// Caller-owned immutable preparation identity. Retries do not allocate a new
+// transaction UUID or timestamp. A wire identity is not publication authority.
+message LanceMutationIntent {
+  string publication_intent_id = 1;
+  string transaction_uuid = 2;
+  uint64 timestamp_epoch_nanos = 3;
+}
+
+message LanceRenameField {
+  int32 field_id = 1;
+  string source_name = 2;
+  string target_name = 3;
+}
+
+message LanceDropField {
+  int32 field_id = 1;
+  string source_name = 2;
+}
+
+message LanceAddNullableField {
+  bytes arrow_field_schema = 1;
+  int32 allocated_field_id = 2;
+  string field_allocation_id = 3;
+}
+
+// Exact candidate bytes are evidence to be adopted by the catalog, never an
+// accepted snapshot. The accepted source digest cannot stand in for candidate
+// manifest digest, even for metadata-only evolution.
+message LanceMutationCandidate {
+  Checksum source_manifest_sha256 = 1;
+  Checksum candidate_manifest_sha256 = 2;
+  bytes candidate_manifest_bytes = 3;
+  LanceMutationIntent intent = 4;
+  Checksum transaction_sha256 = 5;
+  string transaction_relative_path = 6;
+}
+
+// Bounded stable-row-ID deletion against one accepted Lance manifest.
+message PrepareRowDeleteRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string dataset_uri = 3;
+  uint64 version = 4;
+  Checksum manifest_sha256 = 5;
+  repeated uint64 stable_row_ids = 6;
+  string execution_id = 7;
+  ExecutionOwnerIdentity execution_owner = 8;
+  uint64 control_epoch = 9;
+  uint64 deadline_epoch_ms = 10;
+  LanceMutationSource source = 11;
+}
+
+message PrepareRowDeleteResult {
+  bytes transaction_bytes = 1;
+  Checksum manifest_sha256 = 2;
+  uint64 new_version = 3;
+  bool sdk_joined = 4;
+  LanceMutationCandidate candidate = 5;
+}
+
+message PrepareSchemaEvolutionRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string dataset_uri = 3;
+  uint64 version = 4;
+  Checksum manifest_sha256 = 5;
+  SchemaEvolutionOperation operation = 6;
+  repeated string column_names = 7;
+  bytes new_field_schema = 8;
+  string execution_id = 9;
+  ExecutionOwnerIdentity execution_owner = 10;
+  uint64 control_epoch = 11;
+  uint64 deadline_epoch_ms = 12;
+  LanceMutationSource source = 13;
+  oneof change {
+    LanceRenameField rename_field = 14;
+    LanceDropField drop_field = 15;
+    LanceAddNullableField add_nullable_field = 16;
+  }
+}
+
+enum SchemaEvolutionOperation {
+  SCHEMA_EVOLUTION_OPERATION_UNSPECIFIED = 0;
+  SCHEMA_EVOLUTION_OPERATION_DROP_COLUMN = 1;
+  SCHEMA_EVOLUTION_OPERATION_RENAME_COLUMN = 2;
+  SCHEMA_EVOLUTION_OPERATION_ADD_NULL_COLUMN = 3;
+}
+
+message PrepareSchemaEvolutionResult {
+  bytes transaction_bytes = 1;
+  Checksum manifest_sha256 = 2;
+  uint64 new_version = 3;
+  bool sdk_joined = 4;
+  LanceMutationCandidate candidate = 5;
+}
+
+
+// Read-only reopen of the exact original SDK candidate after the host verifies both
+// frozen metadata outputs. A new current execution lease may observe, but never
+// regenerate, a prior joined preparation. No publication authority is returned.
+message ObserveSchemaMutationRequest {
+  PrepareSchemaEvolutionRequest preparation = 1;
+  Checksum joined_response_sha256 = 2;
+  LanceReadObjectReceipt candidate_manifest = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  uint64 candidate_version = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+}
+
+// Read-only independent observation of the original joined bounded inline row deletion.
+message ObserveRowDeletionRequest {
+  PrepareRowDeleteRequest preparation = 1;
+  Checksum joined_response_sha256 = 2;
+  LanceReadObjectReceipt candidate_manifest = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  uint64 candidate_version = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+}
+
+message ObserveRowDeletionResult {
+  Checksum joined_response_sha256 = 1;
+  LanceObservedMutationManifest base = 2;
+  LanceObservedMutationManifest candidate = 3;
+  LanceReadObjectReceipt transaction = 4;
+  repeated uint64 removed_stable_ids = 5;
+  bool sdk_joined = 6;
+}
+
+message LanceObservedSchemaField {
+  int32 field_id = 1;
+  int32 parent_field_id = 2;
+  string name = 3;
+  Checksum semantic_sha256 = 4;
+}
+
+message LanceObservedMutationMember {
+  string relative_path = 1;
+  int64 bytes = 2; // -1 only when the format does not declare the byte size.
+}
+
+message LanceObservedMutationManifest {
+  uint64 version = 1;
+  uint64 rows = 2;
+  Checksum schema_sha256 = 3;
+  LanceReadObjectReceipt manifest = 4;
+  Checksum field_codec_sha256 = 5;
+  repeated LanceObservedSchemaField fields = 6;
+  repeated LanceObservedMutationMember members = 7;
+}
+
+message ObserveSchemaMutationResult {
+  Checksum joined_response_sha256 = 1;
+  LanceObservedMutationManifest base = 2;
+  LanceObservedMutationManifest candidate = 3;
+  LanceReadObjectReceipt transaction = 4;
+  oneof change {
+    LanceRenameField rename_field = 5;
+    LanceDropField drop_field = 6;
+    LanceAddNullableField add_nullable_field = 8;
+  }
+  bool sdk_joined = 7;
+}
+
+message LanceBlobPlanRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  LanceBlobSelection selection = 7;
+  LanceOssBlobReadTarget original_oss_blob_target = 8;
+}
+message LanceBlobReadRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  LanceBlobSelection selection = 7;
+  LanceBlobPlanResult original_plan = 8;
+  LanceReadObjectReceipt payload = 9;
+  uint64 range_offset = 10;
+  uint32 range_length = 11;
+  LanceOssBlobReadTarget original_oss_blob_target = 12;
+}
+message LanceBlobReadResult {
+  Checksum selection_sha256 = 1;
+  Checksum plan_sha256 = 2;
+  uint64 range_offset = 3;
+  bytes data = 4;
+  uint64 blob_size = 5;
+  bool eof = 6;
+  bool sdk_joined = 7;
+}
+
+// Bounded, pre-publication observation of one official SDK managed Blob CREATE.
+// No object payloads, local paths, authority tokens, or provider PUT receipts.
+// No part of this message moves a catalog head or authorizes a write.
+// Original accepted managed Blob APPEND base. Identical full retained
+// membership is independently reopened by the stage and candidate observer.
+// This is evidence selected by the existing source owner, not a new grant.
+message LanceBlobAppendBase {
+  AcceptedSourceSnapshotRef snapshot = 1;
+  LancePartitionReadReceipts receipts = 2;
+  uint64 rows = 3;
+  bytes semantic_schema_sha256 = 4;
+  optional int32 blob_field_id = 5;
+  bytes field_rows_sha256 = 6; // Original independently observed stable-row media facts.
+}
+
+// Original elected input set reopened from the write and task journals.
+// Its canonical bytes bind the V269 stage dispatch to the actual receipts.
+message LanceBlobStageInputRequest {
+  bytes publication_intent_sha256 = 1;
+  bytes transaction_uuid = 2;
+  uint64 timestamp_nanos = 3;
+  uint64 stage_bytes = 4;
+  uint64 metadata_bytes = 5;
+  OriginalArrowInputAllocation allocation = 6;
+  repeated LanceOriginalArrowInputFragment winners = 7;
+  uint64 rows = 8;
+  uint64 input_object_bytes = 9;
+  // Absent for original CREATE; APPEND requires this exact accepted cohort.
+  LanceBlobAppendBase append_base = 10;
+}
+
+// Private control of an already-issued V269 stage. PREPARE alone includes
+// the original input; OBSERVE and RETIRE never reopen the original producers.
+message LanceBlobStageControlRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  uint64 deadline_epoch_ms = 6;
+  string invocation_id = 7;
+  bytes request_sha256 = 8;
+  bytes publication_intent_sha256 = 9;
+  LanceBlobStageInputRequest input = 10;
+  bytes retirement_response_sha256 = 11;
+  string dataset_uri = 12;
+  bytes exact_revision_scope_sha256 = 13;
+}
+message LanceBlobStageControlResult {
+  enum State {
+    UNSPECIFIED = 0;
+    PRESENT = 1;
+    ABSENT = 2;
+    RETIRED = 3;
+    ACKNOWLEDGED = 4;
+  }
+  string invocation_id = 1;
+  bytes request_sha256 = 2;
+  State state = 3;
+  LanceBlobStageInventory inventory = 4;
+}
+
+// Member PUT always follows the durable original START. OBSERVE returns only
+// the actual Worker-held acknowledgement; VERIFY opens the retained exact version.
+message LanceBlobStageMemberRequest {
+  LanceBlobStageControlRequest stage = 1;
+  uint32 ordinal = 2;
+  LanceBlobStageInventory.Member member = 3;
+  bytes inventory_sha256 = 4;
+  ExactObjectRevisionRef acknowledged_revision = 5;
+}
+message LanceBlobStageMemberResult {
+  enum State {
+    UNSPECIFIED = 0;
+    ABSENT = 1;
+    ACKNOWLEDGED = 2;
+    VERIFIED = 3;
+  }
+  string invocation_id = 1;
+  bytes request_sha256 = 2;
+  uint32 ordinal = 3;
+  State state = 4;
+  ExactObjectRevisionRef revision = 5;
+  bytes sha256 = 6;
+}
+
+// Candidate observation is independent of the original retired local stage.
+// Every object is an actual independently verified immutable provider receipt.
+// It proves a read closure; it does not activate an accepted catalog snapshot.
+message LanceBlobCandidateSelection {
+  LanceBlobStageInventory inventory = 1;
+  LanceReadObjectReceipt manifest = 2;
+  LanceReadObjectReceipt transaction = 3;
+  repeated LanceReadObjectReceipt data_and_media = 4;
+  bytes retirement_response_sha256 = 5;
+  uint64 metadata_budget_bytes = 6;
+  // Independent observation also reopens the same original accepted parent.
+  LanceBlobAppendBase append_base = 7;
+  // Independent observer proves the appended row against the original input range witness.
+  OriginalArrowRetainedMediaInput retained_media = 8;
+}
+// The candidate observation has a separate existing source invocation owner.
+message LanceBlobObserverInvocation {
+  string invocation_id = 1;
+  bytes request_sha256 = 2;
+  WorkerExecutionIdentity target_worker = 3;
+}
+message LanceBlobCandidateObserveRequest {
+  LanceBlobStageControlRequest stage = 1;
+  LanceBlobCandidateSelection selection = 2;
+  LanceBlobObserverInvocation original_observer = 3;
+}
+message LanceBlobCandidateObserveResult {
+  bytes selection_sha256 = 1;
+  bytes inventory_sha256 = 2;
+  bytes physical_schema_sha256 = 3;
+  bytes semantic_schema_sha256 = 4;
+  reserved 5;
+  reserved "media_rows_sha256";
+  uint64 rows = 6;
+  bool sdk_joined = 7;
+  message FieldRows {
+    // SDK manifest field ID is not a schema ordinal; zero is valid.
+    optional int32 field_id = 1;
+    bytes rows_sha256 = 2;  // Original stable-row fact framing for this field.
+  }
+  // One independent seal per original inventory field, in original schema order.
+  repeated FieldRows field_rows = 8;
+  LanceBlobObserverInvocation original_observer = 9;
+}
+
+message LanceBlobStageInventory {
+  message Member {
+    enum Role {
+      UNSPECIFIED = 0;
+      MANIFEST = 1;
+      TRANSACTION = 2;
+      DATA = 3;
+      MEDIA = 4;
+    }
+    Role role = 1;
+    string relative_path = 2;
+    uint64 size_bytes = 3;
+    bytes sha256 = 4;
+  }
+  bytes publication_intent_sha256 = 1;
+  bytes transaction_uuid = 2;  // RFC 4122 network order
+  uint64 timestamp_nanos = 3;
+  bytes inventory_sha256 = 4;  // SDK lease v1 framing, independent of protobuf serialization
+  bytes physical_schema_sha256 = 5;
+  bytes semantic_schema_sha256 = 6;
+  reserved 7;
+  reserved "blob_field_id";
+  uint64 version = 8;
+  uint64 rows = 9;
+  uint64 total_bytes = 10;
+  // SDK bytewise path order = original member ordinal; at most 256 outputs plus two metadata files.
+  repeated Member members = 11;
+  // Stable official field IDs in the exact original manifest schema order.
+  // The existing qualified publication producer still requires one field.
+  repeated int32 blob_field_ids = 12;
+}
+
+message PrepareRealtimeEventInitializationRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  LanceMutationSource source = 3;
+  LanceReadObjectReceipt base_transaction = 4;
+  string execution_id = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+  uint64 stage_bytes = 9;
+  string target_worker_id = 10;
+  WorkerExecutionIdentity target_worker = 11;
+}
+
+message PrepareRealtimeEventInitializationResult {
+  bytes transaction_bytes = 1;
+  Checksum manifest_sha256 = 2;
+  uint64 new_version = 3;
+  bool sdk_joined = 4;
+  LanceMutationCandidate candidate = 5;
+  string event_store_incarnation = 6;
+}
+
+// An independently admitted read-only reopen of the original two provider receipts.
+message ObserveRealtimeEventInitializationRequest {
+  PrepareRealtimeEventInitializationRequest preparation = 1;
+  Checksum joined_response_sha256 = 2;
+  LanceReadObjectReceipt candidate_manifest = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  string event_store_incarnation = 5;
+  ExecutionOwnerIdentity execution_owner = 6;
+  uint64 control_epoch = 7;
+  uint64 deadline_epoch_ms = 8;
+  string target_worker_id = 9;
+  WorkerExecutionIdentity target_worker = 10;
+}
+
+message ObserveRealtimeEventInitializationResult {
+  Checksum joined_response_sha256 = 1;
+  Checksum original_manifest_sha256 = 2;
+  Checksum candidate_manifest_sha256 = 3;
+  LanceReadObjectReceipt candidate_transaction = 4;
+  uint64 version = 5;
+  string event_store_incarnation = 6;
+  bool sdk_joined = 7;
+}
+
+// Manifest-only read plan, subordinate to the original retained query owner.
+// The SDK reports requirements, never authorization or new object revisions.
+message LanceOfficialIndexReadPlanRequest {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  LancePartitionReadReceipts manifest_only = 2;
+  optional int32 field_id = 3;
+  repeated string physical_projection = 4;
+  uint64 deadline_epoch_ms = 5;
+  uint64 metadata_budget_bytes = 6;
+  LanceOfficialIndexSpec spec = 7;
+}
+
+message LanceOfficialIndexReadPlanResult {
+  AcceptedSourceSnapshotRef accepted_snapshot = 1;
+  optional int32 field_id = 2;
+  bytes segment_uuid = 3;
+  uint64 physical_rows = 4;
+  repeated string physical_projection = 5;
+  repeated LancePartitionObjectRequirement objects = 6;
+  bool sdk_joined = 7;
+  string field_name = 8;
+  LanceOfficialIndexSpec spec = 9;
+  bytes index_details_sha256 = 10;
+}
+
+message LanceOfficialIndexReadControlRequest {
+  CatalogExecutionBinding catalog = 1;
+  SecurityContext security = 2;
+  string execution_id = 3;
+  ExecutionOwnerIdentity execution_owner = 4;
+  uint64 control_epoch = 5;
+  LanceOfficialIndexReadPlanRequest plan = 6;
+  string target_worker_id = 7;
+  WorkerExecutionIdentity target_worker = 8;
+}
+

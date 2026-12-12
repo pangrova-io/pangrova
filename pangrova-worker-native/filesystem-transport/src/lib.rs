@@ -1,0 +1,20 @@
+//! Format-neutral exact original version transport. This crate deliberately
+//! has no Lance, Arrow, table format or Catalog admission dependency. The
+//! caller supplies an already scoped official provider, immutable receipt,
+//! and owns the task and joined-call lifecycle. One Cargo graph is resolved
+//! by the Native archive, without another signer or runtime.
+mod exact_range_policy;
+mod exact_s3_transport;
+mod exact_version_range;
+
+pub use exact_range_policy::{ExactStatFailure, ExactVersionStat, MAX_RANGE_BYTES};
+pub use exact_s3_transport::{client as s3_http_client, require_s3_scope};
+pub use exact_version_range::ExactVersionReader;
+
+mod runtime;
+pub mod ffi;
+pub use runtime::{runtime, shutdown};
+
+mod s3_session;
+pub use s3_session::{S3Session, location};
+pub mod payload;

@@ -137,6 +137,13 @@ std::vector<uint8_t> serializeTaskStatus(
     *status.mutable_error() = *lifecycle.error;
   }
   if (finished) {
+    // This checksum is the exact closed SDK staging manifest bytes returned to
+    // the original Native write producer; it does not claim catalog visibility.
+    if (auto digest = executor.writeOutputMetadataDigest()) {
+      auto* manifest = status.mutable_output_manifest_checksum();
+      manifest->set_algorithm(protocol::v2::Checksum::ALGORITHM_SHA256);
+      manifest->set_digest(*digest);
+    }
     // Output staging can finish just before cancellation wins the terminal race.
     // Only the successful task state authorizes publication of those outputs.
     if (auto artifact_report = executor.artifactWorkReport(); artifact_report) {

@@ -107,6 +107,26 @@ class ScheduleTest {
     }
 
     @Test
+    void successWithPendingDependencyPreservesPublicationAndRequestsNewWindow() {
+        Schedule claimed = Schedule.scheduled(OBJECT, LAG, NOW)
+                .claim("scheduler-1", NOW, Duration.ofSeconds(30));
+        Schedule succeeded = claimed.recordSuccessWithPendingDependency(LATER, LATER.plusMillis(1));
+        assertThat(succeeded.consecutiveFailures()).isZero();
+        assertThat(succeeded.lastSuccessAt()).contains(LATER);
+        assertThat(succeeded.nextDueAt()).contains(LATER.plusMillis(1));
+        assertThat(succeeded.lease()).isEmpty();
+        assertThat(succeeded.version()).isEqualTo(claimed.version() + 1);
+    }
+
+    @Test
+    void followupAtTheSameClockTickUsesADistinctDurableWindow() {
+        Schedule claimed = Schedule.scheduled(OBJECT, LAG, NOW)
+                .claim("scheduler-1", NOW, Duration.ofSeconds(30));
+        var succeeded = claimed.recordSuccessWithPendingDependency(NOW, NOW);
+        assertThat(succeeded.nextDueAt()).contains(NOW.plusNanos(1_000));
+    }
+
+    @Test
     void failureIncrementsBackoffCounterAndReleasesTheLease() {
         Schedule schedule = Schedule.scheduled(OBJECT, LAG, NOW)
                 .claim("scheduler-1", NOW, Duration.ofSeconds(30))

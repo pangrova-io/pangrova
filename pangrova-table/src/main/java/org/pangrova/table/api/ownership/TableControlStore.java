@@ -19,13 +19,26 @@ import java.util.UUID;
 @Internal
 public interface TableControlStore {
 
+    int MAX_PAGE_SIZE = 256;
+
     Optional<TableControlRecord> find(String catalog, String schema, String table);
 
     Optional<TableControlRecord> findById(UUID tableId);
 
+    /** Existing durable original CREATE intent protects its isolated name against ordinary re-registration. */
+    default boolean hasPendingOriginalCreate(UUID tableId) { return false; }
+
     List<TableControlRecord> listByCatalog(String catalog);
 
     List<TableControlRecord> listAll();
+
+    /** Reads at most limit persisted records in unsigned UUID byte order, strictly after the cursor. */
+    List<TableControlRecord> listAfter(Optional<UUID> after, int limit);
+
+    static int requirePageLimit(int limit) {
+        if (limit < 1 || limit > MAX_PAGE_SIZE) throw new IllegalArgumentException("page limit must be 1..256");
+        return limit;
+    }
 
     void save(TableControlRecord record);
 

@@ -32,7 +32,6 @@ import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.metadata.security.MetadataTableControlPolicyProjections;
 import org.pangrova.persistence.ai.postgresql.embedding.JdbcCurrentModelAuthority;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
-import org.pangrova.persistence.security.postgresql.policy.JdbcCurrentDirectRoleReader;
 import org.pangrova.persistence.workflow.postgresql.security.PostgresTableControlWriteAuthority;
 
 import javax.sql.DataSource;
@@ -52,7 +51,7 @@ final class IcebergServingReadFixture {
     private static JdbcManagedSourceCatalog authority(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
         return new JdbcManagedSourceCatalog(db, first.declaration().deployment(), ignored -> first.owner(),
-                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(new JdbcCurrentDirectRoleReader()),
+                new JdbcExecutionTransactionFence(), new JdbcCurrentModelAuthority(),
                 new PostgresTableControlWriteAuthority(new MetadataTableControlPolicyProjections()));
     }
 
@@ -135,6 +134,11 @@ final class IcebergServingReadFixture {
 
     static List<DataSplit> streamRetainedBatches(DataSource db,
             IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot) {
+        return streamRetainedBatches(db, first, snapshot, true);
+    }
+
+    static List<DataSplit> streamRetainedBatches(DataSource db,
+            IcebergWriteObjectAuthorityIntegrationTest.Fixture first, long snapshot, boolean expectRemaining) {
         var host = authority(db, first);
         var context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
@@ -157,7 +161,7 @@ final class IcebergServingReadFixture {
                     Constraint.EMPTY, SplitPlanningBudget.standard());
             try {
                 assertThat(source.getNextBatch(1)).hasSize(1);
-                assertThat(source.isFinished()).isFalse();
+                if (expectRemaining) assertThat(source.isFinished()).isFalse();
             } finally {
                 source.close();
             }
@@ -173,20 +177,33 @@ final class IcebergServingReadFixture {
     }
 
     static String observeVersion(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first) {
+        return observeVersion(db, first, Optional.empty());
+    }
+
+    static String observeVersion(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            Optional<ConnectorMaintenanceRun> noWork) {
         var host = authority(db, first);
         var context = new ConnectorContext() {
             @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
             @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
         };
         var properties = new HashMap<>(first.declaration().properties());
-        properties.put("native.storage.s3.access-key", "fixture");
-        properties.put("native.storage.s3.secret-key", "fixture");
+        String storage = "native.storage." + first.plan().provider().name().toLowerCase(java.util.Locale.ROOT);
+        properties.put(storage + ".access-key", "fixture");
+        properties.put(storage + ".secret-key", "fixture");
         var connector = new IcebergConnectorFactory().create("lake", properties, context);
         try {
             var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("owner", "lake",
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "maintenance-observation"));
             var metadata = connector.getMetadata(session);
             var handle = metadata.getTableHandle(session, new SchemaTableName("db", "docs"));
+            assertThat(metadata.supportsQualifiedWorkerCompaction(session, handle)).isTrue();
+            assertThat(metadata.requiresQualifiedWorkerCompaction(session, handle)).isFalse();
+            noWork.ifPresent(run -> assertThat(metadata.executeCompaction(session, Map.of("arg0", "db.docs"), run))
+                    .singleElement().satisfies(row -> {
+                        assertThat(row.getLong("files_compacted")).isZero();
+                        assertThat(row.getLong("files_produced")).isZero();
+                    }));
             return metadata.observeVersion(session, handle).orElseThrow().token();
         } finally {
             connector.shutdown();
@@ -240,6 +257,9 @@ final class IcebergServingReadFixture {
                     "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "historical-read"));
             var metadata = connector.getMetadata(session);
             if (verifyUnqualifiedRewrites) {
+                var current = metadata.getTableHandle(session, new SchemaTableName("db", "docs"));
+                assertThat(metadata.supportsQualifiedWorkerCompaction(session, current)).isTrue();
+                assertThat(metadata.requiresQualifiedWorkerCompaction(session, current)).isFalse();
                 assertThatThrownBy(() -> metadata.executeProcedure(session, "rewrite_manifests",
                         Map.of("arg0", "db.docs")))
                         .isInstanceOf(UnsupportedOperationException.class).hasMessageContaining("receipt-backed");
@@ -273,6 +293,42 @@ final class IcebergServingReadFixture {
         }
     }
 
+    /** Reopen the accepted exact metadata independently; this does not acquire a Dataset read owner. */
+    static List<DataSplit> acceptedRetainedSplits(DataSource db, IcebergWriteObjectAuthorityIntegrationTest.Fixture first,
+            long snapshot) {
+        var host = authority(db, first);
+        var context = new ConnectorContext() {
+            @Override public Optional<NativeDatasetControlPlane> nativeDatasetControlPlane() { return Optional.empty(); }
+            @Override public Optional<ManagedSourceCatalog> managedSourceCatalog() { return Optional.of(host); }
+        };
+        var session = DefaultConnectorSession.fromSessionContext(new MetadataSessionContext("reader", "lake",
+                "db", "UTC", "en", Map.of(), first.plan().tenant(), "", "retained-metadata"));
+        var observed = new java.util.ArrayList<List<DataSplit>>();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            var connector = new IcebergConnectorFactory().create("lake", first.declaration().properties(), context);
+            try {
+                var metadata = connector.getMetadata(session);
+                var bound = retainedSelection(metadata, session, snapshot);
+                assertThat(bound.handle().capabilities()).isEqualTo(IcebergTableHandle.RETAINED_READ_CAPABILITIES);
+                observed.add(drain(connector.getSplitManager().getBoundSplits(null, session, metadata, bound, null,
+                        Constraint.EMPTY, SplitPlanningBudget.standard()), 2));
+            } finally {
+                connector.shutdown();
+            }
+        }
+        assertThat(observed.get(1)).isEqualTo(observed.get(0));
+        return observed.get(0);
+    }
+
+    private static org.pangrova.connector.api.metadata.table.ConnectorReadSelection retainedSelection(
+            ConnectorMetadata metadata, ConnectorSession session, long snapshot) {
+        var found = metadata.discoverRead(session, new SchemaTableName("db", "docs"));
+        var selector = ((IcebergTableHandle) found.handle()).withSnapshotId(snapshot);
+        var bound = found.binder().bind(session, selector, ignored -> {});
+        metadata.validateReadBinding(session, bound);
+        return bound;
+    }
+
     private static List<DataSplit> drain(org.pangrova.connector.api.metadata.ConnectorSplitSource source,
             int batchSize) {
         var result = new java.util.ArrayList<DataSplit>();
@@ -291,7 +347,7 @@ final class IcebergServingReadFixture {
     private static void verifyDatasetOwners(DataSource db, ConnectorMetadata metadata, ConnectorSession session,
             long snapshot, org.pangrova.connector.api.metadata.table.TableIdentity identity, String fingerprint) {
         var ordinary = metadata.getRetainedSnapshotPinProvider(session).orElseThrow();
-        var pins = metadata.getRetainedSnapshotQualificationPinProvider(session).orElseThrow();
+        var pins = metadata.getDatasetSourceHoldPinProvider(session).orElseThrow();
         String token = Long.toString(snapshot);
         var first = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
         var second = SnapshotPinOwner.forTrainingDataset("2".repeat(64));
@@ -317,7 +373,14 @@ final class IcebergServingReadFixture {
                 .isTrue();
         assertThat(pins.revokeUnconfirmedRetainedSnapshot("lake", "db", "docs", token, second, identity))
                 .isTrue();
-        // The two callers share historical membership but have distinct terminal owner records.
+        // The independent generated-value owner can use the ordinary retained SPI on this
+        // already accepted publication. The old Dataset still requires its own qualification.
+        var generated = SnapshotPinOwner.forGeneratedValueGeneration("4".repeat(64));
+        ordinary.pinRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        ordinary.validateRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        ordinary.unpinRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        ordinary.unpinRetainedSnapshot("lake", "db", "docs", token, generated, identity);
+        // The callers share historical membership but have distinct terminal owner records.
         assertThatThrownBy(() -> pins.pinRetainedSnapshot("lake", "db", "docs", token, first, identity))
                 .hasMessageContaining("terminally revoked");
         // A possibly lost historical ordinary SDK acquisition is not declared released merely by
@@ -330,14 +393,15 @@ final class IcebergServingReadFixture {
                 .hasMessageContaining("terminally revoked");
         try (var connection = db.getConnection(); var owners = connection.prepareStatement("""
                 SELECT fingerprint,acquired,revoked_at IS NOT NULL FROM iceberg_retained_publication_owners
-                WHERE tenant_id=? AND owner_id IN (?,?,?) ORDER BY owner_id
+                WHERE tenant_id=? AND owner_id IN (?,?,?,?) ORDER BY owner_id
                 """)) {
             owners.setString(1, session.getProperties().get("tenant_id"));
             owners.setString(2, first.id());
             owners.setString(3, second.id());
             owners.setString(4, uncertain.id());
+            owners.setString(5, generated.id());
             try (var rows = owners.executeQuery()) {
-                for (boolean acquired : List.of(true, true, false)) {
+                for (boolean acquired : List.of(true, true, true, false)) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getString(1)).isEqualTo(fingerprint);
                     assertThat(rows.getBoolean(2)).isEqualTo(acquired);
@@ -346,7 +410,7 @@ final class IcebergServingReadFixture {
                 assertThat(rows.next()).isFalse();
             }
         } catch (java.sql.SQLException failure) {
-            throw new AssertionError("Cannot verify original Iceberg Dataset owner records", failure);
+            throw new AssertionError("Cannot verify original Iceberg retained source owner records", failure);
         }
     }
 
@@ -385,7 +449,11 @@ final class IcebergServingReadFixture {
         var identity = metadata.getTableIdentity(session, handle).orElseThrow();
         datasetPins.pinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
         datasetPins.validateRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        var generatedOwner = SnapshotPinOwner.forGeneratedValueGeneration("b".repeat(64));
+        datasetPins.pinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, generatedOwner, identity);
         datasetPins.unpinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, datasetOwner, identity);
+        datasetPins.validateRetainedSnapshot("lake", name.schema(), name.table(), snapshot, generatedOwner, identity);
+        datasetPins.unpinRetainedSnapshot("lake", name.schema(), name.table(), snapshot, generatedOwner, identity);
         var source = new SourceRef("iceberg", "lake", name.schema(), name.table());
         assertThat(materializations.capabilities(source).snapshotPin()).isTrue();
         var tenant = session.getProperties().get("tenant_id");

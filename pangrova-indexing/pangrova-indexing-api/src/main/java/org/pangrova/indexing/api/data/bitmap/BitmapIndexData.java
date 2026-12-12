@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.indexing.api.enums.IndexType;
 import org.pangrova.indexing.api.data.IndexData;
 
+import java.nio.ByteBuffer;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -31,6 +32,13 @@ public record BitmapIndexData(
     @Override
     public Map<Comparable<?>, byte[]> bitmaps() {
         return deepCopyBitmaps(bitmaps);
+    }
+
+    /** Independent read-only cursors without cloning any encoded bitmap payload. */
+    public Map<Comparable<?>, ByteBuffer> bitmapViews() {
+        var views = new LinkedHashMap<Comparable<?>, ByteBuffer>(bitmaps.size());
+        bitmaps.forEach((key, bytes) -> views.put(key, ByteBuffer.wrap(bytes).asReadOnlyBuffer()));
+        return Map.copyOf(views);
     }
 
     /** Tests key coverage without copying bitmap payloads. */

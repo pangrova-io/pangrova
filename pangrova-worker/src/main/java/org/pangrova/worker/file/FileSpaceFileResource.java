@@ -7,12 +7,12 @@ import org.pangrova.security.api.audit.AuditEventWriter;
 import org.pangrova.security.api.audit.AuditEvent;
 import org.pangrova.security.api.enums.AuditEventType;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -73,7 +73,8 @@ public final class FileSpaceFileResource implements AutoCloseable {
     private final LongSupplier clock;
     private final FileReadWatchdog reads;
     private final AuditEventWriter audit;
-    private final Map<String, ActiveUpload> multipartUploads = new ConcurrentHashMap<>();
+    private final FileMultipartSessions multipartUploads;
+    private final FileEndpointOperations operations = new FileEndpointOperations();
 
     /** Creates the endpoint, taking ownership of its factory; descriptors require the cluster secret. */
     public FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret, AuditEventWriter audit) {
@@ -88,6 +89,12 @@ public final class FileSpaceFileResource implements AutoCloseable {
 
     FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret,
             ObjectMapper mapper, LongSupplier clock, AuditEventWriter audit, FileReadWatchdog reads) {
+        this(accessors, signingSecret, mapper, clock, audit, reads, FileMultipartSessions.DEFAULT_INTERVAL);
+    }
+
+    FileSpaceFileResource(ObjectStoreAccessorFactory accessors, String signingSecret,
+            ObjectMapper mapper, LongSupplier clock, AuditEventWriter audit, FileReadWatchdog reads,
+            Duration multipartCleanupInterval) {
         if (signingSecret == null || signingSecret.isBlank()) {
             throw new IllegalArgumentException(
                     "File space endpoint requires a descriptor signing secret");
@@ -98,17 +105,19 @@ public final class FileSpaceFileResource implements AutoCloseable {
         this.clock = java.util.Objects.requireNonNull(clock, "clock");
         this.audit = java.util.Objects.requireNonNull(audit, "audit");
         this.reads = java.util.Objects.requireNonNull(reads, "reads");
+        this.multipartUploads = new FileMultipartSessions(accessors, clock, multipartCleanupInterval);
     }
 
     /** Releases the owned provider clients when the HTTP endpoint is destroyed or explicitly stopped. */
     @jakarta.annotation.PreDestroy
     @Override
     public void close() {
-        try (var ownedFactory = accessors) {
-            reads.close();
-        } finally {
-            multipartUploads.clear();
-        }
+        operations.closeAfterDrain(() -> {
+            multipartUploads.close();
+            try (var ownedFactory = accessors) {
+                reads.close();
+            }
+        });
     }
 
     /** Returns object metadata for a signed descriptor. */
@@ -168,10 +177,12 @@ public final class FileSpaceFileResource implements AutoCloseable {
         try {
             Response.ResponseBuilder response = readMetadata(read.stat(),
                     read.partial() ? Response.Status.PARTIAL_CONTENT : Response.Status.OK)
-                    .entity((jakarta.ws.rs.core.StreamingOutput) output -> {
+                    // Jersey invokes the writer after get() returns. Join only a writer that actually entered.
+                    .entity((jakarta.ws.rs.core.StreamingOutput) output -> operations.call(() -> {
                         deliver(read, output);
                         completed(checked, AuditEventType.FILE_DOWNLOADED, read.stat().size());
-                    });
+                        return null;
+                    }));
             if (read.partial()) {
                 long end = read.offset() + read.stat().size() - 1;
                 response.header("Content-Range", "bytes " + read.offset() + "-" + end + "/"
@@ -218,12 +229,14 @@ public final class FileSpaceFileResource implements AutoCloseable {
             @QueryParam("signature") String signature,
             @QueryParam("version") String version,
             @HeaderParam("If-Match") String ifMatch) {
-        FileAccessDescriptor checked = require(verified(descriptor, signature), "read");
-        FileStat stat = accessor(checked).head(location(checked), checked.path());
-        require(checked, "read");
-        FileReadPreconditions.check(stat, version, ifMatch);
-        completed(checked, AuditEventType.FILE_METADATA_READ, 0);
-        return readMetadata(stat, Response.Status.OK).build();
+        return operations.call(() -> {
+            FileAccessDescriptor checked = require(verified(descriptor, signature), "read");
+            FileStat stat = accessor(checked).head(location(checked), checked.path());
+            require(checked, "read");
+            FileReadPreconditions.check(stat, version, ifMatch);
+            completed(checked, AuditEventType.FILE_METADATA_READ, 0);
+            return readMetadata(stat, Response.Status.OK).build();
+        });
     }
 
     private static Response.ResponseBuilder readMetadata(FileStat stat, Response.Status status) {
@@ -251,11 +264,14 @@ public final class FileSpaceFileResource implements AutoCloseable {
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
     public MultipartSession beginMultipart(BeginMultipartRequest request) {
-        FileAccessDescriptor checked = verified(request.descriptor(), request.signature());
-        MultipartUpload upload = beginMultipart(checked, request.contentType());
-        long expiresAt = multipartUploads.get(upload.uploadId()).expiresAt();
-        return new MultipartSession(sessionToken(checked, upload.uploadId(), expiresAt),
-                request.descriptor(), request.signature(), MULTIPART_PART_SIZE, expiresAt);
+        return operations.call(() -> {
+            FileAccessDescriptor checked = verified(request.descriptor(), request.signature());
+            var active = startMultipart(checked, request.contentType());
+            MultipartUpload upload = active.upload();
+            long expiresAt = active.expiresAt();
+            return new MultipartSession(sessionToken(checked, upload.uploadId(), expiresAt),
+                    request.descriptor(), request.signature(), MULTIPART_PART_SIZE, expiresAt);
+        });
     }
 
     /** Accepts one part of an open multipart upload. */
@@ -310,22 +326,24 @@ public final class FileSpaceFileResource implements AutoCloseable {
     @Consumes(MediaType.APPLICATION_JSON)
     @Produces(MediaType.APPLICATION_JSON)
     public PresignedUrl presign(PresignRequest request) {
-        boolean read = request.read();
-        FileAccessDescriptor checked = require(
-                verified(request.descriptor(), request.signature()),
-                read ? "read" : "write");
-        long ttlSeconds = request.ttlSeconds() <= 0
-                ? DEFAULT_URL_TTL_SECONDS : Math.min(request.ttlSeconds(), MAX_URL_TTL_SECONDS);
-        long issuedAt = clock.getAsLong();
-        long remainingSeconds = Math.subtractExact(checked.expiresAtEpochMillis(), issuedAt) / 1000;
-        ttlSeconds = Math.min(ttlSeconds, remainingSeconds);
-        if (ttlSeconds <= 0) {
-            throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
-                    "File grant has insufficient lifetime for a provider URL");
-        }
-        var url = accessor(checked).presign(location(checked), checked.path(),
-                java.time.Duration.ofSeconds(ttlSeconds), read);
-        return admitProviderUrl(checked, url, clock.getAsLong());
+        return operations.call(() -> {
+            boolean read = request.read();
+            FileAccessDescriptor checked = require(
+                    verified(request.descriptor(), request.signature()),
+                    read ? "read" : "write");
+            long ttlSeconds = request.ttlSeconds() <= 0
+                    ? DEFAULT_URL_TTL_SECONDS : Math.min(request.ttlSeconds(), MAX_URL_TTL_SECONDS);
+            long issuedAt = clock.getAsLong();
+            long remainingSeconds = Math.subtractExact(checked.expiresAtEpochMillis(), issuedAt) / 1000;
+            ttlSeconds = Math.min(ttlSeconds, remainingSeconds);
+            if (ttlSeconds <= 0) {
+                throw new PangrovaException(PangrovaErrorCode.ACCESS_DENIED,
+                        "File grant has insufficient lifetime for a provider URL");
+            }
+            var url = accessor(checked).presign(location(checked), checked.path(),
+                    java.time.Duration.ofSeconds(ttlSeconds), read);
+            return admitProviderUrl(checked, url, clock.getAsLong());
+        });
     }
 
     static PresignedUrl admitProviderUrl(FileAccessDescriptor grant,
@@ -339,25 +357,31 @@ public final class FileSpaceFileResource implements AutoCloseable {
     }
 
     FileStat head(FileAccessDescriptor descriptor) {
-        FileAccessDescriptor checked = require(descriptor, "head");
-        FileStat stat = accessor(checked).head(location(checked), checked.path());
-        completed(checked, AuditEventType.FILE_METADATA_READ, 0);
-        return stat;
+        return operations.call(() -> {
+            FileAccessDescriptor checked = require(descriptor, "head");
+            FileStat stat = accessor(checked).head(location(checked), checked.path());
+            completed(checked, AuditEventType.FILE_METADATA_READ, 0);
+            return stat;
+        });
     }
 
     FileListing list(FileAccessDescriptor descriptor, String pageToken, int pageSize) {
-        FileAccessDescriptor checked = require(descriptor, "list");
-        FileListing result = accessor(checked).list(location(checked), checked.path(), pageToken, pageSize);
-        completed(checked, AuditEventType.FILE_LISTED, 0);
-        return result;
+        return operations.call(() -> {
+            FileAccessDescriptor checked = require(descriptor, "list");
+            FileListing result = accessor(checked).list(location(checked), checked.path(), pageToken, pageSize);
+            completed(checked, AuditEventType.FILE_LISTED, 0);
+            return result;
+        });
     }
 
     FileStat put(FileAccessDescriptor descriptor, long contentLength, String contentType,
             InputStream body) throws IOException {
-        FileAccessDescriptor checked = require(descriptor, "write");
-        FileStat stat = accessor(checked).put(location(checked), checked.path(), body, contentLength, contentType);
-        completed(checked, AuditEventType.FILE_UPLOADED, 0);
-        return stat;
+        return operations.call(() -> {
+            FileAccessDescriptor checked = require(descriptor, "write");
+            FileStat stat = accessor(checked).put(location(checked), checked.path(), body, contentLength, contentType);
+            completed(checked, AuditEventType.FILE_UPLOADED, 0);
+            return stat;
+        });
     }
 
     RangeRead read(FileAccessDescriptor descriptor, long offset, long length, String version)
@@ -367,14 +391,16 @@ public final class FileSpaceFileResource implements AutoCloseable {
 
     private RangeRead read(FileAccessDescriptor descriptor, Long offset, Long length,
             String version, String range, String ifMatch, String ifRange) throws IOException {
-        FileAccessDescriptor checked = require(descriptor, "read");
-        var reservation = reads.reserve();
-        try {
-            return openRange(checked, offset, length, version, range, ifMatch, ifRange, reservation);
-        } catch (IOException | RuntimeException | Error failure) {
-            reservation.close();
-            throw failure;
-        }
+        return operations.call(() -> {
+            FileAccessDescriptor checked = require(descriptor, "read");
+            var reservation = reads.reserve();
+            try {
+                return openRange(checked, offset, length, version, range, ifMatch, ifRange, reservation);
+            } catch (IOException | RuntimeException | Error failure) {
+                reservation.close();
+                throw failure;
+            }
+        });
     }
 
     private RangeRead openRange(FileAccessDescriptor checked, Long offset, Long length,
@@ -440,40 +466,54 @@ public final class FileSpaceFileResource implements AutoCloseable {
     }
 
     void delete(FileAccessDescriptor descriptor, String expectedVersion) {
-        FileAccessDescriptor checked = require(descriptor, "delete");
-        accessor(checked).delete(location(checked), checked.path(), expectedVersion);
-        completed(checked, AuditEventType.FILE_DELETED, 0);
+        operations.run(() -> {
+            FileAccessDescriptor checked = require(descriptor, "delete");
+            accessor(checked).delete(location(checked), checked.path(), expectedVersion);
+            completed(checked, AuditEventType.FILE_DELETED, 0);
+        });
     }
 
     MultipartUpload beginMultipart(FileAccessDescriptor descriptor, String contentType) {
+        return operations.call(() -> {
+            return startMultipart(descriptor, contentType).upload();
+        });
+    }
+
+    private FileMultipartSessions.ActiveUpload startMultipart(FileAccessDescriptor descriptor, String contentType) {
         FileAccessDescriptor checked = require(descriptor, "write");
-        evictExpired();
         MultipartUpload upload = accessor(checked).beginMultipart(
                 location(checked), checked.path(), contentType);
-        multipartUploads.put(upload.uploadId(),
-                new ActiveUpload(upload, checked, Math.addExact(clock.getAsLong(), MULTIPART_SESSION_MILLIS)));
-        return upload;
+        var active = new FileMultipartSessions.ActiveUpload(upload, checked,
+                Math.addExact(clock.getAsLong(), MULTIPART_SESSION_MILLIS));
+        multipartUploads.put(active);
+        return active;
     }
 
     UploadedPart uploadPart(FileAccessDescriptor descriptor, String uploadId, int partNumber,
             long length, InputStream body) throws IOException {
-        MultipartUpload upload = requireUpload(descriptor, uploadId);
-        return accessor(descriptor).uploadPart(upload, partNumber, body, length);
+        return operations.call(() -> {
+            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            return accessor(descriptor).uploadPart(upload, partNumber, body, length);
+        });
     }
 
     FileStat completeMultipart(FileAccessDescriptor descriptor, String uploadId,
             List<UploadedPart> parts) {
-        MultipartUpload upload = requireUpload(descriptor, uploadId);
-        FileStat stat = accessor(descriptor).completeMultipart(upload, parts);
-        forget(uploadId, upload.uploadId());
-        completed(descriptor, AuditEventType.FILE_UPLOADED, 0);
-        return stat;
+        return operations.call(() -> {
+            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            FileStat stat = accessor(descriptor).completeMultipart(upload, parts);
+            forget(uploadId, upload.uploadId());
+            completed(descriptor, AuditEventType.FILE_UPLOADED, 0);
+            return stat;
+        });
     }
 
     void abortMultipart(FileAccessDescriptor descriptor, String uploadId) {
-        MultipartUpload upload = requireUpload(descriptor, uploadId);
-        accessor(descriptor).abortMultipart(upload);
-        forget(uploadId, upload.uploadId());
+        operations.run(() -> {
+            MultipartUpload upload = requireUpload(descriptor, uploadId);
+            accessor(descriptor).abortMultipart(upload);
+            forget(uploadId, upload.uploadId());
+        });
     }
 
     /**
@@ -492,7 +532,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
         if (providerUploadId != null) {
             return new MultipartUpload(providerUploadId, location(checked), checked.path());
         }
-        ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
+        FileMultipartSessions.ActiveUpload active = uploadId == null ? null : multipartUploads.get(uploadId);
         if (active == null) {
             throw new PangrovaException(PangrovaErrorCode.FILE_UPLOAD_STATE_INVALID,
                     "Unknown or already finished multipart upload");
@@ -562,21 +602,9 @@ public final class FileSpaceFileResource implements AutoCloseable {
         }
     }
 
-    /** Cleans expired session parts; a transient abort failure retains its owner for a later retry. */
-    private void evictExpired() {
-        long now = clock.getAsLong();
-        multipartUploads.forEach((uploadId, active) -> {
-            if (active.expiresAt() > now) return;
-            try {
-                accessors.accessor(active.upload().location().profile()).abortMultipart(active.upload());
-                multipartUploads.remove(uploadId, active);
-            } catch (RuntimeException failure) {
-                LOG.warn("event=multipart_cleanup_pending failureType={}", failure.getClass().getSimpleName());
-            }
-        });
-    }
-
-    private record ActiveUpload(MultipartUpload upload, FileAccessDescriptor authority, long expiresAt) {
+    /** One ordinary bounded maintenance cycle, also used by deterministic lifecycle tests. */
+    FileMultipartSessions.CleanupResult cleanupExpiredMultipartUploads() {
+        return multipartUploads.cleanupExpired();
     }
 
     private void forget(String... uploadIds) {
@@ -584,7 +612,7 @@ public final class FileSpaceFileResource implements AutoCloseable {
             if (uploadId == null) {
                 continue;
             }
-            multipartUploads.remove(uploadId);
+            multipartUploads.forget(uploadId);
         }
     }
 

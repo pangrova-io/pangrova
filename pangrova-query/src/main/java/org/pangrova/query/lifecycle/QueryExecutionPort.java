@@ -31,11 +31,19 @@ public interface QueryExecutionPort extends QueryExecutionCleanup {
     /** Starts an admitted query and observes its closed outcome without retaining the submit thread. */
     CompletionStage<QueryDispatchOutcome> dispatchAsync(QueryStateMachine state, String sql, QuerySession session);
 
-    /** A server-owned non-SQL read admitted by the ordinary query lifecycle. */
+    /** A server-owned operation admitted through the ordinary query lifecycle. */
     @FunctionalInterface
-    interface AdmittedRead {
+    interface AdmittedOperation {
         CompletionStage<QueryDispatchOutcome> dispatch(QueryStateMachine state, QuerySession session);
     }
+
+    /** A server-owned non-SQL read. */
+    @FunctionalInterface
+    interface AdmittedRead extends AdmittedOperation {}
+
+    /** A server-authored write; no public API can supply this executable callback. */
+    @FunctionalInterface
+    interface AdmittedWrite extends AdmittedOperation {}
 
     /** Retires exact output column names after response construction. */
     List<String> removeColumnNames(String queryId);

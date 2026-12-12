@@ -1,5 +1,8 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
+import org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate;
 import static org.pangrova.common.validation.Preconditions.checkNotNull;
 
 /**
@@ -18,7 +21,36 @@ public record DmlWriteContext(
         org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable,
         String writeMode,
         java.util.List<String> partitionSpec,
-        java.util.Optional<WritePolicyObservation> policyObservation) {
+        java.util.Optional<WritePolicyObservation> policyObservation, DeleteMutationMode deleteMutationMode,
+        MergeMutationMode mergeMutationMode, java.util.Optional<OriginalRealtimeEventCreate> realtimeCreate) {
+
+    public DmlWriteContext(org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable, String writeMode,
+            java.util.List<String> partitionSpec, java.util.Optional<WritePolicyObservation> policyObservation,
+            DeleteMutationMode deleteMutationMode, MergeMutationMode mergeMutationMode) {
+        this(targetTable, writeMode, partitionSpec, policyObservation, deleteMutationMode, mergeMutationMode,
+                java.util.Optional.empty());
+    }
+
+    DmlWriteContext withRealtimeCreate(OriginalRealtimeEventCreate admission) {
+        if (realtimeCreate.isPresent()) {
+            throw new IllegalStateException("Realtime CREATE write context is already bound");
+        }
+        return new DmlWriteContext(targetTable, writeMode, partitionSpec, policyObservation,
+                deleteMutationMode, mergeMutationMode, java.util.Optional.of(admission));
+    }
+
+    public DmlWriteContext(org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable, String writeMode,
+            java.util.List<String> partitionSpec, java.util.Optional<WritePolicyObservation> policyObservation) {
+        this(targetTable, writeMode, partitionSpec, policyObservation, DeleteMutationMode.COPY_ON_WRITE,
+                MergeMutationMode.COPY_ON_WRITE);
+    }
+
+    public DmlWriteContext(org.pangrova.connector.api.metadata.table.QualifiedTableName targetTable, String writeMode,
+            java.util.List<String> partitionSpec, java.util.Optional<WritePolicyObservation> policyObservation,
+            DeleteMutationMode deleteMutationMode) {
+        this(targetTable, writeMode, partitionSpec, policyObservation, deleteMutationMode,
+                MergeMutationMode.COPY_ON_WRITE);
+    }
 
     public DmlWriteContext {
         checkNotNull(targetTable, "targetTable");
@@ -35,5 +67,14 @@ public record DmlWriteContext(
         }
         partitionSpec = java.util.List.copyOf(partitionSpec);
         policyObservation = java.util.Objects.requireNonNull(policyObservation, "policyObservation");
+        realtimeCreate = java.util.Objects.requireNonNull(realtimeCreate, "realtimeCreate");
+        deleteMutationMode = java.util.Objects.requireNonNull(deleteMutationMode, "deleteMutationMode");
+        mergeMutationMode = java.util.Objects.requireNonNull(mergeMutationMode, "mergeMutationMode");
+        if (mergeMutationMode == MergeMutationMode.ORDERED_ACTIONS && !"MERGE".equals(writeMode)) {
+            throw new IllegalArgumentException("Ordered-action mutation requires the original MERGE mode");
+        }
+        if (deleteMutationMode == DeleteMutationMode.MATCHED_ROWS && !"DELETE".equals(writeMode)) {
+            throw new IllegalArgumentException("Matched-row mutation requires the original DELETE mode");
+        }
     }
 }

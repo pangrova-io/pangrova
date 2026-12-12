@@ -1,0 +1,136 @@
+package org.pangrova.coordinator.query.execution.dispatch.dag;
+
+import java.util.Objects;
+import java.util.Optional;
+import java.util.function.BiPredicate;
+import java.util.function.Function;
+
+import org.pangrova.connector.api.index.SnapshotPinOwner;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
+import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.OriginalEquality;
+import org.pangrova.query.api.session.QuerySession;
+
+/**
+ * Late-bound authority for Native exact read-receipt planning. The coordinator
+ * process wires its Native control bootstrap after the query dispatcher is
+ * already built, so the resolver is bound afterwards and read per stage.
+ */
+public final class NativeReadReceiptPorts {
+    private volatile Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> resolver;
+    private volatile ScalarQualificationResolver scalarQualification;
+    private volatile OfficialQualificationResolver officialQualification;
+    private volatile BiPredicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source,
+            org.pangrova.coordinator.worker.WorkerInfo> paimonOssLogicalRead;
+
+    /** Independent release placement over the registered Worker inventory, not a new read permission. */
+    public synchronized void bindPrivatePaimonOssLogicalRead(
+            BiPredicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source,
+                    org.pangrova.coordinator.worker.WorkerInfo> placement) {
+        if (paimonOssLogicalRead != null) {
+            throw new IllegalStateException("Original Paimon OSS logical placement is already installed");
+        }
+        paimonOssLogicalRead = Objects.requireNonNull(placement);
+    }
+
+    boolean supportsPaimonOssLogicalRead(org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source source,
+            org.pangrova.coordinator.worker.WorkerInfo worker) {
+        var installed = paimonOssLogicalRead;
+        return installed != null && installed.test(source, worker);
+    }
+
+    /** Actual private host proof, not a credential or a new retained snapshot lease. */
+    public record ScalarQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+            SnapshotPinOwner originalPin, int fieldId, NativeDatasetReadReceiptPort.ScalarReadTarget worker) {
+        public ScalarQualification {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(publication);
+            Objects.requireNonNull(originalPin);
+            Objects.requireNonNull(worker);
+            if (fieldId < 0) throw new IllegalArgumentException("Missing original scalar field ID");
+        }
+    }
+
+    @FunctionalInterface
+    public interface ScalarQualificationResolver {
+        Optional<ScalarQualification> resolve(QuerySession query, AcceptedSourceSnapshot snapshot,
+                OriginalEquality predicate);
+    }
+
+    /** Explicit independently qualified host only. Normal application bootstrap never installs this resolver. */
+    public synchronized void bindPrivateScalarQualification(ScalarQualificationResolver authority) {
+        if (scalarQualification != null) throw new IllegalStateException("Scalar qualification already installed");
+        scalarQualification = Objects.requireNonNull(authority);
+    }
+
+    boolean hasScalarQualification() { return scalarQualification != null; }
+
+    Optional<ScalarQualification> scalarQualification(QuerySession query, AcceptedSourceSnapshot snapshot,
+            OriginalEquality equality) {
+        var current = scalarQualification;
+        if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
+        var result = current.resolve(query, snapshot, equality);
+        return result.filter(proof -> proof.owner() == query.queryAuthority().orElseThrow()
+                && !proof.owner().isClosed() && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
+    }
+
+    public record OfficialQualification(ConnectorQueryAuthority owner, SourceRetentionIdentity publication,
+            SnapshotPinOwner originalPin, NativeDatasetReadReceiptPort.OfficialReadTarget worker) {
+        public OfficialQualification {
+            Objects.requireNonNull(owner);
+            Objects.requireNonNull(publication);
+            Objects.requireNonNull(originalPin);
+            Objects.requireNonNull(worker);
+        }
+    }
+
+    @FunctionalInterface
+    public interface OfficialQualificationResolver {
+        Optional<OfficialQualification> resolve(QuerySession query, AcceptedSourceSnapshot snapshot,
+                org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent);
+    }
+
+    /** Explicit independent same-version ranked read host; ordinary bootstrap never installs. */
+    public synchronized void bindPrivateOfficialQualification(OfficialQualificationResolver authority) {
+        if (officialQualification != null) throw new IllegalStateException("Official ranked read already qualified");
+        officialQualification = Objects.requireNonNull(authority);
+    }
+
+    /** Retains the original pin/owner resolver while checking its enrolled selected-read process. */
+    public synchronized void bindPrivateOfficialQualification(OfficialQualificationResolver authority,
+            BiPredicate<org.pangrova.protocol.v2.LanceOfficialIndexSpec,
+                    NativeDatasetReadReceiptPort.OfficialReadTarget> qualifiedTarget) {
+        Objects.requireNonNull(authority);
+        Objects.requireNonNull(qualifiedTarget);
+        bindPrivateOfficialQualification((query, snapshot, intent) -> authority.resolve(query, snapshot, intent)
+                .filter(proof -> qualifiedTarget.test(intent.getSpec(), proof.worker())));
+    }
+
+    Optional<OfficialQualification> officialQualification(QuerySession query, AcceptedSourceSnapshot snapshot,
+            org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
+        var current = officialQualification;
+        if (current == null || query.queryAuthority().isEmpty()) return Optional.empty();
+        return current.resolve(query, snapshot, intent).filter(proof ->
+                proof.owner() == query.queryAuthority().orElseThrow() && !proof.owner().isClosed()
+                        && proof.publication().equals(SourceRetentionIdentity.from(snapshot)));
+    }
+
+    /** Private metadata capability only; no public Native read qualification follows from its existence. */
+    Optional<RealtimeEventHistoryAuthority.ReadPlanner> realtimeHistoryForCatalog(CatalogDescriptor catalog) {
+        return forCatalog(catalog).filter(RealtimeEventHistoryAuthority.ReadPlanner.class::isInstance)
+                .map(RealtimeEventHistoryAuthority.ReadPlanner.class::cast);
+    }
+
+    public void bind(Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authority) {
+        this.resolver = Objects.requireNonNull(authority, "authority must not be null");
+    }
+
+    public Optional<NativeDatasetReadReceiptPort> forCatalog(CatalogDescriptor catalog) {
+        var current = resolver;
+        return current == null ? Optional.empty() : current.apply(catalog);
+    }
+}

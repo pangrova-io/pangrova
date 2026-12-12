@@ -169,12 +169,8 @@ class WorkerBootstrapCapabilityAdvertisementTest {
     }
 
     private static CapabilityInventory.Builder actualInventory() {
-        try {
-            return CapabilityInventory.parseFrom(ActualNativeCatalogue.bytes()).toBuilder()
-                    .clearCapabilities().clearModels();
-        } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Actual Native catalogue exporter artifact is malformed", failure);
-        }
+        return ActualNativeCatalogue.inventory().toBuilder()
+                .clearCapabilities().clearModels();
     }
 
     private static NativeFunctionConfig functionConfig() {

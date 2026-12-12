@@ -4,11 +4,13 @@
 
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 
 #include "engine/memory/PangrovaArbitrator.h"
 #include "engine/memory/BlockAllocationListener.h"
 #include "engine/memory/MemoryPressure.h"
+#include "velox/common/memory/SharedArbitrator.h"
 
 // AsyncDataCache for memory pressure signaling and cache stats.
 #include "engine/compat/NativeFeatureDetection.h"
@@ -59,8 +61,13 @@ VeloxMemoryGovernor::VeloxMemoryGovernor(
     // Production path: PangrovaArbitrator delegates to Java via Listener chain.
     pangrova::memory::PangrovaArbitrator::registerFactory(listener_);
     options.arbitratorKind = pangrova::memory::PangrovaArbitrator::kKind;
+  } else {
+    // The embedded runtime has no Java grant listener. Select the Velox arbitrator
+    // explicitly so bounded query pools can reclaim and spill under pressure.
+    static std::once_flag register_shared;
+    std::call_once(register_shared, facebook::velox::memory::SharedArbitrator::registerFactory);
+    options.arbitratorKind = "SHARED";
   }
-  // else: test-only path — uses Velox default SharedArbitrator (no JNI).
 
   // Isolated Velox MemoryManager initialization.
   // See initVeloxMemoryManagerSingleton() for upgrade guide.
@@ -172,14 +179,14 @@ void VeloxMemoryGovernor::signalMemoryPressure(
   }
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   if (usage_percent >= pangrova::memory::kPressureThresholdHigh) {
-    // Shrink 25% of the backing store capacity to relieve memory pressure.
-    // SSD-backed: shrink SSD cache by 25%.
-    // RAM-only: shrink RAM cache by 25% of its max capacity.
-    // Note: shrink(0) is a no-op for RAM-only caches in Velox, so we must
-    // pass a meaningful byte count to actually free memory.
-    int64_t shrink_bytes = cache->ssdCache()
-        ? cache->ssdCache()->maxBytes() / 4
-        : static_cast<int64_t>(cache->allocator()->capacity()) / 4;
+    // Velox AsyncDataCache::shrink evicts RAM and unmaps allocator pages,
+    // even when it has an SSD backing store. Keep the original 25% memory
+    // pressure policy, using the actual shared RAM allocator capacity.
+    const auto capacity = cache->allocator()->capacity();
+    const auto shrink_bytes = capacity / 4;
+    if (shrink_bytes <= 0) {
+      return;
+    }
     cache->shrink(shrink_bytes);
     std::cerr << "level=INFO event=memory_pressure_cache_shrink"
               << " usage_percent=" << usage_percent

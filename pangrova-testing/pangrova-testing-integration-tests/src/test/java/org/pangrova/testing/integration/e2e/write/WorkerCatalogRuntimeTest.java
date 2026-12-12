@@ -127,6 +127,23 @@ class WorkerCatalogRuntimeTest extends NativeWriteLifecycleTestBase {
     }
 
     @Test
+    void schemaLeaseContainsOnlyTheVerifiedDeploymentAndHoldsItsLifetime() {
+        var binding = CatalogExecutionBindingFactory.from(metadataBootstrap.catalogRegistry()
+                .getCatalog(DATASET).getDescriptor());
+        var security = authenticatedRequest().getSecurity();
+        try (var fixture = runtimeFixture(coordinatorUrl())) {
+            var runtime = fixture.runtime();
+            try (var lease = runtime.leaseSchema(binding, security)) {
+                assertThat(lease.storageBinding()).isEqualTo(org.pangrova.protocol.v2.ObjectStoreExecutionBinding
+                        .newBuilder().setTenantId(security.getTenantId()).setCatalog(binding).build());
+                assertThat(runtime.cachedCatalogRevisionCount()).isZero();
+                assertThatThrownBy(runtime::close).isInstanceOf(IllegalStateException.class);
+            }
+            runtime.close();
+        }
+    }
+
+    @Test
     void failedStorageInitializationReleasesCreatedConnector() {
         var descriptor = metadataBootstrap.catalogRegistry().getCatalog(INVALID_STORAGE).getDescriptor();
         try (var fixture = runtimeFixture(coordinatorUrl())) {

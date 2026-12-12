@@ -1,6 +1,10 @@
 package org.pangrova.persistence.catalog.postgresql.catalog;
 
 import org.pangrova.metadata.api.catalog.CatalogDescriptor;
+import org.pangrova.metadata.api.catalog.CatalogArtifactProfileReference;
+import org.pangrova.connector.api.enums.RoutePolicy;
+import org.pangrova.connector.api.enums.WarehouseRoute;
+import org.pangrova.connector.api.metadata.ConnectorStorageContract;
 import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.junit.jupiter.api.BeforeAll;
@@ -92,6 +96,61 @@ class PostgresCatalogDeploymentRepositoryTest {
         assertThatThrownBy(() -> store.seedCatalog(proposed)).hasMessageContaining("belongs to SQL");
         assertThat(store.findStartupSeed(original.name())).isEmpty();
         assertThat(store.getCatalogDescriptor(original.name())).isEmpty();
+    }
+
+    @Test
+    void declaredArtifactProfileIsBoundToExactCatalogRevision() {
+        verifyArtifactProfileHistory(store);
+    }
+
+    static void verifyArtifactProfileHistory(PostgresCatalogDeploymentRepository repository) {
+        var original = seed("artifact_profile_history", "s3://artifacts/warehouse");
+        repository.saveCatalogDescriptor(original);
+        var id = java.util.UUID.fromString("88b9c9e9-2231-490a-a300-c39027a728c7");
+        var props = new java.util.HashMap<>(original.properties());
+        props.put(CatalogArtifactProfileReference.NAME, "media_profile");
+        props.put(CatalogArtifactProfileReference.INCARNATION, id.toString());
+        props.put(CatalogArtifactProfileReference.REVISION, "7");
+        var successor = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
+                props, original.comment(), original.allowedTenants(), original.incarnationId(), 2);
+        repository.saveCatalogDescriptor(successor);
+        var exact = repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 2)
+                .orElseThrow().artifactProfileReference();
+        assertThat(exact).contains(new CatalogArtifactProfileReference("media_profile", id, 7));
+        assertThat(repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 1)
+                .orElseThrow().artifactProfileReference()).isEmpty();
+        assertThat(repository.getCatalogDescriptor(original.name()).orElseThrow().artifactProfileReference())
+                .isEqualTo(exact);
+    }
+
+    @Test
+    void sealedSuccessorAndStartupSeedPreserveExactHistoricalIdentity() {
+        verifySealedRevisions(store);
+    }
+
+    static void verifySealedRevisions(PostgresCatalogDeploymentRepository repository) {
+        var original = seed("sealed_successor", "warehouse");
+        repository.saveCatalogDescriptor(original);
+        var contract = new ConnectorStorageContract(original.provider(), 1, Map.of(
+                WarehouseRoute.S3,
+                RoutePolicy.REQUIRE_STANDARD_BINDING,
+                WarehouseRoute.OSS, RoutePolicy.VALIDATE_ONLY,
+                WarehouseRoute.OTHER, RoutePolicy.VALIDATE_ONLY));
+        var successor = new CatalogDescriptor(original.name(), original.type(), original.provider(), original.state(),
+                original.properties(), original.comment(), original.allowedTenants(), original.incarnationId(), 2)
+                .withStorageContract(contract);
+        repository.saveCatalogDescriptor(successor);
+        assertThat(repository.getCatalogDescriptor(original.name())).contains(successor);
+        assertThat(repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 1))
+                .contains(original);
+        assertThat(repository.findCatalogDescriptorRevision(original.name(), original.incarnationId(), 2))
+                .contains(successor);
+
+        var startup = seed("sealed_startup", "warehouse").withStorageContract(contract);
+        assertThat(repository.seedCatalog(startup)).isTrue();
+        assertThat(repository.findStartupSeed(startup.name())).contains(startup);
+        assertThat(repository.getCatalogDescriptor(startup.name())).contains(startup);
+        assertThat(repository.seedCatalog(startup)).isFalse();
     }
 
     private static CatalogDescriptor seed(String name, String location) {

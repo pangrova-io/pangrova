@@ -50,6 +50,39 @@ class GeneratedColumnMutationRewriteTest {
     }
 
     @Test
+    void canonicalSynchronousInsertObservesTheSameNativeTargetAndOrderedInputs() {
+        for (String sql : List.of(
+                "INSERT INTO documents (id, tenant, title, body) VALUES (1, 1, 'a', 'b')",
+                "INSERT INTO documents (id, tenant, title, body) SELECT id, tenant, body, title FROM source_rows")) {
+            var compiler = GeneratedMutationFixture.queryCompiler(GeneratedMutationFixture.definition());
+            var planned = compiler.compileToPlannedQuery(sql);
+            var input = planned.observeWriteInput(compiler);
+            var serialized = input.serialized();
+            var proof = input.synchronousInsert().orElseThrow();
+            assertThat(proof.declaration()).isEqualTo(planned.dmlWriteTarget().orElseThrow().declaration().orElseThrow());
+            assertThat(proof.planSha256()).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(
+                    serialized.planBytes()));
+            var fragmented = compiler.fragmentQueryForCluster(planned, 8, ignored -> 4, true);
+            assertThat(fragmented.transfers()).isEmpty();
+            assertThat(fragmented.stages()).singleElement().satisfies(stage -> {
+                assertThat(stage.stageId()).isZero();
+                assertThat(stage.parallelism()).isEqualTo(1);
+                var actualStage = stage.fragment().compileStagePlan(compiler, planned.columnNames());
+                assertThat(actualStage.plan().toByteArray()).isEqualTo(serialized.planBytes());
+                assertThat(actualStage.aiInvocationHints()).isEqualTo(serialized.aiInvocationHints());
+            });
+            assertThat(proof.targets()).singleElement().satisfies(target -> {
+                assertThat(target.column()).isEqualTo("vector");
+                assertThat(target.ordinal()).isEqualTo(4);
+                assertThat(target.vectorDimension()).isEqualTo(3);
+                assertThat(target.sourceOrdinals()).containsExactly(2, 3);
+                assertThat(target.invocationId()).isEqualTo(serialized.aiInvocationHints().get(0).invocationId());
+                assertThat(target.logicalModelName()).isEqualTo("embedding_model");
+            });
+        }
+    }
+
+    @Test
     void updateReadsSimultaneousNewAssignmentsNotSequentiallyReplacedValues() {
         var modify = GeneratedMutationFixture.plan("UPDATE documents SET title = body, body = title WHERE id = 1");
         var project = (LogicalProject) modify.getInput();

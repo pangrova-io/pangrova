@@ -2,7 +2,7 @@ package org.pangrova.ai.worker.invocation;
 
 import org.pangrova.ai.api.enums.AiExecutionMode;
 import org.pangrova.ai.api.enums.AiOperation;
-import org.pangrova.ai.worker.governance.observer.AiInvocationObserver;
+import org.pangrova.ai.api.invocation.AiInvocationObserver;
 import org.pangrova.ai.worker.governance.AiInvocationAuthorizer;
 import org.pangrova.ai.api.model.AiModelIdentity;
 import org.pangrova.ai.api.invocation.AiInvocationRequest;
@@ -68,8 +68,13 @@ final class GovernedAiTestModels implements AutoCloseable {
     EmbeddingProvider embedding() { return registry.resolveEmbedding("embed"); }
 
     AiInvocationService service(AiInvocationAuthorizer authorizer, AiInvocationObserver observer) {
+        return service(authorizer, observer, registry::bindingContract);
+    }
+
+    AiInvocationService service(AiInvocationAuthorizer authorizer, AiInvocationObserver observer,
+            org.pangrova.ai.worker.provider.ModelBindingAuthority bindingAuthority) {
         return new AiInvocationService(registry::resolveInference, registry::resolveEmbedding,
-                registry::resolveReranking, authorizer, observer);
+                registry::resolveReranking, authorizer, observer, bindingAuthority);
     }
 
     AiExecutionContext context(String taskId) {
@@ -131,6 +136,8 @@ final class GovernedAiTestModels implements AutoCloseable {
                         org.pangrova.protocol.v2.VersionedRef.newBuilder().setId(binding.modelId())
                                 .setVersion(binding.modelVersion()).setSignatureSha256(
                                         com.google.protobuf.ByteString.copyFrom(binding.modelSignatureSha256())))
+                        .setBindingContractSha256(com.google.protobuf.ByteString
+                                .copyFrom(binding.modelBindingContractSha256()))
                         .setOutputType(output).setRequestLimits(org.pangrova.protocol.v2.ModelRequestLimits.newBuilder()
                                 .setMaxInputTokens(1000).setMaxOutputTokens(500).setMaxRequestBytes(262144).setMaxResponseBytes(1048576)))
                 .setExecutionPolicy(org.pangrova.protocol.v2.ExecutionPolicy.newBuilder().setIdempotencyKey(binding.idempotencyBase()))
@@ -143,7 +150,9 @@ final class GovernedAiTestModels implements AutoCloseable {
     BoundAiInvocation binding(AiOperation operation, String taskId, long calls) {
         String name = operation == AiOperation.EMBEDDING ? "embed" : "chat";
         var model = registry.models().stream().filter(value -> value.name().equals(name)).findFirst().orElseThrow();
-        return new BoundAiInvocation("operator-" + name, name, model.version(), AiModelIdentity.signatureSha256(model),
+        return new BoundAiInvocation("operator-" + name, name, model.version(),
+                AiModelIdentity.signatureSha256(model),
+                registry.bindingContract(name, operation),
                 operation, "query-a:stage-a:" + taskId + ":operator-" + name,
                 REQUEST_LIMITS, 2, calls, 32, 2097152, 8388608, 0,
                 operation == AiOperation.EMBEDDING ? 384 : 0);

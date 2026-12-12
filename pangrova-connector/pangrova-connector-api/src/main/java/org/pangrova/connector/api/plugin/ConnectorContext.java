@@ -2,6 +2,7 @@ package org.pangrova.connector.api.plugin;
 
 import org.pangrova.common.api.annotation.Stable;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 
 import java.util.Optional;
 
@@ -15,6 +16,11 @@ import java.util.Optional;
 public interface ConnectorContext {
     /** Metadata-only Native control port, present only in the catalog owner process. */
     Optional<NativeDatasetControlPlane> nativeDatasetControlPlane();
+
+    /** Independently qualified metadata-only external registration, unavailable by default. */
+    default Optional<ExternalSourceRegistrationService> externalSourceRegistration() {
+        return Optional.empty();
+    }
 
     /** Sole durable source authority, available only in the catalog owner process. */
     default Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> managedSourceCatalog() {

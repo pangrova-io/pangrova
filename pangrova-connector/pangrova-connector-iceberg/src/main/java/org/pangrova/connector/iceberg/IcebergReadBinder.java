@@ -7,6 +7,7 @@ import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableMetadataParser;
 import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -15,6 +16,7 @@ import org.pangrova.connector.iceberg.handle.IcebergFileTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergPartitionTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergManifestTableHandle;
 import org.pangrova.connector.iceberg.handle.IcebergTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
@@ -118,7 +120,8 @@ final class IcebergReadBinder {
                 Optional.ofNullable(snapshot).map(Snapshot::snapshotId),
                 readSchema.schemaJson(), partitionSpecJson,
                 capturedMetadata.formatVersion(), properties, handle.readMode(), handle.fromSnapshotId(),
-                handle.toSnapshotId(), handle.pushedLimit());
+                handle.toSnapshotId(), handle.pushedLimit(), capturedMetadata.metadataFileLocation(),
+                TableMetadataParser.toJson(capturedMetadata));
         TableStatistics statistics = snapshot == null ? new TableStatistics(0, 0, 0, Map.of())
                 : IcebergStatisticsCollector.planningStatistics(snapshot, table, bound, schema);
         var physicalOwner = physicalOwner(capturedMetadata, bound, schemaIdentity.isPresent());
@@ -143,11 +146,7 @@ final class IcebergReadBinder {
     }
 
     static TableVersionToken currentVersion(TableMetadata metadata) {
-        Snapshot current = metadata.currentSnapshot();
-        return TableVersionToken.of("ICEBERG", metadata.uuid(),
-                current == null ? "EMPTY" : Long.toString(current.snapshotId()),
-                current == null ? "0" : Long.toString(current.sequenceNumber()),
-                Integer.toString(metadata.schema().schemaId()), Integer.toString(metadata.spec().specId()));
+        return IcebergTableIdentity.currentVersion(metadata);
     }
 
     static void validate(IcebergCatalogTables tables, ConnectorReadSelection binding) {

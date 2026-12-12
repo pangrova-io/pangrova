@@ -65,6 +65,10 @@ public final class TaskStatusReceiver {
      * from a stale Coordinator process and stamp replayable write intents.
      * Optional — when unset (single-node / no HA), commits are never fenced.
      */
+    public void setOriginalSdkWrites(org.pangrova.coordinator.query.task.write.OriginalSdkWriteRuntime runtime) {
+        writes.setOriginalSdkWrites(runtime);
+    }
+
     public void setWriteCommitFencer(WriteCommitFencer fencer) {
         writes.setFencer(fencer);
     }
@@ -96,6 +100,16 @@ public final class TaskStatusReceiver {
      * @return true if the report was accepted, false if rejected as stale
      */
     private volatile org.pangrova.coordinator.streaming.CdcTaskCompletionRegistry cdcCompletions;
+    private volatile CompactionStageReportSink compactionStageReports;
+
+    /** Installs the sole explicitly qualified durable compaction report route. */
+    public synchronized void setCompactionStageReports(CompactionStageReportSink reports) {
+        java.util.Objects.requireNonNull(reports);
+        if (compactionStageReports != null) {
+            throw new IllegalStateException("Compaction stage report owner is already installed");
+        }
+        compactionStageReports = reports;
+    }
 
     /** Installs the dedicated CDC terminal-report sink without changing SQL/DML completion. */
     public void setCdcCompletions(
@@ -124,6 +138,19 @@ public final class TaskStatusReceiver {
             return completions.accept(expectedRequest, report, validation.canonicalStatus());
         }
 
+        // Stage admission/report delivery remains closed until the dedicated durable handoff is installed.
+        if (expectedRequest != null
+                && expectedRequest.taskRequest().getTaskKind() == TaskKind.TASK_KIND_COMPACT_STAGE) {
+            var reports = compactionStageReports;
+            if (reports == null) return false;
+            var sequence = sequences.reserveSequence(report.taskId(), report.reportSequence());
+            if (sequence == null) return false;
+            try (sequence) {
+                boolean accepted = reports.accept(expectedRequest, report, validation.canonicalStatus());
+                if (accepted) sequence.accept();
+                return accepted;
+            }
+        }
         boolean durableWork = isBackgroundTask(expectedRequest);
 
         ReportOwnership ownership = reportOwnership(report, expectedRequest, durableWork);

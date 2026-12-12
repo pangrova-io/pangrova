@@ -8,6 +8,11 @@
 
 #include "TestMemoryHelper.h"
 #include "engine/delete/DeletionVectorRowFilter.h"
+#include "engine/delete/PaimonSnapshotDeletionFilter.h"
+
+#include <boost/crc.hpp>
+#include <string>
+#include <utility>
 
 #include "velox/type/Type.h"
 #include "velox/vector/BaseVector.h"
@@ -80,6 +85,69 @@ TEST_F(DeletionVectorRowFilterTest, BasicFiltering) {
   EXPECT_TRUE(rows.isValid(4));
   EXPECT_FALSE(rows.isValid(5));
   EXPECT_TRUE(rows.isValid(6));
+}
+
+// Ordinary portable Paimon bitmap range, supplied by the original retained reader.
+TEST_F(DeletionVectorRowFilterTest, PaimonRetainedVectorUsesItsOriginalExactRangeAndPhysicalRows) {
+  roaring::Roaring bitmap;
+  bitmap.add(1);
+  bitmap.add(3);
+  std::string encoded(bitmap.getSizeInBytes(), '\0');
+  bitmap.write(encoded.data());
+  const auto append = [](std::string& out, uint32_t value, bool little = false) {
+    for (int index = 0; index < 4; ++index) {
+      const auto shift = (little ? index : 3 - index) * 8;
+      out.push_back(static_cast<char>((value >> shift) & 0xff));
+    }
+  };
+  for (const bool wide : {false, true}) {
+    SCOPED_TRACE(wide ? "wide" : "legacy");
+    std::string payload;
+    if (wide) {
+      append(payload, 1, true); // One 64-bit bitmap partition.
+      append(payload, 0, true);
+      append(payload, 0, true); // High 32-bit position key.
+    }
+    payload.append(encoded);
+    std::string body;
+    const auto wireLength = static_cast<uint32_t>(payload.size() + 4);
+    append(body, wireLength);
+    append(body, wide ? 1681511377u : 1581511376u, wide);
+    body.append(payload);
+    boost::crc_32_type crc;
+    crc.process_bytes(body.data() + 4, body.size() - 4);
+    append(body, crc.checksum());
+    const std::string prefix = "earlier";
+    const std::string object = prefix + body + "remaining";
+    protocol::v2::DeletionVectorReference reference;
+    reference.set_opaque_location("s3://bucket/warehouse/source/vector");
+    reference.set_byte_offset(prefix.size());
+    reference.set_byte_length(wide ? body.size() : wireLength);
+    reference.set_physical_rows(5);
+    reference.set_cardinality(2);
+    auto* receipt = reference.mutable_exact_revision();
+    receipt->set_provider(protocol::v2::ExactObjectRevisionRef::PROVIDER_S3);
+    receipt->set_scope_sha256(std::string(32, 'a'));
+    receipt->set_object_key("warehouse/source/vector");
+    receipt->set_version_id("original-vector-version");
+    receipt->set_size_bytes(object.size());
+    std::vector<std::pair<uint64_t, uint64_t>> requested;
+    PaimonSnapshotDeletionFilter filter(reference, [&](uint64_t offset, uint64_t length,
+        const PaimonSnapshotDeletionFilter::ConsumeRange& consume) {
+      requested.emplace_back(offset, length);
+      consume(std::string_view(object).substr(offset, length));
+    });
+    auto batch = makeRowVector(pool(), 5);
+    SelectivityVector rows(batch->size(), true);
+    filter.apply(*batch, rows, 0);
+    const std::vector<std::pair<uint64_t, uint64_t>> expected{{prefix.size(), 8}, {prefix.size(), body.size()}};
+    EXPECT_EQ(requested, expected);
+    EXPECT_TRUE(rows.isValid(0));
+    EXPECT_FALSE(rows.isValid(1));
+    EXPECT_TRUE(rows.isValid(2));
+    EXPECT_FALSE(rows.isValid(3));
+    EXPECT_TRUE(rows.isValid(4));
+  }
 }
 
 // Empty bitmap should leave all rows valid.

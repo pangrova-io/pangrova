@@ -62,7 +62,7 @@ class PermissionCheckerAuthorizationTest {
         var selectOnly = accessControl(grant(Privilege.SELECT, "secured", "source_schema", "docs"));
         var alter = accessControl(grant(Privilege.ALTER, "secured", "source_schema", "docs"));
         for (String sql : new String[]{"COMPACT docs", "VACUUM docs", "OPTIMIZE docs",
-                "CALL secured.compact('source_schema.docs')"}) {
+                "CALL secured.compact('source_schema.docs')", "CALL secured.compaction_status('source_schema.docs')"}) {
             var statement = new AntlrSqlParser().parse(sql);
             assertThatThrownBy(() -> PermissionChecker.check(statement, SESSION, selectOnly))
                     .isInstanceOf(AuthorizationDeniedException.class).hasMessageContaining("ALTER");

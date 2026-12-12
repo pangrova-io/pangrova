@@ -1,7 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.config.file.FileStorageConfig;
-import org.pangrova.query.runtime.QueryManager;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import net.jqwik.api.Arbitraries;
@@ -13,6 +12,7 @@ import net.jqwik.api.Tag;
 import net.jqwik.api.lifecycle.AfterProperty;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPuller;
 import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsPublisher;
+import org.pangrova.observability.sdk.metrics.runtime.NativeMetricsSample;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.observability.sdk.tracing.otel.CurrentSpanIds;
 import org.pangrova.testing.testkit.constants.TestObservability;
@@ -27,8 +27,8 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
+import java.util.OptionalDouble;
+import java.util.OptionalLong;
 import java.util.Map;
 
 import static org.pangrova.server.coordinator.testinfra.QuerySubmissionTestSupport.assertAdmissionThenWorkerFailure;
@@ -195,32 +195,31 @@ class ObservabilityChainTest extends org.pangrova.server.coordinator.testinfra.S
      */
     @Test
     void nativeMetricsPublisherUpdatesGauges() {
-        byte[] testStats = buildTestStats(1024L, 5000L, 2048L, 0.95);
-        NativeMetricsPuller puller = new NativeMetricsPuller(timeoutMs -> testStats);
+        NativeMetricsSample testStats = buildTestStats(1024L, 5000L, 2048L, 0.95);
+        NativeMetricsPuller puller = new NativeMetricsPuller(() -> testStats);
         NativeMetricsPublisher publisher = new NativeMetricsPublisher(
                 puller, TestObservability.METRICS);
 
         publisher.pullAndPublish();
 
-        assertThat(publisher.getMemoryUsedBytes()).isEqualTo(1024L);
-        assertThat(publisher.getOperatorRowsProcessed()).isEqualTo(5000L);
-        assertThat(publisher.getIoBytesRead()).isEqualTo(2048L);
-        assertThat(publisher.getCacheHitRatio()).isEqualTo(0.95);
+        assertThat(puller.lastSample()).contains(testStats);
+        publisher.stop();
     }
 
     /**
-     * NativeMetricsPublisher handles null stats gracefully (resets to zero).
+     * NativeMetricsPublisher handles missing measurements without publishing invented zeros.
      */
     @Test
     void nativeMetricsPublisherHandlesNullStats() {
-        NativeMetricsPuller puller = new NativeMetricsPuller(timeoutMs -> null);
+        NativeMetricsPuller puller = new NativeMetricsPuller(() -> null);
         NativeMetricsPublisher publisher = new NativeMetricsPublisher(
                 puller, TestObservability.METRICS);
 
         publisher.pullAndPublish();
 
-        assertThat(publisher.getMemoryUsedBytes()).isEqualTo(0L);
-        assertThat(publisher.getCacheHitRatio()).isEqualTo(0.0);
+        assertThat(puller.lastSample()).isEmpty();
+        assertThat(puller.getConsecutiveFailures()).isOne();
+        publisher.stop();
     }
 
     /**
@@ -366,12 +365,8 @@ class ObservabilityChainTest extends org.pangrova.server.coordinator.testinfra.S
 
     // -- Test data helpers --
 
-    private static byte[] buildTestStats(long memory, long rows, long ioBytes, double cacheHit) {
-        ByteBuffer buf = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN);
-        buf.putLong(memory);
-        buf.putLong(rows);
-        buf.putLong(ioBytes);
-        buf.putLong(Double.doubleToLongBits(cacheHit));
-        return buf.array();
+    private static NativeMetricsSample buildTestStats(long memory, long rows, long ioBytes, double cacheHit) {
+        return new NativeMetricsSample(OptionalLong.of(memory), OptionalLong.of(rows), OptionalLong.of(ioBytes),
+                OptionalDouble.of(cacheHit), OptionalLong.of(memory), OptionalLong.of(0));
     }
 }

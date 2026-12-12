@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.task;
 
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.runtime.QueryManager;
 
 import java.util.concurrent.ConcurrentHashMap;
@@ -110,8 +111,10 @@ final class TaskQueryCompletion {
             return;
         }
         try {
+            NativeTaskWriteCompletion.WriteCommitOutcome writeCommit;
             try {
-                if (!writes.commitDistributedWriteIfNeeded(queryId, hasReadOnlyTaskExecution(queryId))) {
+                writeCommit = writes.commitDistributedWriteIfNeeded(queryId, hasReadOnlyTaskExecution(queryId));
+                if (!writeCommit.mayFinalize()) {
                     LOG.warn("event=query_finalization_deferred queryId={} "
                             + "reason=execution_owner_fenced", queryId);
                     return;
@@ -129,6 +132,7 @@ final class TaskQueryCompletion {
                 queryManager.onTaskFailed(queryId, error);
                 return;
             }
+            publishCommittedWrite(queryId, writeCommit.committed());
             clearQuerySequences(queryId);
             queryManager.onAllTasksFinished(queryId);
             // Complete waiters only after any deferred distributed write commit
@@ -138,6 +142,20 @@ final class TaskQueryCompletion {
             }
         } finally {
             finalizationGuard.remove(queryId);
+        }
+    }
+
+    /**
+     * Hands the commit's row evidence to the query before it turns terminal, so the status a client waits on
+     * already carries the counts of the write it just committed.
+     */
+    private void publishCommittedWrite(String queryId, org.pangrova.connector.api.write.CommittedWrite committed) {
+        if (committed == null) {
+            return;
+        }
+        QueryStateMachine machine = queryManager.getStateMachine(queryId);
+        if (machine != null) {
+            machine.recordCommittedWrite(committed);
         }
     }
 

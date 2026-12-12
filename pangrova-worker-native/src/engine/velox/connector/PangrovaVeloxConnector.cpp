@@ -5,7 +5,9 @@
 // post-processing on RowVector + SelectivityVector level.
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 #include "engine/resource/TaskBudgetReadFile.h"
+#include "lance/SelectedLanceTaskFactory.h"
 #include "engine/resource/ExactSourceReadFile.h"
+#include "engine/resource/TaskReadBuffer.h"
 
 #include <algorithm>
 #include <charconv>
@@ -79,12 +81,14 @@ namespace {
 class LanceMergeBatchReader final : public merge::RowReaderWrapper {
  public:
   LanceMergeBatchReader(std::unique_ptr<pangrova::lance::LanceBatchReader> reader,
-      std::unique_ptr<delete_filter::RowDeleteFilter> deletion)
-      : reader_(std::move(reader)), deletion_(std::move(deletion)) {}
+      std::unique_ptr<delete_filter::RowDeleteFilter> deletion, merge::MergeCheckpoint checkpoint)
+      : reader_(std::move(reader)), deletion_(std::move(deletion)), checkpoint_(std::move(checkpoint)) {}
   facebook::velox::RowVectorPtr next(uint64_t size,
       facebook::velox::memory::MemoryPool* pool) override {
     while (reader_->hasNext()) {
+      checkpoint_();
       auto batch = reader_->next(size);
+      checkpoint_();
       if (!batch || !deletion_) return batch;
       facebook::velox::SelectivityVector rows(batch->size());
       deletion_->apply(*batch, rows, static_cast<int64_t>(reader_->lastBatchRowStart()));
@@ -105,6 +109,7 @@ class LanceMergeBatchReader final : public merge::RowReaderWrapper {
  private:
   std::unique_ptr<pangrova::lance::LanceBatchReader> reader_;
   std::unique_ptr<delete_filter::RowDeleteFilter> deletion_;
+  merge::MergeCheckpoint checkpoint_;
 };
 
 // Determine Velox file format from split config enum.
@@ -226,6 +231,13 @@ void PangrovaVeloxDataSource::addSplit(
   }
 
   const auto& splitConfig = pangrovaSplit->splitConfig;
+  if (static_cast<bool>(splitConfig.selected_lance) != static_cast<bool>(pangrovaSplit->selectedTask) ||
+      (splitConfig.selected_lance && (splitConfig.file_format != split::FileFormatType::LANCE ||
+          splitConfig.physical_lance_file || splitConfig.system_table || splitConfig.paimon ||
+          splitConfig.iceberg || splitConfig.deletion_vector || splitConfig.retrieval_candidates ||
+          splitConfig.index_hints))) {
+    throw std::invalid_argument("Native selected split requires its original task factory");
+  }
 
   const bool physical_identity_requested =
       output_type_->containsChild(kPhysicalRowPositionColumnName) ||
@@ -350,7 +362,7 @@ void PangrovaVeloxDataSource::addSplit(
   // Supports mixed-format scans where some splits are Parquet/ORC and
   // others are Lance within the same table.
   if (splitConfig.file_format == split::FileFormatType::LANCE) {
-    openLanceReader(splitConfig);
+    openLanceReader(splitConfig, pangrovaSplit->selectedTask);
     return;
   }
 
@@ -433,8 +445,25 @@ void PangrovaVeloxDataSource::prepareSplitState(
   }
 
   if (config.deletion_vector) {
-    delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
-        *config.deletion_vector, config.storage_binding));
+    if (config.deletion_vector->has_exact_revision()) {
+      if (!config.exact_source) {
+        throw std::invalid_argument("Exact Paimon vector requires its original logical task source");
+      }
+      auto taskPool = pool_ ? pool_->shared_from_this() : nullptr;
+      auto vector = resource::ExactSourceReadFile::openPaimonDeletionVector(*config.exact_source, read_budget_,
+          taskPool, cancellation_token_);
+      delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
+          *config.deletion_vector, [vector, taskPool](uint64_t offset, uint64_t length,
+              const delete_filter::PaimonSnapshotDeletionFilter::ConsumeRange& consume) {
+            resource::TaskReadBuffer buffer(taskPool, length);
+            // Original borrowed read uses bounded provider windows and one
+            // total read-meter attempt, while the decoder needs contiguous bytes.
+            consume(vector->pread(offset, length, buffer.data()));
+          }));
+    } else {
+      delete_filters_.push_back(std::make_unique<delete_filter::PaimonSnapshotDeletionFilter>(
+          *config.deletion_vector, config.storage_binding));
+    }
   }
 }
 
@@ -480,12 +509,24 @@ void PangrovaVeloxDataSource::createReaderPair(
   const auto& target_type = requestedType ? requestedType : output_type_;
   // Exact sources are opened exclusively by the scoped provider SPI. The
   // legacy path converter applies only to the ambient Velox filesystem.
-  const auto cleanPath = splitConfig.exact_source ? splitConfig.file_path
+  const bool exactSource = splitConfig.exact_source || splitConfig.exact_paimon_mor;
+  const auto cleanPath = exactSource ? splitConfig.file_path
       : split::normalizeToS3Uri(split::stripFilePrefix(splitConfig.file_path));
   const auto format = resolveFileFormat(splitConfig.file_format);
 
   std::shared_ptr<facebook::velox::ReadFile> readFile;
-  if (splitConfig.exact_source) {
+  if (splitConfig.exact_paimon_mor) {
+    if (!splitConfig.exact_paimon_member || splitConfig.exact_source) {
+      throw std::invalid_argument("Exact Paimon MOR requires one original member reader");
+    }
+    const auto& group = *splitConfig.exact_paimon_mor;
+    const auto& member = group.member(*splitConfig.exact_paimon_member);
+    if (member.uri != splitConfig.file_path || member.size != static_cast<uint64_t>(splitConfig.length)) {
+      throw std::invalid_argument("Paimon merge member differs from its original exact identity");
+    }
+    readFile = resource::ExactSourceReadFile::openPaimonMorMember(group, *splitConfig.exact_paimon_member,
+        read_budget_, pool_ ? pool_->shared_from_this() : nullptr, cancellation_token_);
+  } else if (splitConfig.exact_source) {
     const auto& exact = *splitConfig.exact_source;
     readFile = resource::ExactSourceReadFile::open(exact.split, *exact.storage,
         exact.storage->tenant_id(), exact.deadline_epoch_ms, read_budget_,
@@ -539,7 +580,7 @@ void PangrovaVeloxDataSource::createReaderPair(
   static constexpr uint64_t kProjectedParquetFooterBytes = 64L * 1024;
   const bool sparseParquet = format == facebook::velox::dwio::common::FileFormat::PARQUET
       && target_type->size() <= scan_schema_->size() / 2;
-  if (partialRange || splitConfig.exact_source) {
+  if (partialRange || exactSource) {
     // Fetch the footer separately for a bounded read or a task-owned version lease.
     readerOpts.setFilePreloadThreshold(0);
     readerOpts.setFooterSpeculativeIoSize(
@@ -554,7 +595,7 @@ void PangrovaVeloxDataSource::createReaderPair(
   // group is prefetched in the background.
   auto ioExecutor =
       pangrova::jni::NativeEngineLifecycle::instance().ioExecutor();
-  if (ioExecutor && !splitConfig.exact_source) {
+  if (ioExecutor && !exactSource) {
     readerOpts.setIOExecutor(std::move(ioExecutor));
   }
 
@@ -567,13 +608,13 @@ void PangrovaVeloxDataSource::createReaderPair(
   // - maxCoalesceBytes: single coalesced read up to 8MB
   static constexpr int64_t kMaxCoalesceDistance = 512L * 1024;   // 512KB
   static constexpr int64_t kMaxCoalesceBytes = 8L * 1024 * 1024; // 8MB
-  readerOpts.setMaxCoalesceDistance(splitConfig.exact_source ? 0 : kMaxCoalesceDistance);
+  readerOpts.setMaxCoalesceDistance(exactSource ? 0 : kMaxCoalesceDistance);
   readerOpts.setMaxCoalesceBytes(kMaxCoalesceBytes);
 
   std::unique_ptr<facebook::velox::dwio::common::BufferedInput> input;
 #if PANGROVA_HAS_CACHED_BUFFERED_INPUT && PANGROVA_HAS_VELOX_ASYNC_CACHE
   auto* cache = facebook::velox::cache::AsyncDataCache::getInstance();
-  if (cache && !splitConfig.exact_source) {
+  if (cache && !exactSource) {
     // CachedBufferedInput uses these IDs as actual cache keys. Empty leases
     // carry kNoId and fail when a coalesced load retains the file reference.
     // Match Velox FileHandle's path and directory identity for the full reader
@@ -906,7 +947,8 @@ void PangrovaVeloxDataSource::openVeloxReader(
 }
 
 void PangrovaVeloxDataSource::openLanceReader(
-    const split::SplitConfig& split) {
+    const split::SplitConfig& split,
+    const std::shared_ptr<const lance::SelectedLanceTaskFactory>& selectedTask) {
   reader_exhausted_ = false;
 #if PANGROVA_HAS_VELOX_DWIO
   velox_reader_.reset();
@@ -982,8 +1024,16 @@ void PangrovaVeloxDataSource::openLanceReader(
     physicalNames.push_back(sourceName);
     physicalTypes.push_back(sourceType);
   }
+  const bool indexedSelection = selectedTask && split.selected_lance && split.selected_lance->isIndexedRead();
+  const bool retainedHistory = selectedTask && split.selected_lance &&
+      split.selected_lance->isRetainedHistory();
+  if ((indexedSelection || retainedHistory) && (physicalNames.empty() || retrieval_candidates_ ||
+      output_type_->containsChild(kPhysicalRowPositionColumnName))) {
+    throw std::invalid_argument("Original selected index or event history cannot synthesize a physical-position projection");
+  }
   if (!split.physical_lance_file &&
-      (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_)) {
+      (output_type_->containsChild(kPhysicalRowPositionColumnName) || retrieval_candidates_ ||
+          (selectedTask && physicalNames.empty()))) {
     physicalNames.emplace_back(kPhysicalRowPositionColumnName);
     physicalTypes.push_back(facebook::velox::BIGINT());
   }
@@ -992,9 +1042,26 @@ void PangrovaVeloxDataSource::openLanceReader(
       facebook::velox::ROW(std::move(dataNames), std::move(dataTypes));
 
   try {
-    lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
-        pool_, physicalType, filePath, version, physicalNames,
-        split.storage_binding, split.lance_read_unit, split.physical_lance_file ? split.length : 0);
+    if (selectedTask) {
+      // Consume only the original process-local occurrence and exact frozen
+      // projection. Never delegate it to the ordinary file/path reader.
+      const auto& unit = *split.selected_lance;
+      const auto& accepted = unit.accepted();
+      protocol::v2::FileSplitDetail original;
+      if (!unit.storage || split.start_offset != 0 || split.length != 0 || split.table_name.empty() ||
+          accepted.dataset_uri() != filePath || accepted.version() != version ||
+          split.data_object_id != unit.dataObjectId() ||
+          unit.storage->SerializeAsString() != split.storage_binding ||
+          !original.ParseFromString(split.lance_read_unit) || !unit.matches(original)) {
+        throw std::invalid_argument("Selected Lance read differs from the original frozen scan occurrence");
+      }
+      lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
+          pool_, physicalType, selectedTask->open(unit, read_budget_));
+    } else {
+      lance_reader_ = std::make_unique<pangrova::lance::LanceBatchReader>(
+          pool_, physicalType, filePath, version, physicalNames,
+          split.storage_binding, split.lance_read_unit, split.physical_lance_file ? split.length : 0);
+    }
     current_reader_output_type_ = lance_reader_->outputType();
   } catch (const std::exception& e) {
     PANGROVA_LOG_ERROR << "lance_reader_open_failed"
@@ -1063,9 +1130,14 @@ void PangrovaVeloxDataSource::initializeMergeReader(
   // Evaluate value predicates after primary-key merge so filtering a newer
   // value cannot resurrect an older version from another level.
   std::vector<std::unique_ptr<merge::RowReaderWrapper>> readers;
+  size_t ordinal = 0;
   for (const auto& level : paimon.lsm_levels) {
     for (const auto& file : level.files) {
+      const auto member = ordinal++;
       const auto& path = file.file_path;
+      if (split.exact_paimon_mor && file.file_format != split::FileFormatType::PARQUET) {
+        throw std::invalid_argument("Exact Paimon MOR group requires original Parquet members");
+      }
       try {
         PhysicalFileSchema schema(merge_reader_output_type_, file.column_mappings, file.type_promotions);
         const auto& physical_type = schema.physicalType();
@@ -1079,7 +1151,8 @@ void PangrovaVeloxDataSource::initializeMergeReader(
               std::make_unique<LanceMergeBatchReader>(
                   std::make_unique<pangrova::lance::LanceBatchReader>(pool_, physical_type, path,
                       paimon.snapshot_id, physical_type->names(), split.storage_binding,
-                      file.lance_read_unit, file.file_size), std::move(deletion)), std::move(schema)));
+                      file.lance_read_unit, file.file_size), std::move(deletion),
+                  [this] { checkCancelled(); }), std::move(schema)));
           continue;
         }
         std::unique_ptr<facebook::velox::dwio::common::Reader> reader;
@@ -1089,6 +1162,11 @@ void PangrovaVeloxDataSource::initializeMergeReader(
         fileConfig.file_path = path;
         fileConfig.file_format = file.file_format;
         fileConfig.file_system_config = split.file_system_config;
+        if (split.exact_paimon_mor) {
+          fileConfig.exact_paimon_mor = split.exact_paimon_mor;
+          fileConfig.exact_paimon_member = member;
+          fileConfig.length = static_cast<int64_t>(file.file_size);
+        }
         createReaderPair(fileConfig, reader, rowReader, physical_type, &uuidPlan);
         // Filtering an update before primary-key merge can resurrect older rows.
         // Keep non-key predicates in the relational FilterNode after the merge.
@@ -1108,6 +1186,9 @@ void PangrovaVeloxDataSource::initializeMergeReader(
     }
   }
 
+  if (split.exact_paimon_mor && ordinal != split.exact_paimon_mor->size()) {
+    throw std::invalid_argument("Paimon merge readers differ from their complete original group");
+  }
   if (readers.empty()) {
     merge_reader_.reset();
     reader_exhausted_ = true;
@@ -1131,7 +1212,7 @@ PangrovaVeloxDataSource::nextFromMergeReader(uint64_t batchSize) {
     return facebook::velox::RowVectorPtr(nullptr);
   }
 
-  auto rowVector = merge_reader_->next(batchSize, pool_);
+  auto rowVector = merge_reader_->next(batchSize, pool_, [this] { checkCancelled(); });
   if (!rowVector || rowVector->size() == 0) {
     merge_reader_.reset();
     return facebook::velox::RowVectorPtr(nullptr);
@@ -1272,6 +1353,13 @@ std::optional<facebook::velox::RowVectorPtr> PangrovaVeloxDataSource::next(
     }
     rowVector = applyLancePostProcessing(std::move(rowVector));
     rowVector = applyLanceIdentity(std::move(rowVector), std::move(datasetPositions));
+    // A successful physical read may have no visible rows after ordinary
+    // snapshot deletes or candidate selection. As for the DWIO path, only
+    // the actual source EOF may finish the split.
+    if (!rowVector || rowVector->size() == 0) {
+      return std::static_pointer_cast<facebook::velox::RowVector>(
+          facebook::velox::BaseVector::create(output_type_, 0, pool_));
+    }
     return applyDynamicFilters(std::move(rowVector));
   }
 
@@ -1528,24 +1616,23 @@ PangrovaVeloxDataSource::applyArtifactCandidateFilter(
 
 facebook::velox::RowVectorPtr PangrovaVeloxDataSource::applyPostProcessing(
     facebook::velox::RowVectorPtr rowVector) {
-  // Inject partition column values for columns present in the output
-  // schema but absent from the data file.
-  if (!current_partition_values_.empty()) {
-    rowVector = injectPartitionColumns(
-        rowVector, current_partition_values_, output_type_, pool_);
-  }
-
   // Apply Iceberg/Paimon schema evolution: column mapping and type promotion.
   // Both connectors share the same SchemaEvolution utility (R6.6, R13.4).
   // Java side populates SplitConfig.column_mappings and type_promotions from
   // the SchemaEvolution proto message — Iceberg via IcebergSplitManager field
   // ID comparison, Paimon via PaimonSplitManager DataFileMeta.schemaId() check.
-  // The native side is connector-agnostic: it applies column reordering and
-  // null-fill by field ID, then type promotion casts, regardless of source.
+  // The native side is connector-agnostic: assemble by field-ID mapping
+  // before filling a missing partition column. Projecting to logical names
+  // first would discard the physical name of a renamed historical field.
+  // Use the reader's pre-promotion types until the planned casts below.
   if (!current_column_mappings_.empty()) {
     rowVector = applyColumnMapping(
         rowVector, current_column_mappings_,
-        file_evolution_output_type_ ? file_evolution_output_type_ : output_type_, pool_);
+        file_evolution_output_type_ ? file_evolution_output_type_ : output_type_, pool_,
+        current_partition_values_);
+  } else if (!current_partition_values_.empty()) {
+    rowVector = injectPartitionColumns(
+        rowVector, current_partition_values_, output_type_, pool_);
   }
   if (!current_type_promotions_.empty()) {
     rowVector = applyTypePromotion(

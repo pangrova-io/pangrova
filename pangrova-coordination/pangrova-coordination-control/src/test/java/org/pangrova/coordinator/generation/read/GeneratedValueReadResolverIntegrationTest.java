@@ -32,6 +32,9 @@ import org.pangrova.metadata.api.enums.CatalogState;
 import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildMetadataStore;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueBuildDescriptor;
+import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueGenerationReference;
 import org.pangrova.planner.substrait.NativeDatasetSchemaCompiler;
 import org.pangrova.protocol.capability.BuiltInCapabilityCatalog;
 import org.pangrova.generation.codec.column.GeneratedColumnMetadataCodec;
@@ -197,11 +200,36 @@ class GeneratedValueReadResolverIntegrationTest {
         }
     }
 
+    @Test
+    void synchronousValuesAreReadFromTheActualPhysicalSnapshotNotDeferredPublication() throws Exception {
+        verifySynchronousRead(SharedPostgresContainer.migratedDataSource("generated_sync_read"), warehouse);
+    }
+
+    static void verifySynchronousRead(DataSource db, Path directory) throws Exception {
+        var sync = definitions().toBuilder().setDefinitions(0, definitions().getDefinitions(0).toBuilder()
+                .setExecutionMode(ExecutionMode.EXECUTION_MODE_SYNC)).build();
+        var physical = List.of(0.25f, -0.5f, 0.75f);
+        var lookups = new java.util.concurrent.atomic.AtomicInteger();
+        try (var fixture = fixture(db, directory, sync, physical, lookups)) {
+            long version = fixture.table().currentSnapshot().snapshotId();
+            byte[] compiled = plan(metadata(fixture, version));
+            var input = bind(fixture.resolver(), compiled, ACTOR, splits(version), source(fixture, version));
+            assertThat(input.operatorBindings()).isEmpty();
+            assertThat(input.planBytes()).containsExactly(compiled);
+            assertThat(lookups).hasValue(0);
+            try (var rows = org.apache.iceberg.data.IcebergGenerics.read(fixture.table()).useSnapshot(version).build()) {
+                var result = new java.util.ArrayList<Object>();
+                rows.forEach(row -> result.add(row.getField("embedding")));
+                assertThat(result).containsExactly(physical);
+            }
+        }
+    }
+
     private static long publicationReads(DataSource dataSource) throws Exception {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT COALESCE(SUM(calls), 0) FROM public.pg_stat_statements
                 WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
-                  AND query LIKE 'SELECT tenant_id,artifact_id,generation,source_id,source_snapshot,target_column%'
+                  AND query LIKE 'WITH scoped AS%'
                   AND query LIKE '%FROM generated_value_generation_manifests%'
                 """); var rows = statement.executeQuery()) {
             assertThat(rows.next()).isTrue();
@@ -210,25 +238,50 @@ class GeneratedValueReadResolverIntegrationTest {
     }
 
     private Fixture fixture() throws Exception {
+        return fixture(SharedPostgresContainer.migratedDataSource("generated_read_history"), warehouse,
+                definitions(), null, new java.util.concurrent.atomic.AtomicInteger());
+    }
+
+    private static Fixture fixture(DataSource dataSource, Path directory, GeneratedColumnSet declarations,
+            List<Float> physicalValue, java.util.concurrent.atomic.AtomicInteger lookups) throws Exception {
         var configuration = new Configuration();
         configuration.set("fs.file.impl", org.apache.hadoop.fs.RawLocalFileSystem.class.getName());
-        var catalog = new HadoopCatalog(configuration, warehouse.toString());
+        var catalog = new HadoopCatalog(configuration, directory.toString());
         var schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()),
                 Types.NestedField.optional(2, "title", Types.StringType.get()),
                 Types.NestedField.optional(3, "embedding", Types.ListType.ofOptional(4, Types.FloatType.get())));
-        var properties = new LinkedHashMap<>(GeneratedColumnMetadataCodec.encode(definitions()));
+        var properties = new LinkedHashMap<>(GeneratedColumnMetadataCodec.encode(declarations));
         properties.put("pangrova.vector.dimension.embedding", "3");
         var table = catalog.createTable(TableIdentifier.of("db", "documents"), schema,
                 org.apache.iceberg.PartitionSpec.unpartitioned(), properties);
-        append(table);
-        var dataSource = SharedPostgresContainer.migratedDataSource("generated_read_history");
+        append(table, physicalValue);
         var connector = new IcebergConnector("lake", catalog);
         var registry = new CatalogRegistry(memoryTableStores(), new PostgresCatalogDeploymentRepository(dataSource),
                 descriptor -> new ConnectorCatalogHandle(descriptor, connector), null, null);
         registry.register(new CatalogDescriptor("lake", CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                 Map.of(), "", Set.of("tenant")));
-        var resolver = new GeneratedValueReadResolver(ModelAuthorityFixtures.artifacts().builds(dataSource),
-                ModelAuthorityFixtures.artifacts().generatedPublications(dataSource));
+        var store = ModelAuthorityFixtures.artifacts().generatedPublications(dataSource);
+        var measured = new GeneratedValueBuildMetadataStore() {
+            @Override
+            public void register(GeneratedValueBuildDescriptor value) {
+                store.register(value);
+            }
+
+            @Override
+            public java.util.Optional<GeneratedValueGenerationReference>
+                    findGeneration(String tenant, String source, String target, String snapshot) {
+                lookups.incrementAndGet();
+                return store.findGeneration(tenant, source, target, snapshot);
+            }
+
+            @Override
+            public java.util.Optional<GeneratedValueGenerationReference> findGenerationForDeclaration(
+                    String tenant, String source, String target, String snapshot, Declaration declaration) {
+                lookups.incrementAndGet();
+                return store.findGenerationForDeclaration(tenant, source, target, snapshot, declaration);
+            }
+        };
+        var resolver = new GeneratedValueReadResolver(ModelAuthorityFixtures.artifacts().builds(dataSource), measured);
         return new Fixture(catalog, table, registry, resolver, dataSource);
     }
 
@@ -289,7 +342,7 @@ class GeneratedValueReadResolverIntegrationTest {
         return List.of(split);
     }
 
-    private static void append(Table table) throws Exception {
+    private static void append(Table table, List<Float> physicalValue) throws Exception {
         var output = table.io().newOutputFile(table.location() + "/data/row.parquet");
         var writer = Parquet.writeData(output).schema(table.schema()).withSpec(table.spec())
                 .createWriterFunc(GenericParquetWriter::create).build();
@@ -297,6 +350,7 @@ class GeneratedValueReadResolverIntegrationTest {
             var record = GenericRecord.create(table.schema());
             record.setField("id", 1L);
             record.setField("title", "title");
+            record.setField("embedding", physicalValue);
             writer.write(record);
         }
         table.newAppend().appendFile(writer.toDataFile()).commit();

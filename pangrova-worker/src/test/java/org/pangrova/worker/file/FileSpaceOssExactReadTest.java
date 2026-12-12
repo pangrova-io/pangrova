@@ -8,6 +8,10 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -29,7 +33,9 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.FileAccessSignature;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.filesystem.oss.blob.OssObjectStoreAccessorProvider;
+import org.pangrova.filesystem.oss.object.OssObjectStoreAccessorProvider;
+import org.pangrova.security.api.audit.AuditEvent;
+import org.pangrova.security.api.enums.AuditEventType;
 import org.pangrova.testing.testkit.security.TestHttpsEndpoint;
 import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
@@ -49,6 +55,7 @@ class FileSpaceOssExactReadTest {
     @TempDir
     static Path directory;
 
+    private final java.util.Queue<AuditEvent> downloads = new java.util.concurrent.ConcurrentLinkedQueue<>();
     private final AtomicInteger heads = new AtomicInteger();
     private final AtomicInteger gets = new AtomicInteger();
     private final AtomicLong clock = new AtomicLong();
@@ -81,6 +88,7 @@ class FileSpaceOssExactReadTest {
 
     @BeforeEach
     void createWorker() throws Exception {
+        downloads.clear();
         heads.set(0);
         gets.set(0);
         clock.set(1);
@@ -95,7 +103,9 @@ class FileSpaceOssExactReadTest {
                 TestHttpsEndpoint.trustContext(authority.root()));
         var mapper = JsonMapperFactory.create();
         worker = new FileSpaceFileResource(new ObjectStoreAccessorFactory(List.of(provider)),
-                SECRET, mapper, clock::get, event -> {});
+                SECRET, mapper, clock::get, event -> {
+                    if (event.eventType() == AuditEventType.FILE_DOWNLOADED) downloads.add(event);
+                });
         var grant = new FileAccessDescriptor("oss", StorageType.OSS, "test-bucket", "files",
                 "https://localhost:" + server.getAddress().getPort(), "cn-hangzhou", true,
                 "files", "data.bin", "read", EXPIRY, "00000000-0000-0000-0000-000000000001",
@@ -106,6 +116,53 @@ class FileSpaceOssExactReadTest {
     @AfterEach
     void stopWorker() {
         if (worker != null) worker.close();
+    }
+
+    @Test
+    void retirementJoinsTheSelectedVersionThroughFinalFlushAndDownloadAudit() throws Exception {
+        var flushing = new CountDownLatch(1);
+        var release = new CountDownLatch(1);
+        var retiring = new CountDownLatch(1);
+        var pool = Executors.newFixedThreadPool(2);
+        var sink = new ByteArrayOutputStream() {
+            @Override public void flush() throws IOException {
+                flushing.countDown();
+                try {
+                    if (!release.await(10, TimeUnit.SECONDS)) throw new IOException("Download flush timed out");
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException(interrupted);
+                }
+            }
+        };
+        advance = true;
+        try (var response = get(FIRST, "bytes=2-4", tag(FIRST), tag(FIRST))) {
+            var stream = (StreamingOutput) response.getEntity();
+            var delivery = pool.submit(() -> {
+                stream.write(sink);
+                return sink.toString(StandardCharsets.US_ASCII);
+            });
+            assertThat(flushing.await(5, TimeUnit.SECONDS)).isTrue();
+            var close = pool.submit(() -> {
+                retiring.countDown();
+                worker.close();
+                return List.copyOf(downloads);
+            });
+            assertThat(retiring.await(5, TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(() -> close.get(150, TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            assertThat(downloads).isEmpty();
+            release.countDown();
+            assertThat(delivery.get(5, TimeUnit.SECONDS)).isEqualTo("234");
+            assertThat(close.get(5, TimeUnit.SECONDS)).extracting(AuditEvent::bytesRead).containsExactly(3L);
+            assertThat(heads).hasValue(1);
+            assertThat(gets).hasValue(1);
+            assertThat(readVersion).isEqualTo(FIRST);
+            assertThat(current).isEqualTo(SECOND);
+        } finally {
+            release.countDown();
+            pool.shutdownNow();
+            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+        }
     }
 
     @Test

@@ -21,7 +21,7 @@ final class JdbcIcebergRetainedOwners {
 
     static void pin(Connection c, SourceCatalogDeployment deployment, SourceTableKey key,
             RetainedIcebergSnapshot.Identity expected, SnapshotPinOwner owner) throws SQLException {
-        owner.requireTrainingDataset();
+        owner.requireRetainedSourceOwner();
         String fingerprint = selected(c, deployment, key, expected);
         insert(c, key, owner, fingerprint, true);
         requireActive(load(c, key, owner).orElseThrow(), fingerprint);
@@ -29,37 +29,38 @@ final class JdbcIcebergRetainedOwners {
 
     static void validate(Connection c, SourceCatalogDeployment deployment, SourceTableKey key,
             RetainedIcebergSnapshot.Identity expected, SnapshotPinOwner owner) throws SQLException {
-        owner.requireTrainingDataset();
+        owner.requireRetainedSourceOwner();
         String fingerprint = selected(c, deployment, key, expected);
         requireActive(load(c, key, owner).orElseThrow(
-                () -> new IllegalStateException("Iceberg Dataset retained owner is absent")), fingerprint);
+                () -> new IllegalStateException("Iceberg retained source owner is absent")), fingerprint);
     }
 
     private static String selected(Connection c, SourceCatalogDeployment deployment, SourceTableKey key,
             RetainedIcebergSnapshot.Identity expected) throws SQLException {
         var actual = JdbcIcebergRetainedSnapshots.select(c, deployment, key, OptionalLong.of(expected.snapshot()))
-                .orElseThrow(() -> new IllegalStateException("Iceberg Dataset needs an accepted publication"));
+                .orElseThrow(() -> new IllegalStateException("Iceberg retained source needs an accepted publication"));
         if (!actual.identity().equals(expected)) {
-            throw new IllegalStateException("Iceberg Dataset publication identity differs");
+            throw new IllegalStateException("Iceberg retained source publication identity differs");
         }
         String fingerprint = original(c, deployment, key, expected.tableUuid(), expected.tableRoot(),
                 expected.snapshot())
-                .orElseThrow(() -> new IllegalStateException("Iceberg Dataset publication receipt differs"));
+                .orElseThrow(() -> new IllegalStateException("Iceberg retained source publication receipt differs"));
         var accepted = JdbcIcebergCatalogPublication.accepted(c, fingerprint);
         if (accepted == null || accepted.ownerKind() != IcebergPublicationOwnerKind.WRITE
                 || !accepted.uri().equals(expected.metadataUri()) || accepted.sequence() != expected.sequence()
                 || accepted.snapshot() != expected.snapshot()
                 || !accepted.membershipDigest().equals(expected.membershipDigest())) {
-            throw new IllegalStateException("Iceberg Dataset publication receipt differs");
+            throw new IllegalStateException("Iceberg retained source publication receipt differs");
         }
         return fingerprint;
     }
 
     static Optional<Boolean> retire(Connection c, SourceCatalogDeployment deployment, SourceTableKey key,
             long snapshot, TableIdentity table, SnapshotPinOwner owner, boolean uncertain) throws SQLException {
-        owner.requireTrainingDataset();
+        owner.requireRetainedSourceOwner();
         if (!"ICEBERG".equals(table.format()) || !table.hasFormatUuid() || snapshot <= 0) {
-            throw new IllegalArgumentException("Iceberg Dataset retirement needs its original snapshot identity");
+            throw new IllegalArgumentException(
+                    "Iceberg retained source retirement needs its original snapshot identity");
         }
         // Resolve the original accepted publication, even after its mutable SDK pointer has advanced.
         // Historical ordinary SDK tags have no catalog owner evidence and must not be inferred gone.
@@ -67,7 +68,8 @@ final class JdbcIcebergRetainedOwners {
                 table.location(), snapshot);
         if (fingerprint.isEmpty()) {
             if (load(c, key, owner).isPresent()) {
-                throw new IllegalStateException("Recorded Iceberg Dataset owner lost its original accepted receipt");
+                throw new IllegalStateException(
+                        "Recorded Iceberg retained source owner lost its original accepted receipt");
             }
             return Optional.empty();
         }
@@ -85,7 +87,7 @@ final class JdbcIcebergRetainedOwners {
                 update.setString(2, owner.id());
                 update.setString(3, actual.fingerprint());
                 if (update.executeUpdate() != 1) {
-                    throw new IllegalStateException("Iceberg Dataset owner retirement is unconfirmed");
+                    throw new IllegalStateException("Iceberg retained source owner retirement is unconfirmed");
                 }
             }
         }
@@ -121,7 +123,9 @@ final class JdbcIcebergRetainedOwners {
             try (var rows = read.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 String value = rows.getString(1);
-                if (rows.next()) throw new IllegalStateException("Ambiguous original Iceberg Dataset publication");
+                if (rows.next()) {
+                    throw new IllegalStateException("Ambiguous original Iceberg retained source publication");
+                }
                 return Optional.of(value);
             }
         }
@@ -159,14 +163,14 @@ final class JdbcIcebergRetainedOwners {
 
     private static void requireFingerprint(Owner row, String fingerprint) {
         if (!row.fingerprint().equals(fingerprint)) {
-            throw new IllegalStateException("Iceberg Dataset owner differs from its original publication");
+            throw new IllegalStateException("Iceberg retained source owner differs from its original publication");
         }
     }
 
     private static void requireActive(Owner row, String fingerprint) {
         requireFingerprint(row, fingerprint);
         if (!row.acquired() || row.revoked()) {
-            throw new IllegalStateException("Iceberg Dataset retained owner is terminally revoked");
+            throw new IllegalStateException("Iceberg retained source owner is terminally revoked");
         }
     }
 }

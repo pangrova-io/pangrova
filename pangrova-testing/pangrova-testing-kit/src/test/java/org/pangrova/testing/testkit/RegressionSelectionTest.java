@@ -40,7 +40,7 @@ class RegressionSelectionTest {
         assertThat(value(e2e, "/project/build/plugins/plugin[artifactId='maven-surefire-plugin']"
                 + "/configuration/excludedGroups")).isEqualTo("${pangrova.e2e.excludedGroups}");
         var workflow = Files.readString(ROOT.resolve(".github/workflows/ci.yml"));
-        assertThat(workflow).contains("-Dpangrova.e2e.excludedGroups=none -Dtest=\"$suite\" test");
+        assertThat(workflow).contains("-Dpangrova.e2e.excludedGroups=none -Dtest=\"$suite\" -DfailIfNoTests=true test");
         for (var owner : List.of("WorkerBootstrapE2ETest",
                 "NativeExchangeTransportExternalIntegrationTest",
                 "WorkerShuffleChannelAdmissionIntegrationTest",
@@ -65,6 +65,8 @@ class RegressionSelectionTest {
         String isolatedRun = steps.stream().map(java.util.Map.class::cast)
                 .filter(step -> "Run isolated Native runtime owner E2E".equals(step.get("name")))
                 .map(step -> (String) step.get("run")).findFirst().orElseThrow();
+        String ossQualification = Files.readString(
+                ROOT.resolve(".pangrova/scripts/run-oss-materialized-qualification.sh"));
         var ownerTag = java.util.regex.Pattern.compile(
                 "@(?:org\\.junit\\.jupiter\\.api\\.)?Tag\\s*\\(\\s*\"native-runtime-owner\"\\s*\\)");
         try (var sources = Files.walk(ROOT.resolve(
@@ -72,7 +74,8 @@ class RegressionSelectionTest {
             for (var source : sources.filter(path -> path.toString().endsWith("Test.java")).toList()) {
                 if (!ownerTag.matcher(Files.readString(source)).find()) continue;
                 String owner = source.getFileName().toString().replace(".java", "");
-                assertThat(isolatedRun).as("isolated Native CI selection for %s", owner).contains(owner);
+                assertThat(isolatedRun + ossQualification)
+                        .as("isolated Native CI selection for %s", owner).contains(owner);
             }
         }
     }
@@ -172,7 +175,7 @@ class RegressionSelectionTest {
                 .contains("\"PANGROVA_E2E_IMAGE_ID=$image_id\" >> \"$GITHUB_ENV\"")
                 .contains("stage-production-regression-native.sh \"$PANGROVA_E2E_IMAGE_ID\"")
                 .contains("-Pnative-runtime,full-regression verify")
-                .contains("-Dtest=\"$suite\" test")
+                .contains("-Dtest=\"$suite\" -DfailIfNoTests=true test")
                 .doesNotContain("-Dtest=ActivationSmokeE2ETest test")
                 .doesNotContain("diff-coverage-check.sh")
                 .doesNotContain("pangrova/pangrova:latest");
@@ -198,7 +201,7 @@ class RegressionSelectionTest {
                 "-Dpangrova.e2e.excludedGroups=none", "-Dpangrova.e2e.native-inventory-output=");
         assertThat(regression).contains("-Pnative-runtime,full-regression verify")
                 .doesNotContain("-Dtest=", "-DskipTests", "-Dmaven.test.skip");
-        assertThat(isolated).contains("-Dtest=\"$suite\" test", "-Dpangrova.e2e.excludedGroups=none");
+        assertThat(isolated).contains("-Dtest=\"$suite\" -DfailIfNoTests=true test", "-Dpangrova.e2e.excludedGroups=none");
         for (var invocation : List.of(capture, regression, isolated)) {
             // Limit the evidence to this step's Maven execution, not a later artifact command.
             int maven = invocation.indexOf("mvn -B -Pnative-runtime,full-regression");

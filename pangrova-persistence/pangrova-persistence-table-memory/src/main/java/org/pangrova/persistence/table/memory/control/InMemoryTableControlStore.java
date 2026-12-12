@@ -13,7 +13,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.NavigableMap;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -32,7 +34,11 @@ public final class InMemoryTableControlStore implements TableControlStore {
                     .thenComparing(TableControlRecord::schema)
                     .thenComparing(TableControlRecord::table);
 
-    private final Map<UUID, TableControlRecord> byId = new ConcurrentHashMap<>();
+    // All access is synchronized. Match PostgreSQL uuid ordering (unsigned bytes, unlike UUID.compareTo).
+    private final NavigableMap<UUID, TableControlRecord> byId = new TreeMap<>((a, b) -> {
+        int high = Long.compareUnsigned(a.getMostSignificantBits(), b.getMostSignificantBits());
+        return high != 0 ? high : Long.compareUnsigned(a.getLeastSignificantBits(), b.getLeastSignificantBits());
+    });
     private final Map<TableRef, UUID> liveByName = new ConcurrentHashMap<>();
     // All access is guarded by this store's monitor, including the record write.
     private final List<TableVersionObservation> observations = new ArrayList<>();
@@ -59,6 +65,13 @@ public final class InMemoryTableControlStore implements TableControlStore {
     @Override
     public synchronized List<TableControlRecord> listAll() {
         return byId.values().stream().sorted(NAME_ORDER).toList();
+    }
+
+    @Override
+    public synchronized List<TableControlRecord> listAfter(Optional<UUID> after, int limit) {
+        TableControlStore.requirePageLimit(limit);
+        var tail = after.map(id -> byId.tailMap(id, false)).orElse(byId);
+        return tail.values().stream().limit(limit).toList();
     }
 
     @Override

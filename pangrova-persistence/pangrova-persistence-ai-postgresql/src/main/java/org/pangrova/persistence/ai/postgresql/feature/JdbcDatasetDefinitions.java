@@ -53,7 +53,7 @@ final class JdbcDatasetDefinitions {
                 INSERT INTO training_dataset_lifecycle (
                     tenant_id,catalog_name,schema_name,dataset_name,version,source_id,source_snapshot,
                     source_format,source_uuid,source_location,source_schema_fingerprint,source_catalog_sha256,
-                    read_strategy,private_singleton_qualification,public_snapshot_vector,columns_json,
+                    read_strategy,private_singleton_qualification,public_source_vector,columns_json,
                     output_schema_bytes,output_schema_sha256,retention_until,pin_owner,updated_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """)) {
@@ -68,7 +68,7 @@ final class JdbcDatasetDefinitions {
             statement.setString(i++, definition.sourceCatalogSha256());
             statement.setString(i++, definition.strategy().name());
             statement.setBoolean(i++, definition.privateSingletonQualification());
-            statement.setBoolean(i++, definition.publicSnapshotVector());
+            statement.setBoolean(i++, definition.publicSourceVector());
             setColumns(statement, i++, definition.columns());
             statement.setBytes(i++, java.util.Base64.getDecoder().decode(definition.outputSchemaBase64()));
             statement.setString(i++, definition.outputSchemaSha256());

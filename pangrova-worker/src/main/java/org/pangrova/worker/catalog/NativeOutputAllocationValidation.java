@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.protocol.write.NativeWriteBinder;
+import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
+import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
 import org.pangrova.protocol.write.PhysicalFileWriteBindingFactory;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.FileFormat;
@@ -33,6 +35,9 @@ final class NativeOutputAllocationValidation {
         var binding = output.getLance();
         validate(binding, handle);
         var allocation = handle.nativeWriteAllocation().orElseThrow();
+        if (handle.nativeOriginalArrowInputAllocation().isPresent()) {
+            OriginalArrowInputTaskPlan.require(request);
+        }
         if (request.getExecutionOptions().getWrite().getFileFormat() != FileFormat.FILE_FORMAT_LANCE
                 || !NativeWriteBinder.attemptPrefix(
                                 allocation.stagingPrefix(), request.getAttempt())
@@ -68,6 +73,11 @@ final class NativeOutputAllocationValidation {
     }
 
     static void validate(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
+        requireQualifiedInput(binding, handle);
+        validateLanceAllocation(binding, handle);
+    }
+
+    static void validateLanceAllocation(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
         var allocation =
                 handle.nativeWriteAllocation()
                         .orElseThrow(
@@ -91,6 +101,21 @@ final class NativeOutputAllocationValidation {
             throw mismatch();
         }
         validateSchemaAndStaging(binding, allocation);
+        org.pangrova.protocol.write.LanceOrdinaryFilePlan.requireConnectorProfile(binding, handle);
+    }
+
+    private static void requireQualifiedInput(LanceWriteBinding binding, ConnectorOutputTableHandle handle) {
+        if (binding.hasOrdinaryFile()) {
+            throw new UnsupportedOperationException("Ordinary Dataset file staging is not qualified");
+        }
+        var original = handle.nativeOriginalArrowInputAllocation();
+        if (original.isEmpty() && (binding.hasOriginalInputAllocation() || binding.hasOriginalInputTask())) {
+            throw new UnsupportedOperationException("Original Arrow input requires its private retained producer host");
+        }
+        if (original.isPresent() && !OriginalArrowInputAllocationCodec.matchesConnectorAllocation(
+                original.orElseThrow(), binding)) {
+            throw mismatch();
+        }
     }
 
     private static void validateSchemaAndStaging(

@@ -140,7 +140,16 @@ class IcebergJdbcWriteDeclarationIntegrationTest extends ContainerTestBase {
         try (var local = new HadoopCatalog(new Configuration(), warehouse.resolve("nested-hadoop").toString())) {
             Catalog selected = jdbc ? first : local;
             if (!jdbc) local.createNamespace(Namespace.of("db"));
-            var declared = nestedTableMetadata();
+            // Supply genuinely noncanonical unique top-level IDs: the temporary
+            // mapper's ordinary sequential IDs may naturally match the SDK.
+            var supplied = nestedTableMetadata();
+            var columns = java.util.stream.IntStream.range(0, supplied.typedColumns().size()).mapToObj(i -> {
+                var column = supplied.typedColumns().get(i);
+                return new ConnectorTableMetadata.Column(column.name(), column.type(),
+                        OptionalInt.of((i + 1) * 10), column.parameterizedType());
+            }).toList();
+            var declared = new ConnectorTableMetadata(supplied.table(), supplied.columns(),
+                    columns, supplied.properties());
             var original = IcebergSchemaBuilder.buildIcebergSchema(declared.typedColumns(), declared.properties());
             var expected = TypeUtil.assignIncreasingFreshIds(original);
             var actualMetadata = new IcebergMetadata(selected, "created_schema");

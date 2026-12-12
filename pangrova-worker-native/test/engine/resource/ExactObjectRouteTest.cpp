@@ -66,6 +66,47 @@ TEST(ExactObjectRouteTest, RetainsOriginalTypedArtifactAndLegacyProjectionForThe
   EXPECT_NO_THROW(requireTypedArtifactRevision(authority, restored));
 }
 
+// The ordered artifact projection serializes the original provider ACK
+// independently of S3's legacy field, and reopens the exact frozen scope.
+TEST(ExactObjectRouteTest, PreservesOrderedOssOriginalReceiptAndLiveRoute) {
+  ObjectStoreExecutionBinding storage;
+  *storage.mutable_catalog() = fixture::qualifiedOss().catalog();
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://bucket/warehouse");
+  auto* settings = storage.mutable_oss();
+  settings->set_endpoint("https://127.0.0.1:9000");
+  settings->set_region("cn-hangzhou");
+  settings->set_path_style_access(true);
+  settings->set_tls_enabled(true);
+  ArtifactStorageAuthority authority;
+  *authority.mutable_catalog() = storage.catalog();
+  authority.set_root_uri("oss://bucket/warehouse/generation-001");
+  authority.set_exact_revision_scope_sha256(fixture::unhex(
+      "7c46c1bc61d7f1dac6e037f0a2c15191077ddafd0befb404259091a52f8a0c03"));
+  authority.set_exact_revision_provider(ExactObjectRevisionRef::PROVIDER_OSS);
+  const ArtifactObjectRevision original(ArtifactObjectProvider::OSS,
+      authority.root_uri() + "/artifact.bin", "original", 17, std::string(32, 'a'));
+  ArtifactObject written;
+  written.set_opaque_uri(original.uri());
+  written.set_size_bytes(original.size());
+  written.mutable_checksum()->set_algorithm(Checksum::ALGORITHM_SHA256);
+  written.mutable_checksum()->set_digest(original.sha256());
+  ASSERT_EQ(qualifiedArtifactProvider(authority), ExactObjectRevisionRef::PROVIDER_OSS);
+  ASSERT_NO_THROW(projectArtifactOriginalRevision(authority, original, true, written));
+  EXPECT_TRUE(written.s3_version_id().empty());
+  ASSERT_TRUE(written.has_exact_revision());
+  EXPECT_EQ(written.exact_revision().provider(), ExactObjectRevisionRef::PROVIDER_OSS);
+  EXPECT_EQ(written.exact_revision().version_id(), original.version());
+  ArtifactObject reopened;
+  ASSERT_TRUE(reopened.ParseFromString(written.SerializeAsString()));
+  EXPECT_NO_THROW(requireQualifiedArtifactRevision(authority, reopened));
+  const auto route = requireQualifiedOssArtifactRoute(authority, reopened.opaque_uri(), storage, "tenant");
+  EXPECT_EQ(route.bucket, "bucket");
+  EXPECT_EQ(route.region, "cn-hangzhou");
+  EXPECT_TRUE(route.pathStyle());
+  EXPECT_TRUE(route.tls);
+}
+
 // Same managed-source-v2 ObjectLocation scope as Java and the existing
 // official Rust storage fixture. This tests typed root arithmetic only;
 // it does not admit public managed OSS reads.
@@ -114,11 +155,60 @@ TEST(ExactObjectRouteTest, PreservesTheSharedManagedRootScopeForBothProviders) {
     EXPECT_EQ(route.region, region);
     EXPECT_TRUE(route.pathStyle());
     EXPECT_TRUE(route.tls);
+    if (s3) {
+      // The private original writer derives exactly the same established
+      // Java managed-source scope for its admitted DATA allocation.
+      pangrova::protocol::v2::LanceWriteBinding original;
+      original.set_dataset_uri(root);
+      *original.mutable_catalog() = storage.catalog();
+      original.mutable_ordinary_file()->mutable_task_attempt();
+      original.mutable_ordinary_file()->set_data_uri(uri);
+      EXPECT_EQ(ordinaryFileProviderFromRoot(root), provider);
+      EXPECT_EQ(originalOrdinaryFileScope(original, storage, "tenant"), scope);
+      const auto ordinary = requireOrdinaryFileRoute({provider, uri, "warehouse/table.lance/data/member.lance",
+          scope, catalog, root, ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
+      EXPECT_EQ(ordinary.endpoint, route.endpoint);
+      EXPECT_EQ(ordinary.region, route.region);
+    }
   }
 }
 
 // Independent canonical eleven-field framing with the artifact-generation-v2
 // profile. This is identity arithmetic, not a provider or publication grant.
+TEST(ExactObjectRouteTest, PreservesOriginalOrdinaryOssWriteEncryptionScope) {
+  namespace pb = pangrova::protocol::v2;
+  pb::ObjectStoreExecutionBinding storage;
+  storage.mutable_catalog()->set_catalog_name("lake");
+  storage.mutable_catalog()->set_connector_provider("lance");
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://bucket/warehouse");
+  auto* oss = storage.mutable_oss();
+  oss->set_endpoint("https://oss.example.test");
+  oss->set_region("cn-hangzhou");
+  oss->set_path_style_access(true);
+  oss->set_tls_enabled(true);
+  const std::string catalog = storage.catalog().SerializeAsString();
+  const std::string root = "oss://bucket/warehouse/table.lance";
+  const std::string uri = root + "/data/member.lance";
+  auto* policy = storage.mutable_ordinary_oss_write_policy();
+  const auto check = [&](pb::OrdinaryOssWritePolicy::ServerSideEncryption algorithm,
+      const std::string& kmsKey, const std::string& digest) {
+    policy->set_server_side_encryption(algorithm);
+    policy->set_kms_key_id(kmsKey);
+    policy->set_scope_sha256(digest);
+    const auto route = requireOrdinaryOssWriteRoute({pb::ExactObjectRevisionRef::PROVIDER_OSS,
+        uri, "warehouse/table.lance/data/member.lance", digest, catalog, root,
+        ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
+    EXPECT_EQ(route.bucket, "bucket");
+    EXPECT_EQ(route.endpoint, "https://oss.example.test");
+    EXPECT_EQ(route.region, "cn-hangzhou");
+    EXPECT_TRUE(route.tls);
+    EXPECT_TRUE(route.pathStyle());
+  };
+  check(pb::OrdinaryOssWritePolicy::AES256, "", fixture::unhex("ad9885718f1befa2b30d5da572122a67a47a5840dbacfbe33ccfe679ddc0196c"));
+  check(pb::OrdinaryOssWritePolicy::KMS, "fixture-managed-key", fixture::unhex("e4e081d7322f23a2f87f607ecfb91b1ec19e9e13453336e5ae094f0c7d9d9e4e"));
+}
+
 TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressingModes) {
   ObjectStoreExecutionBinding storage;
   *storage.mutable_catalog() = fixture::qualifiedOss().catalog();

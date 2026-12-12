@@ -8,6 +8,7 @@ import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAd
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.execution.security.SecurityPolicyApplier;
 import org.pangrova.coordinator.query.security.AccessControlEnforcer;
+import org.pangrova.persistence.materialization.api.publication.NativeMaterializationCommits;
 import org.pangrova.planner.security.ColumnMaskApplier;
 import org.pangrova.planner.security.RowFilterApplier;
 import org.pangrova.security.api.authorization.AccessControl;
@@ -17,6 +18,8 @@ import org.pangrova.execution.api.stage.MaterializationReadScope;
 import org.pangrova.connector.api.metadata.table.SnapshotRange;
 import org.pangrova.execution.authority.MaterializationScanScope;
 import org.pangrova.materialization.api.enums.RefreshKind;
+import org.pangrova.materialization.api.domain.Generation;
+import org.pangrova.materialization.api.domain.GenerationId;
 import org.pangrova.materialization.api.domain.MaterializationRetainedReadHolds;
 import org.pangrova.materialization.api.enums.RetainedReadRole;
 import org.pangrova.materialization.api.refresh.RefreshContext;
@@ -39,12 +42,15 @@ import java.util.function.Function;
 /** Original exact retained Iceberg admission, shared by the qualified FULL and private incremental cohorts. */
 final class MaterializationRetainedAdmission implements MaterializationInsertAdmission {
     record RuntimeAuthority(MaterializationPlanAdmissionStore store, MaterializationRetainedReadHoldStore holds,
+            NativeMaterializationCommits commits, Function<GenerationId, Optional<Generation>> generation,
             Function<String, ExecutionAnchor> currentAnchor, BiPredicate<String, Long> durablyCurrent,
             MaterializationExtensionRegistry extensions, Function<QuerySession, SqlCompiler> definitionCompiler,
             AccessControl accessControl) {
         RuntimeAuthority {
             java.util.Objects.requireNonNull(store, "store");
             java.util.Objects.requireNonNull(holds, "holds");
+            java.util.Objects.requireNonNull(commits, "commits");
+            java.util.Objects.requireNonNull(generation, "generation");
             java.util.Objects.requireNonNull(currentAnchor, "currentAnchor");
             java.util.Objects.requireNonNull(durablyCurrent, "durablyCurrent");
             java.util.Objects.requireNonNull(extensions, "extensions");
@@ -80,7 +86,56 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 catalogs, requester, provider, target, base, roleHolds);
         qualified = MaterializationAdmissionEvidence.qualifyReads(
                 request.attempt(), request.plan().orElseThrow(), owner, input);
+        if (base.isPresent() && !MaterializationAdmissionEvidence.reopenPublishedBase(
+                runtime.commits(), catalogs, requester, base.orElseThrow().generation())
+                .equals(qualified.base().orElseThrow())) {
+            throw MaterializationException.evidenceMismatch(
+                    "Admitted base does not match the held physical generation");
+        }
         requireCurrent();
+    }
+
+    /**
+     * Enters the existing internal CTAS session only after the original attempt, its three durable holds,
+     * its requesting definer and the live query owner have been positively confirmed. No grant is issued here.
+     */
+    static Optional<MaterializationRetainedAdmission> selectForCtas(ExecutionRequest request, String queryId,
+            QuerySession requester, CatalogRegistry catalogs, RuntimeAuthority runtime) {
+        var requested = request.retainedRead();
+        var kind = request.attempt().refreshKind();
+        if (requested.isEmpty() || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
+                && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)) {
+            return selectFull(request, requester, catalogs, runtime);
+        }
+        var attempt = request.attempt();
+        requireDefiner(request, requester);
+        if (runtime == null || !queryId.equals(attempt.fence().executionAnchor())
+                || !queryId.equals(requester.queryId())
+                || !attempt.object().tenant().value().equals(requester.tenantId())
+                || !requester.userIdentity().groups().equals(request.definition().definerGroups())
+                || !requester.sourceSnapshots().isEmpty() || !requester.sourceIncrementalRanges().isEmpty()
+                || requester.snapshotReadFence().isPresent() || requester.stageImportWrite().isPresent()
+                || requester.sqlSessionAdmission().isPresent()) {
+            throw MaterializationException.fenceRejected("Interval requester differs from its original query");
+        }
+        var query = requester.queryAuthority().filter(value -> value.queryId().equals(queryId)).orElseThrow(() ->
+                MaterializationException.fenceRejected("Original query owner is absent"));
+        var recorded = runtime.holds().find(attempt.id()).filter(value ->
+                requested.orElseThrow().equals(value.reservation()) && value.states().values().stream()
+                        .allMatch(state -> state == RetainedReadHoldState.HELD)).orElseThrow(() ->
+                MaterializationException.fenceRejected("Original interval holds are not confirmed"));
+        var anchor = runtime.currentAnchor().apply(queryId);
+        var owner = recorded.reservation().scope().owner();
+        if (!queryId.equals(anchor.executionId()) || !owner.ownerId().equals(anchor.ownerId())
+                || !owner.incarnation().equals(anchor.ownerIncarnation())
+                || owner.fencingToken() != anchor.fencingToken()
+                || !runtime.durablyCurrent().test(queryId, anchor.fencingToken())) {
+            throw MaterializationException.fenceRejected("Original interval execution owner changed");
+        }
+        try (var permit = query.enterOperation()) {
+            return Optional.of(qualifyInterval(request, requester,
+                    catalogs, runtime, recorded.reservation()));
+        }
     }
 
     /** Legacy numeric tokens use the existing route; an exact token never silently falls back. */
@@ -104,12 +159,13 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         requireDefiner(request, requester);
         var selected = exact.get(0);
         var held = request.heldSources().get(0);
-        if (!held.source().equals(selected.getKey()) || !held.snapshot().equals(selected.getValue())
-                || !"iceberg".equals(held.source().connectorId())) {
+        if (!held.source().equals(selected.getKey()) || !held.snapshot().equals(selected.getValue())) {
             throw MaterializationException.capabilityUnavailable(
                     "Qualified FULL requires its actual exact SDK source hold");
         }
         var provider = catalogs.getCatalog(held.source().catalog()).getMaterializationSourceProvider().orElseThrow();
+        MaterializationSourceReadAdmission.requireOriginalRetainedCtas(
+                held.source(), held.snapshot(), provider);
         return Optional.of(new MaterializationRetainedAdmission(catalogs, runtime, request, requester, held,
                 provider, Optional.empty(), requireOriginalFullHold(request, held, runtime)));
     }
@@ -145,8 +201,8 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var selected = request.attempt().sourceVector().snapshots().entrySet().iterator().next();
         var provider = catalogs.getCatalog(selected.getKey().catalog())
                 .getMaterializationSourceProvider().orElseThrow();
-        if (!"iceberg".equals(selected.getKey().connectorId())
-                || !provider.recognizesExactReadToken(selected.getValue())
+        MaterializationSourceReadAdmission.requireOriginalReadContract(selected.getKey(), provider);
+        if (!provider.recognizesExactReadToken(selected.getValue())
                 || !provider.recognizesExactReadToken(base.before().snapshot())
                 || !provider.recognizesExactReadToken(base.physical().snapshot())) {
             throw MaterializationException.capabilityUnavailable("Affected-key requires original exact SDK tokens");
@@ -164,39 +220,47 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
                 provider, Optional.of(base), Optional.empty());
     }
 
-    /** Unregistered exact connector interval cohort; production CTAS still calls only selectFull. */
-    static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
-            CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationAdmissionEvidence.BaseRead base) {
-        var kind = request.attempt().refreshKind();
-        if (runtime == null || (kind != RefreshKind.INCREMENTAL_PARTITION_REPLACE
-                && kind != RefreshKind.INCREMENTAL_APPEND_ONLY)
-                || request.retainedRead().isEmpty() || !requester.internalMaterializationExecution()
-                || requester.queryAuthority().isEmpty() || requester.snapshotReadFence().isPresent()) {
-            throw MaterializationException.capabilityUnavailable(
-                    "Connector interval admission requires its original enrolled retained execution");
+    /** Resolves the producing generation only inside the confirmed operation. */
+    private static MaterializationRetainedAdmission qualifyInterval(ExecutionRequest request, QuerySession requester,
+            CatalogRegistry catalogs, RuntimeAuthority runtime, MaterializationRetainedReadHolds reservation) {
+        if (requester.internalMaterializationExecution() || requester.queryAuthority().isEmpty()
+                || requester.snapshotReadFence().isPresent()
+                || reservation.scope().kind() != request.attempt().refreshKind()) {
+            throw MaterializationException.fenceRejected("Interval requires its confirmed internal execution");
         }
-        requireDefiner(request, requester);
-        var original = runtime.holds().find(request.attempt().id()).orElseThrow(() ->
-                MaterializationException.capabilityUnavailable("Connector interval retained read set is absent"));
-        if (request.retainedRead().filter(original.reservation()::equals).isEmpty()
-                || original.reservation().scope().kind() != kind
-                || original.states().values().stream().anyMatch(state ->
-                        state != RetainedReadHoldState.HELD)) {
-            throw MaterializationException.capabilityUnavailable(
-                    "Connector interval retained read set is not fully held");
-        }
-        var reservation = original.reservation();
         var target = reservation.selection(RetainedReadRole.TARGET).expectedPin(reservation.scope());
         var provider = catalogs.getCatalog(target.source().catalog())
                 .getMaterializationSourceProvider().orElseThrow();
-        if (!"iceberg".equals(provider.connectorId())
-                || reservation.selections().stream().anyMatch(member -> !provider.recognizesExactReadToken(
-                        member.snapshot()))) {
+        MaterializationSourceReadAdmission.requireOriginalReadContract(target.source(), provider);
+        if (reservation.selections().stream().anyMatch(member ->
+                !MaterializationSourceReadAdmission.supportsOriginalReadContract(member.source(), provider)
+                        || !provider.recognizesExactReadToken(member.snapshot()))) {
             throw MaterializationException.capabilityUnavailable(
                     "Connector interval admission requires original exact SDK tokens");
         }
-        return new MaterializationRetainedAdmission(catalogs, runtime, request, requester, target, provider,
-                Optional.of(base), Optional.of(reservation));
+        var scope = reservation.scope();
+        var reference = scope.base().orElseThrow();
+        var generation = runtime.generation().apply(reference.generation())
+                .filter(value -> value.producingAttempt().equals(reference.producingAttempt())).orElseThrow(() ->
+                        MaterializationException.evidenceMismatch("Original retained base generation is absent"));
+        var observed = PublishedMaterializationBaseRead.observe(generation, requester, catalogs, runtime.commits(),
+                runtime.definitionCompiler(), runtime.accessControl());
+        var physical = reservation.selection(RetainedReadRole.BASE_PHYSICAL);
+        if (!physical.source().equals(observed.source()) || !observed.token().pinnable()
+                || !physical.snapshot().connectorId().equals(observed.token().connectorId())
+                || !physical.snapshot().snapshotToken().equals(observed.token().snapshotToken())
+                || !physical.snapshot().hasSameShape(observed.token())
+                || physical.selectedSnapshot() != observed.read().snapshotId().orElseThrow()
+                || !physical.sourceIdentity().equals(observed.read().sourceIdentity())) {
+            throw MaterializationException.evidenceMismatch(
+                    "Original base hold differs from its protected logical read");
+        }
+        var base = new MaterializationAdmissionEvidence.BaseRead(generation,
+                physical.expectedPin(scope),
+                reservation.selection(RetainedReadRole.BEFORE).expectedPin(scope));
+        return new MaterializationRetainedAdmission(catalogs, runtime, request,
+                requester.withInternalMaterializationExecution(), target, provider, Optional.of(base),
+                Optional.of(reservation));
     }
 
     private static void requireAffectedRequest(ExecutionRequest request, QuerySession requester,
@@ -219,6 +283,11 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             throw MaterializationException.capabilityUnavailable(
                     "Qualified retained materialization requires the original requesting definer");
         }
+    }
+
+    /** Replace both selector sets with the exact members of this original protected execution. */
+    QuerySession bindReadSession(QuerySession session) {
+        return session.withSourceSnapshots(selectors()).withSourceIncrementalRanges(ranges());
     }
 
     Map<String, Long> selectors() {
@@ -253,7 +322,18 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
             throw MaterializationException.fenceRejected(
                     "Qualified retained protected INSERT differs from its original owner");
         }
-        if (qualified.interval().isPresent()) requireIntervalReplan(session);
+        if (qualified.interval().isPresent()) {
+            var generation = base.orElseThrow().generation();
+            var table = generation.physicalTable();
+            var physical = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
+                    table.catalog(), table.schema(), table.table());
+            var logical = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
+                    generation.object().name().parts());
+            if (!protectedInsert.physicalToLogicalDynamicTables().equals(Map.of(physical, logical))) {
+                throw MaterializationException.fenceRejected("Retained base differs from its authorized logical read");
+            }
+            requireIntervalReplan(session);
+        }
         var scope = RetainedScanEvidence.captureInsertInput(java.util.List.copyOf(qualified.reads().values()),
                 protectedInsert, compiler);
         var input = new MaterializationAdmissionEvidence.ProtectedInput(catalogs, session,
@@ -326,7 +406,7 @@ final class MaterializationRetainedAdmission implements MaterializationInsertAdm
         var alignment = CoordinatorMaterializationPlanner.partitionAlignment(original);
         var context = new RefreshContext(request.definition(), Optional.of(previous.generation()),
                 request.attempt().sourceVector(), request.attempt().candidateTable(),
-                plan.changeSets(), Optional.of(proof), alignment);
+                plan.changeSets(), Optional.of(proof), alignment, roleHolds.orElseThrow().scope().base());
         var strategy = runtime.extensions().strategy(plan.kind().strategyId());
         var replanned = strategy.plan(context);
         strategy.verify(replanned, proof);

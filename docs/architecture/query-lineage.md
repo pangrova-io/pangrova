@@ -10,6 +10,8 @@ as DIRECT, TRANSFORM or AGGREGATE. Query audit records carry that same classific
 OpenLineage publishers. Connector plugins share the host's
 lineage contract when they load a query lineage fact.
 
+<!-- behaviour: lineage.query-event-cardinality -->
+
 A logical query emits START from `QueryManager.submitQuery`, after its local state and
 connector authority have been registered, within the submitting trace scope, before
 admission or execution can terminate it. `QueryTerminalCleanup` owns the single logical
@@ -50,6 +52,8 @@ records the empty source set for this leaf; lineage classification marks its
 outputs as transformed. Table functions with inputs still require a known
 column mapping and cannot be treated as source-free.
 
+<!-- behaviour: lineage.backend-selection -->
+
 Coordinator bootstrap discovers `LineageBackendFactory` providers and selects the ID
 from `pangrova.lineage.backend`. LOG is the default and uses the process-local queue.
 HTTP requires the PostgreSQL outbox and `OPENLINEAGE_URL`. It optionally authenticates
@@ -57,6 +61,34 @@ with `OPENLINEAGE_API_KEY` and reads `pangrova.lineage.namespace` (default `pang
 Duplicate IDs, incompatible factory versions and missing dependencies fail initialization.
 The provider owns SDK configuration, and the Server transfers its fresh transport to
 the emitter. External providers declare either transient or durable-outbox delivery.
+
+Durable HTTP delivery is at least once. Each published fact carries
+`run.facets.pangrova_delivery.eventId`, derived from the deployment namespace,
+query identity and START or terminal category. A receiver that performs side
+effects must persist this ID and apply its effect in the same transaction.
+The run UUID is shared by START and terminal. The delivery ID distinguishes
+these facts and stays constant when a successor resends an accepted event
+after a Coordinator stops before its PostgreSQL acknowledgement commits.
+A terminal becomes eligible after the START acknowledgement commits.
+
+Operators can sample the outbox with read access to the Coordinator's
+PostgreSQL schema. Set the psql variable `namespace` to the deployed lineage
+namespace. The oldest age measures time since the original event. The rate
+counts acknowledgements committed in the trailing minute, including recovered
+facts. An outstanding lease continues to count toward the backlog.
+
+```sql
+SELECT count(*) AS pending,
+       EXTRACT(EPOCH FROM statement_timestamp()) -
+           min(created_at_ms) / 1000.0 AS oldest_event_age_seconds
+FROM query_lineage_outbox
+WHERE namespace = :'namespace' AND delivered_at IS NULL;
+
+SELECT count(*) / 60.0 AS acknowledgements_per_second
+FROM query_lineage_outbox
+WHERE namespace = :'namespace'
+  AND delivered_at >= statement_timestamp() - interval '1 minute';
+```
 
 The emitter consumer owns its HTTP transport. Actual queued sends and shutdown drain
 finish before the consumer closes the transport. A logical terminal event, a timeout,
@@ -97,8 +129,10 @@ test reports with validation evidence. This removes emulation overhead; it does
 not establish production backend throughput or cold-start latency.
 
 This unit does not establish lossless delivery: the existing bounded in-memory queue
-can drop events and its shutdown drain can report failed sends. The existing lineage
-capture TTL/capacity and unsupported relational node approximation also require a
-separate durable/correctness closure. Real full query coordinator/JNI execution and
+can drop events and its shutdown drain can report failed sends. The unsupported
+relational node approximation also requires a separate durable/correctness closure.
+Lineage capture is not a shedding cache: its ledger lives exactly as long as its query
+and is released with the terminal audit fact, so a query that runs for hours publishes
+every source revision its dispatched splits pinned. Real full query coordinator/JNI execution and
 owning module regression are mandatory; source completion or leaf ingestion tests
 alone do not qualify the whole governance chain.

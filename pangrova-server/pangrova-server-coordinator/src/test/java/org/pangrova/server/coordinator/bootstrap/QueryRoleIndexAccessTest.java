@@ -42,18 +42,20 @@ class QueryRoleIndexAccessTest {
             modules.setCatalogRegistry(catalogs);
             modules.startIndexQuery(store, null, ModelAuthorityFixtures.artifacts().builds(dataSource));
             assertThat(modules.getIndexingBootstrap()).isNull();
-            var reads = QueryBootstrap.createIndexedReads(modules, catalogs);
+            var reads = QueryBootstrap.createIndexedReads(modules, catalogs, new org.pangrova.coordinator.indexing.IndexSkipRatioAccumulator());
             assertThat(reads).isNotNull();
             assertThat(reads.isIndexFilteringEnabled()).isTrue();
             assertThat(reads.lookupIndexes("tenant", "c.s.t", "value"))
                     .extracting(IndexDescriptor::indexId).containsExactly("query-index");
             assertThat(reads.lookupIndexes("another-tenant", "c.s.t", "value")).isEmpty();
+            // The compiler-side statistics store must resolve on the same role, not only the fetcher.
+            assertThat(QueryBootstrap.indexMetadataStore(modules)).isSameAs(store);
         }
     }
 
     private static StatementCompletionEvent event(StatementCategory category, String table) {
         var statement = new CreateTableStatement(Identifier.of("c", "s", "t"), List.of(), false,
-                List.of(), List.of(), Optional.empty(), Map.of());
+                List.of(), List.of(), List.of(), false, Optional.empty(), Map.of());
         return new StatementCompletionEvent("query", statement,
                 new StatementResult(List.of(), List.of(), table, category), null);
     }

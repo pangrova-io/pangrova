@@ -1,8 +1,11 @@
 package org.pangrova.coordinator.query.execution;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
 import org.pangrova.coordinator.query.execution.dispatch.MaterializationInsertAdmission;
+import org.pangrova.coordinator.query.execution.dispatch.OriginalInputInsertAdmission;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.substrait.CompiledScanSchemas;
 
@@ -74,6 +77,7 @@ final class QueryPipelineExecutor {
     private final List<QueryExecutionPhase> pipelinePhases;
     private final QuerySchedulingEngine schedulingEngine;
     private final CatalogRegistry catalogRegistry;
+    private final org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts;
     private final ViewExpander viewExpander;
     private volatile org.pangrova.planner.advisor.QueryPatternRecorder patternRecorder;
 
@@ -83,6 +87,15 @@ final class QueryPipelineExecutor {
                           QueryLineageCapture lineageCapture,
                           QuerySchedulingEngine schedulingEngine,
                           CatalogRegistry catalogRegistry) {
+        this(securityPolicyApplier, statementDispatcher, queryTracer, lineageCapture, schedulingEngine,
+                catalogRegistry, null);
+    }
+
+    QueryPipelineExecutor(SecurityPolicyApplier securityPolicyApplier, StatementDispatcher statementDispatcher,
+            QueryTracer queryTracer, QueryLineageCapture lineageCapture, QuerySchedulingEngine schedulingEngine,
+            CatalogRegistry catalogRegistry,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts nativeReadReceipts) {
+        this.nativeReadReceipts = nativeReadReceipts;
         this.securityPolicyApplier = securityPolicyApplier;
         this.statementDispatcher = statementDispatcher;
         this.queryTracer = queryTracer;
@@ -167,6 +180,12 @@ final class QueryPipelineExecutor {
 
     // ── DML compilation and dispatch ──
 
+    PlannedQuery compileCtasSource(String sql, QuerySession session) {
+        var compiler = securityPolicyApplier.getCompiler().forSession(
+                SessionContextConverter.toConnectorSession(session), session.publicationRevision());
+        return securityPolicyApplier.applyPolicies(compiler.compileForPolicyApplication(sql).toPlannedQuery(), session);
+    }
+
     /** Compiles reusable read intent through the current authenticated query authority. */
     AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session) {
         requireAuthorizedSession(session);
@@ -237,6 +256,7 @@ final class QueryPipelineExecutor {
         var parsed = TimeTravelSqlClauses.extract(sql);
         var statement = parsed.statement();
         if (!(statement instanceof org.pangrova.parser.api.ast.Query)
+                && !(statement instanceof org.pangrova.parser.api.ast.SetQuery)
                 && !(statement instanceof org.pangrova.parser.api.ast.CteQuery)) {
             throw new PlannerException(PangrovaErrorCode.PLANNER_VALIDATION_FAILURE,
                     "Reusable relational intent must be a read-only query");
@@ -306,14 +326,23 @@ final class QueryPipelineExecutor {
         LOG.info("event=dml_plan_dump sql_preview={} plan=\n{}",
                 sql.length() > SQL_PREVIEW_LIMIT ? sql.substring(0, SQL_PREVIEW_LIMIT) + "..." : sql,
                 plan.planExplanation());
+        Statement statement = compiler.parseToAst(sql);
+        if (statement instanceof MergeStatement merge) {
+            plan = plan.withOriginalMergeActions(merge);
+            observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());
+        }
         DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sql, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
-        Statement statement = compiler.parseToAst(sql);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, statement));
         if (writeModeOverride != null && ctx.dmlWriteContext().isPresent()) {
+            if ((matchedDelete(plan) && !"DELETE".equals(writeModeOverride))
+                    || (orderedMerge(ctx) && !"MERGE".equals(writeModeOverride))) {
+                throw new IllegalArgumentException("Original row mutations cannot use a copy-on-write output");
+            }
             ctx = ctx.withDmlWriteContext(new DmlWriteContext(
                     ctx.dmlWriteContext().get().targetTable(), writeModeOverride,
-                    ctx.dmlWriteContext().get().partitionSpec(), ctx.dmlWriteContext().get().policyObservation()));
+                    ctx.dmlWriteContext().get().partitionSpec(), ctx.dmlWriteContext().get().policyObservation(),
+                    ctx.dmlWriteContext().get().deleteMutationMode(), ctx.dmlWriteContext().get().mergeMutationMode()));
         }
         return schedulingEngine.startQuery(sm, session, plan, ctx, statement);
     }
@@ -339,8 +368,9 @@ final class QueryPipelineExecutor {
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
 
-        // A MERGE must be dispatched as one Native write and one catalog commit.
-        if (stmt instanceof MergeStatement merge) {
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        // Existing COW MERGE retains its original single-write lowering and supported action set.
+        if (stmt instanceof MergeStatement merge && !orderedMerge(prepared.context())) {
             boolean hasUpdate = merge.clauses().stream().anyMatch(
                     c -> c instanceof MergeStatement.MergeClause.WhenMatchedUpdate);
             boolean hasDelete = merge.clauses().stream().anyMatch(
@@ -359,9 +389,141 @@ final class QueryPipelineExecutor {
             }
         }
 
-        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
         return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
                 materialization.map(admission -> admission.prepare(session, prepared.plan(), compiler)));
+    }
+
+    CompletionStage<DispatchResult> startRealtimeCreate(QueryStateMachine state, QuerySession session,
+            org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission) {
+        admission.requireOwner(session);
+        var compiler = securityPolicyApplier.getCompiler().forSession(
+                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
+                session.publicationRevision());
+        var statement = admission.emptyWrite();
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, statement, session);
+        var context = prepared.context().withDmlWriteContext(prepared.context().dmlWriteContext().orElseThrow()
+                .withRealtimeCreate(admission));
+        return schedulingEngine.startQuery(state, session, prepared.plan(), context, statement);
+    }
+
+    CompletionStage<DispatchResult> startOriginalInputInsert(QueryStateMachine sm, Statement stmt,
+            QuerySession session, OriginalInputInsertAdmission admission) {
+        if (!(stmt instanceof org.pangrova.parser.api.ast.InsertStatement)
+                && !(stmt instanceof org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement insert
+                        && !insert.overwrite())) {
+            throw new IllegalArgumentException("Original input admission requires a plain INSERT");
+        }
+        if (originalInitialOssTarget(session, admission)) {
+            if (!admission.executionId().equals(session.queryId()) || !admission.tenantId().equals(session.tenantId())
+                    || session.queryAuthority().orElseThrow() != sm.connectorAuthority()) {
+                throw new IllegalArgumentException("Original input definition requires its actual trusted query");
+            }
+            sm.bindOriginalInputDefinition(new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                    admission.executionId(), admission.tenantId(), admission.target()));
+        }
+        SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
+                org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
+                session.publicationRevision());
+        var prepared = compileProtectedDml(securityPolicyApplier, compiler, stmt, session);
+        if (admission.mediaCell().isEmpty()) {
+            return schedulingEngine.startQuery(sm, session, prepared.plan(), prepared.context(), stmt,
+                    java.util.Optional.empty(), java.util.Optional.of(admission));
+        }
+        // The reference is never a caller-supplied read authority. Compile the
+        // actual untransformed SELECT under the same current write query before
+        // adding its ordinary deferred RAW_READ obligation to the write receipt.
+        if (admission.resolvedMedia().isPresent()) {
+            throw new IllegalArgumentException("Original retained media must resolve in the current host");
+        }
+        var compiledWrite = prepared.context().dmlWriteContext().orElseThrow();
+        admission.requireTarget(session, compiledWrite.targetTable(), compiledWrite.writeMode(),
+                compiledWrite.partitionSpec());
+        var observation = compiledWrite.policyObservation().orElseThrow();
+        if (!observation.reads().isEmpty() || observation.declaration().hasGeneratedColumns()) {
+            throw new IllegalArgumentException("Original retained media requires a singleton literal-row INSERT");
+        }
+        var original = resolveRetainedMedia(session, admission);
+        var reads = new WritePolicyObservation(java.util.List.of(original.permission()),
+                observation.writePrivileges(), observation.declaration());
+        return schedulingEngine.startQuery(sm, session, prepared.plan(),
+                withWriteObservation(prepared.context(), reads), stmt, java.util.Optional.empty(),
+                java.util.Optional.of(admission.withResolvedMedia(original.input())));
+    }
+
+    private boolean originalInitialOssTarget(QuerySession session, OriginalInputInsertAdmission admission) {
+        if (catalogRegistry == null) return false;
+        var deployment = catalogRegistry.requireVisibleDescriptor(admission.target().catalog(), session.tenantId());
+        return "lance".equals(deployment.provider())
+                && deployment.properties().getOrDefault("warehouse", "").startsWith("oss://");
+    }
+
+    private record RetainedMedia(
+            org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input,
+            org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission permission) {}
+
+    private RetainedMedia resolveRetainedMedia(QuerySession session, OriginalInputInsertAdmission admission) {
+        var source = admission.target();
+        var cell = admission.mediaCell().orElseThrow();
+        if (!admission.executionId().equals(session.queryId()) || !admission.tenantId().equals(session.tenantId())
+                || nativeReadReceipts == null || catalogRegistry == null) {
+            throw new IllegalArgumentException("Original media requires its actual current admitted query");
+        }
+        var table = new org.pangrova.connector.api.metadata.table.SchemaTableName(source.schema(), source.table());
+        var connector = org.pangrova.coordinator.query.session.SessionContextConverter
+                .toConnectorSession(session, source.catalog(), source.schema());
+        // Retain the actual catalog metadata owner so its normal terminal
+        // cleanup owns the original successfully joined media hold.
+        var queryCatalog = catalogRegistry.queryCatalog(source.catalog(), connector);
+        var catalog = queryCatalog.handle();
+        var metadata = queryCatalog.metadata();
+        var handle = metadata.getTableHandle(connector, table);
+        boolean oss = originalInitialOssTarget(session, admission);
+        var original = oss ? metadata.originalRetainedMediaSelection(connector, handle).orElseThrow() : null;
+        var selected = oss ? original.selection() : metadata.bindRead(connector, handle);
+        var snapshot = oss ? original.snapshot() : metadata.retainedPublication(connector, selected).orElseThrow(() ->
+                new IllegalArgumentException("Original media requires the current accepted parent"));
+        var relation = compileSelectedAuthorizedRelation(
+                "SELECT " + quoted(cell.column()) + " FROM " + quoted(source.catalog()) + "."
+                        + quoted(source.schema()) + "." + quoted(source.table()),
+                session.withSourceSnapshots(java.util.Map.of(PlanningSnapshotSelectors.tableKey(
+                        source.catalog(), source.schema(), source.table()), snapshot.version())),
+                java.util.Map.of(source, selected), java.util.Map.of());
+        var permissions = relation.requireReadPermissions();
+        if (permissions.size() != 1 || !permissions.get(0).table().equals(source)
+                || !permissions.get(0).columns().contains(cell.column())
+                || permissions.get(0).observedPolicy().rowFilter().isPresent()
+                || permissions.get(0).observedPolicy().columnMasks().values().stream()
+                        .anyMatch(java.util.Optional::isPresent)) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Original retained media requires the actual untransformed SELECT");
+        }
+        var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
+                .or(selected.handle()::tableIdentity).orElseThrow();
+        var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(session.queryId());
+        var port = nativeReadReceipts.forCatalog(catalog.getDescriptor()).orElseThrow();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table);
+        org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input;
+        if (oss) {
+            input = port.originalPinnedOssRetainedMedia(connector, key, pin, snapshot, cell, identity);
+        } else {
+            var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
+            pins.pinRetainedSnapshot(source.catalog(), source.schema(), source.table(),
+                    Long.toString(snapshot.version()), pin, identity);
+            // An uncertain producer/read outcome retains this existing source hold.
+            input = port.originalRetainedMedia(connector, key, pin, snapshot, cell);
+        }
+        var protectedRead = permissions.get(0);
+        var projection = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
+                source, java.util.Set.of(cell.column()), protectedRead.privilege(), protectedRead.readMode(),
+                new org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot(
+                        protectedRead.observedPolicy().rowFilter(), java.util.Map.of(cell.column(),
+                                protectedRead.observedPolicy().columnMasks().get(cell.column()))));
+        return new RetainedMedia(input, projection);
+    }
+
+    private static String quoted(String component) {
+        String quote = String.valueOf('"');
+        return quote + component.replace(quote, quote + quote) + quote;
     }
 
     record ProtectedDml(PlannedQuery plan, DispatchQueryContext context) {}
@@ -371,24 +533,28 @@ final class QueryPipelineExecutor {
             Statement stmt, QuerySession session) {
         var observed = security.applyPoliciesObserved(compiler.compileStatementToPlannedQuery(stmt), session);
         PlannedQuery plan = observed.plan();
+        if (stmt instanceof MergeStatement merge) {
+            plan = plan.withOriginalMergeActions(merge);
+            observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());
+        }
         String sqlForRetry = new org.pangrova.parser.format.AstPrinter().print(stmt);
-        DispatchQueryContext ctx = new DispatchQueryContext(Map.of(), sqlForRetry, compiler);
+        DispatchQueryContext ctx = new DispatchQueryContext(session.sourceSnapshots(), sqlForRetry, compiler);
         ctx = enrichWithDmlWriteContext(plan, ctx);
         ctx = withWriteObservation(ctx, WritePolicyObservation.capture(observed, compiler, stmt));
-        ctx = adjustNativeDmlWriteMode(stmt, ctx);
+        ctx = adjustNativeDmlWriteMode(stmt, ctx, plan);
         return new ProtectedDml(plan, ctx);
     }
 
     private static DispatchQueryContext adjustNativeDmlWriteMode(
-            org.pangrova.parser.api.ast.Statement stmt, DispatchQueryContext ctx) {
+            org.pangrova.parser.api.ast.Statement stmt, DispatchQueryContext ctx, PlannedQuery plan) {
         if (ctx.dmlWriteContext().isEmpty()) {
             return ctx;
         }
         if (stmt instanceof MergeStatement merge) {
-            return withMergeWriteMode(merge, ctx);
+            return orderedMerge(ctx) ? ctx : withMergeWriteMode(merge, ctx);
         }
         if (stmt instanceof DeleteStatement) {
-            return withWriteMode(ctx, "OVERWRITE");
+            return withWriteMode(ctx, matchedDelete(plan) ? "DELETE" : "OVERWRITE");
         }
         if (stmt instanceof org.pangrova.parser.api.ast.statement.dml.InsertSelectStatement iss
                 && iss.overwrite()) {
@@ -399,6 +565,19 @@ final class QueryPipelineExecutor {
                     ctx, "OVERWRITE", staticPartitionSpec(overwrite));
         }
         return ctx;
+    }
+
+    private static boolean matchedDelete(PlannedQuery plan) {
+        return plan.dmlWriteTarget().filter(target -> target.operation()
+                == org.pangrova.planner.enums.PlannedDmlOperation.DELETE).map(target -> target.deleteMutationMode()
+                == DeleteMutationMode.MATCHED_ROWS)
+                .orElse(false);
+    }
+
+    private static boolean orderedMerge(DispatchQueryContext ctx) {
+        return ctx.dmlWriteContext().map(write -> write.mergeMutationMode()
+                == MergeMutationMode.ORDERED_ACTIONS)
+                .orElse(false);
     }
 
     private static DispatchQueryContext withMergeWriteMode(
@@ -413,14 +592,16 @@ final class QueryPipelineExecutor {
             DispatchQueryContext ctx, String writeMode) {
         return ctx.withDmlWriteContext(new DmlWriteContext(
                 ctx.dmlWriteContext().get().targetTable(), writeMode,
-                ctx.dmlWriteContext().get().partitionSpec(), ctx.dmlWriteContext().get().policyObservation()));
+                ctx.dmlWriteContext().get().partitionSpec(), ctx.dmlWriteContext().get().policyObservation(),
+                    ctx.dmlWriteContext().get().deleteMutationMode(), ctx.dmlWriteContext().get().mergeMutationMode()));
     }
 
     private static DispatchQueryContext withWriteModeAndPartitions(
             DispatchQueryContext ctx, String writeMode, List<String> partitionSpec) {
         return ctx.withDmlWriteContext(new DmlWriteContext(
                 ctx.dmlWriteContext().get().targetTable(), writeMode, partitionSpec,
-                ctx.dmlWriteContext().get().policyObservation()));
+                ctx.dmlWriteContext().get().policyObservation(), ctx.dmlWriteContext().get().deleteMutationMode(),
+                ctx.dmlWriteContext().get().mergeMutationMode()));
     }
 
     private static DispatchQueryContext withWriteObservation(
@@ -428,7 +609,8 @@ final class QueryPipelineExecutor {
         var write = ctx.dmlWriteContext().orElseThrow(() ->
                 new IllegalStateException("Compiled mutation lacks a write target"));
         return ctx.withDmlWriteContext(new DmlWriteContext(write.targetTable(), write.writeMode(),
-                write.partitionSpec(), Optional.of(observation)));
+                write.partitionSpec(), Optional.of(observation),
+                write.deleteMutationMode(), write.mergeMutationMode()));
     }
 
     private static List<String> staticPartitionSpec(
@@ -571,7 +753,8 @@ final class QueryPipelineExecutor {
                     var tableName = new org.pangrova.connector.api.metadata.table.QualifiedTableName(
                             parts.get(0), parts.get(1), parts.get(2));
                     return ctx.withDmlWriteContext(new DmlWriteContext(
-                            tableName, target.operation().name(), List.of(), Optional.empty()));
+                            tableName, target.operation().name(), List.of(), Optional.empty(),
+                            target.deleteMutationMode(), target.mergeMutationMode()));
                 })
                 .orElse(ctx);
     }
@@ -594,7 +777,8 @@ final class QueryPipelineExecutor {
 
     private List<QueryExecutionPhase> buildPipeline() {
         var phases = new ArrayList<QueryExecutionPhase>();
-        phases.add(new StatementDispatchPhase(statementDispatcher, this::resolveMetadataListing));
+        phases.add(new StatementDispatchPhase(statementDispatcher, this::resolveMetadataListing,
+                this::extractTimeTravelFromSql));
         phases.add(new CompilationPhase(
                 (plan, sess) -> {
                     var observed = securityPolicyApplier.applyPoliciesObserved(plan, sess);

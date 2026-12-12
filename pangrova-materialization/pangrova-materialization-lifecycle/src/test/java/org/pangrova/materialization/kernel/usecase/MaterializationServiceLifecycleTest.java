@@ -14,6 +14,8 @@ import java.util.Set;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.connector.api.enums.MaterializationSourceFailureReason;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
@@ -44,6 +46,7 @@ import org.pangrova.materialization.api.enums.TriggerKind;
 import org.pangrova.materialization.api.port.Clock;
 import org.pangrova.materialization.api.port.MaterializationEvent;
 import org.pangrova.materialization.api.port.PublishCommand;
+import org.pangrova.materialization.api.port.AttemptCommandIntent;
 import org.pangrova.materialization.api.port.UnchangedCommandReceipt;
 import org.pangrova.materialization.api.port.DefinitionPlanner;
 import org.pangrova.materialization.api.port.ExecutionEngine;
@@ -313,6 +316,9 @@ class MaterializationServiceLifecycleTest {
         assertThat(outcome.object().incrementalStrategy()).contains(StrategyId.APPEND_ONLY);
         assertThat(created.object().refreshMode()).isEqualTo(RefreshMode.FULL);
         assertThat(planner.modes).containsExactly(RefreshMode.FULL, RefreshMode.INCREMENTAL);
+        assertThat(planner.priorSources)
+                .containsExactly(Optional.empty(), Optional.of(new PlanningRequest.PublishedInterval(
+                        RefreshKind.INCREMENTAL_APPEND_ONLY, created.generation().sourceVector())));
         assertThat(outcome.object().revision()).isEqualTo(created.object().revision() + 1);
         assertThat(repository.findAttemptCommand(OBJECT.tenant(), new CommandId("mode-1")).orElseThrow()
                 .publication().orElseThrow().modeConfigurationApplied()).isTrue();
@@ -326,6 +332,56 @@ class MaterializationServiceLifecycleTest {
                 .extracting(event -> event.eventType())
                 .containsSubsequence(MaterializationEventType.GENERATION_PUBLISHED,
                         MaterializationEventType.OBJECT_ALTERED);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"APPEND_ONLY", "PARTITION_REPLACE"})
+    void automaticIncrementalModeClearsOriginalPinnedStrategyWithOneFullPublication(String pinned) {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY,
+                RefreshKind.INCREMENTAL_PARTITION_REPLACE);
+        var strategy = new StrategyId(pinned);
+        var created = service().create(create("SELECT id, name FROM orders", RefreshMode.INCREMENTAL,
+                Optional.of(strategy), Optional.empty(), "create-pinned", false));
+        var command = new SetRefreshMode(OBJECT, MaterializationTestFixtures.REQUESTER, RefreshMode.INCREMENTAL,
+                Optional.empty(), new CommandId("mode-automatic"));
+
+        var updated = service().setRefreshMode(command);
+        assertThat(updated.newlyPublished()).isTrue();
+        assertThat(updated.generation().refreshKind()).isEqualTo(RefreshKind.FULL);
+        assertThat(updated.generation().id()).isNotEqualTo(created.generation().id());
+        assertThat(updated.object().refreshMode()).isEqualTo(RefreshMode.INCREMENTAL);
+        assertThat(updated.object().incrementalStrategy()).isEmpty();
+        assertThat(updated.object().revision()).isEqualTo(created.object().revision() + 1);
+        assertThat(repository.findObject(OBJECT)).contains(updated.object());
+        assertThat(repository.findPublishedGeneration(OBJECT)).contains(updated.generation());
+        assertThat(planner.priorSources).containsExactly(Optional.empty(), Optional.empty());
+        var receipt = repository.findAttemptCommand(OBJECT.tenant(), command.commandId()).orElseThrow();
+        assertThat(receipt.intent()).contains(new AttemptCommandIntent.ModeChange(
+                RefreshMode.INCREMENTAL, Optional.empty(), Optional.empty()));
+        assertThat(receipt.publication().orElseThrow().modeConfigurationApplied()).isTrue();
+        var replay = service().setRefreshMode(command);
+        assertThat(replay.newlyPublished()).isFalse();
+        assertThat(replay.generation().id()).isEqualTo(updated.generation().id());
+        var unchanged = service().setRefreshMode(new SetRefreshMode(OBJECT, MaterializationTestFixtures.REQUESTER,
+                RefreshMode.INCREMENTAL, Optional.empty(), new CommandId("mode-already-automatic")));
+        assertThat(unchanged.newlyPublished()).isFalse();
+        assertThat(unchanged.generation().id()).isEqualTo(updated.generation().id());
+        assertThat(execution.requests).hasSize(2);
+    }
+
+    @Test
+    void automaticModeStillRequiresAnActuallySupportedIncrementalStrategy() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var created = service().create(create("SELECT id, name FROM orders", RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.APPEND_ONLY), Optional.empty(), "create-pinned", false));
+        planner.kinds = Set.of(RefreshKind.FULL);
+        assertThatThrownBy(() -> service().setRefreshMode(new SetRefreshMode(OBJECT,
+                MaterializationTestFixtures.REQUESTER, RefreshMode.INCREMENTAL,
+                Optional.empty(), new CommandId("mode-automatic")))).isInstanceOf(MaterializationException.class)
+                .hasMessageContaining("no compatible incremental strategy");
+        assertThat(repository.findObject(OBJECT)).contains(created.object());
+        assertThat(repository.findPublishedGeneration(OBJECT)).contains(created.generation());
+        assertThat(execution.requests).hasSize(1);
     }
 
     @Test
@@ -566,6 +622,7 @@ class MaterializationServiceLifecycleTest {
     private static final class MutablePlanner implements DefinitionPlanner {
         @Override public String canonicalDefinitionSql(String sql) { return sql; }
 
+        private final List<Optional<PlanningRequest.PublishedInterval>> priorSources = new ArrayList<>();
         private SourceVector vector;
         private Set<RefreshKind> kinds;
         private final List<RefreshMode> modes = new ArrayList<>();
@@ -577,6 +634,7 @@ class MaterializationServiceLifecycleTest {
 
         @Override
         public PlannedDefinition plan(PlanningRequest request) {
+            priorSources.add(request.publishedInterval());
             modes.add(request.refreshMode());
             return new PlannedDefinition(
                     MaterializationTestFixtures.binding(request.definitionSql()),

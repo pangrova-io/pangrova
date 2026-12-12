@@ -2,7 +2,7 @@ package org.pangrova.server.coordinator.http.endpoint.catalog;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonProperty;
-import org.pangrova.server.coordinator.http.endpoint.catalog.CatalogRestResponse.TableIdentifier;
+import org.pangrova.server.coordinator.http.endpoint.catalog.response.CatalogRestResponse.TableIdentifier;
 
 import java.util.List;
 
