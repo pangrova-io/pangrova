@@ -64,6 +64,10 @@ against its pinned source, protocol, header and dependency provenance.
 Rebuild it when inputs change, rather than reusing an incompatible archive.
 Build the `pangrova_lance_fixture_tool` target for the Lance SDK tests;
 set `-Dpangrova.lance.fixture.tool` if using a separate build directory.
+On macOS, CMake checks that standalone Clang can link the C++ memory resource
+used by the Worker artifact cache. If the system library lacks that symbol, the
+build verifies and links the libc++ installed with the selected compiler.
+
 For process startup follow the [configured standalone quickstart](../getting-started/quickstart.md).
 
 ### 1.3 Matching AddressSanitizer Dependencies
