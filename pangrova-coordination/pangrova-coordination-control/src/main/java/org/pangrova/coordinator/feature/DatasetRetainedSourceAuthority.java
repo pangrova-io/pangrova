@@ -587,7 +587,8 @@ public final class DatasetRetainedSourceAuthority {
                 || !actual.schemaIdentity().equals(compiled.schemaIdentity())
                 || !actual.snapshotId().equals(compiled.snapshotId())
                 || !actual.sourceIdentity().equals(compiled.sourceIdentity())
-                || !actual.handle().equals(compiled.handle())) {
+                || actual.state() != compiled.state() || actual.physicalOwner().isEmpty()
+                || !actual.physicalOwner().equals(compiled.physicalOwner())) {
             throw new IllegalStateException("Paimon inspected declaration differs from the protected selection");
         }
     }

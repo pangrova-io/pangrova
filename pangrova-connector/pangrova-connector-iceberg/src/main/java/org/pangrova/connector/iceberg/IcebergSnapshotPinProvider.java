@@ -28,22 +28,15 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
     private final Catalog catalog;
     private final IcebergAcceptedReads reads;
     private final ConnectorSession retainedSession;
-    private final boolean qualification;
 
     IcebergSnapshotPinProvider(Catalog catalog) {
         this(catalog, IcebergAcceptedReads.NONE, null);
     }
 
     IcebergSnapshotPinProvider(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession retainedSession) {
-        this(catalog, reads, retainedSession, false);
-    }
-
-    IcebergSnapshotPinProvider(Catalog catalog, IcebergAcceptedReads reads, ConnectorSession retainedSession,
-            boolean qualification) {
         this.catalog = Objects.requireNonNull(catalog, "catalog");
         this.reads = Objects.requireNonNull(reads, "reads");
-        this.retainedSession = qualification ? Objects.requireNonNull(retainedSession) : retainedSession;
-        this.qualification = qualification;
+        this.retainedSession = retainedSession;
     }
 
     private void requireOrdinary(String schema, String table) {
@@ -193,9 +186,9 @@ final class IcebergSnapshotPinProvider implements SnapshotPinProvider {
                 snapshotId(snapshotToken), expected, owner, true).orElse(false);
     }
 
-    /** Generated values use their own typed owner, not the separate Dataset qualification flag. */
+    /** A scoped owner resolves accepted snapshot receipts before considering SDK tags. */
     private boolean usesAcceptedOwner(SnapshotPinOwner owner) {
-        return qualification || owner.isGeneratedValueGeneration();
+        return retainedSession != null || owner.isGeneratedValueGeneration();
     }
 
     private void requireRetainedScope(String catalogName, String schemaName, SnapshotPinOwner owner,
