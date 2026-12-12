@@ -1,5 +1,6 @@
 package org.pangrova.worker.task;
 
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.worker.enums.TaskState;
 import org.pangrova.worker.exception.NativeOperationRetiredException;
 
@@ -84,8 +85,8 @@ final class TaskLifecycleManager {
         memoryRequestor.requestMemoryForTask(info.memoryAccount());
         try {
             memoryRequestor.requestBufferMemory(info.memoryAccount());
-        } catch (RuntimeException failure) {
-            memoryRequestor.releaseTaskMemory(info.memoryAccount());
+        } catch (RuntimeException | Error failure) {
+            ResourceCloser.closeAll(failure, () -> memoryRequestor.releaseTaskMemory(info.memoryAccount()));
             throw failure;
         }
     }
@@ -388,15 +389,11 @@ final class TaskLifecycleManager {
      * or synchronization is required.</p>
      */
     void releaseMemoryIfNeeded(TaskInfo info) {
-        if (memoryRequestor == null) {
-            return;
-        }
-        memoryRequestor.releaseTaskMemory(info.memoryAccount());
-        memoryRequestor.releaseBufferMemory(info.memoryAccount());
-        // The same resource-join owner retires the per-tenant slot and any reserved
-        // JVM working set. A terminal status alone is not a retirement.
-        TenantExecutionQuotaEnforcer enforcer = this.quotaEnforcer;
-        if (enforcer != null) enforcer.releaseTask(info.taskId());
+        var account = info.memoryAccount();
+        ResourceCloser.closeAll(null,
+                ResourceCloser.present(memoryRequestor, owner -> owner.releaseTaskMemory(account)),
+                ResourceCloser.present(memoryRequestor, owner -> owner.releaseBufferMemory(account)),
+                ResourceCloser.present(quotaEnforcer, owner -> owner.releaseTask(info.taskId())));
         LOG.debug("event=task_memory_released taskId={} queryId={}",
                 info.taskId(), info.queryId());
     }

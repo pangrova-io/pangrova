@@ -141,7 +141,7 @@ When native growth exceeds the available global budget, the arbitrator asks regi
 Workers charge actual Native growth through the allocation callback. Serialized transport
 buffers and the JVM working set for compaction require their complete grant at admission.
 If the global budget grants only part of the request, the Worker returns that credit and
-the full node reservation. Buffer and JVM compaction cleanup claim each allocation once. If the global release raises an error, cleanup still returns the node reservation and reports the original failure.
+the full node reservation. Buffer and JVM compaction cleanup claim each allocation once. If the global release raises an error, cleanup still returns the node reservation and reports the original failure. After the executor joins, the Worker attempts each independent reservation release, including the tenant concurrency slot and heap allowance, even if an earlier release reports an error.
 
 
 ```cpp

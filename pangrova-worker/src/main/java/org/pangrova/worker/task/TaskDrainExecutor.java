@@ -205,6 +205,7 @@ final class TaskDrainExecutor {
         if (lifecycleManager != null) {
             lifecycleManager.releaseFinishedTaskExecutor(info);
         } else if (info.executorHandle() != 0
+                || info.memoryAccount().reservedJvmHeap() != 0
                 || info.allocatedMemory() != 0
                 || info.allocatedBufferMemory() != 0
                 || info.taskMemoryPool() != null) {

@@ -246,6 +246,46 @@ class UnifiedMemoryAccountingTest {
         assertThat(account.reservedJvmHeap()).isZero();
     }
 
+    @Test
+    void compactionReleaseFailureRetiresTenantSlotAndRetainsOriginalError() {
+        long bytes = 4096;
+        var failure = new IllegalStateException("release notification failed");
+        var arbitrator = new MemoryArbitrator(2 * bytes, 0) {
+            @Override
+            public void release(String owner, long released) {
+                super.release(owner, released);
+                throw failure;
+            }
+        };
+        var resources = new org.pangrova.worker.resource.ResourceManager(arbitrator,
+                new org.pangrova.worker.resource.thread.ThreadBudgetTracker(1, 0, 0),
+                new org.pangrova.worker.resource.spill.SpillManager());
+        var monitor = java.util.concurrent.Executors.newSingleThreadExecutor();
+        try {
+            var context = new TaskManagerContext(new RecordingTaskStatusReporter(),
+                    new org.pangrova.worker.execution.NativeTaskExecutor(),
+                    new org.pangrova.worker.task.memory.MemoryRefs(resources),
+                    new TransportRefs(null, null, null), monitor);
+            var requestor = new TaskMemoryRequestor(arbitrator, 0.0);
+            var lifecycle = new TaskLifecycleManager(context, requestor, null);
+            var quotas = new TenantExecutionQuotaEnforcer(new org.pangrova.worker.resource.tenant.TenantResourceTracker());
+            lifecycle.setQuotaEnforcer(quotas);
+            var task = buildCompactionTaskInfo(bytes);
+            assertThat(quotas.tryReserveTask(task.taskId(), "tenant", bytes)).isTrue();
+            lifecycle.reserveAdmissionResources(task);
+            var unowned = new TaskDrainExecutor(null, null, null);
+            assertThatThrownBy(() -> unowned.releaseTerminalTask(task)).hasMessageContaining("release authority");
+            assertThatThrownBy(() -> lifecycle.releaseMemoryIfNeeded(task)).isSameAs(failure);
+            assertThat(quotas.getTenantMemoryUsage("tenant")).isZero();
+            assertThat(quotas.getTenantActiveQueryCount("tenant")).isZero();
+            assertThat(arbitrator.getUsedMemory()).isZero();
+            unowned.releaseTerminalTask(task);
+            lifecycle.releaseMemoryIfNeeded(task);
+        } finally {
+            monitor.shutdownNow();
+        }
+    }
+
     private TaskInfo buildTaskInfo(long memoryBytes) {
         return buildTaskInfo("test-query", "test-task", memoryBytes);
     }
