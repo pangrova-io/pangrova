@@ -169,7 +169,8 @@ final class PaimonRetainedCompactionStageProbe {
                 assertThat(publication.alreadyPublished()).isFalse();
             } else {
                 assertThatThrownBy(() -> planner.publish(plan, settlements, () -> {}))
-                        .isInstanceOf(RuntimeException.class);
+                        .isInstanceOf(RuntimeException.class)
+                        .hasRootCauseMessage("Controlled interruption before original publication commit");
                 acknowledgement.requireInterruptedAfterRetention();
                 assertThat(authority.published(recorded)).isEmpty();
                 int beforeRecovery = coordinatorOpens.get();

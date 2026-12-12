@@ -145,11 +145,11 @@ final class JdbcPaimonCompactionPreparation implements PaimonCompactionAuthority
     }
 
     @Override public void acknowledge(PaimonStagedObject slot, ExactObjectRevision version) {
-        transaction(c -> {
+        JdbcPaimonCommitAcknowledgement.confirm(() -> transaction(c -> {
             requireSlot(c, slot, true);
             JdbcPaimonStagedObjects.acknowledge(c, slot, version);
-            return null;
-        });
+            return version;
+        }), () -> Optional.of(observed(slot)).filter(version::equals));
     }
 
     @Override public ExactObjectRevision observed(PaimonStagedObject slot) {

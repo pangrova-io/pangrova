@@ -12,8 +12,9 @@ commit identity. If that operation throws, the connector does not restart it
 based on words such as "conflict" in the exception message: a lost publication
 response may still represent a committed snapshot. Recovery must reconcile the
 durable commit fingerprint before replay; an exception alone does not prove
-that staged files are safe to delete.
-
+that staged files are safe to delete. During compaction, if PostgreSQL commits
+an object's acknowledgement but its response is lost, the coordinator checks
+the durable staging slot for that exact object version before continuing.
 
 A newly accepted Paimon table exposes its schema and zero rows before its first data snapshot. Physical source ownership becomes available when a snapshot is published.
 
