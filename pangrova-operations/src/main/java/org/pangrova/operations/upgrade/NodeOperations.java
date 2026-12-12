@@ -18,9 +18,11 @@ public interface NodeOperations {
 
     void start(NodeInfo node);
 
-    void verify(NodeInfo node);
+    /** Wait for a healthy runtime and return the version observed on that node. */
+    String verify(NodeInfo node);
 
     void undrain(NodeInfo node);
 
+    /** Quiesce traffic and restore the prior runtime, leaving admission drained for verification. */
     void rollback(NodeInfo node);
 }

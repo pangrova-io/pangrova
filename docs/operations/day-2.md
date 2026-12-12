@@ -28,6 +28,28 @@ Use [Planning](../deployment/planning.md) and the [Production checklist](../depl
 
 The distribution uses one canonical Java/Native protocol descriptor epoch. Keep matching artifacts for each role; an older or newer descriptor is not implicitly compatible. The shipped rolling-upgrade helper manages process lifecycle, library backup and readiness checks, rather than proving arbitrary version-pair, metadata-migration or rollback safety.
 
+For Helm deployments, the Kubernetes Deployment and StatefulSet controllers
+own rollout reconciliation. Track the Coordinator Deployment generation and
+ReplicaSets, the Worker StatefulSet revisions, and each Pod's UID, readiness
+and `status.containerStatuses[].imageID`. After an operator restart, inspect
+those objects before issuing a new change. The Worker exits its draining
+lifecycle after its tasks complete and deregistration is acknowledged.
+Record those engine receipts alongside the rollout revision and an
+authenticated query result. A Pod readiness response alone covers process
+readiness.
+
+A host embedding the experimental Java controller supplies `NodeOperations`.
+Its `verify` method reads the healthy runtime's actual version. The controller
+checks the starting version before drain and the deployed version before
+restoring traffic. On failure it stops before the next node. A rollback
+restores the prior runtime in the drained state, then verifies its version
+before allowing traffic. Each node result records the forward failure phase,
+observed version when available, and one of `UPGRADED`,
+`FAILED_WITHOUT_ROLLBACK`, `ROLLED_BACK`, or `ROLLBACK_FAILED`. Recovery
+failures carry their own reason alongside the forward failure. Results belong
+to that Java invocation. The deployment owner maintains its durable rollout
+record.
+
 Before upgrading a role:
 
 1. Qualify the exact version pair, migrations, artifacts and rollback in an isolated copy of the intended topology.
