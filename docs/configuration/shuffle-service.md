@@ -11,8 +11,8 @@ S3-compatible storage, records publication evidence in PostgreSQL, serves partit
 over mutual TLS, and advertises half-open partition ranges to Coordinators and Workers.
 
 The service reads one strict YAML file (default `$PANGROVA_CONF_DIR/shuffle.yml`, overridable
-with `--config`). Unknown keys anywhere in the document fail startup; there is no implicit
-fallback section. Configuration is not merged with the Coordinator or Worker YAML, and the
+with `--config`). Unknown or repeated keys fail startup. For a repeated key the diagnostic
+reports the line and column of the second occurrence and omits the source values. Configuration is not merged with the Coordinator or Worker YAML, and the
 `PANGROVA_*` dot-path overrides used by those processes do not apply here.
 
 ```bash
