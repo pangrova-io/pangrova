@@ -2,6 +2,7 @@ package org.pangrova.worker.maintenance;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ExecutorDrain;
+import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.protocol.catalog.NativeLanceRewriteLease;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.maintenance.CompactionWorkerResources;
@@ -194,7 +195,12 @@ public final class WorkerCompactionTaskBackend implements WorkerExecutedTaskBack
 
     @Override public synchronized void close() {
         closed = true;
-        sessions.values().forEach(Session::cancel);
+        // Stop every admitted stage before propagating any provider error. A failed
+        // cancellation still leaves the executor and deployment owned for joined retry.
+        var cancellations = sessions.values().stream()
+                .<Runnable>map(session -> session::cancel)
+                .toArray(Runnable[]::new);
+        ResourceCloser.closeAll(null, cancellations);
         long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(CLOSE_TIMEOUT_MS);
         // Keep the actual executor available for retained resource-close retries. Seal it only
         // once every session has really exited; failure leaves the owned backend retryable.

@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -185,6 +186,78 @@ class WorkerCompactionStageTest {
             var status = org.pangrova.protocol.v2.TaskReport.parseFrom(backend.getTaskStatus(handle));
             assertThat(status.getState()).isEqualTo(org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED);
         }
+    }
+
+    @Test
+    void shutdownStopsAllAdmittedStagesBeforePropagatingProviderErrors() throws Exception {
+        var first = request(work(Files.writeString(root.resolve("shutdown-first"), "first")));
+        var second = request(work(Files.writeString(root.resolve("shutdown-second"), "second")));
+        var entered = new CountDownLatch(2);
+        var finish = new CompletableFuture<Void>();
+        var cancellations = new AtomicInteger();
+        var leasesClosed = new AtomicInteger();
+        var deploymentClosed = new AtomicInteger();
+        var primary = new IllegalStateException("First provider stop failed");
+        var secondary = new IllegalStateException("Second provider stop failed");
+        var resources = new CompactionWorkerResources() {
+            @Override public boolean supports(TaskRequest request, CompactionStageCodec.Work selected) {
+                return first.equals(request) || second.equals(request);
+            }
+
+            @Override public Lease open(TaskRequest request, CompactionStageCodec.Work selected) {
+                return new Lease() {
+                    private final AtomicBoolean cancellationRequested = new AtomicBoolean();
+
+                    @Override public void requireActive() { }
+
+                    @Override public void cancel() {
+                        if (cancellationRequested.compareAndSet(false, true)) {
+                            throw cancellations.incrementAndGet() == 1 ? primary : secondary;
+                        }
+                    }
+
+                    @Override public CompactionStage.Receipt stage(CompactionStage.Attempt attempt, Runnable active) {
+                        entered.countDown();
+                        // The provider only exits once its separately owned work has really joined.
+                        finish.join();
+                        active.run();
+                        throw new AssertionError("Shutdown must not produce a stage receipt");
+                    }
+
+                    @Override public void close() { leasesClosed.incrementAndGet(); }
+                };
+            }
+        };
+        try (var backend = new WorkerCompactionTaskBackend(List.of(resources), 2, 1, () -> {
+            assertThat(leasesClosed).hasValue(2);
+            deploymentClosed.incrementAndGet();
+        })) {
+            long firstHandle = backend.create(first);
+            long secondHandle = backend.create(second);
+            backend.start(firstHandle);
+            backend.start(secondHandle);
+            try {
+                assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+                org.assertj.core.api.Assertions.assertThatThrownBy(backend::close).isSameAs(primary);
+                assertThat(cancellations).hasValue(2);
+                assertThat(primary.getSuppressed()).containsExactly(secondary);
+                assertThat(backend.isFinished(firstHandle)).isFalse();
+                assertThat(backend.isFinished(secondHandle)).isFalse();
+                assertThat(leasesClosed).hasValue(0);
+                assertThat(deploymentClosed).hasValue(0);
+            } finally {
+                finish.complete(null);
+            }
+            for (var attempt : java.util.Map.of(firstHandle, first, secondHandle, second).entrySet()) {
+                assertThat(backend.awaitFinished(attempt.getKey(), 5000)).isTrue();
+                var joined = org.pangrova.protocol.task.CanonicalExecutionDrainReports.decode(
+                        backend.release(attempt.getKey()).orElseThrow(), attempt.getValue().getAttempt());
+                assertThat(joined.getState()).isEqualTo(org.pangrova.protocol.v2.TaskState.TASK_STATE_CANCELLED);
+                assertThat(joined.hasCompactionStageReceipt()).isFalse();
+            }
+            backend.close();
+        }
+        assertThat(deploymentClosed).hasValue(1);
     }
 
     @Test
