@@ -2480,6 +2480,7 @@ artifacts:
       - org.pangrova.parser.build
       - org.pangrova.parser.build.type
       - org.pangrova.parser.format
+      - org.pangrova.parser.lexical
       - org.pangrova.parser.syntax
     providers:
       {}
@@ -3710,6 +3711,7 @@ artifacts:
       - org.pangrova.planner.stability
       - org.pangrova.planner.statistics
       - org.pangrova.planner.substrait
+      - org.pangrova.planner.substrait.enums
       - org.pangrova.planner.throttle
       - org.pangrova.planner.type
       - org.pangrova.planner.validation
