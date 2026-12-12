@@ -206,6 +206,12 @@ public class MemoryArbitrator {
 
 ## 5. Native Memory Pool Integration
 
+Workers charge actual Native growth through the allocation callback. Serialized transport
+buffers and the JVM working set for compaction require their complete grant at admission.
+If the global budget grants only part of the request, the Worker returns that credit and
+the full node reservation. Concurrent buffer cleanup claims each allocation once.
+
+
 ```cpp
 // NativeMemoryPool.h - Native memory pool
 #pragma once

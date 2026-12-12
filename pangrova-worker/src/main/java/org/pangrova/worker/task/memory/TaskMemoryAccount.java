@@ -86,6 +86,8 @@ public final class TaskMemoryAccount {
 
     public void setAllocatedMemory(long bytes) { allocatedMemory.set(bytes); }
 
+    long takeAllocatedBufferMemory() { return allocatedBufferMemory.getAndSet(0); }
+
     public long allocatedBufferMemory() { return allocatedBufferMemory.get(); }
 
     public void setAllocatedBufferMemory(long bytes) { allocatedBufferMemory.set(bytes); }

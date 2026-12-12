@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.testing.testkit.CanonicalTaskRequestTestFixture;
+import org.pangrova.worker.memory.NativeMemoryCoordinator;
+import org.pangrova.worker.memory.NativeSpillController;
 import org.pangrova.worker.resource.ResourceManager;
 import org.pangrova.worker.resource.memory.CriticalPressureHandler;
 import org.pangrova.worker.resource.memory.LargestQueryKiller;
@@ -21,20 +23,20 @@ import java.util.Map;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Verifies rollback of descriptor-only credit before its task account takes ownership. */
+/** Exercises real Native growth callbacks and exact Java reservations against both Worker ledgers. */
 class TaskMemoryRequestorFailureTest {
 
     @Test
-    void spillFailureRollsBackPartialCreditAndNodeReservation() {
+    void spillFailureReleasesThePendingNativeAndNodeReservation() {
         var fixture = new AllocationFixture(new MemoryArbitrator(100, 0));
         var cause = new IOException("spill volume unavailable");
         var failure = new UncheckedIOException("spill failed", cause);
         fixture.failDuringSpill(() -> {
-            fixture.assertPartialAllocation();
+            fixture.assertPendingNativeReservation();
             throw failure;
         });
 
-        assertThatThrownBy(() -> fixture.requestor.requestMemoryForTask(fixture.account))
+        assertThatThrownBy(() -> fixture.nativeMemory.reserve(44))
                 .isSameAs(failure)
                 .hasCause(cause)
                 .hasNoSuppressedExceptions();
@@ -43,7 +45,7 @@ class TaskMemoryRequestorFailureTest {
     }
 
     @Test
-    void criticalKillFailureRollsBackPartialCreditAndNodeReservation() {
+    void criticalKillFailureReleasesThePendingNativeAndNodeReservation() {
         var fixture = new AllocationFixture(new MemoryArbitrator(100, 0));
         var victimNode = new RootMemoryPool("victim-root", 32).createNodePool("victim-node", 32);
         var victim = victimNode.createQueryPool("victim", 16);
@@ -53,12 +55,12 @@ class TaskMemoryRequestorFailureTest {
         var handler = new CriticalPressureHandler(
                 new LargestQueryKiller(), victimNode::getActiveQueryPools, pool -> {
                     assertThat(pool).isSameAs(victim);
-                    fixture.assertPartialAllocation();
+                    fixture.assertPendingNativeReservation();
                     throw failure;
                 });
         fixture.configure(new SpillManager(), handler);
 
-        assertThatThrownBy(() -> fixture.requestor.requestMemoryForTask(fixture.account))
+        assertThatThrownBy(() -> fixture.nativeMemory.reserve(44))
                 .isSameAs(failure)
                 .hasCause(cause)
                 .hasNoSuppressedExceptions();
@@ -68,15 +70,15 @@ class TaskMemoryRequestorFailureTest {
     }
 
     @Test
-    void spillErrorRollsBackPartialCreditAndNodeReservation() {
+    void spillErrorReleasesThePendingNativeAndNodeReservation() {
         var fixture = new AllocationFixture(new MemoryArbitrator(100, 0));
         var failure = new AssertionError("spill owner failed");
         fixture.failDuringSpill(() -> {
-            fixture.assertPartialAllocation();
+            fixture.assertPendingNativeReservation();
             throw failure;
         });
 
-        assertThatThrownBy(() -> fixture.requestor.requestMemoryForTask(fixture.account))
+        assertThatThrownBy(() -> fixture.nativeMemory.reserve(44))
                 .isSameAs(failure)
                 .hasNoSuppressedExceptions();
 
@@ -87,15 +89,10 @@ class TaskMemoryRequestorFailureTest {
     void rollbackFailureIsSuppressedWithoutSkippingNodeRelease() {
         var cleanupFailure = new IllegalStateException("release acknowledgement failed");
         var fixture = new AllocationFixture(new FailingReleaseArbitrator(cleanupFailure));
-        var failure = new UncheckedIOException("spill failed", new IOException("disk unavailable"));
-        fixture.failDuringSpill(() -> {
-            fixture.assertPartialAllocation();
-            throw failure;
-        });
-
-        assertThatThrownBy(() -> fixture.requestor.requestMemoryForTask(fixture.account))
-                .isSameAs(failure);
-        assertThat(failure.getSuppressed()).containsExactly(cleanupFailure);
+        fixture.configure(new SpillManager(), null);
+        assertThatThrownBy(() -> fixture.requestor.requestBufferMemory(fixture.account))
+                .hasMessageContaining("complete buffer grant")
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(cleanupFailure));
 
         fixture.assertRolledBack();
     }
@@ -106,18 +103,19 @@ class TaskMemoryRequestorFailureTest {
         private final NodeMemoryPool node = root.createNodePool("node", 256);
         private final TaskMemoryAccount account;
         private final TaskMemoryRequestor requestor;
+        private NativeMemoryCoordinator nativeMemory;
 
         private AllocationFixture(MemoryArbitrator arbitrator) {
             this.arbitrator = arbitrator;
             // Preserve both an unrelated query and a sibling task in this query.
             assertThat(arbitrator.requestMemory("other-query", 48)).isEqualTo(48);
-            assertThat(arbitrator.requestMemory("request-query", 12)).isEqualTo(12);
+            assertThat(arbitrator.requestMemory("request-query", 8)).isEqualTo(8);
             assertThat(node.tryReserve(16)).isEqualTo(16);
             var request = CanonicalTaskRequestTestFixture.builder(
                             "failing-task", "request-query", 1, 0,
                             TaskKind.TASK_KIND_READ, new byte[0])
                     .setResourceGrant(org.pangrova.protocol.v2.StageResourceGrant.newBuilder()
-                            .setGrantId("failing-task:grant").setNativeMemoryBytes(80).setCpuSlots(1))
+                            .setGrantId("failing-task:grant").setNativeMemoryBytes(80).setShuffleBufferBytes(80).setCpuSlots(1))
                     .build();
             account = new TaskMemoryAccount("failing-task", "request-query",
                     SubmitTaskRequest.from(request), "COMPUTE");
@@ -126,8 +124,10 @@ class TaskMemoryRequestorFailureTest {
         }
 
         private void configure(SpillManager spillManager, CriticalPressureHandler handler) {
-            requestor.setResourceManager(new ResourceManager(arbitrator,
-                    new ThreadBudgetTracker(1, 0, 0), spillManager, handler));
+            var resources = new ResourceManager(arbitrator, new ThreadBudgetTracker(1, 0, 0), spillManager, handler);
+            nativeMemory = new NativeMemoryCoordinator(256, arbitrator, node,
+                    new NativeSpillController(resources::handleMemoryPressure));
+            assertThat(nativeMemory.reserve(40)).isEqualTo(40);
         }
 
         private void failDuringSpill(Runnable action) {
@@ -136,11 +136,11 @@ class TaskMemoryRequestorFailureTest {
             configure(spillManager, null);
         }
 
-        private void assertPartialAllocation() {
-            assertThat(arbitrator.getUsedMemory()).isEqualTo(100);
+        private void assertPendingNativeReservation() {
+            assertThat(arbitrator.getUsedMemory()).isEqualTo(96);
             assertThat(arbitrator.queryAllocationsSnapshot())
-                    .containsExactlyInAnyOrderEntriesOf(Map.of("other-query", 48L, "request-query", 52L));
-            assertThat(node.getUsedBytes()).isEqualTo(96);
+                    .containsExactlyInAnyOrderEntriesOf(Map.of("other-query", 48L, "request-query", 8L));
+            assertThat(node.getUsedBytes()).isEqualTo(100);
             assertThat(account.allocatedMemory()).isZero();
             assertThat(account.allocatedBufferMemory()).isZero();
         }
@@ -154,13 +154,15 @@ class TaskMemoryRequestorFailureTest {
         }
 
         private void assertBudgetsAtBaseline() {
-            assertThat(node.getUsedBytes()).isEqualTo(16);
-            assertThat(node.getFreeBytes()).isEqualTo(240);
+            assertThat(node.getUsedBytes()).isEqualTo(56);
+            assertThat(nativeMemory.currentReservation()).isEqualTo(40);
+            assertThat(nativeMemory.availableForNative()).isEqualTo(216);
+            assertThat(node.getFreeBytes()).isEqualTo(200);
             assertThat(node.getDoubleReleaseCount()).isZero();
-            assertThat(arbitrator.getUsedMemory()).isEqualTo(60);
-            assertThat(arbitrator.getAvailableMemory()).isEqualTo(40);
+            assertThat(arbitrator.getUsedMemory()).isEqualTo(96);
+            assertThat(arbitrator.getAvailableMemory()).isEqualTo(4);
             assertThat(arbitrator.queryAllocationsSnapshot())
-                    .containsExactlyInAnyOrderEntriesOf(Map.of("other-query", 48L, "request-query", 12L));
+                    .containsExactlyInAnyOrderEntriesOf(Map.of("other-query", 48L, "request-query", 8L));
             assertThat(root.getUsedBytes()).isEqualTo(256);
             assertThat(account.allocatedMemory()).isZero();
             assertThat(account.allocatedBufferMemory()).isZero();

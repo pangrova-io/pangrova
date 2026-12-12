@@ -78,13 +78,7 @@ public final class TaskMemoryRequestor {
         try {
             allocated = allocateWithSpill(info, requested);
         } catch (RuntimeException | Error failure) {
-            try {
-                releaseNodePool(nodePool, nodeReserved);
-            } catch (RuntimeException | Error cleanupFailure) {
-                if (cleanupFailure != failure) {
-                    failure.addSuppressed(cleanupFailure);
-                }
-            }
+            rollbackNodeReservation(nodePool, nodeReserved, failure);
             throw failure;
         }
 
@@ -117,17 +111,11 @@ public final class TaskMemoryRequestor {
         try {
             allocated = arbitrator.requestMemory(info.jvmReservationKey(), requested);
         } catch (RuntimeException | Error failure) {
-            try {
-                releaseNodePool(nodePool, nodeReserved);
-            } catch (RuntimeException | Error cleanup) {
-                if (cleanup != failure) failure.addSuppressed(cleanup);
-            }
+            rollbackNodeReservation(nodePool, nodeReserved, failure);
             throw failure;
         }
         if (allocated != requested) {
-            arbitrator.release(info.jvmReservationKey(), allocated);
-            releaseNodePool(nodePool, nodeReserved);
-            throw new PangrovaException(PangrovaErrorCode.RESOURCE_MEMORY_EXCEEDED,
+            throw rejectPartialGrant(info.jvmReservationKey(), allocated, nodePool, nodeReserved,
                     "Compaction task requires its complete JVM heap grant: " + info.taskId());
         }
         info.setReservedJvmHeap(allocated);
@@ -187,17 +175,13 @@ public final class TaskMemoryRequestor {
         long allocated;
         try {
             allocated = arbitrator.requestMemory(bufferKey, requested);
-        } catch (Exception e) {
-            releaseNodePool(nodePool, nodeReserved);
-            throw e;
+        } catch (RuntimeException | Error failure) {
+            rollbackNodeReservation(nodePool, nodeReserved, failure);
+            throw failure;
         }
 
         if (canonicalTask && allocated != requested) {
-            if (allocated > 0) {
-                arbitrator.release(bufferKey, allocated);
-            }
-            releaseNodePool(nodePool, nodeReserved);
-            throw new PangrovaException(PangrovaErrorCode.RESOURCE_MEMORY_EXCEEDED,
+            throw rejectPartialGrant(bufferKey, allocated, nodePool, nodeReserved,
                     "Canonical task requires its complete buffer grant: " + info.taskId());
         }
 
@@ -209,6 +193,28 @@ public final class TaskMemoryRequestor {
         info.setAllocatedBufferMemory(allocated);
         LOG.debug("event=buffer_memory_allocated taskId={} allocated={} requested={}",
                 info.taskId(), allocated, requested);
+    }
+
+    private PangrovaException rejectPartialGrant(String key, long allocated, NodeMemoryPool node,
+            long nodeReserved, String message) {
+        var failure = new PangrovaException(PangrovaErrorCode.RESOURCE_MEMORY_EXCEEDED, message);
+        if (allocated > 0) {
+            try {
+                arbitrator.release(key, allocated);
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+        }
+        rollbackNodeReservation(node, nodeReserved, failure);
+        return failure;
+    }
+
+    private static void rollbackNodeReservation(NodeMemoryPool node, long reserved, Throwable failure) {
+        try {
+            releaseNodePool(node, reserved);
+        } catch (RuntimeException | Error cleanup) {
+            if (cleanup != failure) failure.addSuppressed(cleanup);
+        }
     }
 
     private static OptionalLong reserveBufferFromNodePool(
@@ -250,9 +256,8 @@ public final class TaskMemoryRequestor {
 
     /** Releases the buffer memory previously reserved for the given task. */
     public void releaseBufferMemory(TaskMemoryAccount info) {
-        long bufferMemory = info.allocatedBufferMemory();
+        long bufferMemory = info.takeAllocatedBufferMemory();
         if (bufferMemory > 0) {
-            info.setAllocatedBufferMemory(0); // Claim-and-reset for idempotent release
             arbitrator.release("buffer:" + info.taskId(), bufferMemory);
             // Release from node pool to make budget available for other tasks
             releaseNodePool(this.nodeMemoryPool, bufferMemory);
