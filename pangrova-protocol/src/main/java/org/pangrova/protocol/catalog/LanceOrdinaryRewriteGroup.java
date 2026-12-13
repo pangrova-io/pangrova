@@ -55,7 +55,7 @@ public record LanceOrdinaryRewriteGroup(String sourceManifestSha256, String plan
             return Math.addExact(Math.addExact(metadataBytes, decodedBytes), RANGE_BYTES + TRANSFER_BYTES);
         }
 
-        private String reference() {
+        String reference() {
             return rowBound + ":" + metadataBytes + ":" + decodedBytes + ":" + targetRows + ":" + rowsPerGroup
                     + ":" + maxFileBytes + ":" + minFileBytes + ":" + batchRows + ":" + ioBufferBytes + ":"
                     + dataCacheBytes + ":" + maxSourceFragments + ":" + maxSourceRows + ":" + maxSourceBytes

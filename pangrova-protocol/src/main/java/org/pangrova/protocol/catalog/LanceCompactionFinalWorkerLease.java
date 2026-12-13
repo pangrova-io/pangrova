@@ -1,0 +1,87 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
+
+import java.util.HexFormat;
+import java.util.Objects;
+
+/** Exact assignment facts to bind a durable invocation, not proof of Worker authentication or task drain. */
+@Internal
+public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long controlEpoch, long deadlineEpochMs,
+        Target producer, Target observer, Role role, long readBytes, long memoryBytes) {
+    public enum Role { PRODUCER, OBSERVER }
+
+    public record Target(String workerId, WorkerExecutionIdentity identity) {
+        public Target {
+            if (workerId == null || workerId.isBlank()) {
+                throw new IllegalArgumentException("Original Lance finalization requires a registered Worker");
+            }
+            Objects.requireNonNull(identity);
+        }
+    }
+
+    public LanceCompactionFinalWorkerLease {
+        Objects.requireNonNull(owner);
+        Objects.requireNonNull(producer);
+        Objects.requireNonNull(observer);
+        Objects.requireNonNull(role);
+        if (controlEpoch <= 0 || deadlineEpochMs <= owner.acquiredAt().toEpochMilli()
+                || deadlineEpochMs > owner.expiresAt().toEpochMilli()
+                || readBytes <= 0 || readBytes == Long.MAX_VALUE || memoryBytes <= 0 || memoryBytes == Long.MAX_VALUE
+                || producer.workerId().equals(observer.workerId())
+                || producer.identity().admissionDomainId().equals(observer.identity().admissionDomainId())
+                || producer.identity().incarnationId().equals(observer.identity().incarnationId())) {
+            throw new IllegalArgumentException("Lance finalization needs distinct Workers and a finite original lease");
+        }
+    }
+
+    public Target target() {
+        return role == Role.PRODUCER ? producer : observer;
+    }
+
+    /** Both values come from live authenticated registration, never from request payload alone. */
+    public void requireLocal(String registeredWorker, WorkerExecutionIdentity live) {
+        if (!target().workerId().equals(registeredWorker) || !target().identity().equals(live)) {
+            throw new IllegalStateException("Lance finalization is not assigned to this Worker incarnation");
+        }
+    }
+
+    /** Stable original request identity; renewals do not silently extend its bound deadline or grant. */
+    public String digest(CompactionPlanningRequest request, LanceCompactionAuthority.Admission admission,
+            LanceCompactionAuthority.FinalIdentity publication, LanceCompactionAuthority.StageSource original,
+            LanceOrdinaryRewriteGroup.Profile profile) {
+        var plan = admission.plan();
+        if (!request.run().equals(plan.run()) || !request.table().equals(plan.table())
+                || !request.budget().equals(plan.budget()) || !request.key().equals(admission.source().table().key())
+                || !request.principal().equals(admission.principal())
+                || !request.run().runId().equals(publication.transactionId())
+                || !owner.executionId().equals(publication.transactionId().toString())
+                || deadlineEpochMs > request.deadlineEpochMs()
+                || profile.nativeBytes() > memoryBytes
+                || profile.nativeBytes() > plan.budget().maxWorkingSetBytesPerGroup()
+                || !original.accepted().equals(SourceSnapshotCodec.encode(admission.source().reference(),
+                        request.catalog()))) {
+            throw new IllegalArgumentException("Lance finalization differs from its original invocation");
+        }
+        var digest = Sha256Digests.sha256();
+        for (String part : new String[] {"pangrova.lance.finalization.original.v1", owner.executionId(),
+                owner.ownerId(), owner.ownerIncarnation(), Long.toString(owner.fencingToken()),
+                Long.toString(controlEpoch),
+                Long.toString(deadlineEpochMs), Long.toString(readBytes), Long.toString(memoryBytes), role.name(),
+                producer.workerId(), producer.identity().admissionDomainId(), producer.identity().incarnationId(),
+                observer.workerId(), observer.identity().admissionDomainId(), observer.identity().incarnationId(),
+                plan.identity().admissionSha256(), request.catalogSha256(), request.securitySha256(),
+                publication.intentSha256(), Long.toString(publication.timestampEpochNanos()), publication.root(),
+                publication.scopeSha256(), publication.manifestUri(), publication.transactionUri(),
+                original.completeMembershipSha256(), Sha256Digests.sha256Hex(original.accepted().toByteArray()),
+                Sha256Digests.sha256Hex(original.orderedReceipts().get(0).toByteArray()),
+                Long.toString(admission.source().table().revision()), profile.reference()}) {
+            Sha256Digests.updateUtf8Frame(digest, part);
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+}

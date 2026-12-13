@@ -17,6 +17,8 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
@@ -199,6 +201,44 @@ class LanceOrdinaryPlanResultTest {
     }
 
     private record Fixture(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource source) {}
+
+    @Test
+    void finalizationLeaseBindsBothIndependentlyRegisteredIncarnationsAndTheOriginalGrant() {
+        var fixture = sourceFixture();
+        var request = fixture.request();
+        var reference = SourceSnapshotCodec.decode(fixture.source().accepted(), request.catalog());
+        var state = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 5, 4, 21,
+                reference.schemaSha256(), new byte[]{1});
+        var plan = new LanceOrdinaryPlanResult(PLAN, List.of()).admission(request);
+        var admitted = new LanceCompactionAuthority.Admission(request.principal(), plan,
+                new SourceSnapshot(state, reference));
+        var intent = "7".repeat(64);
+        var reservation = new SourcePublicationReservation(state, request.run().runId().toString(), intent,
+                "_pangrova/prepared/" + intent + ".manifest", Optional.of(reference), SCOPE);
+        var identity = LanceCompactionAuthority.FinalIdentity.from(reservation, Instant.ofEpochSecond(1_700_000_000));
+        var owner = new ExecutionAnchor(identity.transactionId().toString(), "coordinator", "incarnation", 5,
+                Instant.EPOCH, Instant.ofEpochMilli(10));
+        var builder = finalWorker("builder");
+        var observer = finalWorker("observer");
+        var lease = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
+                LanceCompactionFinalWorkerLease.Role.OBSERVER, 16 * MIB, 32 * MIB);
+        lease.requireLocal(observer.workerId(), observer.identity());
+        assertThatThrownBy(() -> lease.requireLocal(observer.workerId(), builder.identity()))
+                .hasMessageContaining("Worker incarnation");
+        assertThatThrownBy(() -> new LanceCompactionFinalWorkerLease(owner, 3, 1, builder,
+                new LanceCompactionFinalWorkerLease.Target("alias", builder.identity()),
+                LanceCompactionFinalWorkerLease.Role.OBSERVER, 16 * MIB, 32 * MIB))
+                .hasMessageContaining("distinct Workers");
+        var changed = new LanceCompactionFinalWorkerLease(owner, 3, 1, builder, observer,
+                LanceCompactionFinalWorkerLease.Role.OBSERVER, 17 * MIB, 32 * MIB);
+        assertThat(lease.digest(request, admitted, identity, fixture.source(), profile()))
+                .isNotEqualTo(changed.digest(request, admitted, identity, fixture.source(), profile()));
+    }
+
+    private static LanceCompactionFinalWorkerLease.Target finalWorker(String name) {
+        return new LanceCompactionFinalWorkerLease.Target(name,
+                new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()));
+    }
 
     private static Fixture sourceFixture() {
         var deployment = new SourceCatalogDeployment("source", "instance", 1);
