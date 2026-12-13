@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.source.SourceWinnerWireShape;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
@@ -144,10 +145,9 @@ final class LanceCommitFragments {
     }
 
     private static void validateAllocation(NativeWriteAllocation allocation, LanceWriteFragment fragment) {
-        String operation = fragment.getOperation().name().replace("LANCE_WRITE_OPERATION_", "");
         if (fragment.getContractVersion() != 2 || !allocation.datasetUri().equals(fragment.getDatasetUri())
                 || !allocation.writeId().equals(fragment.getWriteId())
-                || !allocation.operation().name().equals(operation)
+                || !LanceWriteOperationCodec.matches(allocation.operation(), fragment.getOperation())
                 || allocation.readVersion() != fragment.getReadVersion()
                 || !MessageDigest.isEqual(allocation.schemaFenceSha256(),
                         fragment.getSchemaFenceSha256().toByteArray())) {

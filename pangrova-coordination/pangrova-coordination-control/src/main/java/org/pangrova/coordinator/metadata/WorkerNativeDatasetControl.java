@@ -1,8 +1,8 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.connector.api.enums.SourceObjectPurpose;
-import org.pangrova.connector.api.enums.NativeWriteOperation;
 import org.pangrova.connector.api.enums.NativeWritePreparationOutcome;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
@@ -82,7 +82,6 @@ import org.pangrova.protocol.v2.PrepareDistributedWriteResult;
 import org.pangrova.protocol.v2.PrepareSchemaEvolutionRequest;
 import org.pangrova.protocol.v2.LanceWriteBinding;
 import org.pangrova.protocol.v2.LanceWriteFragment;
-import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.RuntimeCommand;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 import org.pangrova.protocol.v2.RuntimeCommandType;
@@ -2606,21 +2605,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private static void validateTransaction(NativeWriteAllocation allocation, LanceWriteBinding binding) {
         if (!allocation.datasetUri().equals(binding.getDatasetUri())
-                || operation(allocation.operation()) != binding.getOperation()
+                || !LanceWriteOperationCodec.matches(allocation.operation(), binding.getOperation())
                 || allocation.readVersion() != binding.getExpectedReadVersion()
                 || !allocation.writeId().equals(binding.getWriteId())) {
             throw new IllegalArgumentException("Native output transaction differs from durable intent");
         }
-    }
-
-    private static LanceWriteOperation operation(NativeWriteOperation operation) {
-        return switch (operation) {
-            case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
-            case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
-            case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
-            case DELETE -> throw new IllegalArgumentException(
-                    "Row deletion uses the control-plane path, not distributed write");
-        };
     }
 
     private static boolean sameFragments(List<byte[]> left, List<byte[]> right) {

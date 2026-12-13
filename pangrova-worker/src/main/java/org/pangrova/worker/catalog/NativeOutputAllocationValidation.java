@@ -1,5 +1,6 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.write.NativeWriteBinder;
 import org.pangrova.protocol.write.OriginalArrowInputAllocationCodec;
 import org.pangrova.protocol.write.OriginalArrowInputTaskPlan;
@@ -84,9 +85,8 @@ final class NativeOutputAllocationValidation {
                                 () ->
                                         new IllegalArgumentException(
                                                 "Native binding requires a Native connector output handle"));
-        String operation = binding.getOperation().name().replace("LANCE_WRITE_OPERATION_", "");
         if (!allocation.datasetUri().equals(binding.getDatasetUri())
-                || !allocation.operation().name().equals(operation)
+                || !LanceWriteOperationCodec.matches(allocation.operation(), binding.getOperation())
                 || allocation.readVersion() != binding.getExpectedReadVersion()
                 || !allocation.writeId().equals(binding.getWriteId())
                 || !allocation.generation().equals(binding.getGeneration())) {

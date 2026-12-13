@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.protocol.write.LanceWriteOperationCodec;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
 
 import com.google.protobuf.ByteString;
@@ -100,13 +101,7 @@ public final class ConnectorWriteBindingFactory {
                 throw new IllegalArgumentException("Dataset write allocation differs from its accepted base");
             }
         });
-        LanceWriteOperation operation = switch (nativeOutput.operation()) {
-            case CREATE -> LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE;
-            case APPEND -> LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
-            case OVERWRITE -> LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE;
-            case DELETE -> throw new IllegalArgumentException(
-                    "Row deletion uses the control-plane path, not distributed write binding");
-        };
+        LanceWriteOperation operation = LanceWriteOperationCodec.encode(nativeOutput.operation());
         if (profile == org.pangrova.connector.api.enums.NativeDatasetSchemaProfile.REALTIME_EVENT
                 && operation != LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
             throw new IllegalArgumentException("Realtime event schema is reserved for the original empty CREATE");
