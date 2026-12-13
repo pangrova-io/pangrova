@@ -312,12 +312,12 @@ final class RetainedBlobTransfer {
                 int next = (int) Math.min(windowBytes, length - position);
                 page = readPage(size, offset + position, next, read);
                 pageOffset = 0;
-                // A zero extent at the exact end still verifies the SDK EOF once.
+                // A joined response must still belong to the original owner, including empty extents.
+                checkpoint.run();
                 if (next == 0) {
                     finish();
                     return false;
                 }
-                checkpoint.run();
                 return true;
             } catch (RuntimeException | Error failure) {
                 try {
