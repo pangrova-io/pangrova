@@ -1,0 +1,51 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+
+import java.util.Objects;
+import java.util.Set;
+
+/** Independent original S3 B-tree producer and observer acceptance bound to registered processes. */
+@Internal
+public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRole observer) {
+    private static final Set<String> EXACT_COHORT = Set.of("LANCE15:S3:STABLE_ID:BTREE");
+
+    public TrustedScalarIndexCoordinatorRelease {
+        requireRole(producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD);
+        requireRole(observer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE);
+        var produced = producer.proof();
+        var observed = observer.proof();
+        if (!produced.acceptance().release().equals(observed.acceptance().release())
+                || !Sha256Digests.equalSha256(produced.observedArtifacts().coordinatorSha256(),
+                        observed.observedArtifacts().coordinatorSha256())
+                || producer.worker().workerId().equals(observer.worker().workerId())
+                || producer.worker().workerExecutionIdentity().equals(observer.worker().workerExecutionIdentity())) {
+            throw new IllegalArgumentException("Scalar index requires two independent Workers of the same release");
+        }
+    }
+
+    /** A signed role cannot be reused with an inventory from another registered process. */
+    public record WorkerRole(WorkerInfo worker, VerifiedRole proof) {
+        public WorkerRole {
+            Objects.requireNonNull(worker);
+            Objects.requireNonNull(proof);
+            if (worker.workerExecutionIdentity() == null || worker.capabilityInventory() == null
+                    || !Sha256Digests.equalSha256(proof.observedArtifacts().inventorySha256(),
+                            Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()))) {
+                throw new IllegalArgumentException("Scalar index role requires its exact registered Worker inventory");
+            }
+        }
+    }
+
+    private static void requireRole(WorkerRole role, TrustedReleaseRole expected) {
+        Objects.requireNonNull(role);
+        if (role.proof().acceptance().role() != expected
+                || !role.proof().acceptance().cohorts().equals(EXACT_COHORT)) {
+            throw new IllegalArgumentException("Expected an independent exact S3 B-tree publication role");
+        }
+    }
+}
