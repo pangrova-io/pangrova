@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 40u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 41u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -466,7 +466,7 @@ typedef struct LanceCOrdinaryInitialInput {
 
 int32_t lance_ffi_ordinary_initial_prepare(const char* dataset_uri,
     const uint8_t* scope, const uint8_t* schema_fence, const char* fingerprint,
-    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget, uint32_t schema_profile,
+    uint64_t timestamp_ms, uint64_t deadline, uint64_t metadata_budget, uint32_t schema_profile, uint32_t operation,
     const LanceCOrdinaryInitialInput* inputs, size_t count,
     const uint8_t* base_reference, size_t base_reference_len,
     const uint8_t* base_manifest, size_t base_manifest_len,

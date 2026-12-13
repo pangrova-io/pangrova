@@ -1019,13 +1019,14 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 && table.columns().stream().noneMatch(column ->
                         column.type() == org.pangrova.types.enums.PangrovaType.VECTOR);
         boolean exactFiles = qualifiedS3 || ordinaryS3 || table.datasetUri().startsWith("oss://");
-        if (table.version() > 0 && operation == NativeWriteOperation.APPEND && exactFiles) {
+        boolean replace = ordinaryS3 && "OVERWRITE".equals(mode) && operation == NativeWriteOperation.OVERWRITE;
+        if (table.version() > 0 && (operation == NativeWriteOperation.APPEND && exactFiles || replace)) {
             var original = store.get().ordinaryAppendBase(table);
             return new LanceOutputHandle(table, allocation, mode, original.snapshot().reference(), null,
                     original.manifest().revision(), LanceOutputHandle.newOrdinaryLimits());
         }
         if (table.version() == 0 && operation == NativeWriteOperation.CREATE
-                && exactFiles && "INSERT".equals(mode)
+                && exactFiles && ("INSERT".equals(mode) || ordinaryS3 && "OVERWRITE".equals(mode))
                 && !LanceManagedBlobDeclaration.declared(table.properties())) {
             return new LanceOutputHandle(
                     table, allocation, mode, null, null, null, LanceOutputHandle.newOrdinaryLimits());

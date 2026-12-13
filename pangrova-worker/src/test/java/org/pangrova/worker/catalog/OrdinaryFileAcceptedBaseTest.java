@@ -22,6 +22,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The ordinary original output and its local scope consume the installed typed accepted version. No public grant. */
 class OrdinaryFileAcceptedBaseTest {
@@ -80,6 +81,17 @@ class OrdinaryFileAcceptedBaseTest {
                 .setExpectedReadVersion(1).setCatalog(catalog).setDatasetUri(ROOT)
                 .setBaseSnapshot(SourceSnapshotCodec.encode(accepted, catalog)).setOrdinaryFile(file).build();
         OrdinaryFileTaskLease.requireOrdinaryOperation(output);
+        var replacement = output.toBuilder().setOperation(LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE);
+        assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(replacement.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        var s3 = replacement.setDatasetUri("s3://bucket/warehouse/events.lance").build();
+        assertThat(org.pangrova.protocol.write.LanceOrdinaryFilePlan.matchesMode(s3, "OVERWRITE")).isTrue();
+        assertThat(org.pangrova.protocol.write.LanceOrdinaryFilePlan.matchesMode(s3, "INSERT")).isFalse();
+        assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(s3.toBuilder()
+                .setOrdinaryFile(file.toBuilder().clearBaseManifest()).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> OrdinaryFileTaskLease.requireOrdinaryOperation(s3.toBuilder()
+                .setSchemaProfileValue(1).build())).isInstanceOf(IllegalArgumentException.class);
         OrdinaryFileTaskLease.requireBaseStorage(output, storage);
         assertThat(storage.getOrdinaryOssWritePolicy().getServerSideEncryption().name()).isEqualTo(algorithm);
         assertThat(storage.getOrdinaryOssWritePolicy().getKmsKeyId()).isEqualTo(kms);

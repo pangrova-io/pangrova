@@ -24,7 +24,7 @@ The private scalar index publication API admits BTree. The connector records the
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 40, including the internal selected-partition cursor and original
+declares C ABI 41, including the internal selected-partition cursor and original
 managed S3 member reader. These use the same official SDK and Worker-owned exact
 read lease; they do not expand public READ or materialization qualification. `build-lance-ffi.sh` seals the archive and re-verifies
 the archive, header and canonical protocol inputs; the provenance gate rejects
@@ -32,7 +32,7 @@ an archive whose exported symbols differ from the header. The private mutation a
 and the durable catalog publication lifecycle before public use.
 
 The linked C++ qualification probe reads original row positions from historical
-datasets and exercises ordinary compaction through ABI 40. It replans the
+datasets and exercises ordinary compaction through ABI 41. It replans the
 three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
@@ -212,11 +212,14 @@ The assignment of stable IDs can vary with file order.
 
 Java SDK 0.39.0 cannot open a snapshot carrying the inline deletion reader flag
 (`1 << 19`). Consumers of these versions need an SDK that supports inline
-deletions. The independent Rust SDK 15 check reads eight exact snapshots
+deletions. The independent Rust SDK 15 check reads ten exact snapshots
 from the SQL deletion test. It checks the empty snapshot, the first append
 after deleting every row, and appends with retained inline deletions. Each
 new row receives an ID above the previous allocation boundary. Earlier IDs
-stay reserved even after the last fragment disappears.
+stay reserved even after the last fragment disappears. A whole-table
+replacement allocates fresh fields and rows. Its first append preserves the
+replacement IDs. C ABI 41 passes the original operation to the finalizer so
+an append sidecar cannot be used to replace a dataset.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,
 region and credential options. An isolated SDK open confirms that omitting the

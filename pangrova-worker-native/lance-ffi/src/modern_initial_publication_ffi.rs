@@ -1,16 +1,16 @@
-//! Private original ordinary CREATE/APPEND SDK producer. The actual Native host owns
+//! Private original ordinary CREATE/APPEND/OVERWRITE SDK producer. The actual Native host owns
 //! every joined V4 read, original invocation, resource grant and credentials.
 //! This command generates only bounded immutable candidate bytes, never PUTs
 //! or publishes a table.
 use std::{collections::HashSet, ffi::{c_char, CStr}, ptr, sync::Arc};
 use prost::Message;
 use crate::{
-    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt, exact_object_revision_ref::Provider},
+    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceWriteOperation, LanceReadObjectReceipt, exact_object_revision_ref::Provider},
     joined_owner::{complete_command, native_owner::{open_original_ordinary, LanceCJoinedReadOwner}, JoinedReadTask},
     managed_reference::{exact_digest32, remaining_commit_time, original_ordinary_object, OriginalOrdinaryObject},
     modern_read_ffi::ffi,
     modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
-        prepare_append_from_original_winners, read_original_ordinary_base},
+        prepare_existing_from_original_winners, read_original_ordinary_base},
     modern_storage_ffi::{LanceCBuffer, into_c_buffer},
 };
 
@@ -58,7 +58,7 @@ fn uuid_from_digest(digest: &[u8]) -> Result<uuid::Uuid> {
 pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
     dataset_uri: *const c_char, scope: *const u8, schema_fence: *const u8,
     fingerprint: *const c_char, timestamp_ms: u64, deadline: u64, metadata_budget: u64,
-    schema_profile: u32,
+    schema_profile: u32, operation: u32,
     inputs: *const LanceCOrdinaryInitialInput, count: usize,
     base_reference: *const u8, base_reference_len: usize,
     base_manifest: *const u8, base_manifest_len: usize,
@@ -111,6 +111,13 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
             let bytes = unsafe { std::slice::from_raw_parts(base_manifest, base_manifest_len) };
             Some((reference, bytes))
         };
+        let operation = LanceWriteOperation::try_from(operation as i32)
+            .map_err(|_| "Unknown ordinary operation")?;
+        match (operation, original_base.is_some()) {
+            (LanceWriteOperation::Create, false) | (LanceWriteOperation::Append, true) => {}
+            (LanceWriteOperation::Overwrite, true) if provider == Provider::S3 && schema_profile == 0 => {}
+            _ => return Err("Original ordinary operation differs from its accepted source".into()),
+        }
         let inputs = unsafe { std::slice::from_raw_parts(inputs, count) };
         let mut wire_bytes = 0usize;
         let mut decoded = Vec::with_capacity(count);
@@ -183,7 +190,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_initial_prepare(
                 if owners.next().is_some() { return Err("Unconsumed original ordinary owner".into()); }
                 let (prepared, rows) = if let Some((reference, bytes)) = original_base {
                     let base = read_original_ordinary_base(bytes, &reference).await.map_err(|error| error.to_string())?;
-                    prepare_append_from_original_winners(&root, &base, exact_digest32(reference.manifest_sha256.as_ref())?,
+                    prepare_existing_from_original_winners(operation, &root, &base, exact_digest32(reference.manifest_sha256.as_ref())?,
                         bytes.len() as u64, &winners, schema_fence, fingerprint, final_uuid,
                         u128::from(timestamp_ms) * 1_000_000, metadata_budget).await.map_err(|error| error.to_string())?
                 } else {

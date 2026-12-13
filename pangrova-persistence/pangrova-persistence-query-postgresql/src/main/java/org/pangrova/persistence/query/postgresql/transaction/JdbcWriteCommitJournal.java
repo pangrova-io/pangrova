@@ -674,12 +674,15 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
         try (var claim = connection.prepareStatement(LOCK_OWNED_INTENT + """
                 UPDATE write_commit_journal j SET publication_started=true
                 FROM target JOIN authority ON authority.execution_id=target.query_id
-                WHERE j.query_id=target.query_id AND target.state='PENDING' AND j.write_mode='INSERT'
+                WHERE j.query_id=target.query_id AND target.state='PENDING' AND j.write_mode=?
+                  AND j.write_mode IN ('INSERT','OVERWRITE') AND j.base_snapshot_id=?
                   AND j.published_version IS NULL AND j.manifest_sha256 IS NULL
                 """)) {
             claim.setString(1, intent.queryId());
             claim.setLong(2, currentToken);
             claim.setString(3, intent.commitFingerprint());
+            claim.setString(4, intent.writeMode());
+            claim.setLong(5, intent.baseSnapshotId());
             if (claim.executeUpdate() != 1) {
                 throw new IllegalStateException("Ordinary source reservation lost its original pending write intent");
             }

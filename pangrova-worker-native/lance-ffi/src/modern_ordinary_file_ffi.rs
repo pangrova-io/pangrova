@@ -1,4 +1,4 @@
-//! A bounded private ordinary CREATE/APPEND encoder of the original dataset file.
+//! A bounded private ordinary CREATE/APPEND/OVERWRITE encoder of the original dataset file.
 //! No provider I/O or catalog publication. The original task/custody owner
 //! supplies the immutable allocation and grants before opening this child.
 use std::{
@@ -235,16 +235,18 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         let provider = ordinary_provider(&binding.dataset_uri)?;
         let create = binding.operation == LanceWriteOperation::Create as i32;
         let append = binding.operation == LanceWriteOperation::Append as i32;
+        let replace = binding.operation == LanceWriteOperation::Overwrite as i32
+            && provider == Provider::S3 && binding.schema_profile == 0;
         if !(create && binding.expected_read_version == 0 && binding.base_snapshot.is_none()
                 && file.base_manifest.is_none() && options.base_manifest_len == 0
-            || append && binding.expected_read_version > 0 && binding.base_snapshot.is_some()
+            || (append || replace) && binding.expected_read_version > 0 && binding.base_snapshot.is_some()
                 && file.base_manifest.is_some() && !options.base_manifest.is_null()
                 && options.base_manifest_len > 0 && options.base_manifest_len <= 8 * 1024 * 1024)
             || binding.original_input_allocation.is_some() || binding.original_input_task.is_some()
             || binding.catalog.is_none() || binding.write_id.is_empty() || binding.generation.is_empty()
             || file.task_attempt.as_ref() != Some(&attempt)
         {
-            return Err("Only original ordinary CREATE/APPEND Dataset staging is admitted here".into());
+            return Err("Only original ordinary CREATE/APPEND/OVERWRITE Dataset staging is admitted here".into());
         }
         let name = format!("attempt-{}", crate::write_identity::hex_digest(&Sha256::digest(attempt.encode_to_vec())));
         if binding.allocation_staging_prefix.is_empty()
@@ -298,7 +300,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
             return Err("Ordinary initial schema differs from its original allocation".into());
         }
         let runtime = runtime()?;
-        let base = if append {
+        let base = if append || replace {
             let reference = binding.base_snapshot.as_ref().ok_or("Missing original APPEND snapshot")?;
             let receipt = file.base_manifest.as_ref().ok_or("Missing original APPEND receipt")?;
             if reference.version != binding.expected_read_version || reference.catalog != binding.catalog
@@ -313,6 +315,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_open(
         } else { None };
         // APPEND retains the official accepted field IDs, CREATE allocates them once.
         let lance = match &base {
+            Some(value) if replace => crate::modern_snapshot_change::replacement_schema(value)
+                .map_err(|error| error.to_string())?,
             Some(value) => value.schema.clone(),
             None => ModernStagedWriter::initial_dataset_schema(&arrow).map_err(|error| error.to_string())?,
         };
@@ -464,7 +468,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_file_prepare_transaction(
         // reconstructed Arrow field map. The unchanged original attempt selects
         // one deterministic transaction id so recovery cannot reserve another key.
         use lance_table::transaction::{Operation, TransactionBuilder, validate_operation};
-        let operation = if stage.base.is_some() {
+        let operation = if stage.binding.operation == LanceWriteOperation::Append as i32 {
             Operation::Append { fragments }
         } else {
             Operation::Overwrite {

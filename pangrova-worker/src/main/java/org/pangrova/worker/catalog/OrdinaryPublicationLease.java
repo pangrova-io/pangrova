@@ -100,7 +100,8 @@ final class OrdinaryPublicationLease {
         var target = call.getReservation();
         var output = call.getOutputBinding().getLance();
         OrdinaryFileTaskLease.requireOrdinaryOperation(output);
-        if (confirmed.baseManifest().isPresent() != reserved.baseSnapshot().isPresent()
+        if (confirmed.operation() != output.getOperation()
+                || confirmed.baseManifest().isPresent() != reserved.baseSnapshot().isPresent()
                 || output.hasBaseSnapshot() != reserved.baseSnapshot().isPresent()
                 || output.getOrdinaryFile().hasBaseManifest() != confirmed.baseManifest().isPresent()) {
             throw new IllegalArgumentException("Original ordinary append is missing its accepted manifest receipt");

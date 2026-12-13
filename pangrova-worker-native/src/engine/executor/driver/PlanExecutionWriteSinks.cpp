@@ -411,9 +411,10 @@ void drainOutputToOrdinaryLance(OutputQueue* queue, const TaskExecutorConfig& ta
   pb::LanceWriteBinding original;
   if (!original.ParseFromString(binding)) throw std::invalid_argument("Malformed original ordinary binding");
   std::string baseManifest;
-  if (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND) {
+  if (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
+      original.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE) {
     if (!original.has_base_snapshot() || !original.ordinary_file().has_base_manifest()) {
-      throw std::invalid_argument("Ordinary APPEND requires original accepted manifest");
+      throw std::invalid_argument("Ordinary write requires original accepted manifest");
     }
     baseManifest = lance::readOrdinaryAcceptedManifest(original.base_snapshot(),
         original.ordinary_file().base_manifest(), storage, task.tenant_id, readBudget, options.deadline_epoch_ms);

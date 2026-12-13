@@ -111,7 +111,7 @@ public final class OrdinaryPublicationWire {
         var winners = proof.getWinnersList().stream().map(value -> winner(source.datasetUri(), value)).toList();
         var publication = new LanceOrdinaryPublication(reservation, winners, proof.getTimestampMs(),
                 proof.hasBaseManifest() ? Optional.of(decodeReceipt(source.datasetUri(), proof.getBaseManifest()))
-                        : Optional.empty());
+                        : Optional.empty(), output.getOperation());
         var issue = new SourcePrepareInvocation(proof.getExecutionId(), proof.getCommitFingerprint(),
                 proof.getInvocationId(), request.getObjectPageIndex(), request.getAfterObjectPath(),
                 proof.getWorkerEndpoint(), requestSha);

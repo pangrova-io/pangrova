@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 
 #[test]
-#[ignore = "Requires the eight exact revisions exported by IndependentLancePartitionDatasetE2ETest"]
+#[ignore = "Requires the ten exact revisions exported by IndependentLancePartitionDatasetE2ETest"]
 fn public_delete_preserves_stable_ids() {
     let root = PathBuf::from(std::env::var_os("PANGROVA_LANCE_DELETE_ORACLE_ROOT").unwrap());
     tokio::runtime::Builder::new_multi_thread()
@@ -20,7 +20,7 @@ fn public_delete_preserves_stable_ids() {
         .unwrap()
         .block_on(async {
             let mut original = BTreeMap::new();
-            let expected: [&[i64]; 8] = [
+            let expected: [&[i64]; 10] = [
                 &[101, 205, 303, 409],
                 &[101, 409],
                 &[409],
@@ -29,14 +29,29 @@ fn public_delete_preserves_stable_ids() {
                 &[551],
                 &[551, 703],
                 &[551, 703, 804],
+                &[101],
+                &[101, 1001],
             ];
             let mut allocated = BTreeSet::new();
+            let mut fields = Vec::new();
             for (offset, keys) in expected.into_iter().enumerate() {
                 let version = offset as u64 + 1;
                 let dir = root.join(version.to_string());
                 let dataset = Dataset::open(dir.to_str().unwrap()).await.unwrap();
                 assert_eq!(dataset.manifest().version, version);
                 assert!(dataset.manifest().uses_stable_row_ids());
+                let ids: Vec<_> = dataset.schema().fields.iter().map(|field| field.id).collect();
+                assert_eq!(ids.len(), 3);
+                if version == 9 {
+                    let high = *fields.iter().max().unwrap();
+                    assert!(ids.iter().all(|&id| id > high));
+                    assert_eq!(dataset.manifest().fragments.len(), 1);
+                    assert!(dataset.manifest().fragments[0].deletion_file.is_none());
+                    original.clear();
+                } else if version > 1 {
+                    assert_eq!(fields, ids);
+                }
+                fields = ids;
                 let mut scanner = dataset.scan();
                 scanner.with_row_id().batch_size(2);
                 let mut batches = scanner.try_into_stream().await.unwrap();
@@ -74,6 +89,8 @@ fn public_delete_preserves_stable_ids() {
                     5 => &[(551, 50, 5), (602, 60, 6)],
                     7 => &[(703, 70, 7)],
                     8 => &[(804, 80, 8)],
+                    9 => &[(101, 90, 9)],
+                    10 => &[(1001, 100, 10)],
                     _ => &[],
                 };
                 for &(key, score, payload) in fresh {

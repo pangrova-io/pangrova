@@ -335,10 +335,11 @@ pub(crate) async fn prepare_initial_from_original_winners(
     })
 }
 
-/// Official APPEND aggregation of the actual independently reopened elected
+/// Official APPEND and OVERWRITE aggregation of the actual independently reopened elected
 /// DATA+TRANSACTION versions. The base supplies every existing field/row ID.
 #[cfg(feature = "official-candidate")]
-pub(crate) async fn prepare_append_from_original_winners(
+pub(crate) async fn prepare_existing_from_original_winners(
+    operation: crate::canonical::pangrova::protocol::v2::LanceWriteOperation,
     root: &object_store::path::Path,
     base: &Manifest,
     source_manifest_sha256: [u8; 32],
@@ -353,6 +354,12 @@ pub(crate) async fn prepare_append_from_original_winners(
     if winners.is_empty() || winners.len() > 256 || metadata_budget == 0 || metadata_budget > 8 * 1024 * 1024 {
         return Err(invalid("Original APPEND exceeds its bounded metadata grant"));
     }
+    use crate::canonical::pangrova::protocol::v2::LanceWriteOperation;
+    let schema = match operation {
+        LanceWriteOperation::Append => base.schema.clone(),
+        LanceWriteOperation::Overwrite => replacement_schema(base)?,
+        _ => return Err(invalid("Existing ordinary Dataset requires APPEND or OVERWRITE")),
+    };
     let mut fragments = Vec::with_capacity(winners.len());
     let mut retained = base_manifest_bytes;
     let mut rows = 0u64;
@@ -364,16 +371,24 @@ pub(crate) async fn prepare_append_from_original_winners(
         }
         let transaction = read_original_transaction(winner, metadata_budget, base.version).await?;
         validate_operation(Some(base), &transaction.operation)?;
-        let Operation::Append { fragments: original_files } = transaction.operation else {
-            return Err(invalid("Original APPEND winner is not its official one-file append"));
+        let original_files = match (operation, transaction.operation) {
+            (LanceWriteOperation::Append, Operation::Append { fragments }) => fragments,
+            (LanceWriteOperation::Overwrite, Operation::Overwrite {
+                fragments, schema: staged, config_upsert_values: None, initial_bases: None,
+            }) if staged.fields == schema.fields && staged.metadata == schema.metadata => fragments,
+            _ => return Err(invalid("Ordinary winner differs from the original operation or field allocation")),
         };
-        require_original_winner_data(root, winner, &base.schema, &original_files,
-            schema_fence, metadata_budget).await?;
+        require_original_winner_data(root, winner, &schema, &original_files, schema_fence, metadata_budget).await?;
         if original_files.len() > 256 - fragments.len() {
             return Err(invalid("Original APPEND exceeds its bounded DATA file cohort"));
         }
         rows = rows.checked_add(winner.rows).ok_or_else(|| invalid("Original APPEND row count overflow"))?;
         fragments.extend(original_files);
+    }
+    if operation == LanceWriteOperation::Overwrite {
+        let candidate = prepare_replacement_fragments(base, source_manifest_sha256, schema, fragments,
+            rows, intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
+        return Ok((candidate, rows));
     }
     let base_rows = ordinary_append_rows(base)?;
     let candidate = prepare_append_fragments(base, source_manifest_sha256, fragments, rows,
@@ -384,6 +399,7 @@ pub(crate) async fn prepare_append_from_original_winners(
 #[cfg(all(test, feature = "official-candidate"))]
 mod initial_ordinary_tests {
     use super::*;
+    use crate::canonical::pangrova::protocol::v2::LanceWriteOperation;
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use object_store::{memory::InMemory, path::Path, ObjectStore, ObjectStoreExt};
@@ -393,8 +409,8 @@ mod initial_ordinary_tests {
     // The test stores only the SDK's actual transaction bytes. No DATA object
     // or receipt is invented for an empty stage.
     async fn empty_winner(store: &Arc<dyn ObjectStore>, root: &Path, name: &str,
-            schema: &lance_core::datatypes::Schema, version: u64) -> OriginalInitialWinner {
-        let operation = if version == 0 {
+            schema: &lance_core::datatypes::Schema, version: u64, overwrite: bool) -> OriginalInitialWinner {
+        let operation = if overwrite {
             Operation::Overwrite { fragments: Vec::new(), schema: schema.clone(),
                 config_upsert_values: None, initial_bases: None }
         } else { Operation::Append { fragments: Vec::new() } };
@@ -498,7 +514,7 @@ mod initial_ordinary_tests {
                 64 * 1024).unwrap();
             winners.push(OriginalInitialWinner { data: data_files, transaction, transaction_sha256,
                 expected_uuid, rows: 6 });
-            winners.push(empty_winner(&store, &root, "original-empty.pb", &schema, 0).await);
+            winners.push(empty_winner(&store, &root, "original-empty.pb", &schema, 0, true).await);
             let final_id = Uuid::new_v4();
             let prepared = prepare_initial_from_original_winners(&root, &winners, schema_fence,
                 &"a".repeat(64), final_id, 1_765_000_000_000_000_000, 8 * 1024 * 1024).await.unwrap();
@@ -545,6 +561,22 @@ mod initial_ordinary_tests {
             retained = base.clone();
             retained.next_row_id -= 1;
             assert!(ordinary_append_rows(&retained).is_err());
+            let replacement = replacement_schema(&base).unwrap();
+            assert!(replacement.fields_pre_order().all(|field| field.id > base.max_field_id()));
+            let empty = empty_winner(&store, &root, "replace.pb", &replacement, 1, true).await;
+            let replaced = prepare_existing_from_original_winners(LanceWriteOperation::Overwrite, &root,
+                &base, frozen.candidate_manifest_sha256, frozen.manifest_bytes.len() as u64, &[empty],
+                schema_fence, &"b".repeat(64), Uuid::new_v4(), base.timestamp_nanos + 1, 8 << 20).await.unwrap();
+            assert_eq!(replaced.1, 0);
+            assert_eq!(replaced.0.manifest.next_row_id, base.next_row_id);
+            assert!(replaced.0.manifest.fragments.is_empty());
+            assert_eq!(replaced.0.manifest.schema.fields, replacement.fields);
+            for (name, replace) in [("wrong-operation.pb", false), ("reused-ids.pb", true)] {
+                let invalid = empty_winner(&store, &root, name, &base.schema, 1, replace).await;
+                assert!(prepare_existing_from_original_winners(LanceWriteOperation::Overwrite, &root,
+                    &base, frozen.candidate_manifest_sha256, frozen.manifest_bytes.len() as u64, &[invalid],
+                    schema_fence, &"b".repeat(64), Uuid::new_v4(), base.timestamp_nanos + 1, 8 << 20).await.is_err());
+            }
             // A SQL table has V2.0 carriers. Dropping its highest visible field
             // must not make the ID available to the next nullable addition.
             let mut projected = base.schema.clone();
@@ -602,7 +634,7 @@ mod initial_ordinary_tests {
             let appended = OriginalInitialWinner { data: vec![(data, data_sha256)], transaction, transaction_sha256,
                 expected_uuid, rows: 3 };
             let next_id = Uuid::new_v4();
-            let (next, total) = prepare_append_from_original_winners(&root, &base,
+            let (next, total) = prepare_existing_from_original_winners(LanceWriteOperation::Append, &root, &base,
                 frozen.candidate_manifest_sha256, frozen.manifest_bytes.len() as u64, &[appended], schema_fence,
                 &"b".repeat(64), next_id, 1_765_000_000_001_000_000, 8 * 1024 * 1024).await.unwrap();
             assert_eq!(total, 9);
@@ -619,8 +651,8 @@ mod initial_ordinary_tests {
             // the official aggregate retains the exact previous fragments/IDs.
             let exact = accepted_ref("oss://bucket/original", 2, &"b".repeat(64), schema_fence, &actual);
             let parent = read_original_ordinary_base(&actual.manifest_bytes, &exact).await.unwrap();
-            let empty = empty_winner(&store, &root, "empty-on-data.pb", &parent.schema, 2).await;
-            let (no_rows, total) = prepare_append_from_original_winners(&root, &parent,
+            let empty = empty_winner(&store, &root, "empty-on-data.pb", &parent.schema, 2, false).await;
+            let (no_rows, total) = prepare_existing_from_original_winners(LanceWriteOperation::Append, &root, &parent,
                 actual.candidate_manifest_sha256, actual.manifest_bytes.len() as u64, &[empty], schema_fence,
                 &"c".repeat(64), Uuid::new_v4(), 1_765_000_000_002_000_000, 8 * 1024 * 1024).await.unwrap();
             assert_eq!(total, 9);
@@ -634,7 +666,7 @@ mod initial_ordinary_tests {
             // and row allocation, then an actual first data file starts at
             // the official stable row-ID origin.
             let empty_root = Path::from("original-empty");
-            let empty = empty_winner(&store, &empty_root, "create.pb", &schema, 0).await;
+            let empty = empty_winner(&store, &empty_root, "create.pb", &schema, 0, true).await;
             let candidate = prepare_initial_from_original_winners(&empty_root, &[empty], schema_fence,
                 &"d".repeat(64), Uuid::new_v4(), 1_765_000_000_003_000_000, 8 * 1024 * 1024).await.unwrap();
             assert!(candidate.manifest.fragments.is_empty());
@@ -642,8 +674,8 @@ mod initial_ordinary_tests {
             let frozen_empty = candidate.freeze_in_memory(8 * 1024 * 1024).await.unwrap();
             let exact = accepted_ref("oss://bucket/original-empty", 1, &"d".repeat(64), schema_fence, &frozen_empty);
             let initial = read_original_ordinary_base(&frozen_empty.manifest_bytes, &exact).await.unwrap();
-            let empty = empty_winner(&store, &empty_root, "append-empty.pb", &initial.schema, 1).await;
-            let (candidate, total) = prepare_append_from_original_winners(&empty_root, &initial,
+            let empty = empty_winner(&store, &empty_root, "append-empty.pb", &initial.schema, 1, false).await;
+            let (candidate, total) = prepare_existing_from_original_winners(LanceWriteOperation::Append, &empty_root, &initial,
                 frozen_empty.candidate_manifest_sha256, frozen_empty.manifest_bytes.len() as u64, &[empty], schema_fence,
                 &"e".repeat(64), Uuid::new_v4(), 1_765_000_000_004_000_000, 8 * 1024 * 1024).await.unwrap();
             assert_eq!(total, 0);
@@ -684,8 +716,8 @@ mod initial_ordinary_tests {
             writer.close_completed_stage().unwrap();
             let positive = OriginalInitialWinner { data: vec![(data, data_sha256)], transaction,
                 transaction_sha256, expected_uuid, rows: 3 };
-            let empty = empty_winner(&store, &empty_root, "mixed-empty.pb", &initial.schema, 2).await;
-            let (first_data, total) = prepare_append_from_original_winners(&empty_root, &initial,
+            let empty = empty_winner(&store, &empty_root, "mixed-empty.pb", &initial.schema, 2, false).await;
+            let (first_data, total) = prepare_existing_from_original_winners(LanceWriteOperation::Append, &empty_root, &initial,
                 frozen_empty.candidate_manifest_sha256, frozen_empty.manifest_bytes.len() as u64,
                 &[empty, positive], schema_fence, &"f".repeat(64), Uuid::new_v4(),
                 1_765_000_000_005_000_000, 8 * 1024 * 1024).await.unwrap();
@@ -1059,10 +1091,97 @@ pub(crate) fn build_ordinary_change(
     )
 }
 
+/// Assign the next field range before encoding any replacement file.
+#[cfg(feature = "official-candidate")]
+pub(crate) fn replacement_schema(base: &Manifest) -> Result<lance_core::datatypes::Schema> {
+    let mut schema = base.schema.clone();
+    schema.try_reassign_field_ids(Some(base.max_field_id()))?;
+    schema.validate()?;
+    schema.verify_primary_key()?;
+    Ok(schema)
+}
+
+/// Both private stages and distributed SQL winners must satisfy the same
+/// official commit-time field, fragment and row identity checks.
+#[cfg(feature = "ordinary-create")]
+pub(crate) fn prepare_replacement_fragments(
+    original: &Manifest, source_manifest_sha256: [u8; 32],
+    staged_schema: lance_core::datatypes::Schema, staged_fragments: Vec<lance_table::format::Fragment>,
+    rows: u64, intent_id: &str, transaction_id: Uuid, timestamp_nanos: u128, metadata_budget: u64,
+) -> Result<PreparedSnapshotChange> {
+    use std::collections::HashSet;
+    use lance_table::transaction::canonicalize_non_reusable_field_ids;
+    let mark = staged_schema.max_field_id()
+        .ok_or_else(|| Error::invalid_input("Replacement Dataset has no field IDs"))?;
+    if staged_schema.fields_pre_order().any(|field| field.id <= original.max_field_id()) {
+        return Err(Error::invalid_input("Replacement Dataset field IDs are not fresh"));
+    }
+    if staged_fragments.iter().any(|fragment| fragment.files.len() != 1) {
+        return Err(invalid("Replacement requires one file per fragment"));
+    }
+    let names = staged_fragments.iter().map(|fragment| fragment.files[0].path.as_str())
+        .collect::<HashSet<_>>();
+    if names.len() != staged_fragments.len() || original.fragments.iter().any(|fragment|
+        fragment.files.iter().any(|file| names.contains(file.path.as_str())))
+    {
+        return Err(Error::invalid_input("Replacement Dataset reuses an inherited data file"));
+    }
+
+    let first_fragment_id = original.max_fragment_id.map_or(0, |id| u64::from(id) + 1);
+    let last_fragment_id = if staged_fragments.is_empty() {
+        original.max_fragment_id
+    } else {
+        Some(u32::try_from(first_fragment_id + staged_fragments.len() as u64 - 1)
+            .map_err(|_| Error::invalid_input("Replacement Dataset exhausted fragment IDs"))?)
+    };
+    let next_row_id = original.next_row_id.checked_add(rows)
+        .ok_or_else(|| Error::invalid_input("Replacement Dataset exhausted stable row IDs"))?;
+    let mut operation = Operation::Overwrite {
+        fragments: staged_fragments.clone(),
+        schema: staged_schema.clone(),
+        config_upsert_values: None,
+        initial_bases: None,
+    };
+    // Run the official commit-time field allocation against the same
+    // exact parent. It must not change the already encoded field mapping.
+    canonicalize_non_reusable_field_ids(Some(original), &mut operation, Some(&original.schema))?;
+    let Operation::Overwrite { fragments, schema, .. } = &operation else {
+        return Err(Error::invalid_input("SDK changed the replacement operation"));
+    };
+    if *fragments != staged_fragments
+        || schema.fields != staged_schema.fields || schema.metadata != staged_schema.metadata
+    {
+        return Err(Error::invalid_input("SDK replacement allocation differs from the staged field IDs"));
+    }
+    let prepared = build_ordinary_replacement(
+        original, source_manifest_sha256, operation, mark, intent_id, transaction_id,
+        timestamp_nanos, metadata_budget,
+    )?;
+    let manifest = &prepared.manifest;
+    if manifest.schema.fields != staged_schema.fields
+        || manifest.schema.metadata != staged_schema.metadata
+        || manifest.next_row_id != next_row_id
+        || manifest.max_fragment_id != last_fragment_id
+        || manifest.fragments.len() != staged_fragments.len()
+        || !manifest.fragments.iter().zip(&staged_fragments).enumerate().all(|(index, (actual, staged))| {
+            actual.id == first_fragment_id + index as u64
+                && actual.files == staged.files
+                && actual.physical_rows == staged.physical_rows
+                && actual.row_id_meta.is_some()
+                && actual.created_at_version_meta.is_some()
+                && actual.last_updated_at_version_meta.is_some()
+                && actual.deletion_file.is_none()
+        })
+    {
+        return Err(Error::invalid_input("SDK replacement candidate differs from the completed stage"));
+    }
+    Ok(prepared)
+}
+
 /// Replacement alone advances the existing field-identity high water mark.
 /// Append/project/delete still prove that it did not change.
-#[cfg(all(feature = "ordinary-create", feature = "qualification"))]
-pub(crate) fn build_ordinary_replacement(
+#[cfg(feature = "ordinary-create")]
+fn build_ordinary_replacement(
     original: &Manifest,
     source_manifest_sha256: [u8; 32],
     operation: Operation,
@@ -1137,7 +1256,7 @@ fn build_ordinary_change_with_mark(
     if matches!(&operation, Operation::Rewrite { .. }) && !ordinary_rewrite {
         return Err(invalid("Rewrite requires its dedicated original compaction owner"));
     }
-    let visibility_bits = if matches!(&operation, Operation::Delete { .. }) || ordinary_rewrite {
+    let visibility_bits = if matches!(&operation, Operation::Delete { .. } | Operation::Overwrite { .. }) || ordinary_rewrite {
         FLAG_DELETION_FILES | FLAG_INLINE_DELETIONS
     } else { 0 };
     validate_operation(Some(original), &operation)?;

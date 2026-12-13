@@ -47,7 +47,7 @@ final class PublishedLanceSchemaOracle {
         // Export unchanged SDK inputs for the independent Rust SDK consumer.
         String destination = System.getenv("PANGROVA_LANCE_DELETE_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
-        for (long version = before; version <= before + 7; version++) {
+        for (long version = before; version <= before + 9; version++) {
             var root = Files.createDirectory(output.resolve(Long.toString(version)));
             copySnapshot(database, catalog, version, s3, root);
         }
@@ -71,7 +71,36 @@ final class PublishedLanceSchemaOracle {
             assertThat(keys.keySet()).containsExactlyInAnyOrder(101L, 205L, 303L, 409L);
             assertThat(keys.values()).doesNotHaveDuplicates();
         }
-        verifyTransactions(database, catalog, before, before + 7, s3);
+        verifyTransactions(database, catalog, before, before + 9, s3);
+        verifyReplacement(database, catalog, before + 8);
+    }
+
+    private static void verifyReplacement(DataSource database, String catalog, long version) throws Exception {
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.fingerprint, p.inherited_membership, b.published_version AS read_version,
+                    m.receipt_fingerprint, p.row_count, w.write_mode, w.base_snapshot_id
+                FROM managed_source_publications p
+                JOIN managed_source_exact_closure_intents ci ON ci.fingerprint=p.fingerprint
+                JOIN managed_source_publications b ON b.fingerprint=ci.base_membership
+                    AND b.table_id=p.table_id AND b.state='ACCEPTED' AND b.dataset_uri=p.dataset_uri
+                JOIN managed_source_exact_closure_members m ON m.fingerprint=p.fingerprint
+                JOIN write_commit_receipts w ON w.commit_fingerprint=p.fingerprint AND w.query_id=p.execution_id
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.published_version=? AND p.state='ACCEPTED' AND w.state='COMMITTED'
+                """)) {
+            query.setString(1, catalog);
+            query.setLong(2, version);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString("write_mode")).isEqualTo("OVERWRITE");
+                assertThat(rows.getLong("read_version")).isEqualTo(version - 1);
+                assertThat(rows.getLong("base_snapshot_id")).isEqualTo(version - 1);
+                assertThat(rows.getObject("inherited_membership")).isNull();
+                assertThat(rows.getString("receipt_fingerprint")).isEqualTo(rows.getString("fingerprint"));
+                assertThat(rows.getLong("row_count")).isOne();
+                assertThat(rows.next()).isFalse();
+            }
+        }
     }
 
     private static void verifyTransactions(DataSource database, String catalog, long before, long last, S3Client s3)

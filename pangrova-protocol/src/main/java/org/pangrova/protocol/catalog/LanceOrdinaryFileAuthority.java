@@ -131,8 +131,9 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
                         || logical.getLance().getOrdinaryFile().hasTaskAttempt()
                         || !logical.getLance().getOrdinaryFile().getDataUri().isEmpty()
                         || logical.getLance().getOrdinaryFile().getDataUrisCount() != 0
-                        || !"INSERT".equals(write.getWriteMode()) || !task.getAttempt().hasWorkerExecutionIdentity()) {
-                    throw new IllegalArgumentException("Ordinary file requires the original unbound INSERT and Worker");
+                        || !LanceOrdinaryFilePlan.matchesMode(logical.getLance(), write.getWriteMode())
+                        || !task.getAttempt().hasWorkerExecutionIdentity()) {
+                    throw new IllegalArgumentException("Ordinary file requires the original unbound write and Worker");
                 }
                 var base = task.toBuilder().setExecutionOptions(task.getExecutionOptions().toBuilder()
                         .setWrite(write.toBuilder().setOutputBinding(logical))).build();

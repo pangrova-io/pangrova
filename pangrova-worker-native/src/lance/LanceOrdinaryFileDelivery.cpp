@@ -169,7 +169,10 @@ pb::LanceWriteFragment deliverOriginalOrdinaryWrite(
       || !file.has_task_attempt() || !(
           (original.operation() == pb::LANCE_WRITE_OPERATION_CREATE && original.expected_read_version() == 0 &&
               !original.has_base_snapshot() && !file.has_base_manifest()) ||
-          (original.operation() == pb::LANCE_WRITE_OPERATION_APPEND && original.expected_read_version() > 0 &&
+          ((original.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
+              (original.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE &&
+               original.dataset_uri().starts_with("s3://") && original.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD)) &&
+              original.expected_read_version() > 0 &&
               original.has_base_snapshot() && file.has_base_manifest() &&
               original.base_snapshot().version() == original.expected_read_version() &&
               file.base_manifest().revision().scope_sha256() == scope))

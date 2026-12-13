@@ -114,6 +114,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                     t.object_version AS retained_txn_version,t.bytes AS retained_txn_bytes,
                     t.sha256 AS retained_txn_sha256
                 FROM managed_source_publications p
+                JOIN managed_source_exact_closure_intents ci USING(fingerprint)
                 JOIN managed_source_exact_closure_seals s USING(fingerprint)
                 JOIN managed_source_prepare_invocations i ON i.invocation_id=s.invocation_id
                     AND i.fingerprint=p.fingerprint AND i.state='DRAINED' AND i.response_sha256=s.response_sha256
@@ -137,11 +138,14 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                     AND x.relative_path=ordinary_final_transaction_relative(p.fingerprint)
                     AND x.purpose='SOURCE' AND x.size_bytes=t.bytes
                 WHERE p.fingerprint=? AND p.published_version=p.base_version+1
-                    AND ((p.base_version=0 AND p.inherited_membership IS NULL)
+                    AND ci.scope_sha256=p.exact_revision_scope_sha256
+                    AND (ci.base_membership IS NOT DISTINCT FROM p.inherited_membership
+                        OR (p.dataset_uri LIKE 's3://%' AND p.inherited_membership IS NULL))
+                    AND ((p.base_version=0 AND ci.base_membership IS NULL)
                         OR (p.base_version>0 AND EXISTS (
                             SELECT 1 FROM managed_source_publications b
                             JOIN managed_source_exact_closure_seals bs ON bs.fingerprint=b.fingerprint
-                            WHERE b.fingerprint=p.inherited_membership AND b.state='ACCEPTED'
+                            WHERE b.fingerprint=ci.base_membership AND b.state='ACCEPTED'
                                 AND (EXISTS (SELECT 1 FROM iceberg_object_owners bo
                                     WHERE bo.ordinary_publication_fingerprint=b.fingerprint
                                         AND bo.fingerprint=b.fingerprint)
@@ -321,7 +325,7 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                     HexFormat.of().parseHex(manifest.sha256()), base.schemaSha256(), manifest.revision().sizeBytes(),
                     "V2", reservation.fingerprint(), deployment.revision(), reservation.exactRevisionScopeSha256());
             var prepared = new PreparedSourcePublication(reference, publication.rows(), objects.size(),
-                    page.sha256(), reservation.baseSnapshot().map(AcceptedSourceSnapshot::membershipId).orElse(""));
+                    page.sha256(), publication.inheritedMembership());
             JdbcSourceObjectRegistrar.register(connection, deployment, reservation, prepared, page);
             // These are the actual joined SDK candidate bytes received before final provider transfer.
             // The two final provider receipts remain independent, durable original V192 evidence.

@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TaskOrdinaryDatasetFileInventoryTest {
     private static final long MIB = 1024 * 1024;
@@ -56,6 +57,19 @@ class TaskOrdinaryDatasetFileInventoryTest {
                 .isNotEqualTo(CanonicalTaskAdmissionSeals.create(request));
     }
 
+    @Test
+    void ordinaryAllocationCannotBeReinterpretedByDroppingOrReplacingItsMode() {
+        var original = template();
+        for (String mode : List.of("", "MERGE", "OVERWRITE")) {
+            var write = original.getExecutionOptions().getWrite().toBuilder().setWriteMode(mode);
+            var changed = original.toBuilder().setExecutionOptions(
+                    original.getExecutionOptions().toBuilder().setWrite(write)).build();
+            assertThatThrownBy(() -> NativeWriteBinder.bindAttempt(changed))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("original connector allocation");
+        }
+    }
+
     private static TaskRequest template() {
         var fence = ProtocolChecksums.sha256(new byte[] {1});
         var attempt = TaskAttemptId.newBuilder().setQueryOrJobId("execution").setTaskId("worker-task")
@@ -83,7 +97,7 @@ class TaskOrdinaryDatasetFileInventoryTest {
                 .setResourceGrant(StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1).setNativeMemoryBytes(4 * MIB)
                         .setSpillBytes(64 * MIB).setObjectStoreWriteBytes(65 * MIB).setObjectStoreReadBytes(65 * MIB))
                 .setExecutionOptions(TaskExecutionOptions.newBuilder().setWrite(WriteTaskOptions.newBuilder()
-                        .setTargetTable("catalog.db.records")
+                        .setWriteMode("INSERT").setTargetTable("catalog.db.records")
                         .setOutputBinding(WriteOutputBinding.newBuilder().setLance(output)))).build();
     }
 }

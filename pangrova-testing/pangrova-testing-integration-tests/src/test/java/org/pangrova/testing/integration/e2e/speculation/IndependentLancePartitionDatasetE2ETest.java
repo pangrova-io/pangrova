@@ -235,6 +235,18 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 requireKeys(processes, "", 551L, 703L, 804L);
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 3));
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 5), 551L);
+                var rejected = processes.executeSql("UPDATE " + SOURCE + " SET score = 99 WHERE id = 551", FLIGHT);
+                assertThat(rejected.exitCode()).isNotZero();
+                assertThat(processes.coordinatorLog()).contains("A whole-table write cannot preserve stable row identity");
+                assertThat(acceptedVersion(db)).isEqualTo(before + 7);
+                processes.command("INSERT OVERWRITE " + SOURCE + " VALUES (101, 90, 9)", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 8);
+                requireKeys(processes, "", 101L);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1001, 100, 10)", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 9);
+                requireKeys(processes, "", 101L, 1001L);
+                requireKeys(processes, " FOR VERSION AS OF " + (before + 7), 551L, 703L, 804L);
+                requireKeys(processes, " FOR VERSION AS OF " + before, 101L, 205L, 303L, 409L);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyDeletion(db, CATALOG, before, s3, oracle);
                 }

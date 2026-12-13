@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.file.StorageObjectScope;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.TaskAttemptId;
 
 import java.nio.ByteBuffer;
@@ -15,10 +16,10 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
-/** Original catalog owner's retained ordinary CREATE or APPEND cohort, after the Worker has finished. */
+/** Original catalog owner's retained ordinary write cohort, after the Worker has finished. */
 @Internal
 public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
-        List<Winner> winners, long timestampMs, Optional<ExactReceipt> baseManifest) {
+        List<Winner> winners, long timestampMs, Optional<ExactReceipt> baseManifest, LanceWriteOperation operation) {
     public static final int MAX_WINNERS = 256;
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
     private static final long UUID_VERSION_MASK = 0xffffffffffff0fffL;
@@ -47,17 +48,18 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         }
     }
 
-    public LanceOrdinaryPublication(SourcePublicationReservation reservation, List<Winner> winners,
-            long timestampMs) {
-        this(reservation, winners, timestampMs, Optional.empty());
-    }
-
     public LanceOrdinaryPublication {
         Objects.requireNonNull(reservation);
         Objects.requireNonNull(baseManifest);
         winners = List.copyOf(winners);
         var base = reservation.base();
-        if ((base.version() == 0) != baseManifest.isEmpty()
+        boolean admitted = switch (operation) {
+            case LANCE_WRITE_OPERATION_CREATE -> base.version() == 0;
+            case LANCE_WRITE_OPERATION_APPEND -> base.version() > 0;
+            case LANCE_WRITE_OPERATION_OVERWRITE -> base.version() > 0 && base.datasetUri().startsWith("s3://");
+            default -> false;
+        };
+        if (!admitted || (base.version() == 0) != baseManifest.isEmpty()
                 || (base.version() == 0) != reservation.baseSnapshot().isEmpty()
                 || reservation.receiptProtocol() != SourcePublicationReservation.WINNER_CHECKSUM_V3
                 || StorageObjectScope.remoteProvider(base.datasetUri()).isEmpty()
@@ -120,8 +122,15 @@ public record LanceOrdinaryPublication(SourcePublicationReservation reservation,
         return "_transactions/" + reservation.base().version() + "-" + transactionId() + ".txn";
     }
 
+    /** Physical ancestry is distinct from the exact snapshot used to fence a replacement. */
+    public String inheritedMembership() {
+        return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                ? reservation.baseSnapshot().orElseThrow().membershipId() : "";
+    }
+
     public long rows() {
-        return Math.addExact(reservation.base().rows(), appendedRows());
+        return operation == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+                ? Math.addExact(reservation.base().rows(), appendedRows()) : appendedRows();
     }
 
     public long appendedRows() {

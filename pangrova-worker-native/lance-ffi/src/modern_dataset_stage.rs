@@ -10,7 +10,7 @@ use lance_file::{version::ConcreteFileVersion, writer::FileWriteSummary};
 use lance_table::{
     format::{pb, Fragment, Manifest},
     transaction::{
-        canonicalize_non_reusable_field_ids, Operation, Transaction,
+        Transaction,
     },
 };
 use object_store::path::Path;
@@ -197,67 +197,10 @@ impl DatasetOverwriteStage {
         let verified = collect_completed(stages, DatasetOrigin::Replacement {
             version: original.version, manifest_sha256: source_manifest_sha256,
         }, Some(root))?;
-        let mark = verified.schema.max_field_id()
-            .ok_or_else(|| Error::invalid_input("Replacement Dataset has no field IDs"))?;
-        if verified.schema.fields_pre_order().any(|field| field.id <= original.max_field_id()) {
-            return Err(Error::invalid_input("Replacement Dataset field IDs are not fresh"));
-        }
-        let names = verified.fragments.iter().map(|fragment| fragment.files[0].path.as_str())
-            .collect::<HashSet<_>>();
-        if original.fragments.iter().any(|fragment|
-            fragment.files.iter().any(|file| names.contains(file.path.as_str())))
-        {
-            return Err(Error::invalid_input("Replacement Dataset reuses an inherited data file"));
-        }
-
-        let first_fragment_id = original.max_fragment_id.map_or(0, |id| u64::from(id) + 1);
-        let last_fragment_id = if verified.fragments.is_empty() {
-            original.max_fragment_id
-        } else {
-            Some(u32::try_from(first_fragment_id + verified.fragments.len() as u64 - 1)
-                .map_err(|_| Error::invalid_input("Replacement Dataset exhausted fragment IDs"))?)
-        };
-        let next_row_id = original.next_row_id.checked_add(verified.rows)
-            .ok_or_else(|| Error::invalid_input("Replacement Dataset exhausted stable row IDs"))?;
-        let mut operation = Operation::Overwrite {
-            fragments: verified.fragments.clone(),
-            schema: verified.schema.clone(),
-            config_upsert_values: None,
-            initial_bases: None,
-        };
-        // Run the official commit-time field allocation against the same
-        // exact parent. It must not change the already encoded field mapping.
-        canonicalize_non_reusable_field_ids(Some(original), &mut operation, Some(&original.schema))?;
-        let Operation::Overwrite { fragments, schema, .. } = &operation else {
-            return Err(Error::invalid_input("SDK changed the replacement operation"));
-        };
-        if *fragments != verified.fragments
-            || schema.fields != verified.schema.fields || schema.metadata != verified.schema.metadata
-        {
-            return Err(Error::invalid_input("SDK replacement allocation differs from the staged field IDs"));
-        }
-        let mut prepared = crate::modern_snapshot_change::build_ordinary_replacement(
-            original, source_manifest_sha256, operation, mark, intent_id, transaction_id,
-            timestamp_nanos, metadata_budget,
+        let mut prepared = crate::modern_snapshot_change::prepare_replacement_fragments(
+            original, source_manifest_sha256, verified.schema, verified.fragments, verified.rows,
+            intent_id, transaction_id, timestamp_nanos, metadata_budget,
         )?;
-        let manifest = &prepared.manifest;
-        if manifest.schema.fields != verified.schema.fields
-            || manifest.schema.metadata != verified.schema.metadata
-            || manifest.next_row_id != next_row_id
-            || manifest.max_fragment_id != last_fragment_id
-            || manifest.fragments.len() != verified.fragments.len()
-            || !manifest.fragments.iter().zip(&verified.fragments).enumerate().all(|(index, (actual, staged))| {
-                actual.id == first_fragment_id + index as u64
-                    && actual.files == staged.files
-                    && actual.physical_rows == staged.physical_rows
-                    && actual.row_id_meta.is_some()
-                    && actual.created_at_version_meta.is_some()
-                    && actual.last_updated_at_version_meta.is_some()
-                    && actual.deletion_file.is_none()
-            })
-        {
-            return Err(Error::invalid_input("SDK replacement candidate differs from the completed stage"));
-        }
         prepared.files = verified.files;
         Ok(prepared)
     }
@@ -344,6 +287,7 @@ fn require_replacement_base(original: &Manifest) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lance_table::transaction::Operation;
     use std::sync::Arc;
     use futures::TryStreamExt;
     use sha2::Digest;

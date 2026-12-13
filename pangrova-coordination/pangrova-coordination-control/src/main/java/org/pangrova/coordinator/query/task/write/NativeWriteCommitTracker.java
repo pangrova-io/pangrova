@@ -438,7 +438,12 @@ public class NativeWriteCommitTracker {
         /** Exact ordinary metadata from this original admitted host; the Catalog independently rechecks it. */
         private org.pangrova.protocol.catalog.LanceOrdinaryFileAuthority.Original ordinaryFileOriginal(
                 org.pangrova.protocol.v2.TaskRequest task) {
-            if (!"INSERT".equals(allocationIntent.sqlWriteMode()) || copyFile != null || cdcSource != null
+            var write = task.getExecutionOptions().getWrite();
+            if (!allocationIntent.sqlWriteMode().equals(write.getWriteMode())
+                    || !allocationIntent.staticPartitions().isEmpty()
+                    || !org.pangrova.protocol.write.LanceOrdinaryFilePlan.matchesMode(
+                            write.getOutputBinding().getLance(), allocationIntent.sqlWriteMode())
+                    || copyFile != null || cdcSource != null
                     || !session.getUser().equals(task.getSecurity().getPrincipal())
                     || !task.getSecurity().getTenantId().equals(session.getProperties().get("tenant_id"))) {
                 throw new IllegalArgumentException("Original ordinary file host differs from its admitted write");

@@ -12,6 +12,7 @@ import org.pangrova.protocol.checksum.ProtocolChecksums;
 import org.pangrova.execution.api.ownership.PhysicalWriteIssuance;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.LanceWriteBinding;
+import org.pangrova.protocol.v2.LanceDatasetSchemaProfile;
 import org.pangrova.protocol.v2.LanceWriteOperation;
 import org.pangrova.protocol.v2.OrdinaryDatasetFileIssuance;
 import org.pangrova.protocol.v2.TaskKind;
@@ -73,7 +74,7 @@ public final class LanceOrdinaryFilePlan {
             }
             return;
         }
-        if (binding.getOperation() != LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
+        if (!existingOperation(binding)
                 || !binding.hasBaseSnapshot() || !file.hasBaseManifest()) {
             throw new IllegalArgumentException("Ordinary APPEND requires its exact original accepted manifest");
         }
@@ -151,6 +152,7 @@ public final class LanceOrdinaryFilePlan {
         if (request.getTaskKind() != TaskKind.TASK_KIND_WRITE || !lance.hasOrdinaryFile()
                 || lance.hasOriginalInputAllocation() || lance.hasOriginalInputTask()
                 || !lance.hasCatalog() || lance.getWriteId().isBlank() || lance.getGeneration().isBlank()
+                || !matchesMode(lance, request.getExecutionOptions().getWrite().getWriteMode())
                 || !ordinaryOperation(request, lance)) {
             throw new IllegalArgumentException("Ordinary Dataset file requires its original connector allocation");
         }
@@ -235,12 +237,30 @@ public final class LanceOrdinaryFilePlan {
         return file.getDataUrisCount() == 0 ? List.of(file.getDataUri()) : file.getDataUrisList();
     }
 
+    /** The SQL write mode and the issued SDK operation must agree at every admission. */
+    public static boolean matchesMode(LanceWriteBinding binding, String mode) {
+        boolean create = binding.getExpectedReadVersion() == 0;
+        if ("INSERT".equals(mode)) {
+            return binding.getOperation() == (create ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                    : LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND);
+        }
+        return "OVERWRITE".equals(mode) && binding.getDatasetUri().startsWith("s3://")
+                && binding.getSchemaProfile() == LanceDatasetSchemaProfile.LANCE_DATASET_SCHEMA_PROFILE_STANDARD
+                && binding.getOperation() == (create ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
+                        : LanceWriteOperation.LANCE_WRITE_OPERATION_OVERWRITE);
+    }
+
+    /** A replacement must read the same exact parent as an append before encoding any file. */
+    public static boolean existingOperation(LanceWriteBinding binding) {
+        return binding.getExpectedReadVersion() > 0
+                && (matchesMode(binding, "INSERT") || matchesMode(binding, "OVERWRITE"));
+    }
+
     private static boolean ordinaryOperation(TaskRequest request, LanceWriteBinding lance) {
         if (lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE) {
             return lance.getExpectedReadVersion() == 0 && !lance.hasBaseSnapshot();
         }
-        return lance.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
-                && lance.getExpectedReadVersion() > 0 && lance.hasBaseSnapshot()
+        return existingOperation(lance) && lance.hasBaseSnapshot()
                 && lance.getBaseSnapshot().getVersion() == lance.getExpectedReadVersion()
                 && lance.getBaseSnapshot().getCatalog().equals(lance.getCatalog())
                 && lance.getBaseSnapshot().getDatasetUri().equals(lance.getDatasetUri())

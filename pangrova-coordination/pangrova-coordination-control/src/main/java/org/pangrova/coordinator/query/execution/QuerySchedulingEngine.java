@@ -581,6 +581,14 @@ final class QuerySchedulingEngine {
         String mode = context.writeMode().toUpperCase(java.util.Locale.ROOT);
         boolean requiresDelete = mode.equals("DELETE") || mode.equals("UPDATE")
                 || mode.equals("MERGE");
+        // A matched MERGE may already have been lowered to OVERWRITE. The
+        // protected statement retains its actual actions even after lowering.
+        if (!sdkWrite && table.requiresStableRowIdentity()
+                && (requiresDelete || !context.policyObservation().orElseThrow().writePrivileges()
+                        .equals(java.util.Set.of(org.pangrova.security.api.enums.Privilege.INSERT)))) {
+            throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "A whole-table write cannot preserve stable row identity for " + target);
+        }
         if (context.deleteMutationMode() == DeleteMutationMode.MATCHED_ROWS
                 && (!sdkWrite || table.plannedDeleteMode() != context.deleteMutationMode())) {
             throw new PangrovaException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,

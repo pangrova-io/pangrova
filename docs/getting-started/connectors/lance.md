@@ -182,6 +182,16 @@ SELECT * FROM lake_iceberg.sales.orders;
 | Maintenance | No | `COMPACT`, `OPTIMIZE`, `VACUUM`, and connector procedures are not declared |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
 
+### Replacing all rows on versioned S3
+
+For an ordinary scalar table, use `INSERT OVERWRITE` with a complete set of
+replacement rows. The catalog checks the exact previous version at commit.
+The new version references only the replacement files. Older versions
+remain readable with `FOR VERSION AS OF`. The SDK assigns new field and row
+IDs even when a replacement has the same business key. An append to the
+replacement preserves these newly allocated IDs. This procedure does not
+apply to indexed datasets, vectors, managed Blobs or realtime event tables.
+
 ### Deleting rows
 
 For a published ordinary S3 table, use an unqualified BIGINT column and an integer

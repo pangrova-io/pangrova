@@ -52,7 +52,10 @@ public final class LanceOrdinaryTerminalWinners {
     }
 
     public static boolean ordinary(Intent intent) {
-        var lance = binding(intent);
+        return ordinary(binding(intent));
+    }
+
+    private static boolean ordinary(LanceWriteBinding lance) {
         return lance.hasOrdinaryFile() && StorageObjectScope.remoteProvider(lance.getDatasetUri()).isPresent();
     }
 
@@ -62,10 +65,8 @@ public final class LanceOrdinaryTerminalWinners {
         var base = reservation.base();
         var expectedBase = reservation.baseSnapshot().map(value -> SourceSnapshotCodec.encode(value,
                 lance.getCatalog())).orElse(AcceptedSourceSnapshotRef.getDefaultInstance());
-        var operation = base.version() == 0 ? LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
-                : LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND;
-        if (!ordinary(intent) || lance.getOperation() != operation
-                || !"INSERT".equals(intent.writeMode()) || intent.baseSnapshotId() != base.version()
+        if (!ordinary(lance) || !LanceOrdinaryFilePlan.matchesMode(lance, intent.writeMode())
+                || intent.baseSnapshotId() != base.version()
                 || lance.getExpectedReadVersion() != base.version() || !lance.getBaseSnapshot().equals(expectedBase)
                 || lance.hasBaseSnapshot() != reservation.baseSnapshot().isPresent()
                 || lance.getOrdinaryFile().hasBaseManifest() != reservation.baseSnapshot().isPresent()
@@ -74,29 +75,14 @@ public final class LanceOrdinaryTerminalWinners {
                 || !lance.getOrdinaryFile().getDataUri().isEmpty() || lance.getOrdinaryFile().getDataUrisCount() != 0
                 || !lance.getDatasetUri().equals(base.datasetUri())
                 || !Arrays.equals(base.schemaSha256(), lance.getSchemaFenceSha256().getDigest().toByteArray())
-                || intent.fragments().isEmpty() || intent.fragments().size() > LanceOrdinaryPublication.MAX_WINNERS) {
-            throw new IllegalStateException("Ordinary finalizer requires its bounded original CREATE or APPEND");
+                || intent.fragments.isEmpty() || intent.fragments.size() > LanceOrdinaryPublication.MAX_WINNERS) {
+            throw new IllegalStateException("Ordinary finalizer requires its bounded original write");
         }
-        return intent.fragments().stream().map(bytes -> {
+        return intent.fragments.stream().map(bytes -> {
             var fragment = parse(bytes);
             requireFragment(intent, lance, fragment);
             return new Winner(intent, lance, fragment);
         }).toList();
-    }
-
-    /** Compare the original logical APPEND receipt to the separately reopened accepted catalog member. */
-    public static void requireBaseReceipt(Intent intent, ExactReceipt original) {
-        var lance = binding(intent);
-        var receipt = lance.getOrdinaryFile().getBaseManifest();
-        if (!lance.hasBaseSnapshot() || !lance.getOrdinaryFile().hasBaseManifest()
-                || !receipt.getRelativePath().equals(lance.getBaseSnapshot().getManifestRelativePath())
-                || !receipt.getContentSha256().equals(lance.getBaseSnapshot().getManifestSha256())
-                || !original.uri().equals(lance.getDatasetUri() + "/" + receipt.getRelativePath())
-                || !original.sha256().equals(HexFormat.of().formatHex(
-                        receipt.getContentSha256().getDigest().toByteArray()))
-                || !original.revision().equals(ObjectRevisionCodec.decode(receipt.getRevision()))) {
-            throw new IllegalStateException("Original ordinary APPEND manifest differs from accepted membership");
-        }
     }
 
     private static LanceWriteFragment parse(byte[] bytes) {
@@ -154,6 +140,22 @@ public final class LanceOrdinaryTerminalWinners {
             this.intent = intent;
             this.lance = lance;
             this.fragment = fragment;
+        }
+
+        public LanceWriteOperation operation() { return lance.getOperation(); }
+
+        /** Compare the original read receipt to the separately reopened accepted catalog member. */
+        public void requireBaseReceipt(ExactReceipt original) {
+            var receipt = lance.getOrdinaryFile().getBaseManifest();
+            if (!lance.hasBaseSnapshot() || !lance.getOrdinaryFile().hasBaseManifest()
+                    || !receipt.getRelativePath().equals(lance.getBaseSnapshot().getManifestRelativePath())
+                    || !receipt.getContentSha256().equals(lance.getBaseSnapshot().getManifestSha256())
+                    || !original.uri().equals(lance.getDatasetUri() + "/" + receipt.getRelativePath())
+                    || !original.sha256().equals(HexFormat.of().formatHex(
+                            receipt.getContentSha256().getDigest().toByteArray()))
+                    || !original.revision().equals(ObjectRevisionCodec.decode(receipt.getRevision()))) {
+                throw new IllegalStateException("Original ordinary parent manifest differs from accepted membership");
+            }
         }
 
         public String taskId() { return fragment.getTaskAttempt().getTaskId(); }

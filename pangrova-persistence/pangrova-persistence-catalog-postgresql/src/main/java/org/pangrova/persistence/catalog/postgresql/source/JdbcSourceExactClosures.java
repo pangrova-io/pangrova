@@ -131,7 +131,7 @@ final class JdbcSourceExactClosures {
         String inheritance = requireReservation(connection, prepared.candidate().deployment(), reservation);
         requireAcceptedBase(connection, reservation);
         if (StorageObjectScope.remoteProvider(reservation.base().datasetUri()).isEmpty()
-                || !inheritance.equals(baseMembership(reservation))
+                || !inheritance.equals(original.publication().inheritedMembership())
                 || !enrolled(connection, reservation) || !prepared.inheritedMembership().equals(inheritance)
                 || !manifest.uri().equals(reservation.base().datasetUri() + "/" + reservation.manifestRelativePath())
                 || manifest.revision().provider()
@@ -144,6 +144,12 @@ final class JdbcSourceExactClosures {
         JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.issuance(), joinedCandidateSha256);
         if (inheritance.isEmpty()) {
+            if (reservation.baseSnapshot().isPresent()) {
+                var parent = JdbcLanceOrdinaryFinalSlots.appendParent(connection, reservation.baseSnapshot().orElseThrow());
+                if (!original.publication().baseManifest().equals(Optional.of(parent.manifest()))) {
+                    throw new IllegalStateException("Ordinary replacement differs from the accepted manifest");
+                }
+            }
             admitReceiptClosure(connection, reservation, original.issuance(), manifest, count, dataSha256,
                     selected, receipts, "", joinedCandidateSha256);
         } else {

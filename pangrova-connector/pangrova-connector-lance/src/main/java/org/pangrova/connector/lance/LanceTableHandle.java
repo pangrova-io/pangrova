@@ -36,11 +36,14 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         LanceFileDeclaration.requireExact(columns, properties);
     }
 
-    @Override public DeleteMutationMode plannedDeleteMode() {
+    @Override public boolean requiresStableRowIdentity() {
         return version > 0 && datasetUri.startsWith("s3://")
                 && !LanceManagedBlobDeclaration.declared(properties)
-                && !LanceRealtimeTableDeclaration.declared(properties)
-                ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
+                && !LanceRealtimeTableDeclaration.declared(properties);
+    }
+
+    @Override public DeleteMutationMode plannedDeleteMode() {
+        return requiresStableRowIdentity() ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
     }
 
     @Override public List<LanceColumn> columns() { return List.copyOf(columns); }

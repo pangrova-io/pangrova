@@ -21,7 +21,7 @@ use crate::{
     modern_ordinary_file_ffi::*,
     modern_read_ffi::{lance_ffi_last_error, runtime},
     modern_snapshot_change::{OriginalInitialWinner, prepare_initial_from_original_winners,
-        prepare_append_from_original_winners, read_original_ordinary_base},
+        prepare_existing_from_original_winners, read_original_ordinary_base},
     modern_storage_ffi::{LanceCBuffer, lance_ffi_buffer_free},
     write_identity::hex_digest,
 };
@@ -286,7 +286,7 @@ fn official_skewed_variable_native_ordinals_preserve_values_and_history() {
     let second = write_original(&rt, &store, &spill, &root, &schema, &catalog, &appended_values, "append",
         Some(Base { reference: &original, receipt: &original_receipt, bytes: &original_bytes }));
     let intent = "b".repeat(64);
-    let (next, count) = rt.block_on(prepare_append_from_original_winners(&root, &base,
+    let (next, count) = rt.block_on(prepare_existing_from_original_winners(LanceWriteOperation::Append, &root, &base,
         sha(&original_bytes), original_bytes.len() as u64, std::slice::from_ref(&second), fence,
         &intent, Uuid::new_v4(), 1_765_000_000_001_000_000, METADATA_BYTES)).unwrap();
     assert_eq!(count, first.rows + second.rows);

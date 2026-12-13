@@ -41,9 +41,8 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
                 || ordinaryLimits.maximumTransactionBytes() > 1024 * 1024
                 || originalInput != null
                     || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
-                || !"INSERT".equals(mode) || LanceManagedBlobDeclaration.declared(table.properties())
-                || (allocation.operation() != NativeWriteOperation.CREATE
-                        && allocation.operation() != NativeWriteOperation.APPEND))) {
+                || !ordinaryMode(table, allocation, mode)
+                || LanceManagedBlobDeclaration.declared(table.properties()))) {
             throw new IllegalArgumentException("Invalid explicit ordinary file roster limit");
         }
         if (!table.datasetUri().equals(allocation.datasetUri()) || table.version() != allocation.readVersion()
@@ -64,7 +63,8 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         if (ordinaryBaseManifestRevision != null) {
             if (acceptedBase == null || originalInput != null
                     || StorageObjectScope.remoteProvider(table.datasetUri()).isEmpty()
-                    || allocation.operation() != NativeWriteOperation.APPEND
+                    || allocation.operation() == NativeWriteOperation.CREATE
+                    || !ordinaryMode(table, allocation, mode)
                     || LanceManagedBlobDeclaration.declared(table.properties())
                     || ordinaryBaseManifestRevision.provider()
                             != StorageObjectScope.requireRemoteProvider(table.datasetUri())
@@ -96,10 +96,8 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
         if (originalInput != null || LanceManagedBlobDeclaration.declared(table.properties())
                 || provider.isEmpty()
                 || (provider.orElseThrow() == StorageType.S3 && ordinaryLimits == null)
-                || (allocation.operation() != NativeWriteOperation.CREATE
-                        && allocation.operation() != NativeWriteOperation.APPEND)
-                || !"INSERT".equals(mode)
-                || (allocation.operation() == NativeWriteOperation.APPEND && ordinaryBaseManifestRevision == null)) {
+                || !ordinaryMode(table, allocation, mode)
+                || (table.version() > 0 && ordinaryBaseManifestRevision == null)) {
             return Optional.empty();
         }
         StorageObjectScope.canonical(provider.orElseThrow().name().toLowerCase(java.util.Locale.ROOT),
@@ -144,6 +142,19 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
 
     @Override public Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> acceptedWriteBaseSnapshot() {
         return Optional.ofNullable(acceptedBase);
+    }
+
+    private static boolean ordinaryMode(LanceTableHandle table, NativeWriteAllocation allocation, String mode) {
+        if ("INSERT".equals(mode)) {
+            return allocation.operation() == (table.version() == 0
+                    ? NativeWriteOperation.CREATE : NativeWriteOperation.APPEND);
+        }
+        return "OVERWRITE".equals(mode) && table.datasetUri().startsWith("s3://")
+                && !LanceRealtimeTableDeclaration.declared(table.properties())
+                && table.columns().stream().noneMatch(column ->
+                        column.type() == org.pangrova.types.enums.PangrovaType.VECTOR)
+                && allocation.operation() == (table.version() == 0
+                        ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE);
     }
 
     private static void validateMode(NativeWriteAllocation allocation, String mode) {

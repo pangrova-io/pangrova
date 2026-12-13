@@ -141,7 +141,7 @@ class OrdinaryFileWorkerLeaseIntegrationTest {
         var txn = receipt(source.datasetUri() + "/" + relative, scopeHex, "original-txn");
         var proof = new LanceOrdinaryPublication(reservation, List.of(
                 new LanceOrdinaryPublication.Winner(attempt, data, txn, 1, 32)),
-                1_700_000_000_000L);
+                1_700_000_000_000L, Optional.empty(), allocated.getOperation());
         var metadata = LanceWriteFragment.newBuilder().setContractVersion(2)
                 .setTaskAttempt(attempt).setDatasetUri(source.datasetUri()).setWriteId(allocated.getWriteId())
                 .setOperation(allocated.getOperation()).setSchemaFenceSha256(allocated.getSchemaFenceSha256().getDigest())

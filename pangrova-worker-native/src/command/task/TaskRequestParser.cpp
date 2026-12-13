@@ -2136,7 +2136,9 @@ executor::WriteConfigInfo parseWriteOptions(
     const auto& file = lance.ordinary_file();
     const auto provider = pangrova::resource::ordinaryFileProviderFromRoot(lance.dataset_uri());
     const auto name = "attempt-" + hex(sha256(serialized_attempt.data(), serialized_attempt.size()));
-    const bool ordinaryAppend = lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND &&
+    const bool ordinaryExisting = (lance.operation() == proto::LANCE_WRITE_OPERATION_APPEND ||
+        (lance.operation() == proto::LANCE_WRITE_OPERATION_OVERWRITE &&
+         lance.dataset_uri().starts_with("s3://") && lance.schema_profile() == proto::LANCE_DATASET_SCHEMA_PROFILE_STANDARD)) &&
         lance.has_base_snapshot() && file.has_base_manifest() &&
         file.base_manifest().relative_path() == lance.base_snapshot().manifest_relative_path() &&
         file.base_manifest().content_sha256().SerializeAsString() ==
@@ -2147,7 +2149,7 @@ executor::WriteConfigInfo parseWriteOptions(
         file.base_manifest().revision().has_size_bytes() &&
         file.base_manifest().revision().size_bytes() == lance.base_snapshot().size_bytes() &&
         file.base_manifest().revision().size_bytes() > 0 && file.base_manifest().revision().size_bytes() <= 8 * 1024 * 1024;
-    if (originalInput || !(create ? !file.has_base_manifest() : ordinaryAppend)
+    if (originalInput || !(create ? !file.has_base_manifest() : ordinaryExisting)
         || !file.has_task_attempt() || file.task_attempt().SerializeAsString() != serialized_attempt
         || !file.maximum_file_bytes() || file.maximum_file_bytes() > 64ULL * 1024 * 1024
         || !file.maximum_transaction_bytes() || file.maximum_transaction_bytes() > 1024 * 1024

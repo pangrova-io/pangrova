@@ -37,7 +37,8 @@ final class OrdinaryFileTaskLease {
         var lance = write.getOutputBinding().getLance();
         LanceOrdinaryFilePlan.require(request);
         requireOrdinaryOperation(lance);
-        if (write.getFileFormat() != FileFormat.FILE_FORMAT_LANCE || !"INSERT".equals(write.getWriteMode())
+        if (write.getFileFormat() != FileFormat.FILE_FORMAT_LANCE
+                || !LanceOrdinaryFilePlan.matchesMode(lance, write.getWriteMode())
                 || !request.getAttempt().hasWorkerExecutionIdentity() || !request.getAttempt().hasExecutionOwner()) {
             throw new IllegalArgumentException("Expected an original issued ordinary Worker task");
         }
@@ -52,12 +53,11 @@ final class OrdinaryFileTaskLease {
         boolean initial = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_CREATE
                 && output.getExpectedReadVersion() == 0 && !output.hasBaseSnapshot()
                 && !output.getOrdinaryFile().hasBaseManifest();
-        boolean append = output.getOperation() == LanceWriteOperation.LANCE_WRITE_OPERATION_APPEND
-                && output.getExpectedReadVersion() > 0 && output.hasBaseSnapshot()
+        boolean existing = LanceOrdinaryFilePlan.existingOperation(output) && output.hasBaseSnapshot()
                 && output.getBaseSnapshot().getVersion() == output.getExpectedReadVersion()
                 && output.getOrdinaryFile().hasBaseManifest();
-        if (!output.hasOrdinaryFile() || !(initial || append)) {
-            throw new IllegalArgumentException("Ordinary write has no original initial or accepted append allocation");
+        if (!output.hasOrdinaryFile() || !(initial || existing)) {
+            throw new IllegalArgumentException("Ordinary write has no original initial or accepted parent allocation");
         }
     }
 

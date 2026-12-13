@@ -37,7 +37,10 @@ final class JdbcLanceOrdinaryWinners {
     static LanceOrdinaryPublication require(Connection c, WriteCommitEntry intent,
             SourcePublicationReservation reservation) throws SQLException {
         var result = new ArrayList<LanceOrdinaryPublication.Winner>();
-        for (var winner : LanceOrdinaryTerminalWinners.require(project(intent), reservation)) {
+        var elected = LanceOrdinaryTerminalWinners.require(project(intent), reservation);
+        // Every winner is validated against this same immutable output binding.
+        var output = elected.get(0);
+        for (var winner : elected) {
             result.add(retained(c, intent, reservation, winner));
         }
         result.sort(Comparator.comparingInt((LanceOrdinaryPublication.Winner value) ->
@@ -46,10 +49,11 @@ final class JdbcLanceOrdinaryWinners {
         if (reservation.baseSnapshot().isPresent()) {
             var accepted = reservation.baseSnapshot().orElseThrow();
             var original = JdbcLanceOrdinaryFinalSlots.appendParent(c, accepted).manifest();
-            LanceOrdinaryTerminalWinners.requireBaseReceipt(project(intent), original);
+            output.requireBaseReceipt(original);
             baseManifest = Optional.of(original);
         }
-        return new LanceOrdinaryPublication(reservation, result, intent.timestampMs(), baseManifest);
+        return new LanceOrdinaryPublication(reservation, result, intent.timestampMs(), baseManifest,
+                output.operation());
     }
 
     static void enrollPublication(Connection c, LanceOrdinaryPublication publication) throws SQLException {

@@ -133,6 +133,9 @@ public interface ConnectorTableHandle {
         return java.util.Optional.empty();
     }
 
+    /** Row mutations must preserve logical row IDs even when the physical file changes. */
+    default boolean requiresStableRowIdentity() { return false; }
+
     /** Matched rows are the complete physical previous rows selected by the protected predicate. */
     default DeleteMutationMode plannedDeleteMode() { return DeleteMutationMode.COPY_ON_WRITE; }
 

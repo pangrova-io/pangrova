@@ -58,6 +58,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
       inputs.size() > 0 && inputs.size() <= kMaxWinners &&
       request.fragments_size() == static_cast<int>(inputs.size()) && timestampMs != 0);
   const auto& binding = request.output_binding().lance();
+  require(lance_ffi_abi_version() == PANGROVA_LANCE_C_FFI_ABI_VERSION);
   const auto& reservation = request.reservation();
   const auto& root = binding.dataset_uri();
   const auto& scope = reservation.exact_revision_scope_sha256();
@@ -66,7 +67,9 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
       binding.ordinary_file().data_uri().empty() && binding.ordinary_file().data_uris_size() == 0 &&
       ((binding.operation() == pb::LANCE_WRITE_OPERATION_CREATE && binding.expected_read_version() == 0 &&
           !binding.has_base_snapshot() && !reservation.has_base_snapshot() && !binding.ordinary_file().has_base_manifest()) ||
-       (binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND && binding.expected_read_version() > 0 &&
+       ((binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND ||
+           (binding.operation() == pb::LANCE_WRITE_OPERATION_OVERWRITE && root.starts_with("s3://") &&
+               binding.schema_profile() == pb::LANCE_DATASET_SCHEMA_PROFILE_STANDARD)) && binding.expected_read_version() > 0 &&
           binding.has_base_snapshot() && reservation.has_base_snapshot() && binding.ordinary_file().has_base_manifest() &&
           binding.base_snapshot().version() == binding.expected_read_version() &&
           binding.base_snapshot().SerializeAsString() == reservation.base_snapshot().SerializeAsString() &&
@@ -160,7 +163,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
   require(elected.empty());
   const auto append = binding.operation() == pb::LANCE_WRITE_OPERATION_APPEND;
   require(append ? expectedTotalRows >= expectedRows : expectedTotalRows == expectedRows);
-  if (append) {
+  if (binding.has_base_snapshot()) {
     const auto bytes = binding.ordinary_file().base_manifest().revision().size_bytes();
     require(bytes > 0 && bytes <= kMaxMetadataBytes && readBytes <= std::numeric_limits<uint64_t>::max() - bytes);
     readBytes += bytes;
@@ -185,7 +188,7 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         });
     auto slots = owners.slots();
     std::string baseManifest, baseReference;
-    if (append) {
+    if (binding.has_base_snapshot()) {
       baseReference = binding.base_snapshot().SerializeAsString();
       baseManifest = lance::readOrdinaryAcceptedManifest(binding.base_snapshot(),
           binding.ordinary_file().base_manifest(), storage, tenant, budget, request.deadline_epoch_ms());
@@ -194,7 +197,8 @@ OrdinaryInitialCandidate prepareOrdinaryInitialCandidate(const std::string& orig
         reinterpret_cast<const uint8_t*>(scope.data()),
         reinterpret_cast<const uint8_t*>(binding.schema_fence_sha256().digest().data()),
         request.commit_fingerprint().c_str(), timestampMs, request.deadline_epoch_ms(), kMaxMetadataBytes,
-        static_cast<uint32_t>(binding.schema_profile()), wires.data(), wires.size(), reinterpret_cast<const uint8_t*>(baseReference.data()), baseReference.size(),
+        static_cast<uint32_t>(binding.schema_profile()), static_cast<uint32_t>(binding.operation()),
+        wires.data(), wires.size(), reinterpret_cast<const uint8_t*>(baseReference.data()), baseReference.size(),
         reinterpret_cast<const uint8_t*>(baseManifest.data()), baseManifest.size(), slots.data(), slots.size(),
         &transaction.value, &manifest.value, &actualRows);
     if (result != 0) {
