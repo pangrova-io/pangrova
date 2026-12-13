@@ -367,8 +367,26 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     public WorkerInfo selectCohortWorker(String tenantId, List<String> paths, List<OperatorBinding> bindings,
             long work, Map<WorkerExecutionIdentity, Double> windowWork,
             Map<WorkerExecutionIdentity, Integer> assignedTasks) {
+        return selectMatchingCohortWorker(tenantId, paths, bindings, work, windowWork, assignedTasks, worker -> true);
+    }
+
+    @Override
+    public WorkerInfo selectMatchingScanWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Predicate<WorkerInfo> requirement) {
+        var candidates = taskScheduler.eligibleWorkersForTenant(
+                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId).stream()
+                .filter(requirement).toList();
+        return selectScanWorker(candidates, paths, bindings, work, windowWork);
+    }
+
+    @Override
+    public WorkerInfo selectMatchingCohortWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks, Predicate<WorkerInfo> requirement) {
         var eligible = taskScheduler.eligibleWorkersForTenant(
-                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId);
+                MIN_TASK_MEMORY_BYTES, workerManager.getActiveWorkers(), tenantId).stream()
+                .filter(requirement).toList();
         var measured = eligible.stream().map(worker -> new CohortCapacity(worker, preparedGrants.apply(worker)))
                 .toList();
         var candidates = measured.stream()

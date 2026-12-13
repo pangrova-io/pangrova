@@ -2,6 +2,7 @@ package org.pangrova.coordinator.scheduler.placement;
 
 import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -83,6 +84,20 @@ public interface WorkerSelector {
             Map<WorkerExecutionIdentity, Integer> assignedTasks) {
         return work > 0 ? selectScanWorker(tenantId, paths, bindings, work, windowWork)
                 : selectForBindings(tenantId, paths, bindings);
+    }
+
+    /** Places an exact-capability task inside the original cohort capacity policy. */
+    default WorkerInfo selectMatchingCohortWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Map<WorkerExecutionIdentity, Integer> assignedTasks, Predicate<WorkerInfo> requirement) {
+        return selectMatching(tenantId, requirement);
+    }
+
+    /** Places an exact-capability scan using work already assigned in the window. */
+    default WorkerInfo selectMatchingScanWorker(String tenantId, List<String> paths,
+            List<OperatorBinding> bindings, long work, Map<WorkerExecutionIdentity, Double> windowWork,
+            Predicate<WorkerInfo> requirement) {
+        return selectMatching(tenantId, requirement);
     }
 
     /**

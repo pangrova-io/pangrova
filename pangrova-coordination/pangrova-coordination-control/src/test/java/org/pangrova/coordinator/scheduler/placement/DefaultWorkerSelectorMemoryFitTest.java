@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -68,7 +69,41 @@ class DefaultWorkerSelectorMemoryFitTest {
         var selector = newSelector(wm);
         assertThat(selector.selectMatching(null, candidate -> !candidate.workerId().equals("incompatible"))
                 .workerId()).isEqualTo("compatible");
-        assertThatThrownBy(() -> selector.selectMatching(null, candidate -> candidate.workerId().equals("tiny-compatible")))
+        assertThatThrownBy(() -> selector.selectMatching(
+                null, candidate -> candidate.workerId().equals("tiny-compatible")))
+                .isInstanceOf(NoAvailableWorkerException.class);
+    }
+
+    @Test
+    void exactReadCohortUsesBothQualifiedSlotsWithoutBorrowingUnqualifiedCapacity() {
+        var manager = buildWorkerManager();
+        var first = worker("qualified-a", MIN_TASK_MEMORY_BYTES);
+        var second = worker("qualified-b", MIN_TASK_MEMORY_BYTES, null, false, 0, 0.7);
+        manager.registerWorker(first);
+        manager.registerWorker(second);
+        manager.registerWorker(worker("unqualified", MIN_TASK_MEMORY_BYTES * 16));
+        var selector = newSelector(manager).bindStagePlacement(null);
+        var qualified = java.util.Set.of(first.workerExecutionIdentity(), second.workerExecutionIdentity());
+        Predicate<WorkerInfo> contract = worker -> qualified.contains(worker.workerExecutionIdentity());
+        // The former path picked the same highest-ranked live Worker twice, before either issue.
+        assertThat(selector.selectMatching(null, contract).workerExecutionIdentity())
+                .isEqualTo(first.workerExecutionIdentity());
+        assertThat(selector.selectMatching(null, contract).workerExecutionIdentity())
+                .isEqualTo(first.workerExecutionIdentity());
+        Map<WorkerExecutionIdentity, Integer> assigned = new HashMap<>();
+        Map<WorkerExecutionIdentity, Double> work = new HashMap<>();
+        for (int partition = 0; partition < 2; partition++) {
+            var chosen = selector.selectMatchingCohortWorker(null, List.of(), List.of(), 1, work, assigned, contract);
+            assigned.merge(chosen.workerExecutionIdentity(), 1, Integer::sum);
+            work.merge(chosen.workerExecutionIdentity(), 1.0, Double::sum);
+        }
+        assertThat(assigned).containsOnlyKeys(first.workerExecutionIdentity(), second.workerExecutionIdentity());
+        assertThat(assigned.values()).containsExactlyInAnyOrder(1, 1);
+        assertThatThrownBy(() -> selector.selectMatchingCohortWorker(
+                null, List.of(), List.of(), 1, work, assigned, contract))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        assertThatThrownBy(() -> selector.selectMatchingScanWorker(
+                null, List.of(), List.of(), 1, work, ignored -> false))
                 .isInstanceOf(NoAvailableWorkerException.class);
     }
 
