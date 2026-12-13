@@ -62,6 +62,7 @@ class FileSpaceOssExactReadTest {
     private TestTlsAuthority authority;
     private HttpsServer server;
     private FileSpaceFileResource worker;
+    private FileAccessDescriptor grant;
     private String descriptor;
     private volatile String current;
     private volatile String readVersion;
@@ -106,7 +107,7 @@ class FileSpaceOssExactReadTest {
                 SECRET, mapper, clock::get, event -> {
                     if (event.eventType() == AuditEventType.FILE_DOWNLOADED) downloads.add(event);
                 });
-        var grant = new FileAccessDescriptor("oss", StorageType.OSS, "test-bucket", "files",
+        grant = new FileAccessDescriptor("oss", StorageType.OSS, "test-bucket", "files",
                 "https://localhost:" + server.getAddress().getPort(), "cn-hangzhou", true,
                 "files", "data.bin", "read", EXPIRY, "00000000-0000-0000-0000-000000000001",
                 "alice", "tenant-a", "00000000-0000-0000-0000-000000000002", 1);
@@ -187,6 +188,21 @@ class FileSpaceOssExactReadTest {
         assertThat(heads).hasValue(2);
         assertThat(gets).hasValue(2);
         assertThat(readVersion).isEqualTo(SECOND);
+    }
+
+    @Test
+    void admittedWindowPreservesTheImmutableGenerationProvenByHead() throws IOException {
+        advance = true;
+        var window = worker.read(grant, 2, 3, FIRST);
+        try (var input = window.stream()) {
+            assertThat(window.stat().providerVersion()).isEqualTo(FIRST);
+            assertThat(window.stat().immutableVersionId()).isEqualTo(FIRST);
+            assertThat(window.stat().size()).isEqualTo(3);
+            assertThat(window.totalSize()).isEqualTo(10);
+            assertThat(new String(input.readAllBytes(), StandardCharsets.US_ASCII)).isEqualTo("234");
+        }
+        assertThat(readVersion).isEqualTo(FIRST);
+        assertThat(current).isEqualTo(SECOND);
     }
 
     @Test

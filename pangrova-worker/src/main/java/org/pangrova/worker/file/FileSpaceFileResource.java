@@ -419,8 +419,9 @@ public final class FileSpaceFileResource implements AutoCloseable {
         FileReadWindow requested = ignoreRange && offset == null && length == null
                 ? new FileReadWindow(0, total, false)
                 : FileReadWindow.resolve(total, offset, length, range);
+        // The window changes only the length; retain the immutable generation proven by this HEAD.
         FileStat window = new FileStat(stat.path(), requested.length(), stat.lastModified(),
-                stat.etag(), stat.contentType(), stat.providerVersion(), stat.md5());
+                stat.etag(), stat.contentType(), stat.providerVersion(), stat.md5(), stat.immutableVersionId());
         require(checked, "read");
         InputStream stream = openObservedRange(accessor, location, checked.path(), stat, requested);
         return new RangeRead(window, admitRead(checked, stream, reservation),
