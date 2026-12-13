@@ -317,6 +317,9 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(enumerations.get()).isZero();
         assertThat(storedHeader.get()).isNull();
         assertThat(storedPages).isEmpty();
+        assertThatThrownBy(() -> DatasetStoredManifest.requireReopenHeader(context().manifestSha256(),
+                context().storageScopeSha256(), store, key, intent, clock, prior.planSha256()))
+                .isInstanceOf(IllegalStateException.class).hasMessage("Checkpoint belongs to another Dataset plan");
         var first = DatasetPhysicalSplitManifest.open(context(), route, store, key, intent, clock,
                 Optional.empty(), inventory);
         assertThatThrownBy(() -> DatasetPhysicalSplitManifest.open(
@@ -329,6 +332,13 @@ class DatasetPhysicalSplitPlanTest {
         assertThat(readPages.get()).isZero();
         assertThat(pointReads.get()).isZero();
         assertThat(reopened.sha256()).isEqualTo(first.sha256()).isEqualTo(original.sha256());
+        var boundHeader = DatasetStoredManifest.requireReopenHeader(context().manifestSha256(),
+                context().storageScopeSha256(), store, key, intent, clock, reopened.sha256());
+        var unopened = DatasetStoredManifest.openValidated(boundHeader, store, key, intent, clock,
+                member -> { throw new AssertionError("Header validation must not decode partitions"); });
+        assertThat(unopened.sha256()).isEqualTo(reopened.sha256());
+        assertThat(readPages.get()).isZero();
+        assertThat(pointReads.get()).isZero();
         var checkpoint = first.begin().orElseThrow();
         assertThat(readPages.get()).isEqualTo(1);
         assertThat(reopened.resume(checkpoint)).contains(checkpoint);

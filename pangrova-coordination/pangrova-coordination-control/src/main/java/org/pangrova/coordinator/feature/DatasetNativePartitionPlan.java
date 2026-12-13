@@ -69,6 +69,11 @@ final class DatasetNativePartitionPlan {
         DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
         var verifier = new DatasetPhysicalManifest.MemberVerifier(read.version(), route.revisionScopeSha256());
         return owned(read, () -> {
+            var store = lifecycle.physicalManifests();
+            var key = read.version().definition().key();
+            var reopened = expectedPlanSha256.map(expected -> DatasetStoredManifest.requireReopenHeader(
+                    context.manifestSha256(), context.storageScopeSha256(), store, key,
+                    read.intent(), clock, expected));
             // This accepted metadata is independent of the descriptor enumeration. In particular
             // a genuine empty accepted manifest still has its original exact storage scope.
             var scan = read.relation().sources().get(0);
@@ -85,9 +90,10 @@ final class DatasetNativePartitionPlan {
                 DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(),
                         SourceSnapshotCodec.publication(accepted));
                 var publication = SourceSnapshotCodec.encode(accepted, CatalogExecutionBindingFactory.from(descriptor));
-                var manifest = DatasetStoredManifest.open(context.manifestSha256(), context.storageScopeSha256(),
-                        lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
-                        expectedPlanSha256, visitor -> {
+                DatasetStoredManifest.Decoder<DataSplit> decoder = member -> decode(verifier, member, publication);
+                var manifest = reopened.map(header -> DatasetStoredManifest.openValidated(
+                        header, store, key, read.intent(), clock, decoder)).orElseGet(() ->
+                        DatasetStoredManifest.openOrSeal(context, store, key, read.intent(), clock, visitor -> {
                             Consumer<DataSplit> enroll = split -> {
                                 DatasetSelectedSourceEvidence.requirePartitionPublication(split, publication);
                                 visitor.accept(verifier.enroll(split));
@@ -99,7 +105,7 @@ final class DatasetNativePartitionPlan {
                             } else {
                                 visitHeldPartitions(read, held, budget, enroll);
                             }
-                        }, member -> decode(verifier, member, publication));
+                        }, decoder));
                 return new Stored(read, context, route, manifest, descriptor,
                         Optional.ofNullable(held).map(value -> value.source().worker()));
             }

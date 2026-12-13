@@ -79,12 +79,8 @@ final class DatasetStoredManifest<T> {
         if (expectedPlanSha256.isEmpty()) {
             return openOrSeal(logicalManifest, storageScope, store, key, intent, clock, enumerate, decoder);
         }
-        var header = store.find(key, intent, clock.instant()).orElseThrow(DatasetStoredManifest::wrongPlan);
-        if (!Sha256Digests.equalSha256(header.planSha256(), expectedPlanSha256.orElseThrow())) {
-            throw wrongPlan();
-        }
-        return new DatasetStoredManifest<>(requireContext(header, logicalManifest, storageScope),
-                store, key, intent, clock, decoder);
+        return openValidated(requireReopenHeader(logicalManifest, storageScope, store, key, intent, clock,
+                expectedPlanSha256.orElseThrow()), store, key, intent, clock, decoder);
     }
 
     static <T> DatasetStoredManifest<T> openOrSeal(String logicalManifest, String storageScope,
@@ -109,11 +105,29 @@ final class DatasetStoredManifest<T> {
             TrainingDatasetLifecycleStore.Intent intent, Clock clock, String expectedPlanSha256, Decoder<T> decoder) {
         var header = store.find(key, intent, clock.instant()).orElseThrow(
                 () -> new IllegalStateException("No sealed original physical Dataset manifest"));
-        if (!Sha256Digests.equalSha256(header.planSha256(), expectedPlanSha256)) {
-            throw wrongPlan();
-        }
-        return new DatasetStoredManifest<>(requireContext(header, logicalManifest, storageScope),
+        return openValidated(requireOriginalHeader(header, logicalManifest, storageScope, expectedPlanSha256),
                 store, key, intent, clock, decoder);
+    }
+
+    /** Validate the durable cursor before acquiring another Native planning scope. */
+    static DatasetPhysicalManifest.Header requireReopenHeader(String logicalManifest, String storageScope,
+            DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, Clock clock, String expectedPlanSha256) {
+        var header = store.find(key, intent, clock.instant()).orElseThrow(DatasetStoredManifest::wrongPlan);
+        return requireOriginalHeader(header, logicalManifest, storageScope, expectedPlanSha256);
+    }
+
+    private static DatasetPhysicalManifest.Header requireOriginalHeader(DatasetPhysicalManifest.Header header,
+            String logicalManifest, String storageScope, String expectedPlanSha256) {
+        if (!Sha256Digests.equalSha256(header.planSha256(), expectedPlanSha256)) throw wrongPlan();
+        return requireContext(header, logicalManifest, storageScope);
+    }
+
+    /** Page access still revalidates the exact original key, intent, plan and lease in the store. */
+    static <T> DatasetStoredManifest<T> openValidated(DatasetPhysicalManifest.Header header,
+            DatasetPhysicalManifest.Store store, TrainingDatasetLifecycleStore.Key key,
+            TrainingDatasetLifecycleStore.Intent intent, Clock clock, Decoder<T> decoder) {
+        return new DatasetStoredManifest<>(header, store, key, intent, clock, decoder);
     }
 
     private static DatasetPhysicalManifest.Header requireContext(DatasetPhysicalManifest.Header header,
