@@ -942,6 +942,22 @@ public final class CoordinatorBootstrap {
         nativeDatasetControl.installOfficialIndex(release, nativeReadReceiptPorts);
     }
 
+    /** Starts a protected ranked query for the installed private read role, not for protocol callers. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitOfficialRankedRead(TrustedOfficialRankedRead request,
+                    org.pangrova.query.api.session.QuerySession caller) {
+        if (!isStarted() || query == null || nativeDatasetControl == null
+                || !nativeDatasetControl.officialIndexSelectedReadInstalled()) {
+            throw new IllegalStateException("Independent official index selected read is unavailable");
+        }
+        if (!config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalStateException("Official index selected read requires authenticated tenancy and mTLS");
+        }
+        config.requireAuthenticatedTenancy();
+        return query.submitOfficialRankedRead(request, caller);
+    }
+
     /** Trusted in-process entry for an independently installed original format publication role. */
     @org.pangrova.common.api.annotation.Internal
     public java.util.concurrent.CompletionStage<org.pangrova.connector.api.metadata.SourceSnapshot>

@@ -1076,6 +1076,14 @@ final class QueryBootstrap {
         return trainingDatasetReads == null ? java.util.Optional.empty() : trainingDatasetReads.retainedHistoryAccess();
     }
 
+    java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>
+            submitOfficialRankedRead(TrustedOfficialRankedRead request, QuerySession caller) {
+        String queryId = java.util.UUID.randomUUID().toString();
+        return queryManager.submitAdmittedRead(queryId, "READ ORIGINAL OFFICIAL INDEX", caller,
+                (state, session) -> queryDispatcher.startOfficialRankedRead(state, request.sourceSelect(),
+                        session, request.table(), request.selected(), request.accepted(), request.intent()));
+    }
+
     java.util.concurrent.CompletionStage<SourceSnapshot> publishOfficialIndex(
             OfficialIndexPublicationExecutor.Request request,
             QuerySession caller) {
