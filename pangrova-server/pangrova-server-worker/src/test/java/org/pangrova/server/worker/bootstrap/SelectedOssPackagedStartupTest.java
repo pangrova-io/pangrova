@@ -41,9 +41,10 @@ class SelectedOssPackagedStartupTest {
 
     @Test
     void partialFinalizerFlagsRemainClosed() throws Exception {
-        assertThat(LanceFinalizationReleaseDeployment.load(new String[0])).isEmpty();
-        assertThatThrownBy(() -> LanceFinalizationReleaseDeployment.load(new String[]{
-                LanceFinalizationReleaseDeployment.TRUST, "/fixture/key.der"}))
+        var config = org.pangrova.config.PangrovaConfiguration.fromYaml(java.util.Map.of());
+        assertThat(LanceFinalizationReleaseDeployment.loadConfigured(new String[0], config)).isEmpty();
+        assertThatThrownBy(() -> LanceFinalizationReleaseDeployment.loadConfigured(new String[]{
+                LanceFinalizationReleaseDeployment.TRUST, "/fixture/key.der"}, config))
                 .hasMessageContaining("role proof and original Coordinator leaf");
     }
 

@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 
 import java.io.IOException;
@@ -28,6 +29,15 @@ final class LanceFinalizationReleaseDeployment {
         }
         return Optional.of(verify(trust.orElseThrow(), manifest.orElseThrow(), coordinator.orElseThrow(),
                 peer.orElseThrow(), VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class)));
+    }
+
+    static Optional<LanceFinalizationWorkerRole> loadConfigured(String[] args, PangrovaConfiguration configuration)
+            throws IOException, GeneralSecurityException, URISyntaxException {
+        var verified = load(args);
+        if (verified.isEmpty()) return Optional.empty();
+        var stages = WorkerCompactionRuntimeBootstrap.read(configuration).orElseThrow(() ->
+                new IllegalStateException("Lance finalization requires configured compaction stage control"));
+        return verified.map(role -> role.bindInstalledCatalog(stages.concurrent()));
     }
 
     static Accepted verify(Path trust, Path manifest, Path coordinator, Path peer, Path runningWorker)
