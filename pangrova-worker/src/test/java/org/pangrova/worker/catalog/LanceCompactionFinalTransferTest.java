@@ -50,8 +50,9 @@ class LanceCompactionFinalTransferTest {
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.VERIFIED));
         var consumed = new AtomicLong();
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
-        var result = LanceCompactionFinalTransfer.recover(publication, provider(location), location,
+        var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
+        var result = LanceCompactionFinalTransfer.recover(slots, provider(location), location,
                 () -> {}, prospective(consumed::addAndGet)).orElseThrow();
         assertThat(result.manifest().revision()).isEqualTo(rows.get(0).revision().orElseThrow());
         assertThat(result.transaction().revision()).isEqualTo(rows.get(1).revision().orElseThrow());
@@ -66,8 +67,9 @@ class LanceCompactionFinalTransferTest {
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.VERIFIED));
         var consumed = new AtomicLong();
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
-        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
+        var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(slots, provider(location), location,
                 frozen(rows), () -> {}, prospective(length -> {
                     if (consumed.get() + length > BYTES.length) {
                         throw new IllegalStateException("Original retained range budget exhausted");
@@ -84,8 +86,9 @@ class LanceCompactionFinalTransferTest {
         var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.RESERVED),
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.ACKNOWLEDGED));
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
-        assertThat(LanceCompactionFinalTransfer.recover(publication, provider(location), location, () -> {},
+        var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
+        assertThat(LanceCompactionFinalTransfer.recover(slots, provider(location), location, () -> {},
                 prospective(ignored -> { throw new AssertionError("Partial roster cannot be recovered"); }))).isEmpty();
     }
 
@@ -96,8 +99,9 @@ class LanceCompactionFinalTransferTest {
         var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.STARTED),
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.RESERVED));
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
-        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
+        var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(slots, provider(location), location,
                 frozen(rows), () -> {}, prospective(ignored -> { throw new AssertionError("No read expected"); })))
                 .hasMessageContaining("unknown");
     }
@@ -109,18 +113,19 @@ class LanceCompactionFinalTransferTest {
         var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.VERIFIED),
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.VERIFIED));
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
+        var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
         var events = new ArrayList<String>();
         var accounting = new LanceCompactionFinalTransfer.ReadAccounting() {
             @Override public void begin(long bytes) { events.add("begin:" + bytes); }
             @Override public void finish(long bytes) { events.add("finish:" + bytes); }
             @Override public void abort() { events.add("abort"); }
         };
-        LanceCompactionFinalTransfer.recover(publication, provider(location), location, () -> {}, accounting);
+        LanceCompactionFinalTransfer.recover(slots, provider(location), location, () -> {}, accounting);
         assertThat(events).containsExactly("begin:4", "finish:4", "begin:4", "finish:4");
         events.clear();
         assertThatThrownBy(() -> LanceCompactionFinalTransfer.recover(
-                publication, provider(location, new byte[]{0, 0, 0, 0}), location, () -> {}, accounting))
+                slots, provider(location, new byte[]{0, 0, 0, 0}), location, () -> {}, accounting))
                 .isInstanceOf(IOException.class).hasMessageContaining("original expected content");
         assertThat(events).containsExactly("begin:4", "abort");
     }

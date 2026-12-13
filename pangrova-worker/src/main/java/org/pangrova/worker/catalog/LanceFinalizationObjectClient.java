@@ -38,14 +38,18 @@ public final class LanceFinalizationObjectClient {
     public CatalogLanceFinalizationOwner.Produce producer(LanceCompactionFinalCommand locator,
             FinalizationDispatch dispatch, FinalIdentity identity, ObjectStoreAccessor accessor,
             ObjectLocation location, Runnable current) {
-        var original = publication(locator, dispatch, identity, Role.PRODUCER, current);
+        requireOriginal(locator, dispatch, identity, Role.PRODUCER);
+        var objects = new RemoteObjects(locator, current);
+        var original = new LanceCompactionFinalTransfer.OriginalSlots(identity, objects, objects::inventory);
         return CatalogLanceFinalizationOwner.Produce.original(original, accessor, location, current);
     }
 
     /** The observer receives only the independently verified immutable original pair. */
     public CatalogLanceFinalizationOwner.Observe observer(LanceCompactionFinalCommand locator,
             FinalizationDispatch dispatch, FinalIdentity identity, Runnable current) {
-        var original = publication(locator, dispatch, identity, Role.OBSERVER, current);
+        var started = requireOriginal(locator, dispatch, identity, Role.OBSERVER);
+        var objects = new RemoteObjects(locator, current);
+        var original = new FinalPublication(dispatch.reservation(), started, objects, objects::inventory);
         return new CatalogLanceFinalizationOwner.Observe(() -> {
             var outputs = original.objects().verifiedOutputs();
             if (outputs.size() != 2 || !identity.manifestUri().equals(outputs.get(0).uri())
@@ -56,8 +60,8 @@ public final class LanceFinalizationObjectClient {
         });
     }
 
-    private FinalPublication publication(LanceCompactionFinalCommand locator, FinalizationDispatch dispatch,
-            FinalIdentity identity, Role role, Runnable current) {
+    private static Instant requireOriginal(LanceCompactionFinalCommand locator, FinalizationDispatch dispatch,
+            FinalIdentity identity, Role role) {
         var reservation = dispatch.reservation();
         var started = Instant.ofEpochSecond(0, identity.timestampEpochNanos());
         if (locator.role() != role || dispatch.lease().role() != role
@@ -66,8 +70,7 @@ public final class LanceFinalizationObjectClient {
                 || !identity.equals(FinalIdentity.from(reservation, started))) {
             throw new IllegalArgumentException("Final metadata session differs from its original assigned role");
         }
-        var objects = new RemoteObjects(locator, current);
-        return new FinalPublication(reservation, started, objects, objects::inventory);
+        return started;
     }
 
     private final class RemoteObjects implements Session {

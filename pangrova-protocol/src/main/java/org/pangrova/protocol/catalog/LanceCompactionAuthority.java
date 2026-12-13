@@ -347,10 +347,7 @@ public interface LanceCompactionAuthority {
 
         /** Read-only replay: no new durable rows or provider requests are issued here. */
         public List<MaintenanceStageObjectAuthority.Recorded> reopenOriginalOutputs() {
-            objects.requireActive();
-            var recorded = List.copyOf(originalInventory.get());
-            objects.requireActive();
-            return recorded;
+            return reopenFinalOutputs(objects, originalInventory);
         }
 
         /** Match observed metadata to the same physical receipt slots before attempting original catalog CAS. */
@@ -369,6 +366,16 @@ public interface LanceCompactionAuthority {
             objects.requireActive();
             return new FinalMetadataReceipts(reservation, identity, manifest, transaction);
         }
+    }
+
+    /** Reopens the bounded original inventory under the same live slot-session fence. */
+    static List<MaintenanceStageObjectAuthority.Recorded> reopenFinalOutputs(
+            MaintenanceStageObjectAuthority.Session objects,
+            Supplier<List<MaintenanceStageObjectAuthority.Recorded>> originalInventory) {
+        objects.requireActive();
+        var recorded = List.copyOf(originalInventory.get());
+        objects.requireActive();
+        return recorded;
     }
 
     /** Evidence of the two existing receipt slots; not a confirmation that catalog CAS has run. */
