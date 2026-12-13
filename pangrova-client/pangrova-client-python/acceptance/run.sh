@@ -13,6 +13,9 @@ if [[ "${1:-}" == --consumer ]]; then
 elif [[ "${1:-}" == --large-file ]]; then
     driver=file_consumer.py
     shift
+elif [[ "${1:-}" == --query-cancellation ]]; then
+    driver=query_cancellation.py
+    shift
 elif [[ "${1:-}" == --rgbd-retrieval ]]; then
     driver=rgbd_retrieval.py
     shift

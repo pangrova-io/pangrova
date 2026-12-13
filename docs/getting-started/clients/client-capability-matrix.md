@@ -85,6 +85,12 @@ declaration or branch.
 | Retry and failover | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RetryableHttpExecutor.java:55` | inherited from the HTTP SDK | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:207` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:143` |
 | Error-code extraction | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RestResponseHandler.java:98` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/JdbcExceptions.java:14` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:164` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:154` |
 
+Cancellation identifies an accepted submission. A cancellation acknowledgement
+can precede the final Worker report and resource release. For detached CLI
+jobs use `--query-job-action await --query-job-target drained` with the
+original receipt. Python query handles expose `wait("DRAINED")`. Keep private
+receipt files accessible only to the submitting principal.
+
 Narrowed forms:
 
 - **CLI Arrow result stream** is available through `--query-job-output` and

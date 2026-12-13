@@ -1033,15 +1033,25 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void verifyRgbdObservations() throws Exception {
         var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
         String evidence = "RGB-D manifest=[a-f0-9]{64} digest=[a-f0-9]{64} frames=12 nearest=7 query=.+";
+        runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval", evidence, String.join(",", workers));
+    }
+
+    void cancelAcceptedSubmission(Path receipt, String queryId) throws Exception {
+        runArrowAcceptance("query_cancellation.py", "--query-cancellation",
+                "Cancelled CLI query=" + java.util.regex.Pattern.quote(queryId) + " drained=true",
+                receipt.toString(), queryId);
+    }
+
+    private void runArrowAcceptance(String program, String option, String evidence, String... arguments)
+            throws Exception {
         String python = System.getProperty("pangrova.e2e.dataset.python");
         if (python != null) {
-            verifyInstalledClient(Path.of(python), "rgbd_retrieval.py", evidence, String.join(",", workers));
+            verifyInstalledClient(Path.of(python), program, evidence, arguments);
             return;
         }
         var installer = TestProjectPaths.findProjectRoot()
                 .resolve("pangrova-client/pangrova-client-python/acceptance/run.sh").toRealPath();
-        runInstalledClient(new ProcessBuilder("bash", installer.toString(), "--rgbd-retrieval"),
-                "rgbd_retrieval.py", evidence, String.join(",", workers));
+        runInstalledClient(new ProcessBuilder("bash", installer.toString(), option), program, evidence, arguments);
     }
 
     void verifyInstalledTaskProfile(Path python, String queryId, String expected) throws Exception {
