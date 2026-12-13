@@ -262,8 +262,14 @@ public final class DatasetClient {
             if (leading.sqlType() != java.sql.Types.BIGINT || leading.allowsNull()) {
                 throw DatasetReadWire.invalid("Physical Dataset locator must be its original required BIGINT");
             }
-            draft.schema(cursor.columns().subList(1, cursor.columns().size()),
-                    cursor.schemaIdentity().withoutLeadingField(DatasetPhysicalWire.POSITION));
+            ResultSchemaIdentity applicationSchema;
+            try {
+                applicationSchema = cursor.schemaIdentity()
+                        .projectOrderedResultWithoutLeadingField(DatasetPhysicalWire.POSITION);
+            } catch (IllegalArgumentException invalidSchema) {
+                throw DatasetReadWire.invalid(invalidSchema.getMessage());
+            }
+            draft.schema(cursor.columns().subList(1, cursor.columns().size()), applicationSchema);
             while (cursor.next()) {
                 var locator = cursor.value(0);
                 if (!(locator instanceof Long row) || row < 0 || row <= position || ++count > maxRows) {

@@ -494,6 +494,25 @@ class DatasetReadClientFlightTest {
         }
     }
 
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.NullSource
+    @ValueSource(strings = {"1", "02"})
+    void physicalDraftRequiresTheOriginalFlightOrdinals(String payloadOrdinal) throws Exception {
+        try (var fixture = new Fixture(3); var rest = fixture.client(false)) {
+            fixture.physicalPages = true;
+            fixture.physicalPayloadOrdinal = payloadOrdinal;
+            var selected = physicalStatus();
+            var datasets = rest.trainingDatasets();
+            var start = datasets.physicalMembers(selected, null, 8, TIMEOUT).members().get(0);
+            var draft = new PhysicalDraft();
+            assertThatThrownBy(() -> datasets.readPhysicalPage(selected, start, COLUMNS, 2, draft, TIMEOUT))
+                    .isInstanceOf(PangrovaClientException.class).hasMessageContaining("invalid transport ordinals");
+            assertThat(draft.ids).isEmpty();
+            assertThat(fixture.closeCalls).hasValue(1);
+            assertThat(start.confirmedPosition()).isEqualTo(-1);
+        }
+    }
+
     private static DatasetVersionStatus physicalStatus() {
         return new DatasetVersionStatus(ID, DatasetVersionState.PUBLISHED, DatasetReadStrategy.SNAPSHOT,
                 DatasetReadCapability.SNAPSHOT_SQL, DIGEST, DIGEST, COLUMNS, null, null, null,
@@ -756,6 +775,7 @@ class DatasetReadClientFlightTest {
         private volatile boolean wrongSchema;
         private volatile boolean dictionaryPages;
         private volatile boolean physicalPages;
+        private volatile String physicalPayloadOrdinal = "2";
         private volatile boolean wrongLiveIdentity;
         private volatile boolean closeFailure;
         private volatile boolean nonAcknowledgingClose;
@@ -974,10 +994,14 @@ class DatasetReadClientFlightTest {
             }
 
             private void producePhysical(Read read, FlightProducer.ServerStreamListener listener) {
-                var field = org.apache.arrow.vector.types.pojo.Field.notNullable(
-                        DatasetPhysicalWire.POSITION, new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true));
-                try (var root = VectorSchemaRoot.of(new BigIntVector(field, allocator),
-                        new BigIntVector("id", allocator), new VarBinaryVector("payload", allocator))) {
+                var fields = List.of(
+                        ordinalField(DatasetPhysicalWire.POSITION,
+                                new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true), false, "0"),
+                        ordinalField("id", new org.apache.arrow.vector.types.pojo.ArrowType.Int(64, true), true, "1"),
+                        ordinalField("payload", new org.apache.arrow.vector.types.pojo.ArrowType.Binary(),
+                                true, physicalPayloadOrdinal));
+                var schema = new org.apache.arrow.vector.types.pojo.Schema(fields);
+                try (var root = VectorSchemaRoot.create(schema, allocator)) {
                     listener.start(root);
                     root.allocateNew();
                     var slice = java.util.Objects.requireNonNull(read.slice);
@@ -996,6 +1020,13 @@ class DatasetReadClientFlightTest {
                 } catch (RuntimeException failure) {
                     listener.error(failure);
                 }
+            }
+
+            private org.apache.arrow.vector.types.pojo.Field ordinalField(String name,
+                    org.apache.arrow.vector.types.pojo.ArrowType type, boolean nullable, String ordinal) {
+                var metadata = ordinal == null ? Map.<String, String>of() : Map.of("pangrova:result:ordinal", ordinal);
+                var fieldType = new org.apache.arrow.vector.types.pojo.FieldType(nullable, type, null, metadata);
+                return new org.apache.arrow.vector.types.pojo.Field(name, fieldType, List.of());
             }
 
             private void produce(Read read, FlightProducer.ServerStreamListener listener) {

@@ -19,6 +19,8 @@ import org.apache.arrow.vector.types.pojo.FieldType;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.arrow.vector.util.DictionaryUtility;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 
@@ -28,6 +30,7 @@ import java.util.List;
  * Arrow types remain internal to the transport implementation.
  */
 public final class ResultSchemaIdentity {
+    private static final String RESULT_ORDINAL = "pangrova:result:ordinal";
     private final Schema logical;
 
     private ResultSchemaIdentity(Schema logical) {
@@ -61,6 +64,27 @@ public final class ResultSchemaIdentity {
             throw new IllegalArgumentException("Result schema lacks the original leading internal field");
         }
         return new ResultSchemaIdentity(new Schema(fields.subList(1, fields.size()), logical.getCustomMetadata()));
+    }
+
+    /** Verifies physical stream order before projecting out its locator and wire-only metadata. */
+    public ResultSchemaIdentity projectOrderedResultWithoutLeadingField(String locator) {
+        var fields = logical.getFields();
+        if (fields.size() < 2 || !fields.get(0).getName().equals(locator)) {
+            throw new IllegalArgumentException("Ordered result lacks its original leading field");
+        }
+        var application = new ArrayList<Field>(fields.size() - 1);
+        for (int index = 0; index < fields.size(); index++) {
+            var field = fields.get(index);
+            var metadata = new HashMap<>(field.getMetadata());
+            if (!Integer.toString(index).equals(metadata.remove(RESULT_ORDINAL))) {
+                throw new IllegalArgumentException("Ordered result has invalid transport ordinals");
+            }
+            if (index > 0) {
+                application.add(new Field(field.getName(),
+                        new FieldType(field.isNullable(), field.getType(), null, metadata), field.getChildren()));
+            }
+        }
+        return new ResultSchemaIdentity(new Schema(application, logical.getCustomMetadata()));
     }
 
     Schema logical() {
