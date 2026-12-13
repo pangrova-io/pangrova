@@ -3,6 +3,7 @@ package org.pangrova.client.jdbc;
 import org.pangrova.client.http.DatasetClient;
 import org.pangrova.client.http.FileClient;
 import org.pangrova.client.http.FileTransportConfig;
+import org.pangrova.client.http.QueryDiagnosticsClient;
 import org.pangrova.client.http.StageImportClient;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.common.client.query.SqlSessionOpenRequest;
@@ -85,6 +86,12 @@ public final class PangrovaConnection implements Connection {
             long version, long rowId) throws SQLException {
         checkOpen();
         return PangrovaMediaRef.resolve(this, catalog, schema, table, column, version, rowId);
+    }
+
+    /** Observe task profiles and history under this connection's credentials without claiming a result. */
+    public QueryDiagnosticsClient queryDiagnostics() throws SQLException {
+        checkOpen();
+        return restClient.queryDiagnostics();
     }
 
     /** Borrow the Dataset API, including native Arrow streams, under this connection's credentials. */

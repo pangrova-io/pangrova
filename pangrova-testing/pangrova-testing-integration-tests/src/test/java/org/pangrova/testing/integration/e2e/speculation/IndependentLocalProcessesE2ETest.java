@@ -104,6 +104,9 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                 assertThat(rows.getLong(1)).isEqualTo(45L);
                 assertThat(rows.next()).isFalse();
             }
+            var submitted = statement.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class)
+                    .lastAcceptedSubmission().orElseThrow();
+            ClientTaskProfiles.verify(processes, http, jdbc, submitted.queryId());
         }
         var cli = processes.requireSuccessfulExecution(
                 processes.executeSql(sql, ResultProtocol.GRPC_TLS, Duration.ofMinutes(1), Map.of(), parameters),

@@ -239,6 +239,28 @@ every type it lists agrees with the `DATA_TYPE` `getColumns` reports for a colum
 that name. A 32-bit float is reported as `Types.REAL` under the name `FLOAT`.
 The original column ordinal is preserved before applying the JDBC column pattern.
 
+### Inspect task attempts for an accepted query
+
+After the query finishes, read the submission from the statement before
+reusing it. Both `PangrovaStatement` and `PangrovaPreparedStatement` expose
+`lastAcceptedSubmission()`. The following example uses a prepared statement.
+
+```java
+var id = statement.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class)
+        .lastAcceptedSubmission().orElseThrow().queryId();
+var diagnostics = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class)
+        .queryDiagnostics();
+var profile = diagnostics.profile(id,
+        org.pangrova.client.http.enums.QueryProfileSource.CURRENT_COORDINATOR);
+var attempts = profile.taskAttempts();
+```
+
+The connection owns the diagnostic client and supplies its credentials.
+Use `DURABLE_HISTORY` explicitly to request the retained audit record.
+Worker telemetry has a separate retention period. When
+`telemetryAvailable()` is false, the empty list gives no measured task count.
+The profile can include SQL and bound values. Keep it out of shared logs.
+
 ### Prepared Parameter Admission
 
 Metadata and execution count the same positional markers. Single-quoted

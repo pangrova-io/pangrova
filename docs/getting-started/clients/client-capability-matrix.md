@@ -39,6 +39,7 @@ path exists.
 | Arrow result stream | yes | unsupported | partial | yes |
 | CSV or JSON result encoding | unsupported | unsupported | unsupported | unsupported |
 | Streaming cursor or pagination | yes | partial | partial | yes |
+| Retained task attempts for a query | yes | yes | yes | yes |
 | Query cancellation | yes | yes | yes | yes |
 | Client-side positional values | yes | yes | JSON scalars | yes |
 | Server-side prepared statements | unsupported | unsupported | unsupported | unsupported |
@@ -69,6 +70,7 @@ declaration or branch.
 | Arrow result stream | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:379` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:29` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
 | CSV or JSON result encoding | — | — | — | — |
 | Streaming cursor | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:374` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaResultSet.java:401` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:353` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
+| Retained task attempts | `queryDiagnostics().profile` | `PangrovaConnection.queryDiagnostics().profile` | `--query-diagnostics-action profile` | `Client.query_profile` |
 | Cancellation | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:268` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:432` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:59` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:287` |
 | Client-side positional values | `SqlParameters.bind` | `PreparedStatement` | `--parameters-file` | `Client.submit(sql, parameters)` |
 | Server-side prepared statements | — | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | — | — |

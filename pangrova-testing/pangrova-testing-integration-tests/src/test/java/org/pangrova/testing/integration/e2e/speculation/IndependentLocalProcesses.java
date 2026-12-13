@@ -1025,6 +1025,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     "--result-tls-private-key", clientIdentity.privateKey().toString()));
     }
 
+    void verifyInstalledTaskProfile(Path python, String queryId, String expected) throws Exception {
+        verifyInstalledClient(python, "task_profiles.py", "Python task profile=" + queryId + " count=[1-9][0-9]*",
+                queryId, expected);
+    }
+
     void verifyInstalledSqlBinding(Path python, String sql) throws Exception {
         verifyInstalledClient(python, "parameterized_sql.py", "Python bound query=.+ value=45", sql);
     }
