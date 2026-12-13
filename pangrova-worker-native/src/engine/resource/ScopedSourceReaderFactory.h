@@ -35,4 +35,12 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonMorSourceReader(
 std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
     const split::ExactSourceReadContext& context);
 
+using ScopedLanceOssReaderFactory = std::function<std::unique_ptr<ScopedObjectVersionReader>(
+    const protocol::v2::LanceReadObjectReceipt&)>;
+
+// Build a task-local provider session from the already admitted selected route.
+ScopedLanceOssReaderFactory makeScopedLanceOssSelectedReader(
+    const protocol::v2::ScanPartitionDetail& partition,
+    std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage);
+
 }  // namespace pangrova::resource

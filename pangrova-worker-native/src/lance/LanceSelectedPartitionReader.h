@@ -100,7 +100,9 @@ class LanceSelectedPartitionReader final {
     LanceSelectedReadOwners owners(partition, storage, originalTenant, task_->lease_, task_->epoch_,
         task_->until_, std::move(originalFactory));
     auto slots = owners.slots();
-    handle_.reset(lance_ffi_selected_partition_open(task_->handle_.get(),
+    const auto open = storage.has_qualified_lance_oss_selected_read()
+        ? lance_ffi_selected_oss_partition_open : lance_ffi_selected_partition_open;
+    handle_.reset(open(task_->handle_.get(),
         reinterpret_cast<const uint8_t*>(canonical.data()), canonical.size(), slots.data(), slots.size()));
     if (!handle_) throw LanceSelectedReadTask::failure("Cannot open original selected Lance partition");
     task_->requireActive();

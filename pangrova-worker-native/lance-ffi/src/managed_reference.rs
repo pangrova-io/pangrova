@@ -115,12 +115,41 @@ pub(crate) fn exact_managed_root(
 }
 
 #[cfg(feature = "official-candidate")]
+pub(crate) fn exact_managed_oss_root(
+    accepted: &AcceptedSourceSnapshotRef,
+) -> Result<object_store::path::Path, String> {
+    use crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider;
+    validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::Oss)?;
+    let url = url::Url::parse(&accepted.dataset_uri).map_err(|error| error.to_string())?;
+    if url.scheme() != "oss" || url.host_str().is_none() || url.port().is_some()
+        || !url.username().is_empty() || url.password().is_some() || url.query().is_some()
+        || url.fragment().is_some() || accepted.dataset_uri.contains('%') || accepted.dataset_uri.ends_with('/') {
+        return Err("Selected OSS partition requires its original root-local namespace".into());
+    }
+    let key = url.path().strip_prefix('/').ok_or("Original OSS Dataset root lacks a key")?;
+    let root = object_store::path::Path::parse(key).map_err(|error| error.to_string())?;
+    if root.as_ref().is_empty() || root.as_ref() != key {
+        return Err("Selected OSS Dataset root is not canonical".into());
+    }
+    Ok(root)
+}
+
+#[cfg(feature = "official-candidate")]
 pub(crate) fn original_managed_object(
     root: &object_store::path::Path, scope: &[u8],
     receipt: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt,
 ) -> Result<OriginalManagedObject, String> {
-    use object_store::path::Path;
     use crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider;
+    original_managed_object_for(root, scope, receipt, Provider::S3)
+}
+
+#[cfg(feature = "official-candidate")]
+pub(crate) fn original_managed_object_for(
+    root: &object_store::path::Path, scope: &[u8],
+    receipt: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt,
+    provider: crate::canonical::pangrova::protocol::v2::exact_object_revision_ref::Provider,
+) -> Result<OriginalManagedObject, String> {
+    use object_store::path::Path;
     // Same canonical source-relative key vocabulary as AcceptedSourceSnapshot.
     let value = &receipt.relative_path;
     if value.is_empty() || value.len() > 2048
@@ -133,7 +162,7 @@ pub(crate) fn original_managed_object(
     let relative = Path::parse(value).map_err(|error| error.to_string())?;
     let path = Path::from_iter(root.parts().chain(relative.parts()));
     let revision = receipt.revision.as_ref().ok_or("Selected receipt lacks its original provider version")?;
-    if scope.len() != 32 || revision.provider != Provider::S3 as i32
+    if scope.len() != 32 || revision.provider != provider as i32
         || revision.scope_sha256.as_slice() != scope || revision.object_key != path.as_ref()
         || !crate::source_version_ffi::valid_version(&revision.version_id)
         || revision.version_id.contains(' ')

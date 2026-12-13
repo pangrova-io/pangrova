@@ -104,13 +104,13 @@ impl BlobReadSource for RetainedSource<'_> {
 // The host retains the original independent OSS read lease, cumulative
 // range/call budget and SSE policy. Rust receives no provider credentials
 // and cannot open a path or version outside this finite, frozen roster.
-pub(crate) struct NativeOssBlobSource {
+pub(crate) struct NativeJoinedOssSource {
     root: Path,
     task: Arc<JoinedReadTask>,
     members: HashMap<String, (LanceReadObjectReceipt, JoinedReadSource)>,
 }
 
-impl NativeOssBlobSource {
+impl NativeJoinedOssSource {
     unsafe fn take(accepted: &AcceptedSourceSnapshotRef, receipts: &[&LanceReadObjectReceipt],
             owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>) -> Result<Self, String> {
         validate_joined_ordinary(accepted, &accepted.dataset_uri, accepted.version, Provider::Oss)?;
@@ -169,7 +169,7 @@ impl NativeOssBlobSource {
     }
 }
 
-impl BlobReadSource for NativeOssBlobSource {
+impl BlobReadSource for NativeJoinedOssSource {
     fn root(&self) -> &Path { &self.root }
     fn task(&self) -> &Arc<JoinedReadTask> { &self.task }
     fn relative(&self, path: &Path) -> Result<String, String> {
@@ -381,7 +381,7 @@ pub(crate) async fn resolve_retained_append_input(
 }
 
 pub(crate) async fn resolve_oss_retained_append_input(
-    source: &NativeOssBlobSource, base: &LanceBlobAppendBase,
+    source: &NativeJoinedOssSource, base: &LanceBlobAppendBase,
     media: &OriginalArrowRetainedMediaInput,
 ) -> Result<RetainedBlobAppendInput, String> {
     resolve_exact_retained_append_input(source, base, media).await
@@ -506,7 +506,7 @@ pub(crate) async fn reopen_blob_append_parent(
 pub(crate) async unsafe fn reopen_oss_blob_append_parent(
     base: &LanceBlobAppendBase, owners: &mut [LanceCJoinedReadOwner], task: Arc<JoinedReadTask>,
     metadata_budget: u64,
-) -> Result<(ManagedBlobParent, NativeOssBlobSource), String> {
+) -> Result<(ManagedBlobParent, NativeJoinedOssSource), String> {
     let accepted = base.snapshot.as_ref().ok_or("Missing original Blob APPEND parent")?;
     let selected = base.receipts.as_ref().ok_or("Missing original Blob APPEND complete membership")?;
     let dataset_uri = accepted.dataset_uri.as_str();
@@ -540,7 +540,7 @@ pub(crate) async unsafe fn reopen_oss_blob_append_parent(
     if owners.len() != roster.len() {
         return Err("Original OSS Blob APPEND requires its exact finite parent roster".into());
     }
-    let source = unsafe { NativeOssBlobSource::take_root(dataset_uri, scope, &roster, owners, task, 256) }?;
+    let source = unsafe { NativeJoinedOssSource::take_root(dataset_uri, scope, &roster, owners, task, 256) }?;
     let manifest = source.open(original_manifest).await?;
     let mut receipts = HashMap::new();
     let mut total = 0u64;
@@ -843,12 +843,12 @@ fn validate_oss_append_candidate(request: &LanceBlobCandidateObserveRequest, ret
     Ok(())
 }
 
-async fn observe_initial_oss_candidate(source: &NativeOssBlobSource,
+async fn observe_initial_oss_candidate(source: &NativeJoinedOssSource,
         request: &LanceBlobCandidateObserveRequest) -> Result<LanceBlobCandidateObserveResult, String> {
     observe_oss_candidate(source, request, None).await
 }
 
-async fn observe_oss_candidate(source: &NativeOssBlobSource, request: &LanceBlobCandidateObserveRequest,
+async fn observe_oss_candidate(source: &NativeJoinedOssSource, request: &LanceBlobCandidateObserveRequest,
         parent: Option<&ManagedBlobParent>) -> Result<LanceBlobCandidateObserveResult, String> {
     use crate::canonical::pangrova::protocol::v2::lance_blob_stage_inventory::member::Role;
     const MIB: u64 = 1024 * 1024;
@@ -1045,7 +1045,7 @@ pub unsafe extern "C" fn lance_ffi_blob_plan_from_joined(
                     request.catalog.as_ref().ok_or("Missing Blob catalog")?,
                     request.security.as_ref().ok_or("Missing Blob security")?)?;
                 let receipts = blob_read_roster(selection, None)?;
-                let source = unsafe { NativeOssBlobSource::take(accepted, &receipts, slots, task.clone()) }?;
+                let source = unsafe { NativeJoinedOssSource::take(accepted, &receipts, slots, task.clone()) }?;
                 Ok::<_, String>(plan(&source, selection).await?.0)
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
@@ -1074,7 +1074,7 @@ pub unsafe extern "C" fn lance_ffi_blob_read_from_joined(
                     request.security.as_ref().ok_or("Missing Blob security")?)?;
                 let payload = request.payload.as_ref().ok_or("Missing original Blob payload")?;
                 let receipts = blob_read_roster(selection, Some(payload))?;
-                let source = unsafe { NativeOssBlobSource::take(accepted, &receipts, slots, task.clone()) }?;
+                let source = unsafe { NativeJoinedOssSource::take(accepted, &receipts, slots, task.clone()) }?;
                 read_selected(&source, &request, selection).await
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
@@ -1108,7 +1108,8 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
                 let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original Blob receipts")?;
                 let manifest = receipts.manifest.as_ref().ok_or("Missing original Blob manifest")?;
                 let field_id = request.blob_field_id.filter(|id| *id >= 0).ok_or("Missing original Blob field")?;
-                if !request.physical_projection.is_empty() || !receipts.objects.is_empty()
+                if request.original_oss_selected_owner.is_some()
+                    || !request.physical_projection.is_empty() || !receipts.objects.is_empty()
                     || !receipts.physical_projection.is_empty() || accepted.catalog != request.catalog
                     || security.tenant_id != accepted.tenant_id || security.principal.is_empty()
                     || request.metadata_budget_bytes == 0 || request.metadata_budget_bytes > METADATA_BUDGET
@@ -1120,7 +1121,7 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
                     || manifest.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(accepted.size_bytes) {
                     return Err("Original OSS Blob manifest-only selection differs from accepted source".into());
                 }
-                let source = unsafe { NativeOssBlobSource::take(accepted, &[manifest], slot, task.clone()) }?;
+                let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slot, task.clone()) }?;
                 let (schema, required) = SnapshotReadSession::observe_blob_manifest(SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 {
                         id: accepted.membership_id.clone(),
@@ -1150,18 +1151,57 @@ pub unsafe extern "C" fn lance_ffi_plan_oss_blob_manifest_from_joined(
 pub unsafe extern "C" fn lance_ffi_scan_oss_blob_manifest_from_joined(
     bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
 ) -> i32 {
+    unsafe { scan_original_oss_manifest_from_joined(bytes, len, owner, out, false) }
+}
+
+/// Independent Dataset metadata, with the same immutable manifest SDK reader.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_scan_oss_selected_manifest_from_joined(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    unsafe { scan_original_oss_manifest_from_joined(bytes, len, owner, out, true) }
+}
+
+fn require_original_selected_owner(
+    owner: Option<&crate::canonical::pangrova::protocol::v2::LanceOssSelectedPartitionPlanOwner>,
+) -> Result<(), String> {
+    let owner = owner.ok_or("Missing original OSS Dataset execution owner")?;
+    if owner.execution_id.is_empty() || owner.control_epoch == 0 || owner.worker_id.is_empty()
+        || !owner.worker.as_ref().is_some_and(|worker|
+            !worker.admission_domain_id.is_empty() && !worker.incarnation_id.is_empty())
+        || !owner.execution_owner.as_ref().is_some_and(|identity| identity.fencing_token > 0
+            && !identity.owner_id.is_empty() && !identity.owner_incarnation.is_empty()) {
+        return Err("Original OSS Dataset metadata lacks its registered Worker and execution".into());
+    }
+    Ok(())
+}
+
+unsafe fn scan_original_oss_manifest_from_joined(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+    selected: bool,
+) -> i32 {
     use crate::canonical::pangrova::protocol::v2::{DatasetScanPartitionsRequest, DatasetScanPartitionsResult,
         ScanPartitionDetail};
     ffi(-1, || {
         let request: DatasetScanPartitionsRequest = unsafe { decode_request(bytes, len, out) }?;
-        let original = request.original_oss_blob_owner.as_ref().ok_or("Missing original OSS held-media read owner")?;
-        require_native_oss_target(original.target.as_ref())?;
-        if original.execution_id.is_empty() || original.control_epoch == 0 || original.execution_owner.is_none()
-            || request.include_original_fields
-            || request.page_size != 1 || (!request.has_cursor && request.after_partition_id != 0)
+        if selected {
+            require_original_selected_owner(request.original_oss_selected_owner.as_ref())?;
+            if request.original_oss_blob_owner.is_some() || !(1..=256).contains(&request.page_size)
+                || request.after_partition_id >= u64::from(u32::MAX) {
+                return Err("Only the separate OSS Dataset owner can enumerate a bounded selected page".into());
+            }
+        } else {
+            let original = request.original_oss_blob_owner.as_ref().ok_or("Missing original OSS held-media read owner")?;
+            require_native_oss_target(original.target.as_ref())?;
+            if request.original_oss_selected_owner.is_some() || request.page_size != 1
+                || original.execution_id.is_empty() || original.control_epoch == 0 || original.execution_owner.is_none() {
+                return Err("Original OSS held-media scan requires its one bounded manifest page".into());
+            }
+        }
+        if request.include_original_fields || (!request.has_cursor && request.after_partition_id != 0)
             || request.metadata_budget_bytes == 0 || request.metadata_budget_bytes > 8 * 1024 * 1024
             || owner.is_null() {
-            return Err("Original OSS held-media scan requires its one bounded manifest".into());
+            return Err("Original OSS scan requires its bounded immutable manifest".into());
         }
         let accepted = request.accepted_snapshot.as_ref().ok_or("Missing original accepted snapshot")?;
         let security = request.security.as_ref().ok_or("Missing original retained principal")?;
@@ -1178,7 +1218,7 @@ pub unsafe extern "C" fn lance_ffi_scan_oss_blob_manifest_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
-                let source = unsafe { NativeOssBlobSource::take(accepted, &[manifest], slots, task.clone()) }?;
+                let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slots, task.clone()) }?;
                 let page = SnapshotReadSession::retained_partition_page(SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 {
                         id: accepted.membership_id.clone(), schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?,
@@ -1186,7 +1226,8 @@ pub unsafe extern "C" fn lance_ffi_scan_oss_blob_manifest_from_joined(
                     version: accepted.version, manifest_sha256: digest32(accepted.manifest_sha256.as_ref())?,
                     manifest: source.open(manifest).await?, dataset_root: source.root.clone(),
                     bases: HashMap::new(), objects: HashMap::new(),
-                }, request.has_cursor.then_some(request.after_partition_id), 1, request.metadata_budget_bytes)
+                }, request.has_cursor.then_some(request.after_partition_id),
+                    request.page_size as usize, request.metadata_budget_bytes)
                     .await.map_err(|error| error.to_string())?;
                 let observed = Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: page.manifest_sha256.to_vec() });
                 let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail {
@@ -1201,6 +1242,66 @@ pub unsafe extern "C" fn lance_ffi_scan_oss_blob_manifest_from_joined(
                     accepted_snapshot: Some(accepted.clone()), retained_manifest: Some(manifest.clone()),
                     retained_metadata_read_bytes: None, original_fields: Vec::new(),
                 }.encode_to_vec())
+            }.await;
+            task.close().await.map_err(|error| error.to_string())?;
+            result
+        })?;
+        unsafe { *out = into_c_buffer(result); }
+        Ok(0)
+    })
+}
+
+/// Read only the immutable manifest and obtain the official SDK's selected physical requirements.
+#[no_mangle]
+pub unsafe extern "C" fn lance_ffi_plan_oss_selected_manifest_from_joined(
+    bytes: *const u8, len: usize, owner: *mut LanceCJoinedReadOwner, out: *mut LanceCBuffer,
+) -> i32 {
+    ffi(-1, || {
+        let request: DatasetPlanPartitionReadRequest = unsafe { decode_request(bytes, len, out) }?;
+        require_original_selected_owner(request.original_oss_selected_owner.as_ref())?;
+        if request.original_oss_blob_owner.is_some() || request.blob_field_id.is_some()
+            || !(1..=256).contains(&request.physical_projection.len())
+            || request.metadata_budget_bytes == 0 || request.metadata_budget_bytes > METADATA_BUDGET
+            || owner.is_null() {
+            return Err("Original OSS Dataset plan requires one bounded non-Blob projection".into());
+        }
+        let partition = request.manifest_partition.as_ref().ok_or("Missing original OSS Dataset partition")?;
+        let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original OSS Dataset snapshot")?;
+        let security = request.security.as_ref().ok_or("Missing original OSS Dataset principal")?;
+        let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original OSS Dataset receipts")?;
+        let manifest = receipts.manifest.as_ref().ok_or("Missing original OSS Dataset manifest")?;
+        let manifest_hash = digest32(accepted.manifest_sha256.as_ref())?;
+        let schema = digest32(accepted.physical_schema_sha256.as_ref())?;
+        let mut columns = HashSet::new();
+        if request.physical_projection.iter().any(|column| column.is_empty() || column.len() > 8192
+                || !columns.insert(column.as_str()))
+            || accepted.catalog != request.catalog || security.tenant_id != accepted.tenant_id
+            || security.principal.is_empty() || !receipts.objects.is_empty() || !receipts.physical_projection.is_empty()
+            || manifest.relative_path != accepted.manifest_relative_path || accepted.size_bytes > request.metadata_budget_bytes
+            || digest32(manifest.content_sha256.as_ref())? != manifest_hash
+            || digest32(partition.manifest_sha256.as_ref())? != manifest_hash
+            || digest32(partition.physical_schema_sha256.as_ref())? != schema
+            || manifest.revision.as_ref().and_then(|revision| revision.size_bytes) != Some(accepted.size_bytes) {
+            return Err("Original OSS Dataset plan differs from its immutable manifest and projection".into());
+        }
+        let slots = unsafe { std::slice::from_raw_parts_mut(owner, 1) };
+        let task = Arc::new(JoinedReadTask::default());
+        let result = complete_command(request.deadline_epoch_ms, async {
+            let result = async {
+                let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slots, task.clone()) }?;
+                let session = SnapshotReadSession::open(SnapshotReadInput {
+                    membership: ReadMembership::CatalogV1 { id: accepted.membership_id.clone(), schema_sha256: schema },
+                    version: accepted.version, manifest_sha256: manifest_hash,
+                    manifest: source.open(manifest).await?, dataset_root: source.root.clone(),
+                    bases: HashMap::new(), objects: HashMap::new(),
+                }, crate::row_lineage::MAX_PARTITION_ROWS, request.metadata_budget_bytes, MAX_DECODED_BYTES)
+                    .await.map_err(|error| error.to_string())?;
+                let mut reader = session.partition(partition.partition_id, partition.physical_rows, manifest_hash, schema)
+                    .map_err(|error| error.to_string())?;
+                let projection: Vec<&str> = request.physical_projection.iter().map(String::as_str).collect();
+                reader.set_projection(&projection).map_err(|error| error.to_string())?;
+                let required = reader.required_objects().map_err(|error| error.to_string())?;
+                crate::modern_plan_partition_read_ffi::encode_plan(&request, &source.root, required, None)
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
             result
@@ -1231,7 +1332,7 @@ pub unsafe extern "C" fn lance_ffi_oss_blob_observe_candidate_from_joined(
         let task = Arc::new(JoinedReadTask::default());
         let result = complete_command(stage.deadline_epoch_ms, async {
             let result = async {
-                let source = unsafe { NativeOssBlobSource::take_root(&stage.dataset_uri,
+                let source = unsafe { NativeJoinedOssSource::take_root(&stage.dataset_uri,
                     &stage.exact_revision_scope_sha256, &receipts, slots, task.clone(), 258) }?;
                 observe_initial_oss_candidate(&source, &request).await
             }.await;
@@ -1288,7 +1389,7 @@ unsafe fn observe_oss_append_joined(
             let result = async {
                 let (parent, _parent_source) = unsafe { reopen_oss_blob_append_parent(base, parent_slots,
                     task.clone(), selection.metadata_budget_bytes).await }?;
-                let source = unsafe { NativeOssBlobSource::take_root(&stage.dataset_uri,
+                let source = unsafe { NativeJoinedOssSource::take_root(&stage.dataset_uri,
                     &stage.exact_revision_scope_sha256, &receipts, candidate_slots, task.clone(), 258) }?;
                 observe_oss_candidate(&source, &request, Some(&parent)).await
             }.await;
@@ -1546,7 +1647,7 @@ mod original_append_owner_tests {
                     slots.push(owner(bytes, &closed));
                 }
                 total_callbacks += slots.len();
-                let candidate = unsafe { NativeOssBlobSource::take_root(&root, &SCOPE,
+                let candidate = unsafe { NativeJoinedOssSource::take_root(&root, &SCOPE,
                     &roster.iter().collect::<Vec<_>>(), &mut slots, task.clone(), 258) }.unwrap();
                 let mut objects = parent.receipts.clone();
                 for receipt in &roster[2..] {

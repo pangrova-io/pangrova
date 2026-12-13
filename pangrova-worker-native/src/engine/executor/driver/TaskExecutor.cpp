@@ -84,11 +84,16 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
     auto found = owners.find(split.storage_binding);
     if (found == owners.end()) {
       auto storage = std::make_shared<ObjectStoreExecutionBinding>();
-      if (!storage->ParseFromString(split.storage_binding) || !storage->has_s3() ||
+      if (!storage->ParseFromString(split.storage_binding) ||
+          (split.selected_oss_qualified ? (!storage->has_oss() || storage->has_s3())
+                                        : (!storage->has_s3() || storage->has_oss())) ||
           storage->tenant_id() != config.tenant_id || !storage->has_catalog()) {
-        throw std::invalid_argument("Selected Lance read requires its original local S3 storage");
+        throw std::invalid_argument("Selected Lance read requires its original local provider storage");
       }
-      auto authority = std::make_shared<const lance::LanceStorageContext>(split.storage_binding);
+      std::shared_ptr<const lance::LanceStorageContext> authority;
+      if (!split.selected_oss_qualified) {
+        authority = std::make_shared<const lance::LanceStorageContext>(split.storage_binding);
+      }
       found = owners.emplace(split.storage_binding, StorageOwner{std::move(storage), std::move(authority)}).first;
     }
     if (found->second.storage->catalog().SerializeAsString() != accepted.catalog().SerializeAsString()) {
@@ -124,6 +129,11 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
         throw std::invalid_argument("Original retained event selection identity differs");
       }
       split.selected_lance = std::move(unit);
+    } else if (split.selected_oss_qualified) {
+      if (!read || config.splits.size() != 1) {
+        throw std::invalid_argument("Original OSS Dataset requires one admitted read-only partition");
+      }
+      split.selected_lance = lance::SelectedLanceReadUnit::fromOriginalOss(partition, found->second.storage);
     } else {
       split.selected_lance = lance::SelectedLanceReadUnit::fromOriginalS3(
           partition, found->second.storage, found->second.authority);

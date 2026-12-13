@@ -84,6 +84,33 @@ class LanceOriginalReadOwners final {
         });
   }
 
+  // Separate selected Dataset read owner; metadata can contain only the manifest.
+  struct OssSelectedReadTag {};
+  LanceOriginalReadOwners(OssSelectedReadTag, const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+      std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+      const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant,
+      std::shared_ptr<Lease> lease, uint64_t deadlineEpochMs, Lease::Deadline until,
+      Factory factory, std::string_view admissionSha256, bool metadata) {
+    using namespace protocol::v2;
+    if (!lease || !factory || deadlineEpochMs == 0 || members.empty() || (metadata && members.size() != 1)
+        || std::any_of(members.begin(), members.end(), [](auto* receipt) { return !receipt; })
+        || accepted.tenant_id() != tenant || !accepted.has_catalog()
+        || !accepted.dataset_uri().starts_with("oss://") || accepted.exact_revision_scope_sha256().size() != 32
+        || members.front()->relative_path() != accepted.manifest_relative_path()
+        || !members.front()->has_revision() || members.front()->revision().size_bytes() != accepted.size_bytes()) {
+      throw std::invalid_argument("Original OSS Dataset read requires its admitted immutable manifest");
+    }
+    initialize(members, lease, deadlineEpochMs, until, std::move(factory),
+        [&](const LanceReadObjectReceipt& receipt) {
+          if (!receipt.has_revision() || receipt.revision().scope_sha256() != accepted.exact_revision_scope_sha256()) {
+            throw std::invalid_argument("Original OSS Dataset member differs from its accepted scope");
+          }
+          (void)resource::requireQualifiedOssSelectedReadRoute(receipt.revision(),
+              accepted.dataset_uri() + "/" + receipt.relative_path(), accepted.catalog(), accepted.dataset_uri(),
+              storage, tenant, admissionSha256, metadata);
+        });
+  }
+
   // Independent original retired Blob candidate, before V191/CAS acceptance.
   // A candidate is not an accepted snapshot and must never construct one to read its receipts.
   struct OssBlobCandidateTag {};

@@ -8,6 +8,7 @@
 #include <variant>
 
 #include "engine/resource/FileContentIdentity.h"
+#include "engine/resource/ScopedSourceReaderFactory.h"
 #include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "lance/LanceSelectedReadOwners.h"
 #include "lance/LanceStorageContext.h"
@@ -88,6 +89,16 @@ struct SelectedLanceReadUnit final {
       Partition partition, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage,
       std::shared_ptr<const LanceStorageContext> authority) {
     return fromRetainedS3(std::move(partition), std::move(storage), std::move(authority));
+  }
+
+  static std::shared_ptr<const SelectedLanceReadUnit> fromOriginalOss(
+      Partition partition, std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage) {
+    if (!storage || !storage->has_qualified_lance_oss_selected_read() || !partition.has_exact_read_receipts()) {
+      throw std::invalid_argument("Selected OSS read requires its original admitted task");
+    }
+    auto factory = resource::makeScopedLanceOssSelectedReader(partition, storage);
+    return std::make_shared<const SelectedLanceReadUnit>(
+        SelectedLanceReadUnit{std::move(partition), std::move(storage), std::move(factory)});
   }
 
   // Only future independently qualified ordinary scalar admission may call

@@ -95,6 +95,14 @@ ExactObjectRoute requireQualifiedOssBlobReadRoute(
     const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
     const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant);
 
+// Independently qualified Dataset READ. The caller supplies the original
+// canonical metadata or task digest, not a Blob or ordinary provider lease.
+ExactObjectRoute requireQualifiedOssSelectedReadRoute(
+    const protocol::v2::ExactObjectRevisionRef& original, std::string_view uri,
+    const protocol::v2::CatalogExecutionBinding& catalog, std::string_view root,
+    const protocol::v2::ObjectStoreExecutionBinding& storage, const std::string& tenant,
+    std::string_view admissionSha256, bool metadataRequest);
+
 // Original private Blob CREATE role and immutable owner. Input artifact roots
 // retain their own scope in addition to the independently frozen target root.
 struct OriginalOssBlobRoute {

@@ -288,6 +288,9 @@ static ExactObjectRoute requireExactObjectRouteImpl(const ExactObjectRouteIdenti
 
 ExactObjectRoute requireExactObjectRoute(const ExactObjectRouteIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
+  if (storage.has_qualified_lance_oss_selected_read()) {
+    throw std::invalid_argument("Original OSS Dataset read requires its exact selected admission");
+  }
   return requireExactObjectRouteImpl(source, storage, tenant, {}, {});
 }
 
@@ -319,7 +322,8 @@ std::string_view originalOssEncryption(const Policy& policy) {
 ExactObjectRoute requireOrdinaryOssWriteRoute(const ExactObjectRouteIdentity& source,
     const ObjectStoreExecutionBinding& storage, const std::string& tenant) {
   if (!storage.has_ordinary_oss_write_policy() || storage.has_qualified_lance_oss_blob_read()
-      || storage.has_qualified_lance_oss_blob_write() || !storage.has_oss() || storage.has_s3()
+      || storage.has_qualified_lance_oss_blob_write() || storage.has_qualified_lance_oss_selected_read()
+      || !storage.has_oss() || storage.has_s3()
       || source.provider != ExactObjectRevisionRef::PROVIDER_OSS
       || source.profile != ExactObjectRouteProfile::ManagedSource) {
     throw std::invalid_argument("Ordinary OSS output requires its original managed write policy");
@@ -337,7 +341,7 @@ ExactObjectRoute requireQualifiedOssBlobReadRoute(const ExactObjectRevisionRef& 
     const std::string& tenant) {
   const auto& fingerprint = catalog.configuration_fingerprint();
   if (!storage.has_qualified_lance_oss_blob_read() || storage.has_ordinary_oss_write_policy()
-      || storage.has_qualified_lance_oss_blob_write()
+      || storage.has_qualified_lance_oss_blob_write() || storage.has_qualified_lance_oss_selected_read()
       || !storage.has_oss() || storage.has_s3() || original.provider() != ExactObjectRevisionRef::PROVIDER_OSS
       || !validExactObjectRevisionEnvelope(original)
       || !boundedExactObjectField(catalog.catalog_name(), 4096)
@@ -360,11 +364,37 @@ ExactObjectRoute requireQualifiedOssBlobReadRoute(const ExactObjectRevisionRef& 
       encryption, policy.kms_key_id());
 }
 
+ExactObjectRoute requireQualifiedOssSelectedReadRoute(const ExactObjectRevisionRef& original, std::string_view uri,
+    const CatalogExecutionBinding& catalog, std::string_view root, const ObjectStoreExecutionBinding& storage,
+    const std::string& tenant, std::string_view admissionSha256, bool metadataRequest) {
+  if (!storage.has_qualified_lance_oss_selected_read() || !storage.has_oss() || storage.has_s3()
+      || storage.has_ordinary_oss_write_policy() || storage.has_qualified_lance_oss_blob_read()
+      || storage.has_qualified_lance_oss_blob_write() || storage.has_qualified_paimon_oss_logical_read()
+      || storage.has_qualified_lance_scalar_read() || storage.has_qualified_lance_official_index_read()
+      || storage.has_qualified_lance_realtime_history_read()
+      || original.provider() != ExactObjectRevisionRef::PROVIDER_OSS || !validExactObjectRevisionEnvelope(original)
+      || !known(catalog) || catalog.connector_provider() != "lance" || !root.starts_with("oss://")) {
+    throw std::invalid_argument("Original OSS Dataset requires its independent exact READ scope");
+  }
+  const auto& policy = storage.qualified_lance_oss_selected_read();
+  const auto& admitted = metadataRequest ? policy.metadata_request_sha256() : policy.task_sha256();
+  if (!known(policy) || admissionSha256.size() != 32 || admitted != admissionSha256
+      || (metadataRequest ? !policy.has_metadata_request_sha256() : !policy.has_task_sha256())
+      || policy.scope_sha256() != original.scope_sha256()) {
+    throw std::invalid_argument("Original OSS Dataset storage does not match its immutable read request");
+  }
+  const auto catalogBytes = catalog.SerializeAsString();
+  return requireExactObjectRouteImpl({original.provider(), uri, original.object_key(), original.scope_sha256(),
+      catalogBytes, root, ExactObjectRouteProfile::ManagedSource}, storage, tenant,
+      originalOssEncryption(policy), policy.kms_key_id());
+}
+
 ExactObjectRoute requireOriginalOssBlobRoute(const OriginalOssBlobRoute& original,
     std::string_view uri, const ObjectStoreExecutionBinding& local, const std::string& tenant) {
   using Role = protocol::v2::QualifiedLanceOssBlobWrite;
   if (!local.has_qualified_lance_oss_blob_write() || local.has_ordinary_oss_write_policy()
-      || local.has_qualified_lance_oss_blob_read() || !local.has_oss() || local.has_s3()
+      || local.has_qualified_lance_oss_blob_read() || local.has_qualified_lance_oss_selected_read()
+      || !local.has_oss() || local.has_s3()
       || original.ownerSha256.size() != 32 || !original.datasetUri.starts_with("oss://")) {
     throw std::invalid_argument("Original OSS Blob CREATE requires its independent local owner");
   }
@@ -403,7 +433,8 @@ protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProviderFromRoot(std:
 }
 
 protocol::v2::ExactObjectRevisionRef::Provider ordinaryFileProvider(const ObjectStoreExecutionBinding& storage) {
-  if (storage.has_qualified_lance_oss_blob_read() || storage.has_qualified_lance_oss_blob_write()) {
+  if (storage.has_qualified_lance_oss_blob_read() || storage.has_qualified_lance_oss_blob_write()
+      || storage.has_qualified_lance_oss_selected_read()) {
     throw std::invalid_argument("Independent Blob reads do not supply an ordinary file write lease");
   }
   if (storage.has_s3() && !storage.has_oss() && !storage.has_ordinary_oss_write_policy()) {

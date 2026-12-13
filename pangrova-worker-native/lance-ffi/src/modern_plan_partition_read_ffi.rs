@@ -65,7 +65,7 @@ fn require_selection(request: &Request) -> Result<(), String> {
 pub(crate) async fn plan(storage: &StorageContext, bytes: &[u8]) -> Result<Vec<u8>, String> {
     let request = Request::decode(bytes)
         .map_err(|_| "Malformed canonical partition read plan request")?;
-    if request.original_oss_blob_owner.is_some() {
+    if request.original_oss_blob_owner.is_some() || request.original_oss_selected_owner.is_some() {
         return Err("Original OSS Blob manifest requires its distinct joined owner".into());
     }
     let partition = request

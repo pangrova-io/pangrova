@@ -36,6 +36,13 @@ class LanceSelectedReadOwners final {
     std::vector<const protocol::v2::LanceReadObjectReceipt*> members{&receipts.manifest()};
     members.reserve(static_cast<size_t>(receipts.objects_size()) + 1);
     for (const auto& receipt : receipts.objects()) members.push_back(&receipt);
+    if (storage.has_qualified_lance_oss_selected_read()) {
+      owners_ = std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{},
+          partition.accepted_snapshot(), members, storage, originalTenant, std::move(originalLease),
+          originalDeadlineEpochMs, until, std::move(originalFactory),
+          storage.qualified_lance_oss_selected_read().task_sha256(), false);
+      return;
+    }
     owners_ = std::make_unique<LanceOriginalReadOwners>(partition.accepted_snapshot(), members,
         storage, originalTenant, std::move(originalLease), originalDeadlineEpochMs, until,
         std::move(originalFactory));

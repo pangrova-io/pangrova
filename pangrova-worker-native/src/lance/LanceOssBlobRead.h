@@ -23,6 +23,13 @@ std::string runQualifiedOssBlobRead(
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
     const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr);
 
+std::string runQualifiedOssSelectedMetadata(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
+    uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes = nullptr);
+
 // Separate V330 candidate observer: actual original verified members, not an accepted snapshot.
 std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,
     std::string_view canonicalRequest, const std::string& localStorage);

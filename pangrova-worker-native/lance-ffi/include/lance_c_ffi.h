@@ -496,6 +496,9 @@ int32_t lance_ffi_selected_read_task_close(LanceCSelectedReadTask* task);
 LanceCSelectedPartition* lance_ffi_selected_partition_open(LanceCSelectedReadTask* task,
     const uint8_t* canonical_partition, size_t partition_len,
     LanceCJoinedReadOwner* owners, size_t owner_count);
+LanceCSelectedPartition* lance_ffi_selected_oss_partition_open(LanceCSelectedReadTask* task,
+    const uint8_t* canonical_partition, size_t partition_len,
+    LanceCJoinedReadOwner* owners, size_t owner_count);
 // Same original task and owner-slot contract, but a whole-snapshot typed
 // LanceScalarIndexReadSelection selected one official scalar segment. The
 // private manifest-only plan returns requirements only after joining its owner.
@@ -868,6 +871,11 @@ LanceCBlobStage* lance_ffi_blob_stage_append_retained_from_joined(struct ArrowAr
 int32_t lance_ffi_oss_blob_observe_retained_append_from_joined(const uint8_t* request_bytes, size_t request_len,
     LanceCJoinedReadOwner* parent_owners, size_t parent_count,
     LanceCJoinedReadOwner* candidate_owners, size_t candidate_count, LanceCBuffer* out_result);
+int32_t lance_ffi_plan_oss_selected_manifest_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owner, LanceCBuffer* out_result);
+int32_t lance_ffi_scan_oss_selected_manifest_from_joined(const uint8_t* request_bytes, size_t request_len,
+    LanceCJoinedReadOwner* owner, LanceCBuffer* out_result);
+
 int32_t lance_ffi_scan_oss_blob_manifest_from_joined(const uint8_t* request_bytes, size_t request_len,
     LanceCJoinedReadOwner* owner, LanceCBuffer* out_result);
 

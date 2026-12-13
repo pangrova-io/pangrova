@@ -209,6 +209,48 @@ TEST(ExactObjectRouteTest, PreservesOriginalOrdinaryOssWriteEncryptionScope) {
   check(pb::OrdinaryOssWritePolicy::KMS, "fixture-managed-key", fixture::unhex("e4e081d7322f23a2f87f607ecfb91b1ec19e9e13453336e5ae094f0c7d9d9e4e"));
 }
 
+TEST(ExactObjectRouteTest, SeparatesQualifiedOssDatasetMetadataAndTaskAdmissions) {
+  ObjectStoreExecutionBinding storage;
+  storage.mutable_catalog()->set_catalog_name("lake");
+  storage.mutable_catalog()->set_connector_provider("lance");
+  storage.set_tenant_id("tenant");
+  storage.set_warehouse_uri("oss://bucket/warehouse");
+  auto* oss = storage.mutable_oss();
+  oss->set_endpoint("https://oss.example.test");
+  oss->set_region("cn-hangzhou");
+  oss->set_path_style_access(true);
+  oss->set_tls_enabled(true);
+
+  const std::string root = "oss://bucket/warehouse/table.lance";
+  const std::string uri = root + "/data/member.lance";
+  const auto scope = fixture::unhex("ad9885718f1befa2b30d5da572122a67a47a5840dbacfbe33ccfe679ddc0196c");
+  ExactObjectRevisionRef original;
+  original.set_provider(ExactObjectRevisionRef::PROVIDER_OSS);
+  original.set_scope_sha256(scope);
+  original.set_object_key("warehouse/table.lance/data/member.lance");
+  original.set_version_id("original");
+  original.set_size_bytes(17);
+  auto* policy = storage.mutable_qualified_lance_oss_selected_read();
+  policy->set_server_side_encryption(OrdinaryOssWritePolicy::AES256);
+  policy->set_scope_sha256(scope);
+  const std::string admitted(32, 'a');
+  const auto read = [&](std::string_view digest, bool metadata) {
+    return requireQualifiedOssSelectedReadRoute(original, uri, storage.catalog(), root,
+        storage, "tenant", digest, metadata);
+  };
+
+  policy->set_metadata_request_sha256(admitted);
+  EXPECT_EQ(read(admitted, true).bucket, "bucket");
+  EXPECT_THROW(read(admitted, false), std::invalid_argument);
+  EXPECT_THROW(read(std::string(32, 'b'), true), std::invalid_argument);
+  policy->set_task_sha256(admitted);
+  EXPECT_EQ(read(admitted, false).bucket, "bucket");
+  EXPECT_THROW(read(admitted, true), std::invalid_argument);
+  EXPECT_THROW(ordinaryFileProvider(storage), std::invalid_argument);
+  storage.mutable_qualified_lance_oss_blob_read();
+  EXPECT_THROW(read(admitted, false), std::invalid_argument);
+}
+
 TEST(ExactObjectRouteTest, PreservesArtifactRootIdentityAcrossQualifiedAddressingModes) {
   ObjectStoreExecutionBinding storage;
   *storage.mutable_catalog() = fixture::qualifiedOss().catalog();

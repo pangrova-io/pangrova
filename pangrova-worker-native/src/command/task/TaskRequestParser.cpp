@@ -1269,6 +1269,37 @@ SplitConfig parseSplit(const proto::DataSplit& split, const proto::TaskRequest& 
         || detail.scan_partition().physical_schema_sha256().digest().size() != 32) {
       throw std::runtime_error("Lance DataSplit requires exact catalog and manifest partition, not a byte range");
     }
+    if (detail.has_scan_partition() && detail.scan_partition().has_accepted_snapshot()
+        && detail.scan_partition().accepted_snapshot().dataset_uri().starts_with("oss://")) {
+      const auto& partition = detail.scan_partition();
+      const auto& accepted = partition.accepted_snapshot();
+      const auto& receipts = partition.exact_read_receipts();
+      if (originalAdmissionDigest.size() != 32 || request.task_kind() != proto::TASK_KIND_READ
+          || request.splits_size() != 1 || request.operator_bindings_size() != 0
+          || request.has_worker_local_copy_input() || request.has_cdc_ingest() || request.has_compaction_stage()
+          || request.execution_options().has_write() || request.resource_grant().object_store_read_bytes() == 0
+          || request.resource_grant().object_store_write_bytes() != 0
+          || !partition.has_exact_read_receipts() || !receipts.has_manifest()
+          || !receipts.manifest().has_revision() || receipts.physical_projection_size() == 0
+          || accepted.tenant_id() != request.security().tenant_id()
+          || accepted.dataset_uri() != split.opaque_location()
+          || split.source_snapshot() != std::to_string(accepted.version())
+          || split.data_object_id() != accepted.table_id() + ":" + std::to_string(accepted.version()) + ":"
+              + std::to_string(partition.partition_id())
+          || accepted.catalog().SerializeAsString() != split.catalog().SerializeAsString()) {
+        throw std::runtime_error("Original OSS Dataset read lacks its exact immutable task admission");
+      }
+      const auto& local = pangrova::resource::requireWorkerLocalStorage(request.worker_local_storage_bindings(),
+          split.catalog(), request.security().tenant_id(), accepted.dataset_uri());
+      const auto& marker = local.qualified_lance_oss_selected_read();
+      if (marker.scope_sha256() != accepted.exact_revision_scope_sha256()) {
+        throw std::runtime_error("Original OSS Dataset scope differs from the admitted source");
+      }
+      (void)pangrova::resource::requireQualifiedOssSelectedReadRoute(receipts.manifest().revision(),
+          accepted.dataset_uri() + "/" + receipts.manifest().relative_path(), accepted.catalog(),
+          accepted.dataset_uri(), local, request.security().tenant_id(), originalAdmissionDigest, false);
+      config.selected_oss_qualified = true;
+    }
     uint64_t version = 0;
     const auto& snapshot = config.source_snapshot;
     const auto [end, error] = std::from_chars(

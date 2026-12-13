@@ -16,8 +16,9 @@ std::shared_ptr<const OssProviderSession> openSession(const std::string& binding
   if (binding.empty() || binding.size() > 64 * 1024 || !parsed.ParseFromString(binding)) {
     throw std::invalid_argument("Invalid OSS artifact storage binding");
   }
-  if (parsed.has_qualified_lance_oss_blob_write() || parsed.has_qualified_lance_oss_blob_read()) {
-    throw std::invalid_argument("Original Blob owners cannot enter generic artifact storage");
+  if (parsed.has_qualified_lance_oss_blob_write() || parsed.has_qualified_lance_oss_blob_read()
+      || parsed.has_qualified_lance_oss_selected_read()) {
+    throw std::invalid_argument("Independent OSS owners cannot enter generic artifact storage");
   }
   return openScopedOssProviderSession(parsed);
 }

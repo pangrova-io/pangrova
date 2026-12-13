@@ -64,12 +64,12 @@ struct ResponseBuffer {
 }  // namespace
 #endif
 
-std::string runQualifiedOssBlobRead(
+static std::string runOriginalJoinedOssRead(
     const protocol::v2::AcceptedSourceSnapshotRef& accepted,
     std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
     const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
     uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
-    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes, bool selected) {
 #if !defined(PANGROVA_LINK_OSS_READER)
   (void)accepted;
   (void)members;
@@ -81,26 +81,35 @@ std::string runQualifiedOssBlobRead(
   (void)localStorage;
   (void)call;
   (void)requestedBytes;
+  (void)selected;
   throw std::invalid_argument("Original OSS Blob requires the explicitly linked V4 read owner");
 #else
   pb::ObjectStoreExecutionBinding storage;
   require(storage.ParseFromString(localStorage) && storage.GetReflection()->GetUnknownFields(storage).empty()
-      && storage.has_qualified_lance_oss_blob_read() && !storage.has_ordinary_oss_write_policy()
+      && selected == storage.has_qualified_lance_oss_selected_read()
+      && selected != storage.has_qualified_lance_oss_blob_read() && !storage.has_ordinary_oss_write_policy()
       && storage.has_oss() && !storage.has_s3() && accepted.has_catalog()
       && security.tenant_id() == accepted.tenant_id() && !security.principal().empty()
       && !members.empty() && members.size() <= 5 && members.front()
       && readBytes > 0 && readBytes <= kMaxReadBytes && requestSha256.size() == 32
       && !canonicalRequest.empty() && canonicalRequest.size() <= kMaxResponseBytes && call);
-  const auto& policy = storage.qualified_lance_oss_blob_read();
-  require(policy.request_sha256().size() == 32
-      && CRYPTO_memcmp(policy.request_sha256().data(), requestSha256.data(), 32) == 0
-      && policy.scope_sha256() == accepted.exact_revision_scope_sha256());
+  const auto& blob = storage.qualified_lance_oss_blob_read();
+  const auto& selection = storage.qualified_lance_oss_selected_read();
+  const auto& admitted = selected ? selection.metadata_request_sha256() : blob.request_sha256();
+  const auto& scope = selected ? selection.scope_sha256() : blob.scope_sha256();
+  require(admitted.size() == 32
+      && CRYPTO_memcmp(admitted.data(), requestSha256.data(), 32) == 0
+      && scope == accepted.exact_revision_scope_sha256());
   const auto root = accepted.dataset_uri();
-  const auto route = requireQualifiedOssBlobReadRoute(members.front()->revision(),
-      root + "/" + members.front()->relative_path(), accepted.catalog(), root, storage, security.tenant_id());
-  const auto algorithm = policy.server_side_encryption() == pb::OrdinaryOssWritePolicy::AES256
-      ? "AES256" : "KMS";
-  const OssEncryptionPolicy encryption(algorithm, policy.kms_key_id());
+  const auto path = root + "/" + members.front()->relative_path();
+  const auto route = selected
+      ? requireQualifiedOssSelectedReadRoute(members.front()->revision(), path, accepted.catalog(), root,
+            storage, security.tenant_id(), requestSha256, true)
+      : requireQualifiedOssBlobReadRoute(members.front()->revision(), path, accepted.catalog(), root,
+            storage, security.tenant_id());
+  const auto mode = selected ? selection.server_side_encryption() : blob.server_side_encryption();
+  const auto algorithm = mode == pb::OrdinaryOssWritePolicy::AES256 ? "AES256" : "KMS";
+  const OssEncryptionPolicy encryption(algorithm, selected ? selection.kms_key_id() : blob.kms_key_id());
   const auto session = std::make_shared<const OssProviderSession>(route, storage);
   const auto budget = std::make_shared<TaskObjectReadBudget>(readBytes);
   const auto calls = std::make_shared<std::atomic_uint32_t>(kMaxOriginalBackendCalls);
@@ -108,15 +117,20 @@ std::string runQualifiedOssBlobRead(
       1, kExactReadRangeBytes);
   ResponseBuffer buffer;
   try {
-    LanceOriginalReadOwners owners(LanceOriginalReadOwners::OssBlobReadTag{}, accepted, members, storage,
-        security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
-        [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
-          const auto& revision = receipt.revision();
-          auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
-              revision.size_bytes(), encryption);
-          return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
-        });
-    auto slots = owners.slots();
+    const auto factory = [session, root, encryption, calls](const pb::LanceReadObjectReceipt& receipt) {
+      const auto& revision = receipt.revision();
+      auto reader = session->openVersion(root + "/" + receipt.relative_path(), revision.version_id(),
+          revision.size_bytes(), encryption);
+      return std::make_unique<BoundedOriginalOssReader>(std::move(reader), calls);
+    };
+    auto owners = selected
+        ? std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssSelectedReadTag{}, accepted,
+              members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
+              factory, requestSha256, true)
+        : std::make_unique<LanceOriginalReadOwners>(LanceOriginalReadOwners::OssBlobReadTag{}, accepted,
+              members, storage, security.tenant_id(), lease, deadlineEpochMs, StorageReadLease::Deadline::max(),
+              factory);
+    auto slots = owners->slots();
     const auto result = call(reinterpret_cast<const uint8_t*>(canonicalRequest.data()), canonicalRequest.size(),
         slots.data(), slots.size(), &buffer.value);
     require(result == 0 && buffer.value.data && buffer.value.len > 0 && buffer.value.len <= kMaxResponseBytes);
@@ -130,6 +144,26 @@ std::string runQualifiedOssBlobRead(
   if (requestedBytes) *requestedBytes = budget->requestedBytes();
   return {reinterpret_cast<const char*>(buffer.value.data), buffer.value.len};
 #endif
+}
+
+std::string runQualifiedOssBlobRead(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
+    uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
+  return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
+      requestSha256, localStorage, call, requestedBytes, false);
+}
+
+std::string runQualifiedOssSelectedMetadata(
+    const protocol::v2::AcceptedSourceSnapshotRef& accepted,
+    std::span<const protocol::v2::LanceReadObjectReceipt* const> members,
+    const protocol::v2::SecurityContext& security, uint64_t deadlineEpochMs,
+    uint64_t readBytes, std::string_view canonicalRequest, std::string_view requestSha256,
+    const std::string& localStorage, const OssBlobJoinedCall& call, uint64_t* requestedBytes) {
+  return runOriginalJoinedOssRead(accepted, members, security, deadlineEpochMs, readBytes, canonicalRequest,
+      requestSha256, localStorage, call, requestedBytes, true);
 }
 
 std::string runQualifiedOssBlobCandidate(const protocol::v2::LanceBlobCandidateObserveRequest& request,

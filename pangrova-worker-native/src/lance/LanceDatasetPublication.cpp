@@ -557,6 +557,16 @@ proto::CleanupSourceObjectsResult LanceDatasetPublication::cleanupObjects(
   validateKnownFields(result); return result;
 }
 
+namespace {
+void requireOssSelectedMetadataOwner(const proto::LanceOssSelectedPartitionPlanOwner& owner) {
+  require(text(owner.execution_id()) && owner.has_execution_owner()
+      && text(owner.execution_owner().owner_id()) && text(owner.execution_owner().owner_incarnation())
+      && owner.execution_owner().fencing_token() > 0 && owner.control_epoch() > 0
+      && text(owner.worker_id()) && owner.has_worker() && text(owner.worker().admission_domain_id())
+      && text(owner.worker().incarnation_id()), "Original OSS Dataset requires its registered read owner");
+}
+}  // namespace
+
 proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead(
     const proto::DatasetPlanPartitionReadRequest& request, const std::string& storageBinding) {
   validateKnownFields(request);
@@ -594,7 +604,19 @@ proto::DatasetPlanPartitionReadResult LanceDatasetPublication::planPartitionRead
   const auto bytes = canonical(request);
   proto::DatasetPlanPartitionReadResult result;
   bool parsed = false;
-  if (request.has_original_oss_blob_owner()) {
+  if (request.has_original_oss_selected_owner()) {
+    require(!blob && !request.has_original_oss_blob_owner() && accepted.dataset_uri().starts_with("oss://"),
+        "Original OSS Dataset plan requires its independent non-Blob projection");
+    requireOssSelectedMetadataOwner(request.original_oss_selected_owner());
+    const std::vector<const proto::LanceReadObjectReceipt*> members{&receipts.manifest()};
+    const auto response = runQualifiedOssSelectedMetadata(accepted, members, request.security(),
+        request.deadline_epoch_ms(), request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding,
+        [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+          if (count != 1) return int32_t{-1};
+          return lance_ffi_plan_oss_selected_manifest_from_joined(input, len, owners, output);
+        });
+    parsed = result.ParseFromString(response);
+  } else if (request.has_original_oss_blob_owner()) {
     const auto& owner = request.original_oss_blob_owner();
     require(blob && accepted.dataset_uri().starts_with("oss://") && text(owner.execution_id())
         && owner.has_execution_owner() && owner.execution_owner().fencing_token() > 0
@@ -684,7 +706,24 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   const auto bytes = canonical(request);
   proto::DatasetScanPartitionsResult result;
   bool parsed = false;
-  if (request.has_original_oss_blob_owner()) {
+  if (request.has_original_oss_selected_owner()) {
+    require(retained && !request.has_original_oss_blob_owner() && !request.include_original_fields()
+        && accepted.dataset_uri().starts_with("oss://")
+        && (request.has_cursor() || request.after_partition_id() == 0)
+        && request.after_partition_id() < std::numeric_limits<uint32_t>::max(),
+        "Original OSS Dataset scan requires its independent bounded manifest page");
+    requireOssSelectedMetadataOwner(request.original_oss_selected_owner());
+    const std::vector<const proto::LanceReadObjectReceipt*> members{&request.retained_manifest()};
+    uint64_t consumed = 0;
+    const auto response = runQualifiedOssSelectedMetadata(accepted, members, request.security(),
+        request.deadline_epoch_ms(), request.metadata_budget_bytes(), bytes, sha256(bytes), storageBinding,
+        [](const uint8_t* input, size_t len, LanceCJoinedReadOwner* owners, size_t count, LanceCBuffer* output) {
+          if (count != 1) return int32_t{-1};
+          return lance_ffi_scan_oss_selected_manifest_from_joined(input, len, owners, output);
+        }, &consumed);
+    parsed = result.ParseFromString(response) && !result.has_retained_metadata_read_bytes();
+    if (parsed) result.set_retained_metadata_read_bytes(consumed);
+  } else if (request.has_original_oss_blob_owner()) {
     const auto& owner = request.original_oss_blob_owner();
     require(retained && accepted.dataset_uri().starts_with("oss://") && request.page_size() == 1
         && text(owner.execution_id()) && owner.has_execution_owner() && owner.execution_owner().fencing_token() > 0

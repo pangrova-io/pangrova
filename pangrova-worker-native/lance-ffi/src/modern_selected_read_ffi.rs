@@ -15,12 +15,13 @@ use crate::{
         LancePartitionReadReceipts, LanceScalarIndexReadPlanRequest, LanceScalarIndexReadPlanResult,
         LanceOfficialIndexReadPlanRequest, LanceOfficialIndexReadPlanResult,
         LanceOfficialIndexReadSelection,
-        lance_official_index_query::Operation,
+        exact_object_revision_ref::Provider, lance_official_index_query::Operation,
         LanceScalarIndexReadSelection, ScanPartitionDetail},
     exact_object::ExactObject,
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner},
         JoinedReadTask, JOINED_RANGE_BYTES},
-    managed_reference::{exact_digest32 as digest32, exact_managed_root, original_managed_object as original_object,
+    managed_reference::{exact_digest32 as digest32, exact_managed_root, exact_managed_oss_root,
+        original_managed_object as original_object, original_managed_object_for,
         require_original_manifest, OriginalManagedObject as OriginalObject, remaining_commit_time,
         lance_object_membership_digest as membership_digest},
     modern_read::scalar_index_control::official::decode_spec,
@@ -200,13 +201,17 @@ fn require_projection(projection: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8]) -> Result<Selection> {
+fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8], provider: Provider) -> Result<Selection> {
     let partition = ScanPartitionDetail::decode(bytes).map_err(|_| "Malformed original selected partition")?;
     if partition.encode_to_vec().as_slice() != bytes {
         return Err("Selected partition bytes are not canonical".into());
     }
     let accepted = partition.accepted_snapshot.as_ref().ok_or("Missing original accepted snapshot")?;
-    let root = exact_managed_root(accepted)?;
+    let root = match provider {
+        Provider::S3 => exact_managed_root(accepted)?,
+        Provider::Oss => exact_managed_oss_root(accepted)?,
+        _ => return Err("Selected partition requires an explicitly qualified provider".into()),
+    };
     let receipts = partition.exact_read_receipts.as_ref().ok_or("Missing original selected receipts")?;
     let scope = accepted.exact_revision_scope_sha256.as_slice();
     if scope.len() != 32 || accepted.size_bytes > task.metadata_bytes
@@ -222,7 +227,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8]) -> Result<Selec
     }
     require_projection(&receipts.physical_projection)?;
     let original_manifest = receipts.manifest.as_ref().ok_or("Missing original manifest receipt")?;
-    let manifest = original_object(&root, scope, original_manifest)?;
+    let manifest = original_managed_object_for(&root, scope, original_manifest, provider)?;
     require_original_manifest(accepted, original_manifest, &manifest)?;
     let mut objects = Vec::with_capacity(receipts.objects.len());
     let mut previous: Option<&str> = None;
@@ -233,7 +238,7 @@ fn decode_selection(task: &LanceCSelectedReadTask, bytes: &[u8]) -> Result<Selec
         if previous.is_some_and(|value| value >= receipt.relative_path.as_str()) {
             return Err("Selected receipt keys must be unique and originally ordered".into());
         }
-        let object = original_object(&root, scope, receipt)?;
+        let object = original_managed_object_for(&root, scope, receipt, provider)?;
         if object.path == manifest.path {
             return Err("Selected data receipt repeats its accepted manifest".into());
         }
@@ -300,6 +305,22 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_open(
     task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
     owners: *mut LanceCJoinedReadOwner, owner_count: usize,
 ) -> *mut LanceCSelectedPartition {
+    unsafe { open_original_selected_partition(task, bytes, len, owners, owner_count, Provider::S3) }
+}
+
+/// Separate entry point reachable only through the original qualified Native OSS Dataset owner.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_selected_oss_partition_open(
+    task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize,
+) -> *mut LanceCSelectedPartition {
+    unsafe { open_original_selected_partition(task, bytes, len, owners, owner_count, Provider::Oss) }
+}
+
+unsafe fn open_original_selected_partition(
+    task: *mut LanceCSelectedReadTask, bytes: *const u8, len: usize,
+    owners: *mut LanceCJoinedReadOwner, owner_count: usize, provider: Provider,
+) -> *mut LanceCSelectedPartition {
     ffi(ptr::null_mut(), || {
         let task = unsafe { task.as_ref() }.ok_or("Missing original Native selected task")?;
         remaining_commit_time(task.deadline)?;
@@ -309,7 +330,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_selected_partition_open(
         {
             return Err("Missing bounded original partition/callback selection".into());
         }
-        let selected = decode_selection(task, unsafe { std::slice::from_raw_parts(bytes, len) })?;
+        let selected = decode_selection(task, unsafe { std::slice::from_raw_parts(bytes, len) }, provider)?;
         if owner_count != selected.objects.len() + 1 {
             return Err("Selected callback cohort differs from its original receipt count".into());
         }

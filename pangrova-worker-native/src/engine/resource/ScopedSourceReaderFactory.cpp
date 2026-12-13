@@ -1,7 +1,10 @@
 #include "engine/resource/ScopedSourceReaderFactory.h"
 
+#include "engine/resource/ExactObjectRoute.h"
+
 #ifdef PANGROVA_LINK_OSS_READER
 #include "engine/resource/oss/OssScopedVersionReader.h"
+#include "engine/resource/oss/OssProviderSession.h"
 #endif
 #include "engine/resource/s3/S3ScopedVersionReader.h"
 #include "engine/split/ExactSourceIdentity.h"
@@ -68,6 +71,39 @@ std::unique_ptr<ScopedObjectVersionReader> openScopedPaimonDeletionVectorReader(
   }
 #endif
   throw std::invalid_argument("Retained Paimon MOW vector provider is not qualified");
+}
+
+ScopedLanceOssReaderFactory makeScopedLanceOssSelectedReader(
+    const protocol::v2::ScanPartitionDetail& partition,
+    std::shared_ptr<const protocol::v2::ObjectStoreExecutionBinding> storage) {
+#ifdef PANGROVA_LINK_OSS_READER
+  if (!storage || !partition.has_accepted_snapshot() || !partition.has_exact_read_receipts()
+      || !partition.exact_read_receipts().has_manifest()) {
+    throw std::invalid_argument("Original OSS Dataset has no admitted exact object roster");
+  }
+  const auto& marker = storage->qualified_lance_oss_selected_read();
+  const auto& accepted = partition.accepted_snapshot();
+  const auto& manifest = partition.exact_read_receipts().manifest();
+  const auto& root = accepted.dataset_uri();
+  const auto route = requireQualifiedOssSelectedReadRoute(manifest.revision(), root + "/" + manifest.relative_path(),
+      accepted.catalog(), root, *storage, storage->tenant_id(), marker.task_sha256(), false);
+  const auto mode = marker.server_side_encryption() == protocol::v2::OrdinaryOssWritePolicy::AES256
+      ? "AES256" : "KMS";
+  auto session = std::make_shared<const OssProviderSession>(route, *storage);
+  const OssEncryptionPolicy policy(mode, marker.kms_key_id());
+  return [session = std::move(session), storage, root, catalog = accepted.catalog(), policy](
+      const protocol::v2::LanceReadObjectReceipt& receipt) {
+    const auto uri = root + "/" + receipt.relative_path();
+    const auto& revision = receipt.revision();
+    (void)requireQualifiedOssSelectedReadRoute(revision, uri, catalog, root, *storage, storage->tenant_id(),
+        storage->qualified_lance_oss_selected_read().task_sha256(), false);
+    return session->openVersion(uri, revision.version_id(), revision.size_bytes(), policy);
+  };
+#else
+  (void)partition;
+  (void)storage;
+  throw std::invalid_argument("Native original OSS Dataset provider is unavailable");
+#endif
 }
 
 }  // namespace pangrova::resource
