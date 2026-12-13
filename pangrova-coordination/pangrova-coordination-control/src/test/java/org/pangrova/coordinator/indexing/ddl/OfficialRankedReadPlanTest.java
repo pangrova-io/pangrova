@@ -23,6 +23,13 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
 import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.coordinator.query.execution.PlanFragmentFixture;
+import org.pangrova.coordinator.query.stage.StageNode;
+import org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.planner.analysis.AuthorizedRelation;
 import org.pangrova.planner.analysis.AuthorizedStageGraph;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
@@ -43,11 +50,14 @@ import org.pangrova.protocol.v2.LanceIvfFlatL2Spec;
 import org.pangrova.protocol.v2.LanceOfficialVectorL2Query;
 import org.pangrova.protocol.v2.LanceUtf8Bm25Spec;
 
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -96,6 +106,43 @@ class OfficialRankedReadPlanTest {
                 .isInstanceOf(AuthorizationDeniedException.class);
         assertThatThrownBy(() -> OfficialRankedReadPlan.bind(relation(original, false), accepted(6), intent()))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void oneStageRetainsTheExactLiveOwnerAndBoundColumns() {
+        var closed = new AtomicBoolean();
+        var session = session(authority(closed));
+        var original = projected(List.of(1, 2), false);
+        var stage = OfficialRankedReadPlan.stage(session, relation(original, false), accepted(5), intent(),
+                PlanFragmentFixture.dummyFragment());
+        var columns = List.of("id", "body", "_score");
+        var compiled = stage.compile(session, columns);
+        assertThat(NativeOfficialIndexReadCodec.inspect(compiled.plan())).isEqualTo(intent());
+        assertThat(stage.bound(session, compiled).operatorBindings()).isEmpty();
+        assertThat(new StageNode(0, stage, 1, "OUTPUT", List.of()).stagePlan()).isSameAs(stage);
+        assertThatThrownBy(() -> new StageNode(1, stage, 1, "OUTPUT", List.of()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> stage.compile(session(authority(new AtomicBoolean())), columns))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> stage.compile(session, List.of("id", "_score")))
+                .isInstanceOf(IllegalArgumentException.class);
+        closed.set(true);
+        assertThatThrownBy(() -> stage.bound(session, compiled)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static QuerySession session(ConnectorQueryAuthority authority) {
+        var actor = new UserIdentity("reader", Set.of(), Map.of(), Instant.EPOCH);
+        return new QuerySession("original-query", Map.of(), actor, "tenant", Optional.empty(),
+                new OtelExecutionTraceContextFactory().capture()).withQueryAuthority(authority);
+    }
+
+    private static ConnectorQueryAuthority authority(AtomicBoolean closed) {
+        return new ConnectorQueryAuthority() {
+            @Override public String queryId() { return "original-query"; }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void requireDrained() {}
+            @Override public ConnectorQueryOperation enterOperation() { return () -> {}; }
+        };
     }
 
     private static AuthorizedRelation relation(Plan original, boolean masked) {

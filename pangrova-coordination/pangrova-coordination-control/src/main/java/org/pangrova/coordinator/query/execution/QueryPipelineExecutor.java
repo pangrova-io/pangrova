@@ -245,6 +245,14 @@ final class QueryPipelineExecutor {
     private AuthorizedRelation compileAuthorizedRelation(String sql, QuerySession session,
             Map<QualifiedTableName, ConnectorReadSelection> selections,
             Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
+        return compileProtectedRelation(sql, session, selections, metadataOnlyDeployments).relation();
+    }
+
+    private record ProtectedRelationCompile(AuthorizedRelation relation, PlannedQuery plan, SqlCompiler compiler) {}
+
+    private ProtectedRelationCompile compileProtectedRelation(String sql, QuerySession session,
+            Map<QualifiedTableName, ConnectorReadSelection> selections,
+            Map<QualifiedTableName, SourceCatalogDeployment> metadataOnlyDeployments) {
         var connectorSession = SessionContextConverter.toConnectorSession(session);
         if (!selections.isEmpty()) {
             connectorSession = PlanningSnapshotSelectors.bindExactSources(connectorSession,
@@ -283,18 +291,27 @@ final class QueryPipelineExecutor {
         PlannedQuery plan = compiler.optimizeProtectedQuery(protectedResult.plan());
         if (!selections.isEmpty()) requireExactSources(plan, selections);
         byte[] bytes = plan.serializeValidated(compiler);
-        return new AuthorizedRelation(bytes, plan.splitSources(), plan.columnNames(),
+        var relation = new AuthorizedRelation(bytes, plan.splitSources(), plan.columnNames(),
                 plan.queryOutputColumnTypeNames(), plan.effectivePlanDigest(),
                 plan.isSplitIndependent(), CompiledScanSchemas.extract(bytes), protectedResult.policies(),
                 plan.serializeAuthorizedStageGraph(compiler, 0));
+        return new ProtectedRelationCompile(relation, plan, compiler);
     }
 
-    org.pangrova.protocol.execution.BoundExecutionPlan compileAuthorizedOfficialRankedRead(
+    record RankedReadCompile(org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.LiveStage stage,
+            SqlCompiler compiler) {}
+
+    RankedReadCompile prepareOfficialRankedRead(
             String sql, QuerySession session, QualifiedTableName table, ConnectorReadSelection selected,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
             org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
+        requireAuthorizedSession(session);
+        if (catalogRegistry == null || !session.sourceIncrementalRanges().isEmpty()) {
+            throw new IllegalArgumentException("Official ranked read requires a complete physical source snapshot");
+        }
         var owner = session.queryAuthority().orElseThrow();
         try (var operation = owner.enterOperation()) {
+            var visibleDeployments = selectedDeployments(session, java.util.Set.of(table), Map.of());
             if (!owner.queryId().equals(session.queryId()) || !accepted.tenant().equals(session.tenantId())) {
                 throw new IllegalArgumentException("Official ranked snapshot differs from the authenticated owner");
             }
@@ -307,10 +324,19 @@ final class QueryPipelineExecutor {
             if (!accepted.deployment().equals(deployment)) {
                 throw new IllegalArgumentException("Official ranked snapshot differs from the admitted catalog");
             }
-            var relation = compileSelectedAuthorizedRelation(sql, session, Map.of(table, selected),
-                    Map.of());
-            var bound = org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.bind(relation, accepted, intent);
-            return new org.pangrova.protocol.execution.BoundExecutionPlan(bound.toByteArray(), java.util.List.of());
+            var original = compileProtectedRelation(sql, session, Map.of(table, selected), Map.of());
+            if (!visibleDeployments.equals(selectedDeployments(session, java.util.Set.of(table), Map.of()))
+                    || owner.isClosed()) {
+                throw new IllegalStateException("Official ranked read lost its current owner or catalog deployment");
+            }
+            var topology = original.plan().fragment(1);
+            if (topology.stages().size() != 1 || !topology.transfers().isEmpty()
+                    || !topology.runtimeFilters().isEmpty()) {
+                throw new IllegalArgumentException("Official ranked read requires one unfiltered output stage");
+            }
+            var stage = org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.stage(
+                    session, original.relation(), accepted, intent, topology.stages().get(0).fragment());
+            return new RankedReadCompile(stage, original.compiler());
         }
     }
 

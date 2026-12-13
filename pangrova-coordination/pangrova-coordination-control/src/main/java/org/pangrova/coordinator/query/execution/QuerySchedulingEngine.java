@@ -127,6 +127,28 @@ final class QuerySchedulingEngine {
         return deps.dagEngine();
     }
 
+    /** Schedules one original ranked read through the ordinary live output stage and completion owner. */
+    CompletionStage<DispatchResult> startOfficialRankedRead(QueryStateMachine state, QuerySession session,
+            QueryPipelineExecutor.RankedReadCompile compiled) {
+        if (!state.hasJournalOwnership() || state.journalGrant() == null
+                || !state.journalGrant().executionId().equals(session.queryId())) {
+            throw new IllegalStateException("Private ranked read lacks its original admitted query grant");
+        }
+        if (!state.tryTransition(QueryState.SCHEDULING)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        var root = new org.pangrova.coordinator.query.stage.StageNode(
+                0, compiled.stage(), 1, "OUTPUT", List.of());
+        var dag = StageDAG.fromNodes(List.of(root), Map.of(), List.of()).withStages(session.queryId());
+        registerStageListeners(dag, state);
+        state.markReadOnlyTaskExecution();
+        return deps.dagEngine().start(session, dag, compiled.compiler(), deps.workerSelector(),
+                deps.dagDispatchTimeoutMs(), QueryExecutionScope.readOnly(session), result -> {
+                    state.setResultEndpoint(result.resultEndpoint());
+                    state.tryTransition(QueryState.RUNNING);
+                });
+    }
+
     // ── Main dispatch entry point ──
 
     CompletionStage<DispatchResult> startQuery(QueryStateMachine sm, QuerySession session,

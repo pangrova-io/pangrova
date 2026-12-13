@@ -207,14 +207,27 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 session, selections, metadataOnlyDeployments);
     }
 
-    /** Compiles only the trusted original ranked declaration; does not grant a read pin or dispatch work. */
+    /** Compiles and dispatches a private ranked read under the original query journal owner. */
     @org.pangrova.common.api.annotation.Internal
-    public org.pangrova.protocol.execution.BoundExecutionPlan compileAuthorizedOfficialRankedRead(
+    public CompletionStage<QueryDispatchOutcome> startOfficialRankedRead(QueryStateMachine state,
             String sql, QuerySession session, org.pangrova.connector.api.metadata.table.QualifiedTableName table,
             org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
             org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
-        return pipelineExecutor.compileAuthorizedOfficialRankedRead(sql, session, table, selected, accepted, intent);
+        if (!state.hasJournalOwnership() || state.journalGrant() == null
+                || !state.journalGrant().executionId().equals(session.queryId())) {
+            throw new IllegalStateException("Private ranked read requires the original admitted query");
+        }
+        var authorized = bindConnectorAuthority(state, session);
+        if (!state.tryTransition(org.pangrova.query.api.enums.QueryState.PLANNING)) {
+            return java.util.concurrent.CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+        }
+        return trackExecution(session.queryId(), () -> {
+            var compiled = pipelineExecutor.prepareOfficialRankedRead(
+                    sql, authorized, table, selected, accepted, intent);
+            lineageCapture.captureDeclaredColumnNames(session.queryId(), compiled.stage().queryOutputColumns());
+            return schedulingEngine.startOfficialRankedRead(state, authorized, compiled);
+        }).thenApply(ignored -> dispatchOutcome(state));
     }
 
     /** Compiles and schedules a parsed DML statement under the admitted authority. */

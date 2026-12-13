@@ -4,6 +4,7 @@ import org.pangrova.execution.authority.MaterializationScanScope;
 import java.util.Optional;
 import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.coordinator.query.execution.split.QuerySplit;
+import org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan;
 import org.pangrova.connector.api.enums.FileGranularity;
 
 import java.util.List;
@@ -78,6 +79,17 @@ public final class StageSplitFetcher {
                     "Durable stage allocations require the current exact persisted partition gate");
         }
         Map<String, Long> overrides = snapshotOverrides == null ? Map.of() : Map.copyOf(snapshotOverrides);
+        if (plan.stagePlan() instanceof OfficialRankedReadPlan.LiveStage ranked) {
+            if (!overrides.isEmpty() || writeMode != null || filter != null || materialization.isPresent()
+                    || fileGranularity != FileGranularity.WHOLE_OBJECT) {
+                throw new IllegalStateException("Private ranked read requires all original source objects");
+            }
+            var sourcePlan = ranked.prepareSources(session);
+            var original = SplitFetcher.fetchSplitsWithFilePaths(sourcePlan.descriptors(), catalogRegistry,
+                    Map.of(), ranked.requireLiveFragment().queryOutputColumns(), session, fileGranularity);
+            sourcePlan.requireCurrent();
+            return new FetchedSplits(original, sourcePlan, false);
+        }
         var fragment = plan.stagePlan().requireLiveFragment();
         var sourcePlan = fragment.prepareSplitSources();
         var sources = sourcePlan.descriptors();

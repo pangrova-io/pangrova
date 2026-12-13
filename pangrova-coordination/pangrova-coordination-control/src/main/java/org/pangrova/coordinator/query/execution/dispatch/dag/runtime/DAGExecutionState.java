@@ -3,6 +3,7 @@ package org.pangrova.coordinator.query.execution.dispatch.dag.runtime;
 import com.google.protobuf.ByteString;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.execution.task.DispatchResult;
+import org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan;
 import org.pangrova.execution.task.StageDispatchRecord;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableStageRuntime;
@@ -107,6 +108,13 @@ public record DAGExecutionState(StageExecutionContext execution, StageDAG dag, S
         List<String> columns = plan.stagePlan().fieldNames();
         if (dag.findDownstreamEdge(plan.stageId()) == null && !preOptColumnNames.isEmpty()) {
             columns = List.copyOf(preOptColumnNames);
+        }
+        if (plan.stagePlan() instanceof OfficialRankedReadPlan.LiveStage ranked) {
+            if (durable != null || context == null || context.writeConfig() != null
+                    || !dag.stageEdges().isEmpty() || dag.stages().size() != 1) {
+                throw new IllegalStateException("Private ranked read requires one original live output stage");
+            }
+            return ranked.compile(session(), columns);
         }
         var fragment = plan.stagePlan().requireLiveFragment();
         var text = LiveFullTextProducer.requirement(fragment, context);
