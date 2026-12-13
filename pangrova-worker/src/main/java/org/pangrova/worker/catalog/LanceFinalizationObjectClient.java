@@ -7,21 +7,18 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceCompactionStageExchange;
 import org.pangrova.protocol.catalog.LanceCompactionStageExchange.Operation;
 import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Output;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Recorded;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Session;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Slot;
 
-import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -37,33 +34,29 @@ public final class LanceFinalizationObjectClient {
 
     /** The producer still uses its own admitted provider and the original bounded readback accounting. */
     public CatalogLanceFinalizationOwner.Produce producer(LanceCompactionFinalCommand locator,
-            FinalizationDispatch dispatch, FinalIdentity identity, ObjectStoreAccessor accessor,
+            LanceFinalizationPlanContext.Expected context, ObjectStoreAccessor accessor,
             ObjectLocation location, Runnable current) {
-        requireOriginal(locator, dispatch, identity, Role.PRODUCER);
+        requireOriginal(locator, context, Role.PRODUCER);
         var objects = new RemoteObjects(locator, current);
-        var original = new LanceCompactionFinalTransfer.OriginalSlots(identity, objects, objects::inventory);
+        var original = new LanceCompactionFinalTransfer.OriginalSlots(context.identity(), objects, objects::inventory);
         return CatalogLanceFinalizationOwner.Produce.original(original, accessor, location, current);
     }
 
     /** The observer receives only the independently verified immutable original pair. */
     public CatalogLanceFinalizationOwner.Observe observer(LanceCompactionFinalCommand locator,
-            FinalizationDispatch dispatch, FinalIdentity identity, Runnable current) {
-        requireOriginal(locator, dispatch, identity, Role.OBSERVER);
+            LanceFinalizationPlanContext.Expected context, Runnable current) {
+        requireOriginal(locator, context, Role.OBSERVER);
         var objects = new RemoteObjects(locator, current);
-        var key = dispatch.request().key();
-        var plan = LanceFinalizationReadPlan.from(dispatch.admission());
         return new CatalogLanceFinalizationOwner.Observe(() -> LanceCompactionAuthority.reopenObservedMetadata(
-                key, plan, identity, objects::requireActive, objects::verifiedOutputs));
+                context.request().key(), context.readPlan(), context.identity(), objects::requireActive,
+                objects::verifiedOutputs));
     }
 
-    private static void requireOriginal(LanceCompactionFinalCommand locator, FinalizationDispatch dispatch,
-            FinalIdentity identity, Role role) {
-        var reservation = dispatch.reservation();
-        var started = Instant.ofEpochSecond(0, identity.timestampEpochNanos());
-        if (locator.role() != role || dispatch.lease().role() != role
-                || !locator.run().equals(identity.transactionId())
-                || !locator.intentSha256().equals(identity.intentSha256())
-                || !identity.equals(FinalIdentity.from(reservation, started))) {
+    private static void requireOriginal(LanceCompactionFinalCommand locator,
+            LanceFinalizationPlanContext.Expected context, Role role) {
+        locator.requireOriginal(context.role().assignment().role(), context.role().invocation());
+        if (locator.role() != role || !locator.run().equals(context.identity().transactionId())
+                || !locator.intentSha256().equals(context.identity().intentSha256())) {
             throw new IllegalArgumentException("Final metadata session differs from its original assigned role");
         }
     }

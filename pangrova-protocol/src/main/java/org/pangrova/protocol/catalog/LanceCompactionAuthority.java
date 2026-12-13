@@ -588,7 +588,8 @@ public interface LanceCompactionAuthority {
             }
         }
 
-        private static boolean isExactAcceptedSource(SourceSnapshot source) {
+        /** Validates that the accepted snapshot is the exact physical identity of its catalog row. */
+        static boolean isExactAcceptedSource(SourceSnapshot source) {
             var table = source.table();
             var reference = source.reference();
             return table.version() > 0 && reference.tenant().equals(table.key().tenant())

@@ -8,15 +8,12 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationTaskExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationSourceExchange;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.StageSource;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
-import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;
@@ -38,17 +35,15 @@ public final class LanceFinalizationTaskClient {
     }
 
     /** Worker-local source/transfer inputs deliberately carry no journal seal. */
-    public record LocalRole(FinalizationDispatch dispatch, FinalIdentity identity, SourcePrepareInvocation invocation,
+    public record LocalRole(LanceFinalizationPlanContext.Expected context,
             CatalogLanceFinalizationOwner.Completion completion,
             Supplier<StageSource> originalSource, Runnable requireLiveRegistration) {
         public LocalRole {
-            Objects.requireNonNull(dispatch);
-            Objects.requireNonNull(identity);
-            Objects.requireNonNull(invocation);
+            Objects.requireNonNull(context);
             Objects.requireNonNull(completion);
             Objects.requireNonNull(originalSource);
             Objects.requireNonNull(requireLiveRegistration);
-            CatalogLanceFinalizationOwner.requireRole(dispatch, completion);
+            CatalogLanceFinalizationOwner.requireRole(context.role().assignment().role(), completion);
         }
     }
 
@@ -124,14 +119,14 @@ public final class LanceFinalizationTaskClient {
         return (certificate, locator) -> {
             var expected = readOriginalContext(channel, locator);
             var source = local.open(certificate, expected);
-            var dispatch = expected.bind(source.source());
+            expected.requireLocalSource(source.source());
             var current = source.requireLiveRegistration();
             current.run();
             CatalogLanceFinalizationOwner.Completion completion = locator.role() == Role.PRODUCER
-                    ? objects.producer(locator, dispatch, expected.identity(), source.accessor(),
+                    ? objects.producer(locator, expected, source.accessor(),
                             source.location(), current)
-                    : objects.observer(locator, dispatch, expected.identity(), current);
-            return new LocalRole(dispatch, expected.identity(), expected.role().invocation(), completion, () -> {
+                    : objects.observer(locator, expected, current);
+            return new LocalRole(expected, completion, () -> {
                 try {
                     return readOriginalSource(channel, locator, expected);
                 } catch (IOException failure) {
@@ -155,8 +150,9 @@ public final class LanceFinalizationTaskClient {
         Objects.requireNonNull(resolver);
         return (certificate, locator) -> {
             var original = resolver.resolve(certificate, locator);
-            var assignment = original.dispatch().lease();
-            locator.requireOriginal(assignment.role(), original.invocation());
+            var context = original.context();
+            var assignment = context.role().assignment();
+            locator.requireOriginal(assignment.role(), context.role().invocation());
             original.requireLiveRegistration().run();
             var seal = readSeal(channel, locator, assignment);
             original.requireLiveRegistration().run();
@@ -169,10 +165,9 @@ public final class LanceFinalizationTaskClient {
                     throw new UncheckedIOException(failure);
                 }
             };
-            return new CatalogLanceFinalizationOwner.Issued(original.dispatch(), original.identity(),
-                    original.invocation(), seal,
-                    new LanceFinalizationStageFeed(locator, original.dispatch().admission().plan(),
-                            call -> readOriginalSettlement(channel, call, original.dispatch().admission().plan())),
+            return new CatalogLanceFinalizationOwner.Issued(context, seal,
+                    new LanceFinalizationStageFeed(locator, context.plan(),
+                            call -> readOriginalSettlement(channel, call, context.plan())),
                     original.completion(), original.originalSource(),
                     original.requireLiveRegistration(), requireDurable);
         };

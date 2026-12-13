@@ -606,7 +606,7 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 var state = authority.load(request.key()).orElseThrow(
                         () -> new IllegalStateException("Original Lance Worker source is unavailable"));
                 var source = authority.snapshot(state);
-                expected.bind(source);
+                expected.requireLocalSource(source);
                 var storage = NativeStorageScopeResolver.create(request.catalog(), request.tenant(),
                         exposed.resolved());
                 var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.encode(
