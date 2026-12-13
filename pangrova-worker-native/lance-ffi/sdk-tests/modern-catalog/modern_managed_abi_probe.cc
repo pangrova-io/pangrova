@@ -245,6 +245,43 @@ void verify_selected(const std::filesystem::path& root) {
       std::numeric_limits<int64_t>::min(), "Arrow output lost ownership after selected cursor closed");
 }
 
+// Qualification-only canonical protobuf writer for the original output receipt.
+void write_varint(std::vector<uint8_t>& bytes, uint64_t value) {
+  while (value >= 128) {
+    bytes.push_back(static_cast<uint8_t>(value & 127) | 128);
+    value >>= 7;
+  }
+  bytes.push_back(static_cast<uint8_t>(value));
+}
+template <class Bytes>
+void write_blob(std::vector<uint8_t>& bytes, uint8_t tag, const Bytes& value) {
+  bytes.push_back(tag);
+  write_varint(bytes, std::size(value));
+  bytes.insert(bytes.end(), std::begin(value), std::end(value));
+}
+std::vector<uint8_t> settled_receipt(const LanceCOrdinaryRewriteOutput& output, bool oss) {
+  const std::string relative(reinterpret_cast<const char*>(output.path), output.path_len);
+  // These are the exact retained namespace fixtures emitted by the official Rust SDK test.
+  const std::array<uint8_t, 32> s3_scope{0x56, 0xaa, 0xf9, 0x5b, 0x68, 0x11, 0xe8, 0x3b,
+      0x88, 0xdb, 0xb1, 0xda, 0xd2, 0x73, 0xdc, 0xa2, 0x9b, 0x8f, 0x86, 0x58,
+      0x25, 0xea, 0x43, 0x3b, 0xe3, 0x04, 0x9c, 0x6b, 0x9a, 0x46, 0x80, 0x4c};
+  auto scope = s3_scope;
+  if (oss) scope.fill(0x6e);
+  std::vector<uint8_t> revision{8, static_cast<uint8_t>(oss ? 2 : 1)};
+  write_blob(revision, 18, scope);
+  write_blob(revision, 26, "warehouse/table.lance/" + relative);
+  write_blob(revision, 34, kOriginalVersion);
+  revision.push_back(40);
+  write_varint(revision, output.bytes);
+  std::vector<uint8_t> digest{8, 1};
+  write_blob(digest, 18, output.sha256);
+  std::vector<uint8_t> receipt;
+  write_blob(receipt, 10, relative);
+  write_blob(receipt, 18, revision);
+  write_blob(receipt, 26, digest);
+  return receipt;
+}
+
 // A distinct private ordinary maintenance consumer of the same linked archive.
 // The real source was created by the pinned Rust SDK fixture, not handcrafted
 // fragment metadata. Two owner cohorts independently reopen the original plan.
@@ -359,6 +396,73 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
   require(total > 0 && lance_ffi_ordinary_rewrite_close(worker.release()) == 0 && closed.load() == 2 * count,
       "Original rewrite output/source owner did not join");
   require(std::filesystem::is_empty(spill), "Original local rewrite stage was not retired");
+  // Real archive test: the independent final owner reads exact staged bytes retained by the
+  // fixture after the producer retired. A local callback supplies a fixture version, not cloud proof.
+  std::vector<std::vector<std::vector<uint8_t>>> retained;
+  retained.reserve(groups);
+  auto finalizer = open();
+  require(lance_ffi_ordinary_rewrite_begin_readback(finalizer.get(), summary.plan_sha256) == 0,
+      "Cannot start original settled rewrite readback");
+  const std::array<uint8_t, 32> intent{0x43};
+  const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  require(lance_ffi_ordinary_rewrite_prepare_final(finalizer.get(), intent.data(), attempt.data(),
+      static_cast<uint64_t>(timestamp)) != 0, "Incomplete original settlement cannot prepare metadata");
+  size_t staged_receipts = 0;
+  for (size_t ordinal = 0; ordinal < groups; ++ordinal) {
+    auto producer = open();
+    LanceCOrdinaryRewriteGroup group{};
+    auto original_attempt = attempt;
+    original_attempt.back() = static_cast<uint8_t>(ordinal);
+    require(lance_ffi_ordinary_rewrite_group(producer.get(), ordinal, &group) == 0 &&
+        lance_ffi_ordinary_rewrite_stage(producer.get(), &group, original_attempt.data(), spill.c_str(), 8, budget) == 0,
+        "Cannot produce original independently staged SDK group");
+    size_t members = 0;
+    require(lance_ffi_ordinary_rewrite_output_count(producer.get(), &members) == 0 && members >= 2 && members <= 8,
+        "Missing original settled group output inventory");
+    auto& payload = retained.emplace_back();
+    std::vector<std::vector<uint8_t>> wire;
+    for (size_t member = 0; member < members; ++member) {
+      LanceCOrdinaryRewriteOutput output{};
+      require(lance_ffi_ordinary_rewrite_output(producer.get(), member, &output) == 0 &&
+          output.path_len > 0 && output.path_len <= sizeof(output.path) && output.bytes <= budget,
+          "Invalid original settled object descriptor");
+      auto& data = payload.emplace_back(static_cast<size_t>(output.bytes));
+      for (size_t offset = 0; offset < data.size();) {
+        const auto extent = std::min(chunk.size(), data.size() - offset);
+        require(lance_ffi_ordinary_rewrite_read(producer.get(), member, offset, data.data() + offset, extent) == 0,
+            "Cannot retain actual published output bytes in fixture");
+        offset += extent;
+      }
+      wire.push_back(settled_receipt(output, oss));
+    }
+    require(lance_ffi_ordinary_rewrite_close(producer.release()) == 0 && std::filesystem::is_empty(spill),
+        "Original producer must retire before independent readback");
+    std::vector<LanceCRewriteBytes> refs;
+    for (const auto& receipt : wire) refs.push_back({receipt.data(), receipt.size()});
+    SelectedSlots slots(payload, closed);
+    require(lance_ffi_ordinary_rewrite_reopen_stage(finalizer.get(), &group, original_attempt.data(),
+        refs.data(), slots.value.data(), members, 8, budget) == 0, "Original retained stage readback failed");
+    staged_receipts += members;
+  }
+  require(lance_ffi_ordinary_rewrite_prepare_final(finalizer.get(), intent.data(), attempt.data(),
+      static_cast<uint64_t>(timestamp)) == 0, "Official SDK final metadata preparation failed");
+  for (size_t index = 0; index < 2; ++index) {
+    LanceCOrdinaryRewriteOutput output{};
+    require(lance_ffi_ordinary_rewrite_final_output(finalizer.get(), index, &output) == 0 &&
+        output.bytes > 0 && output.bytes <= budget, "Missing bounded original final metadata");
+    const std::string path(reinterpret_cast<const char*>(output.path), output.path_len);
+    require(index == 0 ? path.starts_with("_pangrova/prepared/") : path.starts_with("_transactions/"),
+        "Final metadata is not in its original reservation domain");
+    const auto bytes_to_read = static_cast<size_t>(std::min<uint64_t>(chunk.size(), output.bytes));
+    require(lance_ffi_ordinary_rewrite_final_read(finalizer.get(), index, 0, chunk.data(), bytes_to_read) == 0,
+        "Cannot stream frozen original final metadata");
+    require(lance_ffi_ordinary_rewrite_final_read(finalizer.get(), index, output.bytes, chunk.data(), 1) != 0,
+        "Final metadata read must reject bytes beyond the original extent");
+  }
+  require(lance_ffi_ordinary_rewrite_close(finalizer.release()) == 0 &&
+      closed.load() == (3 + groups) * count + staged_receipts,
+      "Original readback must join each source and staged object owner exactly once");
   std::cout << "Official ordinary rewrite ABI40: replan " << groups << " groups, streamed " << output_count
       << " closed members / " << total << " bytes, joined " << closed.load() << " exact source owners\n";
 }

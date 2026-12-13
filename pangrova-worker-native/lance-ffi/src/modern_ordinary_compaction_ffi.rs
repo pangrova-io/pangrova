@@ -11,14 +11,16 @@ use tokio::runtime::Runtime;
 use crate::{
     canonical::pangrova::protocol::v2::{exact_object_revision_ref::Provider,
         AcceptedSourceSnapshotRef, LanceReadObjectReceipt},
-    exact_object::ExactObject,
+    exact_object::{ExactObject, MetadataReadBudget},
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
     managed_reference::{exact_digest32, exact_managed_oss_root, exact_managed_root, original_managed_object_for,
         require_original_manifest,
         remaining_commit_time, lance_object_membership_digest, OriginalManagedObject},
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES, MAX_PARTITION_REQUIREMENTS,
-        ordinary_compaction::{OrdinaryCompactionPlan, OrdinaryRewriteStage, ordinary_rewrite_result_relative}},
+        ordinary_compaction::{OrdinaryCompactionPlan, OrdinaryRewriteReceipt, OrdinaryRewriteStage,
+            ReopenedOrdinaryRewriteStage, ordinary_rewrite_result_relative}},
     modern_read_ffi::{ffi, runtime},
+    modern_snapshot_change::FrozenSnapshotCandidate,
     physical_file::METADATA_BUDGET,
     row_lineage::MAX_PARTITION_ROWS,
 };
@@ -27,6 +29,8 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_SOURCE_WIRE: usize = 2 * 1024 * 1024;
 const MAX_PATH: usize = 2048;
 const OUTPUT_CHUNK: usize = 64 * 1024;
+// The original V306 final metadata reservation allows both objects together up to 8 MiB.
+const FINAL_METADATA_BYTES: u64 = 8 * 1024 * 1024;
 
 #[repr(C)]
 pub(crate) struct LanceCRewriteBytes { pub(crate) data: *const u8, pub(crate) len: usize }
@@ -92,10 +96,25 @@ pub(crate) struct LanceCOrdinaryRewriteOutput {
 
 struct ClosedStage { stage: OrdinaryRewriteStage, result: Option<(Vec<u8>, [u8; 32])> }
 
+struct FinalReadback {
+    stages: Vec<ReopenedOrdinaryRewriteStage>,
+    attempts: HashSet<uuid::Uuid>,
+    metadata: MetadataReadBudget,
+    failed: bool,
+    candidate: Option<FrozenSnapshotCandidate>,
+}
+
+struct OriginalReadRoute {
+    root: object_store::path::Path,
+    scope: Vec<u8>,
+    provider: Provider,
+}
+
 pub(crate) struct LanceCOrdinaryRewriteTask {
     source: Arc<SnapshotReadSession>, plan: OrdinaryCompactionPlan,
     joined: Arc<JoinedReadTask>, runtime: Arc<Runtime>, deadline: u64,
     metadata_bytes: u64, stage: Option<ClosedStage>,
+    route: OriginalReadRoute, readback: Option<FinalReadback>,
 }
 impl LanceCOrdinaryRewriteTask {
     fn active(&self) -> Result<()> {
@@ -185,6 +204,7 @@ unsafe fn open_ordinary_rewrite(
             _ => return Err("Original rewrite requires an admitted immutable remote provider".into()),
         };
         let scope = &accepted.exact_revision_scope_sha256;
+        let route = OriginalReadRoute { root: root.clone(), scope: scope.clone(), provider };
         let manifest = original_managed_object_for(&root, scope, &receipts[0], provider)?;
         require_original_manifest(&accepted, &receipts[0], &manifest)?;
         let expected = unsafe { std::slice::from_raw_parts(complete_digest, 32) };
@@ -225,7 +245,7 @@ unsafe fn open_ordinary_rewrite(
             Err(error) => { runtime.block_on(joined.close()).map_err(|error| error.to_string())?; return Err(error); }
         };
         Ok(Box::into_raw(Box::new(LanceCOrdinaryRewriteTask { source, plan, joined, runtime, deadline,
-            metadata_bytes, stage: None })))
+            metadata_bytes, stage: None, route, readback: None })))
     })
 }
 
@@ -271,7 +291,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_stage(task: *mut Lanc
         let group = unsafe { group.as_ref() }.ok_or("Missing frozen original rewrite group")?;
         task.active()?;
         let ordinal = usize::try_from(group.ordinal).map_err(|_| "Original group ordinal exceeds platform extent")?;
-        if task.stage.is_some() || task.group(ordinal)? != *group || attempt.is_null() || spill.is_null() {
+        if task.stage.is_some() || task.readback.is_some() || task.group(ordinal)? != *group
+            || attempt.is_null() || spill.is_null() {
             return Err("Rewrite stage differs from its frozen original group".into());
         }
         let attempt = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(attempt, 16) }).map_err(|error| error.to_string())?;
@@ -346,6 +367,187 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_read(task: *const Lan
             output.copy_from_slice(&bytes);
         }
         task.active()?; Ok(0)
+    })
+}
+
+/// Select only the private readback branch of the original SDK plan, never a local rewrite stage.
+/// Every later callback must be provided by the original independently verified settled-object owner.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_begin_readback(
+    task: *mut LanceCOrdinaryRewriteTask, plan_sha256: *const u8,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
+        task.active()?;
+        if plan_sha256.is_null() || task.stage.is_some() || task.readback.is_some()
+            || task.plan.task_count() == 0
+            || unsafe { std::slice::from_raw_parts(plan_sha256, 32) } != task.plan.descriptor().plan_sha256 {
+            return Err("Readback requires the exact nonempty original SDK plan".into());
+        }
+        task.readback = Some(FinalReadback { stages: Vec::new(), attempts: HashSet::new(),
+            metadata: MetadataReadBudget::new(task.metadata_bytes), failed: false, candidate: None });
+        Ok(0)
+    })
+}
+
+/// The caller already proved the exact issued, settled and drained attempt. Independent SDK
+/// validation reads the result and data from their retained versions, never the Worker's local spool.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_reopen_stage(
+    task: *mut LanceCOrdinaryRewriteTask, group: *const LanceCOrdinaryRewriteGroup, attempt: *const u8,
+    receipts: *const LanceCRewriteBytes, owners: *mut LanceCJoinedReadOwner, count: usize,
+    output_files: usize, output_bytes: u64,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
+        let group = unsafe { group.as_ref() }.ok_or("Missing original settled group")?;
+        task.active()?;
+        if attempt.is_null() || receipts.is_null() || owners.is_null() || count < 2 || count > output_files
+            || output_files > MAX_PARTITION_REQUIREMENTS || output_bytes == 0 {
+            return Err("Original settled rewrite requires bounded result and data receipts".into());
+        }
+        let ordinal = usize::try_from(group.ordinal).map_err(|_| "Original group ordinal exceeds platform extent")?;
+        if task.group(ordinal)? != *group { return Err("Readback differs from the original SDK group".into()); }
+        let attempt = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(attempt, 16) })
+            .map_err(|error| error.to_string())?;
+        let readback = task.readback.as_mut().ok_or("Original readback owner is absent")?;
+        if readback.failed || readback.candidate.is_some() || ordinal != readback.stages.len()
+            || attempt.is_nil() || readback.attempts.contains(&attempt) {
+            return Err("Readback requires the next exact settled group and attempt".into());
+        }
+        let wire = unsafe { std::slice::from_raw_parts(receipts, count) };
+        let wire_size = wire.iter().try_fold(0usize, |n, item| n.checked_add(item.len))
+            .filter(|n| *n <= MAX_SOURCE_WIRE).ok_or("Original settled receipt wire bound exceeded")?;
+        let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
+        let mut contexts = HashSet::new();
+        if slots.iter().any(|slot| slot.owner.is_null() || !contexts.insert(slot.owner)
+            || slot.stat.is_none() || slot.read.is_none() || slot.cancel.is_none() || slot.close.is_none()) {
+            return Err("Original settled receipts require distinct complete joined read owners".into());
+        }
+        let owned = wire.iter().map(|item| {
+            let value: LanceReadObjectReceipt = unsafe { decode(item) }?;
+            original_managed_object_for(&task.route.root, &task.route.scope, &value, task.route.provider)
+        }).collect::<Result<Vec<_>>>()?;
+        let expected_result = ordinary_rewrite_result_relative(attempt);
+        let expected_path = format!("{}/{}", task.route.root.as_ref(), expected_result);
+        let mut paths = HashSet::new();
+        let total = owned.iter().try_fold(0u64, |bytes, object| bytes.checked_add(object.bytes))
+            .filter(|bytes| *bytes <= output_bytes).ok_or("Readback exceeds the original staged byte grant")?;
+        if total == 0 || owned[0].path.as_ref() != expected_path || owned.iter().any(|object|
+                object.bytes == 0 || !paths.insert(object.path.clone())) {
+            return Err("Original settled rewrite object inventory differs".into());
+        }
+        // Charge before taking ownership. A failed read may have consumed the original I/O
+        // grant; this handle must retire rather than retry or admit the next group.
+        readback.metadata.charge(wire_size as u64).map_err(|error| error.to_string())?;
+        readback.failed = true;
+        let mut objects = owned.into_iter().zip(slots.iter_mut());
+        let (original_result, result_slot) = objects.next().ok_or("Missing settled result receipt")?;
+        let result_sha256 = original_result.sha256;
+        let opened = task.runtime.block_on(async {
+            let result = open_object(&task.joined, original_result, result_slot).await?;
+            let mut data = Vec::with_capacity(count - 1);
+            for (object, slot) in objects {
+                let sha256 = object.sha256;
+                data.push((open_object(&task.joined, object, slot).await?, sha256));
+            }
+            task.source.reopen_ordinary_compaction_stage(&task.plan, OrdinaryRewriteReceipt {
+                ordinal, attempt, result, result_sha256, data, output_files, output_bytes,
+            }, &readback.metadata).await.map_err(|error| error.to_string())
+        })?;
+        remaining_commit_time(task.deadline)?;
+        task.joined.require_active().map_err(|error| error.to_string())?;
+        readback.stages.push(opened);
+        readback.attempts.insert(attempt);
+        readback.failed = false;
+        Ok(0)
+    })
+}
+
+/// Freeze the official SDK candidate only after the complete ordered settlement was read back.
+/// Keeping the bytes on this handle does not write storage, change the catalog or report a terminal.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_prepare_final(
+    task: *mut LanceCOrdinaryRewriteTask, intent_sha256: *const u8, transaction_uuid: *const u8,
+    timestamp_nanos: u64,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite owner")?;
+        task.active()?;
+        if intent_sha256.is_null() || transaction_uuid.is_null() || timestamp_nanos == 0 {
+            return Err("Missing exact original final rewrite identity".into());
+        }
+        let intent_digest: [u8; 32] = unsafe { std::slice::from_raw_parts(intent_sha256, 32) }
+            .try_into().map_err(|_| "Missing exact original final rewrite identity")?;
+        let intent = crate::write_identity::hex_digest(&intent_digest);
+        let transaction = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(transaction_uuid, 16) })
+            .map_err(|error| error.to_string())?;
+        let readback = task.readback.as_mut().ok_or("Original readback owner is absent")?;
+        if transaction.is_nil() || readback.failed || readback.candidate.is_some()
+            || task.plan.task_count() == 0 || readback.stages.len() != task.plan.task_count() {
+            return Err("Final rewrite requires the complete original settled group sequence".into());
+        }
+        let candidate_budget = readback.metadata.remaining().min(FINAL_METADATA_BYTES);
+        readback.failed = true;
+        let prepared = task.source.prepare_ordinary_compaction(&task.plan, &readback.stages,
+            &intent, transaction, u128::from(timestamp_nanos)).map_err(|error| error.to_string())?;
+        let candidate = task.runtime.block_on(prepared.freeze_in_memory(candidate_budget))
+            .map_err(|error| error.to_string())?;
+        remaining_commit_time(task.deadline)?;
+        task.joined.require_active().map_err(|error| error.to_string())?;
+        readback.candidate = Some(candidate);
+        readback.failed = false;
+        Ok(0)
+    })
+}
+
+fn final_object(task: &LanceCOrdinaryRewriteTask, index: usize) -> Result<(String, &[u8], [u8; 32])> {
+    task.active()?;
+    let candidate = task.readback.as_ref().filter(|state| !state.failed)
+        .and_then(|state| state.candidate.as_ref()).ok_or("Missing original frozen rewrite candidate")?;
+    match index {
+        0 => Ok((format!("_pangrova/prepared/{}.manifest", candidate.publication_intent_id),
+            &candidate.manifest_bytes, candidate.candidate_manifest_sha256)),
+        1 => Ok((format!("_transactions/{}", candidate.transaction_file),
+            &candidate.transaction_bytes, candidate.transaction_sha256)),
+        _ => Err("Absent original final metadata object".into()),
+    }
+}
+
+/// Ordinal 0 is the candidate manifest; ordinal 1 is its original SDK transaction.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_output(
+    task: *const LanceCOrdinaryRewriteTask, index: usize, output: *mut LanceCOrdinaryRewriteOutput,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing final metadata descriptor")?;
+        let (relative, bytes, sha256) = final_object(task, index)?;
+        if relative.len() > MAX_PATH { return Err("Original final metadata path exceeds its bound".into()); }
+        let mut path = [0; MAX_PATH];
+        path[..relative.len()].copy_from_slice(relative.as_bytes());
+        *output = LanceCOrdinaryRewriteOutput { path_len: relative.len(), path, bytes: bytes.len() as u64, sha256 };
+        Ok(0)
+    })
+}
+
+/// Transfer only a bounded slice of the frozen metadata. The existing host retains object receipts.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_read(
+    task: *const LanceCOrdinaryRewriteTask, index: usize, offset: u64, destination: *mut u8, count: usize,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite owner")?;
+        if destination.is_null() || count == 0 || count > OUTPUT_CHUNK {
+            return Err("Invalid bounded final metadata range".into());
+        }
+        let (_, bytes, _) = final_object(task, index)?;
+        let start = usize::try_from(offset).map_err(|_| "Final metadata offset overflow")?;
+        let end = start.checked_add(count).ok_or("Final metadata range overflow")?;
+        unsafe { std::slice::from_raw_parts_mut(destination, count) }
+            .copy_from_slice(bytes.get(start..end).ok_or("Final metadata range exceeds original bytes")?);
+        task.active()?;
+        Ok(0)
     })
 }
 

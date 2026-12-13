@@ -608,6 +608,23 @@ int32_t lance_ffi_ordinary_rewrite_output(const LanceCOrdinaryRewriteTask* task,
 // output bytes on failure. No transfer may outlive the original handle.
 int32_t lance_ffi_ordinary_rewrite_read(const LanceCOrdinaryRewriteTask* task, size_t index,
     uint64_t offset, uint8_t* destination, size_t count);
+// Separate finalization branch: use only the original settled/drained receipts and joined
+// exact-version readers. This never re-runs Worker staging or grants publication.
+int32_t lance_ffi_ordinary_rewrite_begin_readback(
+    LanceCOrdinaryRewriteTask* task, const uint8_t* original_plan_sha256);
+int32_t lance_ffi_ordinary_rewrite_reopen_stage(
+    LanceCOrdinaryRewriteTask* task, const LanceCOrdinaryRewriteGroup* original_group,
+    const uint8_t* attempt, const LanceCRewriteBytes* receipts, LanceCJoinedReadOwner* owners,
+    size_t count, size_t original_output_files, uint64_t original_output_bytes);
+// Intent SHA-256 (32 bytes), transaction UUID (16 bytes) and timestamp belong to
+// the original final metadata reservation. Bytes are frozen only in bounded memory.
+int32_t lance_ffi_ordinary_rewrite_prepare_final(LanceCOrdinaryRewriteTask* task,
+    const uint8_t* intent_sha256, const uint8_t* transaction_uuid, uint64_t timestamp_nanos);
+// Original candidate manifest at index 0 and original SDK transaction at index 1.
+int32_t lance_ffi_ordinary_rewrite_final_output(const LanceCOrdinaryRewriteTask* task,
+    size_t index, LanceCOrdinaryRewriteOutput* output);
+int32_t lance_ffi_ordinary_rewrite_final_read(const LanceCOrdinaryRewriteTask* task,
+    size_t index, uint64_t offset, uint8_t* destination, size_t count);
 // Failed close retains original handle for retry. Successful close is
 // SDK-local join only; outer host task must still retire actual resources.
 int32_t lance_ffi_ordinary_rewrite_close(LanceCOrdinaryRewriteTask* task);
