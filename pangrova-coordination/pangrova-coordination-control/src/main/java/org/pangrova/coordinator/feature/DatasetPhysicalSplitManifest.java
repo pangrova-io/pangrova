@@ -9,6 +9,7 @@ import org.pangrova.filesystem.api.object.ObjectLocation;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.function.Consumer;
 
 /**
@@ -163,10 +164,18 @@ final class DatasetPhysicalSplitManifest {
             if (!member.memberId().equals(DatasetPhysicalSplitPlan.memberId(context, file))) {
                 throw new IllegalStateException("Physical Dataset member differs from its committed descriptor");
             }
-            return new DatasetStoredManifest.Decoded<>(file, DatasetPhysicalSplitPlan.retainedBytes(file));
+            return new DatasetStoredManifest.Decoded<>(file, DatasetPhysicalSplitPlan.retainedBytes(file),
+                    wholeObjectPhysicalRows(split));
         } catch (com.google.protobuf.InvalidProtocolBufferException failure) {
             throw new IllegalArgumentException("Invalid stored physical descriptor", failure);
         }
+    }
+
+    /** Only an already verified exact whole-object descriptor can supply this optional bound. */
+    static OptionalLong wholeObjectPhysicalRows(org.pangrova.protocol.v2.DataSplit split) {
+        var detail = split.getFileDetail();
+        return detail.hasPhysicalFileScan() ? OptionalLong.of(detail.getPhysicalFileScan().getPhysicalRows())
+                : OptionalLong.empty();
     }
 
     @FunctionalInterface

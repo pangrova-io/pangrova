@@ -8,12 +8,21 @@ import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 /** One immutable, bounded durable page owner, independent of physical locator domain. */
 final class DatasetStoredManifest<T> {
-    record Decoded<T>(T descriptor, long retainedBytes) {
+    record Decoded<T>(T descriptor, long retainedBytes, OptionalLong physicalRows) {
+        Decoded(T descriptor, long retainedBytes) {
+            this(descriptor, retainedBytes, OptionalLong.empty());
+        }
+
         Decoded {
             Objects.requireNonNull(descriptor);
+            Objects.requireNonNull(physicalRows);
+            if (physicalRows.isPresent() && physicalRows.getAsLong() < 0) {
+                throw new IllegalArgumentException("Invalid retained physical row extent");
+            }
             if (retainedBytes <= 0 || retainedBytes > DatasetPhysicalManifest.MAX_PAGE_BYTES) {
                 throw new IllegalArgumentException("Invalid retained manifest member cost");
             }
@@ -28,7 +37,7 @@ final class DatasetStoredManifest<T> {
     }
 
     private record Located<T>(DatasetPhysicalManifest.Page page, int index, boolean finalPage,
-            Optional<Member<T>> selected) {
+            Optional<Member<T>> selected, OptionalLong physicalRows) {
         String memberId(int position) { return page.members().get(position).memberId(); }
         int size() { return page.members().size(); }
     }
@@ -191,7 +200,12 @@ final class DatasetStoredManifest<T> {
         }
         var stored = store.pageContaining(key, intent, sha256(), checkpoint.memberId(), clock.instant())
                 .orElseThrow(() -> new IllegalStateException("Checkpoint does not address an admitted member"));
-        return verify(stored, checkpoint.memberId(), retainDescriptor);
+        var located = verify(stored, checkpoint.memberId(), retainDescriptor);
+        if (located.physicalRows().isPresent()
+                && checkpoint.confirmedPosition() >= located.physicalRows().getAsLong()) {
+            throw new IllegalArgumentException("Checkpoint exceeds the original physical row extent");
+        }
+        return located;
     }
 
     private Located<T> readNext(String previous, int ordinal) {
@@ -214,6 +228,7 @@ final class DatasetStoredManifest<T> {
         }
         Member<T> selected = null;
         int index = -1;
+        var physicalRows = OptionalLong.empty();
         long bytes = 0;
         for (int position = 0; position < page.members().size(); position++) {
             var member = page.members().get(position);
@@ -224,12 +239,13 @@ final class DatasetStoredManifest<T> {
             }
             if (memberId.equals(member.memberId())) {
                 index = position;
+                physicalRows = value.physicalRows();
                 if (retainDescriptor) selected = new Member<>(memberId, value.descriptor());
             }
         }
         if (index < 0) {
             throw new IllegalStateException("Stored physical page does not contain its requested member");
         }
-        return new Located<>(page, index, stored.finalPage(), Optional.ofNullable(selected));
+        return new Located<>(page, index, stored.finalPage(), Optional.ofNullable(selected), physicalRows);
     }
 }

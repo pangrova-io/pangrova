@@ -30,6 +30,7 @@ import java.time.Instant;
 import java.util.Map;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.function.Supplier;
 import java.util.function.Function;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
@@ -97,9 +98,7 @@ final class DatasetNativePartitionPlan {
                 Map.of(), Map.of("path-style-access", properties.get("native.storage.s3.path-style-access")));
     }
 
-    private record Partition(DatasetPhysicalLocator.ManifestPartition locator, DataSplit split) {}
-
-    private static DatasetStoredManifest.Decoded<Partition> decode(DatasetPhysicalManifest.MemberVerifier verifier,
+    private static DatasetStoredManifest.Decoded<DataSplit> decode(DatasetPhysicalManifest.MemberVerifier verifier,
             DatasetPhysicalManifest.Member member, AcceptedSourceSnapshotRef publication) {
         var verified = verifier.verify(member);
         if (!(verified.locator() instanceof DatasetPhysicalLocator.ManifestPartition partition)) {
@@ -107,8 +106,8 @@ final class DatasetNativePartitionPlan {
         }
         var split = verified.descriptor();
         DatasetSelectedSourceEvidence.requirePartitionPublication(split, publication);
-        return new DatasetStoredManifest.Decoded<>(new Partition(partition, split),
-                partition.retainedBytes(member.split()));
+        return new DatasetStoredManifest.Decoded<>(split,
+                partition.retainedBytes(member.split()), OptionalLong.of(partition.physicalRows()));
     }
 
     private static void validateOwner(TrainingDatasetStatementService.SnapshotRead read) {
@@ -132,11 +131,11 @@ final class DatasetNativePartitionPlan {
         private final TrainingDatasetStatementService.SnapshotRead read;
         private final DatasetPhysicalSplitPlan.Context context;
         private final ObjectLocation route;
-        private final DatasetStoredManifest<Partition> manifest;
+        private final DatasetStoredManifest<DataSplit> manifest;
         private final CatalogDescriptor catalog;
 
         private Stored(TrainingDatasetStatementService.SnapshotRead read, DatasetPhysicalSplitPlan.Context context,
-                ObjectLocation route, DatasetStoredManifest<Partition> manifest, CatalogDescriptor catalog) {
+                ObjectLocation route, DatasetStoredManifest<DataSplit> manifest, CatalogDescriptor catalog) {
             this.read = read;
             this.context = context;
             this.route = route;
@@ -169,17 +168,17 @@ final class DatasetNativePartitionPlan {
             return owned(read, () -> {
                 var receipts = authorities.apply(catalog).orElseThrow(() ->
                         new IllegalStateException("Original Native partition receipt authority is unavailable"));
+                if (checkpoint.exhausted()) {
+                    throw new IllegalArgumentException("Physical Dataset checkpoint member is exhausted");
+                }
                 var partition = manifest.requireCheckpoint(checkpoint).descriptor();
                 DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
-                if (checkpoint.exhausted() || checkpoint.confirmedPosition() >= partition.locator().physicalRows()) {
-                    throw new IllegalArgumentException("Partition checkpoint is outside its recorded physical extent");
-                }
                 byte[] page = PhysicalLocatorPagePlan.forRelation(read.relation())
                         .page(checkpoint.confirmedPosition(), maxRows, columns);
                 var source = read.relation().sources().get(0);
                 var connectorSession = SessionContextConverter.toConnectorSession(
                         read.session(), source.catalogName(), source.schemaName());
-                return hydrate(checkpoint, page, partition.split(), route, connectorSession, receipts, expiresAt);
+                return hydrate(checkpoint, page, partition, route, connectorSession, receipts, expiresAt);
             });
         }
     }

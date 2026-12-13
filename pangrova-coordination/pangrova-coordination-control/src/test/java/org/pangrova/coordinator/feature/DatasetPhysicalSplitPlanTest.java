@@ -390,7 +390,7 @@ class DatasetPhysicalSplitPlanTest {
                             original.requireCheckpoint(new DatasetPhysicalSplitPlan.Checkpoint(
                                     original.sha256(), member.memberId(), -1)).file().revision());
                     return new DatasetStoredManifest.Decoded<>(file.descriptor(),
-                            DatasetPhysicalSplitPlan.retainedBytes(file));
+                            DatasetPhysicalSplitPlan.retainedBytes(file), java.util.OptionalLong.of(32));
                 });
         var firstPageIds = firstPage.members().stream()
                 .map(DatasetPhysicalManifest.Member::memberId).toList();
@@ -407,6 +407,16 @@ class DatasetPhysicalSplitPlanTest {
         decoded.clear();
         assertThat(common.resume(firstId)).contains(firstId);
         assertThat(decoded).containsExactlyElementsOf(firstPageIds);
+
+        var lastRow = new DatasetPhysicalSplitPlan.Checkpoint(common.sha256(), firstId.memberId(), 31);
+        assertThat(common.resume(lastRow)).contains(lastRow);
+        for (boolean exhausted : List.of(false, true)) {
+            var beyond = new DatasetPhysicalSplitPlan.Checkpoint(common.sha256(), firstId.memberId(), 32, exhausted);
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> common.resume(beyond))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original physical row extent");
+            org.assertj.core.api.Assertions.assertThatThrownBy(() -> common.requireCheckpoint(beyond))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original physical row extent");
+        }
 
         var lateFailure = DatasetStoredManifest.openOrSeal(context(), store, key, intent, clock,
                 visitor -> { throw new AssertionError("Existing sealed root must not be enumerated again"); },

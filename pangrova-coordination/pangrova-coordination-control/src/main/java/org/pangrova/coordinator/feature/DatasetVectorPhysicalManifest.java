@@ -31,6 +31,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -187,7 +188,11 @@ final class DatasetVectorPhysicalManifest {
         } else {
             DatasetSelectedSourceEvidence.requirePartitionPublication(split, route.partitionPublication().orElseThrow());
         }
-        return new DatasetStoredManifest.Decoded<>(verified, verified.locator().retainedBytes(member.split()));
+        var physicalRows = verified.locator() instanceof DatasetPhysicalLocator.ManifestPartition partition
+                ? OptionalLong.of(partition.physicalRows())
+                : DatasetPhysicalSplitManifest.wholeObjectPhysicalRows(split);
+        return new DatasetStoredManifest.Decoded<>(verified, verified.locator().retainedBytes(member.split()),
+                physicalRows);
     }
 
     private static <T> T owned(TrainingDatasetStatementService.SnapshotRead read, Supplier<T> action) {
@@ -260,10 +265,6 @@ final class DatasetVectorPhysicalManifest {
                                 maxRows, columns);
                 if (selected.locator() instanceof DatasetPhysicalLocator.WholeObject object) {
                     return new Prepared(from, page, split, object.revision().sizeBytes(), 1);
-                }
-                var partition = (DatasetPhysicalLocator.ManifestPartition) selected.locator();
-                if (from.confirmedPosition() >= partition.physicalRows()) {
-                    throw new IllegalArgumentException("Partition checkpoint exceeds its original extent");
                 }
                 var route = routes.get(split.getSourceId());
                 var session = SessionContextConverter.toConnectorSession(
