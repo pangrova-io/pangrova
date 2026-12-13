@@ -16,6 +16,7 @@ import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -60,11 +61,16 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
+import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
 
 import javax.sql.DataSource;
 import java.io.InputStream;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -82,6 +88,7 @@ import java.util.TreeMap;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Ordinary real durable page settlement; no qualified Native or provider transfer. */
 @Isolated
@@ -146,6 +153,14 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 JdbcLanceCompactionReservationIntegrationTest::enrollFixture);
     }
 
+    @Test
+    void exactFinalizationAdoptsOneHeadAndReplaysWithoutNewPublication() throws Exception {
+        var first = Files.writeString(directory.resolve("compacted-1.lance"), "replacement data");
+        var second = Files.writeString(directory.resolve("compacted-2.lance"), "second replacement data");
+        verifyPhysicalSlots(MigratedPostgres.create(), directory, List.of(first, second), null, null, null,
+                JdbcLanceCompactionReservationIntegrationTest::enrollFixture, true);
+    }
+
     @FunctionalInterface
     interface Enroller {
         void enroll(DataSource source, TaskStateEvent event, TaskRequest request) throws Exception;
@@ -164,6 +179,12 @@ class JdbcLanceCompactionReservationIntegrationTest {
 
     static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData, Path sdkResult,
             Path finalManifest, Path finalTransaction, Enroller enroller) throws Exception {
+        verifyPhysicalSlots(source, directory, physicalData, sdkResult, finalManifest, finalTransaction,
+                enroller, false);
+    }
+
+    private static void verifyPhysicalSlots(DataSource source, Path directory, List<Path> physicalData, Path sdkResult,
+            Path finalManifest, Path finalTransaction, Enroller enroller, boolean adopt) throws Exception {
         var providerDirectory = Files.createDirectory(directory.resolve("stage-provider"));
         try (var fixture = new S3VersionedMultipartFixture(providerDirectory, "bucket", "");
                 var ignored = fixture.trustInIsolatedJvm();
@@ -178,7 +199,8 @@ class JdbcLanceCompactionReservationIntegrationTest {
             var run = new ConnectorMaintenanceRun(UUID.randomUUID(), runId, "compaction-lease", 1, version.token());
             var plan = new CompactionPlan(run, new TableIdentity("LANCE", "table-id", ROOT,
                     HexFormat.of().formatHex(SHA)), version, Sha256Digests.sha256Hex("original stage"),
-                    new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET, BYTE_BUDGET, 4, BYTE_BUDGET));
+                    new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET,
+                            adopt ? 12 * BYTE_BUDGET : BYTE_BUDGET, 4, BYTE_BUDGET));
             var owner = new JdbcExecutionAnchorStore(source)
                     .tryAcquire(runId.toString(), "coordinator", "process", Duration.ofMinutes(5)).orElseThrow();
             var principal = "compaction-user";
@@ -259,12 +281,16 @@ class JdbcLanceCompactionReservationIntegrationTest {
             assertThat(reservation.base().version()).isEqualTo(2);
             assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
             verifyPhysicalRows(source, stage, verified, reservation);
-            verifyFinalMetadata(source, owner, admission, results, reservation, accessor, location, directory,
-                    finalManifest, finalTransaction);
+            var finalMetadata = verifyFinalMetadata(source, owner, admission, results, reservation, accessor, location,
+                    directory, finalManifest, finalTransaction);
+            if (adopt) {
+                verifyFinalizationAdoption(source, owner, admission, results, reservation, reopened, finalMetadata);
+            }
         }
     }
 
-    private static void verifyFinalMetadata(DataSource source, ExecutionAnchor owner,
+    private static LanceCompactionAuthority.FinalMetadataReceipts verifyFinalMetadata(
+            DataSource source, ExecutionAnchor owner,
             LanceCompactionAuthority.Admission admission, CompactionMaintenance.SettlementSource results,
             SourcePublicationReservation reservation, ObjectStoreAccessor accessor, ObjectLocation location,
             Path directory, Path manifest, Path transaction) throws Exception {
@@ -329,6 +355,86 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 assertThat(row.getInt(1)).isEqualTo(2);
             }
         }
+        return paired;
+    }
+
+    /** Tests real JDBC state with a deliberately synthetic Native response and verified provider fixture bytes. */
+    private static void verifyFinalizationAdoption(DataSource source, ExecutionAnchor owner,
+            LanceCompactionAuthority.Admission admission, CompactionMaintenance.SettlementSource settlements,
+            SourcePublicationReservation reservation, MaintenanceStageObjectAuthority.Settled output,
+            LanceCompactionAuthority.FinalMetadataReceipts metadata) throws Exception {
+        var catalog = catalog(source, owner);
+        var plan = admission.plan();
+        CatalogExecutionBinding binding;
+        try (var connection = source.getConnection()) {
+            binding = originalCatalogBinding(connection);
+        }
+        var request = new CompactionPlanningRequest(plan.run(), KEY, plan.table(), plan.budget(), binding,
+                originalSecurity(admission.principal()), owner.expiresAt().toEpochMilli());
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
+                1024, 1024, 4, 64, BYTE_BUDGET, 0);
+        var producer = finalWorker("producer");
+        var observer = finalWorker("observer");
+        var produceLease = new LanceCompactionFinalWorkerLease(owner, 1, request.deadlineEpochMs(), producer, observer,
+                LanceCompactionFinalWorkerLease.Role.PRODUCER, BYTE_BUDGET, 12 * BYTE_BUDGET);
+        var observeLease = new LanceCompactionFinalWorkerLease(owner, 1, request.deadlineEpochMs(), producer, observer,
+                LanceCompactionFinalWorkerLease.Role.OBSERVER, BYTE_BUDGET, 12 * BYTE_BUDGET);
+        var produce = new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,
+                produceLease, URI.create("https://producer.invalid:8443/internal"), Optional.empty());
+        var observe = new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,
+                observeLease, URI.create("https://observer.invalid:8443/internal"), Optional.of(produceLease));
+        assertThatThrownBy(() -> catalog.issueFinalization(observe)).hasMessageContaining("joined producer");
+        var issued = catalog.issueFinalization(produce).invocation();
+        assertThat(catalog.issueFinalization(produce).invocation().invocationId()).isEqualTo(issued.invocationId());
+        var producerReply = finalReply(issued, producer, new LanceCompactionFinalJoin.Frozen(
+                finalObject(metadata.manifest()), finalObject(metadata.transaction())));
+        assertThat(catalog.joinFinalization(produce, producerReply, producer.workerId(), producer.identity())
+                .joinedSha256()).isPresent();
+        var observedInvocation = catalog.issueFinalization(observe).invocation();
+        var baseline = admission.source().table();
+        var generated = output.data().stream()
+                .map(receipt -> new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes()))
+                .sorted(java.util.Comparator.comparing(CatalogObjectMembership.Required::uri)).toList();
+        var observed = new LanceCompactionVerifiedClosure.Observed(baseline.version() + 1, baseline.rows(), 1,
+                HexFormat.of().formatHex(admission.source().reference().manifestSha256()),
+                HexFormat.of().formatHex(baseline.schemaSha256()), metadata.manifest().sha256(),
+                metadata.transaction().sha256(), List.of(), generated);
+        var reply = finalReply(observedInvocation, observer, new LanceCompactionFinalJoin.Observation(observed));
+        assertThat(catalog.joinFinalization(observe, reply, observer.workerId(), observer.identity())
+                .joinedSha256()).isPresent();
+        var stale = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, reply,
+                observer.workerId(), observer.identity(), baseline);
+        assertThatThrownBy(() -> catalog.adoptFinalization(stale)).hasMessageContaining("replacement differs");
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(baseline.version());
+        var next = new SourceTableState(baseline.key(), baseline.tableId(), baseline.datasetUri(),
+                baseline.generation(), baseline.revision() + 1, baseline.version() + 1, baseline.rows(), baseline.schemaSha256(),
+                new byte[]{2});
+        var adoption = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, reply,
+                observer.workerId(), observer.identity(), next);
+        var accepted = catalog.adoptFinalization(adoption);
+        assertThat(accepted.reference().membershipId()).isEqualTo(reservation.fingerprint());
+        assertThat(catalog.adoptFinalization(adoption).reference().membershipId()).isEqualTo(reservation.fingerprint());
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(next.version());
+        assertThat(catalog.acceptedExactClosure(accepted.reference()).orElseThrow().dataObjects())
+                .isEqualTo(generated.size());
+    }
+
+    private static LanceCompactionFinalWorkerLease.Target finalWorker(String name) {
+        return new LanceCompactionFinalWorkerLease.Target(name,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        UUID.randomUUID().toString(), UUID.randomUUID().toString()));
+    }
+
+    private static LanceCompactionFinalJoin.Metadata finalObject(CatalogObjectMembership.ExactReceipt receipt) {
+        return new LanceCompactionFinalJoin.Metadata(receipt.uri(), receipt.revision().sizeBytes(), receipt.sha256());
+    }
+
+    private static LanceCompactionFinalJoin finalReply(
+            org.pangrova.connector.api.metadata.SourcePrepareInvocation invocation,
+            LanceCompactionFinalWorkerLease.Target worker, LanceCompactionFinalJoin.Outcome result) {
+        return new LanceCompactionFinalJoin(invocation.invocationId(),
+                HexFormat.of().formatHex(invocation.requestSha256()), worker,
+                new LanceCompactionFinalJoin.PhysicalReads(128, 128, 2, 1, 0), result);
     }
 
     private static PhysicalOutput finalOutput(Path file, String relative) throws Exception {

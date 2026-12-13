@@ -18,6 +18,7 @@ import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.NativeRowDeletionObservationCodec.QualifiedObservation;
 import org.pangrova.protocol.catalog.SourceExactClosureAck;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.protocol.catalog.LanceOfficialIndexAuthority;
 
@@ -82,6 +83,41 @@ final class JdbcSourceExactClosures {
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, invocation, ack);
         admitReceiptClosure(connection, reservation, invocation, manifest, count, dataSha256,
                 selected, receipts, inheritance, ack);
+    }
+
+    /**
+     * Adopt precisely the observed Lance rewrite membership after its independent Worker joined.
+     * The original base is eligible only for exact retained members; do not copy its full roster.
+     */
+    static void adoptLanceMaintenanceClosure(Connection connection, SourcePublicationReservation reservation,
+            PreparedSourcePublication prepared, SourcePrepareInvocation observer, byte[] joinedResponse,
+            LanceCompactionVerifiedClosure.Result proof) throws SQLException {
+        requireTransaction(connection);
+        var candidate = prepared.candidate();
+        String inheritance = requireReservation(connection, candidate.deployment(), reservation);
+        requireAcceptedBase(connection, reservation);
+        JdbcSourceObjectRegistrar.requireHeader(connection, reservation, prepared, true);
+        var manifest = proof.finalMetadata().manifest();
+        var identity = proof.finalMetadata().identity();
+        if (!enrolled(connection, reservation) || !sameMembership(inheritance, prepared.inheritedMembership())
+                || !inheritance.equals(baseMembership(reservation))
+                || !identity.intentSha256().equals(reservation.fingerprint())
+                || !identity.transactionId().toString().equals(reservation.executionId())
+                || !identity.root().equals(reservation.base().datasetUri())
+                || !identity.scopeSha256().equals(reservation.exactRevisionScopeSha256())
+                || !candidate.membershipId().equals(reservation.fingerprint())
+                || !candidate.manifestRelativePath().equals(reservation.manifestRelativePath())
+                || candidate.version() != proof.observation().version() || prepared.rows() != proof.observation().rows()
+                || candidate.manifestSize() != manifest.revision().sizeBytes()
+                || !Sha256Digests.equalSha256(manifest.sha256(), java.util.HexFormat.of().formatHex(
+                        candidate.manifestSha256()))) {
+            throw new IllegalStateException("Lance maintenance exact closure differs from its original publication");
+        }
+        JdbcSourcePreparationInvocations.requireJoinedResponse(connection, observer, joinedResponse);
+        var selected = proof.members().stream()
+                .map(receipt -> new Required(receipt.uri(), receipt.revision().sizeBytes())).iterator();
+        admitReceiptClosure(connection, reservation, observer, manifest, proof.members().size(),
+                proof.membershipSha256(), selected, proof.members().iterator(), inheritance, joinedResponse);
     }
 
     /** The actual ordinary SDK response is retained separately from the final owner provider receipts. */

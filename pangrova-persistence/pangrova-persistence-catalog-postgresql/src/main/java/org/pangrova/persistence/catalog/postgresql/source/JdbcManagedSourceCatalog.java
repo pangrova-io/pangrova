@@ -96,6 +96,11 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Settled;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -437,14 +442,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var startedAt = transaction(connection -> {
             var original = requireOriginalCompactionSource(connection, admission, expected);
             requireFinalCompactionReservation(connection, reservation, expected, original);
-            try (var query = connection.prepareStatement(
-                    "SELECT started_at FROM table_control_maintenance_run WHERE run_id=?")) {
-                query.setObject(1, admission.plan().run().runId());
-                try (var row = query.executeQuery()) {
-                    if (!row.next()) throw new IllegalStateException("Original maintenance run is absent");
-                    return row.getObject(1, java.time.OffsetDateTime.class).toInstant();
-                }
-            }
+            return originalCompactionStartedAt(connection, admission);
         });
         var scope = new CatalogObjectMembership.Scope(reservation.exactRevisionScopeSha256(),
                 reservation.base().datasetUri());
@@ -462,6 +460,245 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         objects.requireActive();
         return new LanceCompactionAuthority.FinalPublication(reservation, startedAt, objects,
                 objects::reopenOriginalFinalOutputs);
+    }
+
+    @Override
+    public LanceCompactionAuthority.FinalizationIssued issueFinalization(
+            LanceCompactionAuthority.FinalizationDispatch dispatch) {
+        return finalizeInvocation(dispatch, (connection, prepared) ->
+                JdbcLanceFinalizationInvocations.issue(connection, dispatch.reservation(), prepared.owner(),
+                        dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.producer()));
+    }
+
+    @Override
+    public LanceCompactionAuthority.FinalizationIssued joinFinalization(
+            LanceCompactionAuthority.FinalizationDispatch dispatch,
+            LanceCompactionFinalJoin joined, String registeredWorker,
+            WorkerExecutionIdentity live) {
+        return finalizeInvocation(dispatch, (connection, prepared) ->
+                JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), prepared.owner(),
+                        dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.identity(),
+                        joined, registeredWorker, live));
+    }
+
+    private record FinalizationContext(ExecutionAnchor owner, String endpoint, byte[] request,
+            Optional<byte[]> producer, LanceCompactionAuthority.FinalIdentity identity) {}
+
+    @FunctionalInterface
+    private interface FinalizationInvocation {
+        JdbcLanceFinalizationInvocations.Original run(Connection connection, FinalizationContext prepared)
+                throws SQLException;
+    }
+
+    private LanceCompactionAuthority.FinalizationIssued finalizeInvocation(
+            LanceCompactionAuthority.FinalizationDispatch dispatch, FinalizationInvocation operation) {
+        var admission = dispatch.admission();
+        var reservation = dispatch.reservation();
+        var request = dispatch.request();
+        var expected = currentOwner.apply(reservation.executionId());
+        return transaction(connection -> {
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            requireFinalCompactionReservation(connection, reservation, expected, original);
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, expected);
+            var durable = completeCompactionInventory(connection, original.reference());
+            var source = LanceCompactionAuthority.StageSource.complete(original.reference(), request,
+                    durable.closure(), durable.data());
+            var identity = LanceCompactionAuthority.FinalIdentity.from(reservation,
+                    originalCompactionStartedAt(connection, admission));
+            var hex = java.util.HexFormat.of();
+            var sha256 = dispatch.lease().digest(request, admission, identity, source, dispatch.profile());
+            var producer = dispatch.originalProducer()
+                    .map(value -> value.digest(request, admission, identity, source, dispatch.profile()))
+                    .map(hex::parseHex);
+            var context = new FinalizationContext(expected, dispatch.privateEndpoint().toASCIIString(),
+                    hex.parseHex(sha256), producer, identity);
+            var result = operation.run(connection, context);
+            return new LanceCompactionAuthority.FinalizationIssued(result.issuance(),
+                    result.joined().map(hex::formatHex));
+        });
+    }
+
+    @Override
+    public SourceSnapshot adoptFinalization(LanceCompactionAuthority.FinalizationAdoption adoption) {
+        var dispatch = adoption.dispatch();
+        var admission = dispatch.admission();
+        var reservation = dispatch.reservation();
+        var expected = currentOwner.apply(reservation.executionId());
+        return transaction(connection -> {
+            AuthorizationTransactionGate.lockPublication(connection);
+            requireExecutionOwner(connection, expected);
+            guard.requireCatalog(connection, admission.source().table().key().tenant());
+            if (!dispatch.request().matchesDeployment(guard.currentDeclaration(connection))) {
+                throw new SecurityException("Lance finalization belongs to another original deployment");
+            }
+            JdbcLanceCompactionTerminal.lock(connection, admission.plan().run().runId());
+            var accepted = byFingerprint(connection, reservation.base(), reservation.fingerprint());
+            if (accepted.isPresent()) {
+                return replayLanceFinalization(connection, adoption, accepted.orElseThrow());
+            }
+            var original = requireOriginalCompactionSource(connection, admission, expected);
+            requireFinalCompactionReservation(connection, reservation, expected, original);
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, dispatch.request(), expected);
+            var exactScope = originalCompactionScope(connection, original);
+            var settlements = reopenedLanceSettlements(connection, adoption, exactScope);
+            var inventory = completeCompactionInventory(connection, original.reference());
+            var retained = LanceCompactionAuthority.StageSource.complete(original.reference(), dispatch.request(),
+                    inventory.closure(), inventory.data());
+            var publication = lockedFinalPublication(connection, admission, reservation, exactScope);
+            var observer = requireJoinedFinalObserver(connection, adoption, expected, retained, publication.identity());
+            byte[] reply = observer.joined().orElseThrow();
+            var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication),
+                    retained, settlements,
+                    ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed());
+            requireLanceCompactionNext(original.table(), adoption.next(), proof);
+            var prepared = JdbcLanceCompactionCandidate.prepare(connection, deployment, reservation, proof);
+            JdbcSourceExactClosures.adoptLanceMaintenanceClosure(connection, reservation, prepared,
+                    observer.issuance(), reply, proof);
+            acceptCandidate(connection, reservation, prepared, adoption.next());
+            updateMutationHead(connection, original.table(), adoption.next());
+            JdbcLanceCompactionTerminal.complete(connection, admission, reservation, adoption.next(),
+                    observer.issuance(), reply, expected);
+            return new SourceSnapshot(adoption.next(), prepared.candidate());
+        });
+    }
+
+    private SourceSnapshot replayLanceFinalization(Connection connection,
+            LanceCompactionAuthority.FinalizationAdoption adoption, SourceSnapshot accepted) throws SQLException {
+        var dispatch = adoption.dispatch();
+        var reservation = dispatch.reservation();
+        var admission = dispatch.admission();
+        var base = byFingerprint(connection, reservation.base(),
+                reservation.baseSnapshot().orElseThrow().membershipId()).orElseThrow();
+        if (!sameReference(base.reference(), admission.source().reference())) {
+            throw new IllegalStateException("Lance replay differs from the original immutable source");
+        }
+        var exactScope = originalCompactionScope(connection, base);
+        var inventory = completeCompactionInventory(connection, base.reference());
+        var source = LanceCompactionAuthority.StageSource.complete(base.reference(), dispatch.request(),
+                inventory.closure(), inventory.data());
+        var publication = lockedFinalPublication(connection, admission, reservation, exactScope);
+        var observer = requireJoinedFinalObserver(connection, adoption, dispatch.lease().owner(), source,
+                publication.identity());
+        JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
+                observer.joined().orElseThrow());
+        var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication), source,
+                reopenedLanceSettlements(connection, adoption, exactScope),
+                ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed());
+        requireLanceCompactionNext(base.table(), adoption.next(), proof);
+        var observedManifest = proof.finalMetadata().manifest();
+        var acceptedData = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
+        if (accepted.table().revision() != adoption.next().revision()
+                || accepted.table().version() != adoption.next().version()
+                || !java.util.Arrays.equals(accepted.table().payload(), adoption.next().payload())
+                || !acceptedData.manifest().equals(observedManifest)
+                || acceptedData.dataObjects() != proof.members().size()
+                || !acceptedData.dataMembershipSha256().equals(proof.membershipSha256())) {
+            throw new IllegalStateException("Lance compaction replay differs from its exact accepted version");
+        }
+        return accepted;
+    }
+
+    private static List<Settled> reopenedLanceSettlements(Connection connection,
+            LanceCompactionAuthority.FinalizationAdoption adoption, CatalogObjectMembership.Scope scope)
+            throws SQLException {
+        var admission = adoption.dispatch().admission();
+        var pages = new ArrayList<CompactionMaintenance.Settlement>();
+        int[] groups = {0};
+        adoption.settlements().visit(page -> {
+            groups[0] = Math.addExact(groups[0], page.receipts().size());
+            if (groups[0] > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS || page.receipts().isEmpty()) {
+                throw new IllegalArgumentException("Lance finalization requires its original finite settled pages");
+            }
+            pages.add(page);
+        });
+        String digest = JdbcLanceCompactionSettlement.requireComplete(connection, admission.plan(),
+                pages::forEach, Optional.of(scope));
+        if (!admission.fingerprint(digest).equals(adoption.dispatch().reservation().fingerprint())) {
+            throw new IllegalStateException("Lance compaction settlement differs from its original reservation");
+        }
+        var settled = new ArrayList<Settled>();
+        for (var page : pages) {
+            for (var receipt : page.receipts()) {
+                settled.add(JdbcSettledMaintenanceStageObjects.read(connection, admission.plan(),
+                        page.page().cursor().ordinal(), receipt, scope, LanceCompactionAuthority.stageResultUri(
+                                scope.tableRoot(), receipt.identity().attemptId())));
+            }
+        }
+        return List.copyOf(settled);
+    }
+
+    private static LanceCompactionAuthority.FinalPublication lockedFinalPublication(Connection connection,
+            LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
+            CatalogObjectMembership.Scope scope) throws SQLException {
+        var objects = new JdbcMaintenanceObjectSlots(admission, reservation, scope,
+                new JdbcMaintenanceObjectSlots.Transactions() {
+                    @Override public <T> T run(JdbcMaintenanceObjectSlots.Operation<T> operation) {
+                        try {
+                            return operation.run(connection);
+                        } catch (SQLException failure) {
+                            throw new IllegalStateException("Original Lance final slot read failed", failure);
+                        }
+                    }
+                });
+        return new LanceCompactionAuthority.FinalPublication(reservation,
+                originalCompactionStartedAt(connection, admission), objects, objects::reopenOriginalFinalOutputs);
+    }
+
+    private static LanceCompactionAuthority.FinalMetadataReceipts verifiedFinalMetadata(
+            LanceCompactionAuthority.FinalPublication publication) {
+        var identity = publication.identity();
+        var verified = publication.objects().verifiedOutputs();
+        var manifest = verified.stream().filter(value -> value.uri().equals(identity.manifestUri()))
+                .findFirst().orElseThrow();
+        var transaction = verified.stream().filter(value -> value.uri().equals(identity.transactionUri()))
+                .findFirst().orElseThrow();
+        return publication.verifyMetadata(manifest, transaction);
+    }
+
+    private static JdbcLanceFinalizationInvocations.Original requireJoinedFinalObserver(Connection connection,
+            LanceCompactionAuthority.FinalizationAdoption adoption, ExecutionAnchor expected,
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalIdentity identity)
+            throws SQLException {
+        var dispatch = adoption.dispatch();
+        var observer = JdbcLanceFinalizationInvocations.reopen(connection, dispatch.reservation(), expected,
+                LanceCompactionFinalWorkerLease.Role.OBSERVER)
+                .filter(found -> found.joined().isPresent()).orElseThrow(() ->
+                        new IllegalStateException("Lance publication requires its original joined observer"));
+        var hex = java.util.HexFormat.of();
+        var request = dispatch.lease().digest(dispatch.request(), dispatch.admission(), identity, source,
+                dispatch.profile());
+        JdbcLanceFinalizationInvocations.requireAssigned(observer.issuance(),
+                dispatch.privateEndpoint().toASCIIString(), hex.parseHex(request));
+        byte[] ack = adoption.joined().verifyOriginal(observer.issuance(), dispatch.lease(), identity,
+                adoption.workerId(), adoption.worker());
+        if (!java.security.MessageDigest.isEqual(observer.joined().orElseThrow(), ack)) {
+            throw new IllegalArgumentException("Lance maintenance observer differs from the original joined response");
+        }
+        return observer;
+    }
+
+    private static void requireLanceCompactionNext(SourceTableState base, SourceTableState next,
+            LanceCompactionVerifiedClosure.Result proof) {
+        if (!base.key().equals(next.key()) || !base.tableId().equals(next.tableId())
+                || !base.datasetUri().equals(next.datasetUri()) || base.generation() != next.generation()
+                || next.revision() != Math.addExact(base.revision(), 1)
+                || next.version() != Math.addExact(base.version(), 1) || next.version() != proof.observation().version()
+                || next.rows() != base.rows() || next.rows() != proof.observation().rows()
+                || !java.util.Arrays.equals(base.schemaSha256(), next.schemaSha256())) {
+            throw new IllegalArgumentException("Lance maintenance replacement differs from its original table");
+        }
+    }
+
+    private static java.time.Instant originalCompactionStartedAt(Connection connection,
+            LanceCompactionAuthority.Admission admission) throws SQLException {
+        try (var query = connection.prepareStatement(
+                "SELECT started_at FROM table_control_maintenance_run WHERE run_id=?")) {
+            query.setObject(1, admission.plan().run().runId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original maintenance run is absent");
+                return row.getObject(1, java.time.OffsetDateTime.class).toInstant();
+            }
+        }
     }
 
     private void requireFinalCompactionReservation(Connection connection, SourcePublicationReservation reservation,

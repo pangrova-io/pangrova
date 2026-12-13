@@ -7,21 +7,26 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 
+import java.net.URI;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -169,6 +174,70 @@ public interface LanceCompactionAuthority {
     /** The same original complete maintenance run owns the two frozen final SDK metadata objects. */
     FinalPublication openPublicationObjects(Admission admission, CompactionMaintenance.SettlementSource settlements);
 
+    /** A qualified dispatch proposal; the catalog independently reopens its own current admission and source. */
+    record FinalizationDispatch(Admission admission, SourcePublicationReservation reservation,
+            CompactionPlanningRequest request, LanceOrdinaryRewriteGroup.Profile profile,
+            LanceCompactionFinalWorkerLease lease, URI privateEndpoint,
+            Optional<LanceCompactionFinalWorkerLease> originalProducer) {
+        public FinalizationDispatch {
+            Objects.requireNonNull(admission);
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(profile);
+            Objects.requireNonNull(lease);
+            Objects.requireNonNull(privateEndpoint);
+            Objects.requireNonNull(originalProducer);
+            boolean readingBack = lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER;
+            if (readingBack != originalProducer.isPresent() || originalProducer.filter(producer ->
+                    producer.role() != LanceCompactionFinalWorkerLease.Role.PRODUCER
+                            || !producer.producer().equals(lease.producer())
+                            || !producer.observer().equals(lease.observer())).isPresent()) {
+                throw new IllegalArgumentException("Lance finalization changed the original Worker pair");
+            }
+            if (!"https".equals(privateEndpoint.getScheme()) || privateEndpoint.getHost() == null
+                    || privateEndpoint.getPort() <= 0 || privateEndpoint.getUserInfo() != null
+                    || privateEndpoint.getQuery() != null || privateEndpoint.getFragment() != null) {
+                throw new IllegalArgumentException("Lance finalization requires its original private Worker endpoint");
+            }
+        }
+    }
+
+    /** Durable issuance, not a private transport grant; only a previously stored join may be reopened. */
+    record FinalizationIssued(SourcePrepareInvocation invocation, Optional<String> joinedSha256) {
+        public FinalizationIssued {
+            Objects.requireNonNull(invocation);
+            Objects.requireNonNull(joinedSha256).ifPresent(value ->
+                    Sha256Digests.requireSha256(value, "joined Native response"));
+        }
+    }
+
+    /** Issue or reopen one exact final Worker role, without publishing or replacing any object. */
+    FinalizationIssued issueFinalization(FinalizationDispatch request);
+
+    /** Records the exact reply from the independently authenticated original Worker, never a timeout. */
+    FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
+            String registeredWorker, WorkerExecutionIdentity live);
+
+    /** Verified observer and format-owned replacement; the catalog reopens all persisted members before adopting. */
+    record FinalizationAdoption(FinalizationDispatch dispatch, CompactionMaintenance.SettlementSource settlements,
+            LanceCompactionFinalJoin joined, String workerId, WorkerExecutionIdentity worker, SourceTableState next) {
+        public FinalizationAdoption {
+            Objects.requireNonNull(dispatch);
+            Objects.requireNonNull(settlements);
+            Objects.requireNonNull(joined);
+            Objects.requireNonNull(worker);
+            Objects.requireNonNull(next);
+            if (workerId == null || workerId.isBlank()
+                    || dispatch.lease().role() != LanceCompactionFinalWorkerLease.Role.OBSERVER
+                    || !(joined.outcome() instanceof LanceCompactionFinalJoin.Observation)) {
+                throw new IllegalArgumentException("Lance compaction adoption requires the actual original observer");
+            }
+        }
+    }
+
+    /** Seal receipts, CAS HEAD and finish the original maintenance run in one transaction. */
+    SourceSnapshot adoptFinalization(FinalizationAdoption adoption);
+
     /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */
     record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
             MaintenanceStageObjectAuthority.Session objects,
@@ -254,7 +323,8 @@ public interface LanceCompactionAuthority {
             String scopeSha256, String manifestUri, String transactionUri) {
         private static final long NANOS_PER_SECOND = 1_000_000_000L;
 
-        static FinalIdentity from(SourcePublicationReservation reservation, Instant startedAt) {
+        /** Rebuilds immutable values from the original reservation, not an issuance or object grant. */
+        public static FinalIdentity from(SourcePublicationReservation reservation, Instant startedAt) {
             Objects.requireNonNull(reservation);
             Objects.requireNonNull(startedAt);
             var txn = UUID.fromString(reservation.executionId());
