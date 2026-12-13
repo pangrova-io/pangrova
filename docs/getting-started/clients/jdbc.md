@@ -65,6 +65,33 @@ try (Connection conn = DriverManager.getConnection(url, props);
 }
 ```
 
+### Seeking inside a published Blob
+
+Use the driver extension on an open JDBC connection. Specify the catalog,
+schema, table, Blob column, published version and stable row ID. Resolving a
+reference reads only the descriptor. SQL NULL returns an empty optional.
+A zero-byte value returns a reference with size zero.
+
+```java
+var client = conn.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+var value = client.mediaRef("lake_lance", "sales", "assets", "payload", 1, 0);
+if (value.isPresent() && value.get().size() >= 3) {
+    var ref = value.get();
+    byte[] bytes = ref.readAt(1, 2);
+    try (var channel = ref.open()) {
+        channel.position(ref.size() - 2);
+        var tail = java.nio.ByteBuffer.allocate(2);
+        channel.read(tail);
+    }
+}
+```
+
+Offsets start at zero. Each read accesses up to 65,536 bytes and verifies
+the size and manifest identity. Use independent read-only channels for
+separate positions. Keep the connection open until all reads finish.
+See [managed Blob storage](../connectors/lance.md#managed-blob-v2-on-s3)
+for the required table properties and permissions.
+
 ### Forward-only results
 
 JDBC uses the accepting Coordinator for live status and cancellation. If that

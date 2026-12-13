@@ -235,6 +235,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 if (python != null) processes.verifyInstalledMediaClient(java.nio.file.Path.of(python));
                 requireKeys(processes, " FOR VERSION AS OF 1", 101L);
                 requireBlobCopy(processes, db, insert, java.util.HexFormat.of().parseHex(packed));
+                requireJdbcMedia(processes, java.util.HexFormat.of().parseHex(packed));
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
                 }
@@ -319,6 +320,44 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         + processes.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    private static void requireJdbcMedia(IndependentLocalProcesses processes, byte[] original) throws Exception {
+        try (var connection = processes.openJdbc()) {
+            var client = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+            assertThat(client.mediaRef(CATALOG, "default", "records", "payload", 3, 2)).isEmpty();
+            var empty = client.mediaRef(CATALOG, "default", "records", "payload", 2, 1).orElseThrow();
+            assertThat(empty.size()).isZero();
+            assertThat(empty.readAt(0, 0)).isEmpty();
+            var ref = client.mediaRef(CATALOG, "default", "records", "payload", 5, 4).orElseThrow();
+            var expected = java.util.Arrays.copyOfRange(original, 17, original.length - 12);
+            assertThat(ref.size()).isEqualTo(expected.length);
+            var digest = org.pangrova.common.crypto.Sha256Digests.sha256();
+            try (var first = ref.open(); var second = ref.open()) {
+                var data = java.nio.ByteBuffer.allocate(100000);
+                assertThat(second.position(ref.size() - 17).read(data)).isEqualTo(17);
+                assertThat(second.read(data)).isEqualTo(-1);
+                assertThat(java.util.Arrays.copyOf(data.array(), 17))
+                        .containsExactly(java.util.Arrays.copyOfRange(expected, expected.length - 17, expected.length));
+                assertThat(ref.readAt(65529, 47)).containsExactly(java.util.Arrays.copyOfRange(expected, 65529, 65576));
+                assertThat(second.position()).isEqualTo(ref.size());
+                assertThat(first.position()).isZero();
+                data.clear();
+                assertThat(first.read(data)).isEqualTo(65536);
+                assertThat(first.read(data)).isEqualTo(expected.length - 65536);
+                assertThat(first.read(data)).isEqualTo(-1);
+                digest.update(data.flip());
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> second.write(data))
+                        .isInstanceOf(java.nio.channels.NonWritableChannelException.class);
+                org.assertj.core.api.Assertions.assertThatThrownBy(() -> ref.readAt(0, 65537))
+                        .isInstanceOf(java.sql.SQLDataException.class);
+                assertThat(second.position(0).read(java.nio.ByteBuffer.allocate(0))).isZero();
+            }
+            String actual = java.util.HexFormat.of().formatHex(digest.digest());
+            assertThat(actual).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(expected));
+            org.slf4j.LoggerFactory.getLogger(IndependentLancePartitionDatasetE2ETest.class)
+                    .info("Lance JDBC manifest={} media={}", ref.manifestSha256(), actual);
         }
     }
 

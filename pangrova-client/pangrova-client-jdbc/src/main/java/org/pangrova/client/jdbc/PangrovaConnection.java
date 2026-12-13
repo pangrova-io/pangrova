@@ -76,6 +76,13 @@ public final class PangrovaConnection implements Connection {
         sessionDefaults = Map.copyOf(replacement);
     }
 
+    /** Resolve a published Blob by stable row ID. An empty optional denotes SQL NULL. */
+    public java.util.Optional<PangrovaMediaRef> mediaRef(String catalog, String schema, String table, String column,
+            long version, long rowId) throws SQLException {
+        checkOpen();
+        return PangrovaMediaRef.resolve(this, catalog, schema, table, column, version, rowId);
+    }
+
     /** Opens a durable SQL session independently of this JDBC connection's lifetime. */
     public SqlSessionRevisionResponse openSqlSession(SqlSessionOpenRequest request, String idempotencyKey)
             throws SQLException {
