@@ -46,7 +46,7 @@
 #include "vector/VectorDistanceFunctions.h"
 
 // Velox connector registry.
-#include "velox/connectors/Connector.h"
+#include "velox/connectors/ConnectorRegistry.h"
 
 // Velox AsyncDataCache and memory allocator headers.
 #include "engine/compat/NativeFeatureDetection.h"
@@ -157,6 +157,9 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config,
                                        JNIEnv* env, jobject allocationListener, ExecutorDrain drain) {
   FunctionRetirement retirement;
   std::unique_lock<std::mutex> lock(mutex_);
+  if (draining_) {
+    throw std::logic_error("Native runtime shutdown is incomplete");
+  }
   if (process_finalized_) {
     throw std::logic_error("Native process resources have been finalized");
   }
@@ -192,6 +195,9 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config,
 void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config, ExecutorDrain drain) {
   FunctionRetirement retirement;
   std::unique_lock<std::mutex> lock(mutex_);
+  if (draining_) {
+    throw std::logic_error("Native runtime shutdown is incomplete");
+  }
   if (process_finalized_) {
     throw std::logic_error("Native process resources have been finalized");
   }
@@ -222,7 +228,7 @@ void NativeEngineLifecycle::initialize(const NativeRuntimeConfig& config, Execut
 void NativeEngineLifecycle::shutdown(ExecutorDrain drain) {
   FunctionRetirement retirement;
   std::unique_lock<std::mutex> lock(mutex_);
-  if (!initialized_.load(std::memory_order_relaxed)) {
+  if (!initialized_.load(std::memory_order_relaxed) && !draining_) {
     return;
   }
   shutdownInternal(retirement, drain);
@@ -232,7 +238,7 @@ void NativeEngineLifecycle::shutdown(ExecutorDrain drain) {
 
 void NativeEngineLifecycle::finalizeProcess() {
   std::lock_guard<std::mutex> lock(mutex_);
-  if (initialized_.load(std::memory_order_relaxed)) {
+  if (initialized_.load(std::memory_order_relaxed) || draining_) {
     throw std::logic_error("Native runtime must shut down before process finalization");
   }
   if (process_finalized_) {
@@ -347,6 +353,19 @@ void NativeEngineLifecycle::initVeloxMemoryTestMode(
       config.max_memory_bytes, /*listener=*/nullptr, governor_config);
 }
 
+namespace {
+
+// Velox owns these append-only registries for the lifetime of the process.
+// Each stateless lambda has its own type and flag. If registration throws,
+// only the failed entry is retried on the next initialization.
+template <typename Registration>
+void registerProcessEntry(Registration registration) {
+  static std::once_flag once;
+  std::call_once(once, registration);
+}
+
+}  // namespace
+
 void NativeEngineLifecycle::registerVeloxFunctions() {
   pangrova::capability::registerBuiltinFunctions();
 
@@ -366,28 +385,24 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
     pangrova::velox::ArrowBatchVectorSerde::registerNamedVectorSerde();
   }
 
-  pangrova::velox::PangrovaExchangeSource::registerExchangeSourceFactory();
+  registerProcessEntry([] { pangrova::velox::PangrovaExchangeSource::registerExchangeSourceFactory(); });
 
   // Register custom table function operators with Velox's execution framework.
-  pangrova::velox::registerGenerateSeriesOperator();
-  pangrova::artifact::registerTrainingReadOperator();
-  pangrova::velox::registerMaintenanceSortInputOperator();
-  pangrova::velox::registerLateralTableFunctionOperator();
-  pangrova::velox::registerRetrievalMergeOperator();
-  pangrova::velox::registerFilteredArtifactRetrievalOperator();
-  pangrova::velox::registerArtifactBuildOperator();
-  pangrova::velox::registerGeneratedValuesOverlayOperator();
+  registerProcessEntry([] { pangrova::velox::registerGenerateSeriesOperator(); });
+  registerProcessEntry([] { pangrova::artifact::registerTrainingReadOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerMaintenanceSortInputOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerLateralTableFunctionOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerRetrievalMergeOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerFilteredArtifactRetrievalOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerArtifactBuildOperator(); });
+  registerProcessEntry([] { pangrova::velox::registerGeneratedValuesOverlayOperator(); });
 
-  bool dwio_fresh = !dwio_factories_registered_;
-  if (dwio_fresh) {
 #if PANGROVA_HAS_VELOX_PARQUET_READER
-    facebook::velox::parquet::registerParquetReaderFactory();
+  registerProcessEntry([] { facebook::velox::parquet::registerParquetReaderFactory(); });
 #endif
 #if PANGROVA_HAS_VELOX_DWRF_READER
-    facebook::velox::dwrf::registerDwrfReaderFactory();
+  registerProcessEntry([] { facebook::velox::dwrf::registerDwrfReaderFactory(); });
 #endif
-    dwio_factories_registered_ = true;
-  }
 
   std::cerr << "level=INFO event=velox_functions_registered"
             << " scalar=" << PANGROVA_HAS_VELOX_SCALAR_FUNCS
@@ -396,31 +411,32 @@ void NativeEngineLifecycle::registerVeloxFunctions() {
             << " presto_serde=" << PANGROVA_HAS_PRESTO_SERDE
             << " parquet_reader=" << PANGROVA_HAS_VELOX_PARQUET_READER
             << " dwrf_reader=" << PANGROVA_HAS_VELOX_DWRF_READER
-            << " dwio_fresh_register=" << (dwio_fresh ? "true" : "false")
             << std::endl;
 }
 
 void NativeEngineLifecycle::registerVeloxFileSystems(
     const NativeRuntimeConfig& config) {
 #if PANGROVA_HAS_VELOX_LOCALFS
-  facebook::velox::filesystems::registerLocalFileSystem();
+  registerProcessEntry([] { facebook::velox::filesystems::registerLocalFileSystem(); });
 #endif
 #if PANGROVA_HAS_VELOX_S3FS
-  facebook::velox::filesystems::registerS3FileSystem(
-      [](const std::shared_ptr<const facebook::velox::config::ConfigBase>& properties, std::string_view path) {
-        if (!properties) throw std::invalid_argument("Native S3 filesystem requires storage settings");
-        constexpr std::size_t prefix_length = sizeof("s3://") - 1;
-        const auto bucket = path.substr(prefix_length, path.find('/', prefix_length) - prefix_length);
-        const auto authority = properties->get<std::string>("pangrova.s3.authority");
-        if (authority) return authority.value() + ":" + std::string(bucket);
-        return facebook::velox::filesystems::S3Config::cacheKey(bucket, properties);
-      });
+  registerProcessEntry([] {
+    facebook::velox::filesystems::registerS3FileSystem(
+        [](const std::shared_ptr<const facebook::velox::config::ConfigBase>& properties, std::string_view path) {
+          if (!properties) throw std::invalid_argument("Native S3 filesystem requires storage settings");
+          constexpr std::size_t prefix_length = sizeof("s3://") - 1;
+          const auto bucket = path.substr(prefix_length, path.find('/', prefix_length) - prefix_length);
+          const auto authority = properties->get<std::string>("pangrova.s3.authority");
+          if (authority) return authority.value() + ":" + std::string(bucket);
+          return facebook::velox::filesystems::S3Config::cacheKey(bucket, properties);
+        });
+  });
 #endif
 #if PANGROVA_HAS_VELOX_HDFSFS
-  facebook::velox::filesystems::registerHdfsFileSystem();
+  registerProcessEntry([] { facebook::velox::filesystems::registerHdfsFileSystem(); });
 #endif
 #if PANGROVA_HAS_VELOX_GCSFS
-  facebook::velox::filesystems::registerGcsFileSystem();
+  registerProcessEntry([] { facebook::velox::filesystems::registerGcsFileSystem(); });
 #endif
 
   std::cerr << "level=INFO event=velox_filesystems_registered"
@@ -435,9 +451,6 @@ void NativeEngineLifecycle::registerVeloxFileSystems(
 
 void NativeEngineLifecycle::registerVeloxConnector(
     const NativeRuntimeConfig& config) {
-  if (velox_connector_registered_) {
-    return;
-  }
   auto fsConfigMap = buildFileSystemConfigMap(config);
   std::shared_ptr<const facebook::velox::config::ConfigBase> connectorConfig;
   if (!fsConfigMap.empty()) {
@@ -447,21 +460,12 @@ void NativeEngineLifecycle::registerVeloxConnector(
   auto connector = std::make_shared<pangrova::velox::PangrovaVeloxConnector>(
       pangrova::velox::PangrovaVeloxConnector::kConnectorId,
       std::move(connectorConfig));
-  try {
-    facebook::velox::connector::registerConnector(std::move(connector));
-  } catch (const std::exception& e) {
-    // Velox throws if connector ID is already registered (expected on re-init).
-    // Only suppress "already registered" errors; rethrow genuine failures.
-    std::string msg = e.what();
-    if (msg.find("already registered") != std::string::npos ||
-        msg.find("Already registered") != std::string::npos) {
-      std::cerr << "level=DEBUG event=connector_register_skipped"
-                << " reason=" << msg << std::endl;
-    } else {
-      throw;
-    }
+  auto& registry = facebook::velox::connector::ConnectorRegistry::global();
+  const auto& id = connector->connectorId();
+  if (registry.find(id) || !registry.insert(id, connector)) {
+    throw std::logic_error("Pangrova connector ID is already owned by another runtime");
   }
-  velox_connector_registered_ = true;
+  connector_ = std::move(connector);
 }
 
 void NativeEngineLifecycle::initAsyncDataCache(
@@ -593,6 +597,8 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
 }
 
 void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, ExecutorDrain drain) {
+  draining_ = true;
+  initialized_.store(false, std::memory_order_release);
   // The stage owner must stop admitting local transfers before its executor
   // handles and the memory bridge that backs them disappear.
   lance::LanceBlobStageOwner::instance().drain();
@@ -618,6 +624,15 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
   if (executor_) {
     executor_->join();
     executor_.reset();
+  }
+
+  if (connector_) {
+    auto& registry = facebook::velox::connector::ConnectorRegistry::global();
+    const auto& id = connector_->connectorId();
+    if (registry.find(id) != connector_ || !registry.erase(id)) {
+      throw std::logic_error("Cannot retire Pangrova connector after registry ownership changed");
+    }
+    connector_.reset();
   }
 
   if (function_catalog_startup_) {
@@ -673,25 +688,10 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
         pangrova::memory::PangrovaArbitrator::kKind);
   }
 
-  // Unregister the Pangrova connector to allow clean re-registration on re-init.
-  if (velox_connector_registered_) {
-    try {
-      facebook::velox::connector::unregisterConnector(
-          pangrova::velox::PangrovaVeloxConnector::kConnectorId);
-    } catch (const std::exception& e) {
-      // Velox may not support unregisterConnector in all versions.
-      std::cerr << "level=WARN event=connector_unregister_skipped"
-                << " reason=" << e.what() << std::endl;
-    }
-  }
-
   block_listener_.reset();
   table_function_registry_.reset();
 
-  velox_connector_registered_ = false;
-  dwio_factories_registered_ = false;
-
-  initialized_.store(false, std::memory_order_release);
+  draining_ = false;
 
   std::cerr << "level=INFO event=native_engine_lifecycle_shutdown" << std::endl;
 }

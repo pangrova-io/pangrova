@@ -41,6 +41,7 @@ class SsdCache;
 
 namespace pangrova::velox {
 class VeloxMemoryGovernor;
+class PangrovaVeloxConnector;
 }  // namespace pangrova::velox
 
 namespace pangrova::udf {
@@ -130,8 +131,8 @@ class NativeEngineLifecycle {
   // base, or its timers and other exchange reads cannot make progress.
   std::shared_ptr<folly::CPUThreadPoolExecutor> blocking_io_executor_;
 
-  bool velox_connector_registered_ = false;
-  bool dwio_factories_registered_ = false;
+  std::shared_ptr<pangrova::velox::PangrovaVeloxConnector> connector_;
+  bool draining_{false};
 
   facebook::velox::cache::AsyncDataCache* async_data_cache_ = nullptr;
   std::shared_ptr<facebook::velox::cache::AsyncDataCache> async_data_cache_holder_;

@@ -6,7 +6,11 @@
 
 #include "TestMemoryHelper.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
+#include "velox/connectors/ConnectorRegistry.h"
+#include "velox/exec/ExchangeSource.h"
+#include "velox/exec/Operator.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
+#include "engine/velox/connector/PangrovaVeloxConnector.h"
 
 #include <stdexcept>
 
@@ -53,6 +57,64 @@ class NativeEngineLifecycleTest : public ::testing::Test {
     }
   }
 };
+
+// Read only while the process-wide registry is quiescent.
+struct RegistryObservation : facebook::velox::exec::Operator {
+  static auto counts() {
+    return std::make_pair(translators().size(), facebook::velox::exec::ExchangeSource::factories().size());
+  }
+};
+
+TEST_F(NativeEngineLifecycleTest, ProcessRegistriesStayBoundedAcrossRestarts) {
+  initializeVeloxRuntime(makeTestConfig());
+  const auto baseline = RegistryObservation::counts();
+  ASSERT_GE(baseline.first, 8);
+  ASSERT_GT(baseline.second, 0);
+  for (int cycle = 0; cycle < 100; ++cycle) {
+    SCOPED_TRACE(cycle);
+    if (cycle % 2 == 0) {
+      shutdownVeloxRuntime();
+      shutdownVeloxRuntime();
+    }
+    initializeVeloxRuntime(makeTestConfig());
+    ASSERT_EQ(RegistryObservation::counts(), baseline);
+    ASSERT_TRUE(NativeEngineLifecycle::instance().isInitialized());
+  }
+}
+
+TEST_F(NativeEngineLifecycleTest, FailedInitializationPreservesForeignConnectorAndProcessRegistries) {
+  using Connector = pangrova::velox::PangrovaVeloxConnector;
+  auto& registry = facebook::velox::connector::ConnectorRegistry::global();
+  const auto baseline = RegistryObservation::counts();
+  shutdownVeloxRuntime();
+  auto foreign = std::make_shared<Connector>(Connector::kConnectorId, nullptr);
+  ASSERT_TRUE(registry.insert(Connector::kConnectorId, foreign));
+  EXPECT_THROW(initializeVeloxRuntime(makeTestConfig()), std::logic_error);
+  EXPECT_FALSE(NativeEngineLifecycle::instance().isInitialized());
+  EXPECT_EQ(registry.find(Connector::kConnectorId), foreign);
+  EXPECT_TRUE(registry.erase(Connector::kConnectorId));
+  initializeVeloxRuntime(makeTestConfig());
+  EXPECT_EQ(RegistryObservation::counts(), baseline);
+  EXPECT_NE(registry.find(Connector::kConnectorId), foreign);
+}
+
+TEST_F(NativeEngineLifecycleTest, ShutdownDoesNotEraseAnExternallyReplacedConnector) {
+  using Connector = pangrova::velox::PangrovaVeloxConnector;
+  auto& registry = facebook::velox::connector::ConnectorRegistry::global();
+  auto original = registry.find(Connector::kConnectorId);
+  ASSERT_NE(original, nullptr);
+  auto replacement = std::make_shared<Connector>(Connector::kConnectorId, nullptr);
+  ASSERT_FALSE(registry.insert(Connector::kConnectorId, replacement, true));
+  EXPECT_THROW(shutdownVeloxRuntime(), std::logic_error);
+  EXPECT_FALSE(NativeEngineLifecycle::instance().isInitialized());
+  EXPECT_EQ(registry.find(Connector::kConnectorId), replacement);
+  EXPECT_THROW(initializeVeloxRuntime(makeTestConfig()), std::logic_error);
+  EXPECT_THROW(NativeEngineLifecycle::instance().finalizeProcess(), std::logic_error);
+  ASSERT_FALSE(registry.insert(Connector::kConnectorId, original, true));
+  EXPECT_NO_THROW(shutdownVeloxRuntime());
+  EXPECT_EQ(registry.find(Connector::kConnectorId), nullptr);
+  initializeVeloxRuntime(makeTestConfig());
+}
 
 TEST_F(NativeEngineLifecycleTest, InitShutdownReinitLifecycle) {
   auto& mgr = NativeEngineLifecycle::instance();
