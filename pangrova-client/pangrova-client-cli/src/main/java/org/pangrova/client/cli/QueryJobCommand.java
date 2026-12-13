@@ -36,7 +36,7 @@ sealed interface QueryJobCommand {
 
     default void requireSuccess(Object receipt) {}
 
-    static QueryJobCommand parse(Map<String, String> params) {
+    static QueryJobCommand parse(Map<String, String> params, Map<String, String> defaults) {
         String action = params.get(ACTION);
         if (action == null) {
             if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
@@ -50,8 +50,7 @@ sealed interface QueryJobCommand {
                 requireOnly(params, "--file", "--catalog", "--schema", "--sql-session-id",
                         "--sql-session-revision", "--idempotency-key");
                 var sql = LocalReceiptStore.absoluteFile(Path.of(required(params, "--file")));
-                yield new Submit(sql, receipt, PangrovaCli.sessionProperties(params.get("--catalog"),
-                        params.get("--schema")), PangrovaCli.parseSelectedSession(params));
+                yield new Submit(sql, receipt, defaults, PangrovaCli.parseSelectedSession(params));
             }
             case "status" -> {
                 requireOnly(params, TIMEOUT);

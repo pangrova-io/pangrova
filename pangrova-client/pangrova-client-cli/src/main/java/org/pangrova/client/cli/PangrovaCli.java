@@ -93,6 +93,8 @@ public final class PangrovaCli {
         out.println("Connection: --host --port (default " + DEFAULT_HOST + ":" + DEFAULT_PORT + ")");
         out.println("Authentication: --token | --token-env | --user with --password");
         out.println("Transport: --ssl --ssl-trust-store --ssl-trust-store-password");
+        out.println("SQL defaults: --catalog --schema --session-property name=value (repeatable)");
+        out.println("Catalog metadata: --catalog-action list|schemas|tables --catalog-name --schema-name");
         out.println("Batch: --file --output --execution-receipt");
         out.println("Dataset: --dataset-action status|export (export requires --dataset-output)");
         out.println("See docs/getting-started/clients/cli.md for the remaining command options.");
@@ -151,7 +153,7 @@ public final class PangrovaCli {
         }
         try (PangrovaRestClient client = createClient(parsed)) {
             new SqlShell(client, reader, out, parsed.queryTimeout,
-                    parsed.catalog, parsed.schema, style).run();
+                    parsed.sessionProperties, style).run();
         }
     }
 
@@ -273,7 +275,7 @@ public final class PangrovaCli {
             try (PangrovaRestClient client = createClient(parsed)) {
                 if (files.output() == null) {
                     queryId = executeBatch(selected, new SqlShell(client, reader, out, parsed.queryTimeout,
-                            parsed.catalog, parsed.schema), sql);
+                            parsed.sessionProperties, TerminalStyle.plain()), sql);
                 } else {
                     queryId = executeToFile(parsed, batch, client, reader, sql);
                 }
@@ -304,7 +306,7 @@ public final class PangrovaCli {
         String queryId;
         try (result) {
             queryId = executeBatch(batch.selectedSession(), new SqlShell(client, reader, result, parsed.queryTimeout,
-                    parsed.catalog, parsed.schema), sql);
+                    parsed.sessionProperties, TerminalStyle.plain()), sql);
         }
         if (result.checkError()) throw new IOException("Failed to close query result output");
         return queryId;
@@ -321,22 +323,35 @@ public final class PangrovaCli {
      * Unknown, duplicate and incomplete options are rejected before submitting SQL.
      */
     static CliArgs parseArgs(String[] args) {
-        java.util.Map<String, String> params = extractParams(args);
+        var properties = new java.util.LinkedHashMap<String, String>();
+        var params = extractParams(args, properties);
+        boolean hasOverrides = !properties.isEmpty();
+        for (String key : java.util.List.of("catalog", "schema")) {
+            String value = params.get("--" + key);
+            if (value != null && properties.putIfAbsent(key, value) != null) {
+                throw new IllegalArgumentException("Duplicate session property for --" + key);
+            }
+        }
+        var defaults = java.util.Map.copyOf(properties);
+        var mode = parseExecution(params, defaults);
+        if (hasOverrides && !(mode instanceof InteractiveRun || mode instanceof BatchRun
+                || mode instanceof QueryJobRun job && job.command() instanceof QueryJobCommand.Submit)) {
+            throw new IllegalArgumentException("--session-property requires SQL submission");
+        }
         String host = params.getOrDefault("--host", DEFAULT_HOST);
         int port = params.containsKey("--port") ? parsePort(params.get("--port")) : DEFAULT_PORT;
-        String catalog = params.get("--catalog");
         Duration queryTimeout = params.containsKey("--query-timeout")
                 ? parseTimeout(params.get("--query-timeout"))
                 : DEFAULT_QUERY_TIMEOUT;
-        return new CliArgs(host, port, catalog, queryTimeout,
+        return new CliArgs(host, port, defaults, queryTimeout,
                 params.containsKey("--connect-timeout") ? parseTimeout(params.get("--connect-timeout")) : null,
                 params.containsKey("--request-timeout") ? parseTimeout(params.get("--request-timeout")) : null,
                 parseAuthentication(params), parseTls(params),
-                parseResultSecurity(params), params.get("--schema"), parseExecution(params));
+                parseResultSecurity(params), mode);
     }
 
-    private static CliRun parseExecution(java.util.Map<String, String> params) {
-        var job = QueryJobCommand.parse(params);
+    private static CliRun parseExecution(java.util.Map<String, String> params, java.util.Map<String, String> defaults) {
+        var job = QueryJobCommand.parse(params, defaults);
         if (job != null) return new QueryJobRun(job);
         var file = FileOperationCommand.parse(params);
         if (file != null) return new FileRun(file);
@@ -376,11 +391,18 @@ public final class PangrovaCli {
                 SqlSessionIdempotencyKeys.requireValid(key));
     }
 
-    static java.util.Map<String, String> sessionProperties(String catalog, String schema) {
-        var defaults = new java.util.HashMap<String, String>();
-        if (catalog != null) defaults.put("catalog", catalog);
-        if (schema != null) defaults.put("schema", schema);
-        return java.util.Map.copyOf(defaults);
+    private static void addSessionProperty(java.util.Map<String, String> properties, String pair) {
+        int separator = pair.indexOf('=');
+        if (separator <= 0 || pair.substring(separator + 1).isBlank()) {
+            throw new IllegalArgumentException("--session-property requires a nonempty name=value");
+        }
+        String key = pair.substring(0, separator);
+        if (key.chars().anyMatch(c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
+            throw new IllegalArgumentException("Invalid --session-property name");
+        }
+        if (properties.putIfAbsent(key, pair.substring(separator + 1)) != null) {
+            throw new IllegalArgumentException("Duplicate --session-property name");
+        }
     }
 
     private static ResultTransportSecurity parseResultSecurity(java.util.Map<String, String> params) {
@@ -524,10 +546,11 @@ public final class PangrovaCli {
         return matcher.group(group) != null ? Long.parseLong(matcher.group(group)) : 0;
     }
 
-    private static java.util.Map<String, String> extractParams(String[] args) {
+    private static java.util.Map<String, String> extractParams(String[] args,
+            java.util.Map<String, String> properties) {
         java.util.Map<String, String> params = new java.util.HashMap<>();
         var allowed = new java.util.HashSet<>(java.util.Set.of(
-                "--host", "--port", "--catalog", "--schema", "--query-timeout",
+                "--host", "--port", "--catalog", "--schema", "--query-timeout", "--session-property",
                 "--token", "--token-env", "--user", "--password", "--password-env", "--ssl", "--ssl-trust-store",
                 "--ssl-trust-store-password",
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
@@ -556,7 +579,9 @@ public final class PangrovaCli {
                 }
                 value = args[++i];
             }
-            if (params.putIfAbsent(option, value) != null) {
+            if (option.equals("--session-property")) {
+                addSessionProperty(properties, value);
+            } else if (params.putIfAbsent(option, value) != null) {
                 throw new IllegalArgumentException("Duplicate CLI option: " + option);
             }
         }
@@ -591,30 +616,28 @@ public final class PangrovaCli {
     static final class CliArgs {
         final String host;
         final int port;
-        final String catalog; // nullable
+        final java.util.Map<String, String> sessionProperties;
         final Duration queryTimeout;
         final Duration connectTimeout;
         final Duration requestTimeout;
         final ClientAuthentication authentication;
         final TlsSettings tls;
         final ResultTransportSecurity resultTransportSecurity;
-        final String schema;
         final CliRun execution;
 
-        CliArgs(String host, int port, String catalog, Duration queryTimeout,
+        CliArgs(String host, int port, java.util.Map<String, String> sessionProperties, Duration queryTimeout,
                 Duration connectTimeout, Duration requestTimeout,
                 ClientAuthentication authentication, TlsSettings tls, ResultTransportSecurity resultTransportSecurity,
-                String schema, CliRun execution) {
+                CliRun execution) {
             this.host = host;
             this.port = port;
-            this.catalog = catalog;
+            this.sessionProperties = sessionProperties;
             this.queryTimeout = queryTimeout;
             this.connectTimeout = connectTimeout;
             this.requestTimeout = requestTimeout;
             this.authentication = authentication;
             this.tls = tls;
             this.resultTransportSecurity = resultTransportSecurity;
-            this.schema = schema;
             this.execution = java.util.Objects.requireNonNull(execution, "CLI execution mode");
         }
     }

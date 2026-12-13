@@ -118,7 +118,7 @@ class SqlShellTimeoutTest {
         var output = new ByteArrayOutputStream();
         var shell = new SqlShell(new TestQueryClient() {}, new BufferedReader(new StringReader("\\q\n")),
                 new PrintStream(output, true, StandardCharsets.UTF_8), Duration.ofSeconds(1),
-                null, null, new TerminalStyle(false, 60));
+                Map.of(), new TerminalStyle(false, 60));
 
         shell.run();
 
@@ -132,7 +132,7 @@ class SqlShellTimeoutTest {
         var output = new ByteArrayOutputStream();
         var shell = new SqlShell(new TestQueryClient() {}, new BufferedReader(new StringReader("\\q\n")),
                 new PrintStream(output, true, StandardCharsets.UTF_8), Duration.ofSeconds(1),
-                null, null, new TerminalStyle(true, 100));
+                Map.of(), new TerminalStyle(true, 100));
 
         shell.run();
 

@@ -48,6 +48,10 @@ verification to connect a client.
 | `--port <port>` | `8080` | Coordinator port |
 | `--catalog <name>` | — | Default catalog |
 | `--schema <name>` | — | Default schema |
+| `--session-property <name=value>` | — | Repeat for each SQL submission property. Values may contain additional equals signs. |
+| `--catalog-action <list/schemas/tables>` | — | List visible catalogs, schemas or tables via REST |
+| `--catalog-name <name>` | — | Required for `schemas` and `tables` |
+| `--schema-name <name>` | — | Required for `tables` |
 | `--file <path>` | — | Execute one complete SQL statement from a UTF-8 file; failures exit nonzero |
 | `--output <path>` | stdout | Write batch results to a new file; requires `--file` |
 | `--execution-receipt <path>` | — | Write a new JSON execution receipt after consuming results and confirming FINISHED; requires `--file` |
@@ -192,7 +196,7 @@ bin/pangrova-cli.sh --host coordinator.example.test --port 8443 --ssl true \
 
 The local SQL text is limited to 8 MiB of valid UTF-8; the deployment's
 configured HTTP request limit still applies. Submit may use the
-same `--catalog`, `--schema` or explicit selected durable session
+same `--catalog`, `--schema`, `--session-property` or explicit selected durable session
 `--sql-session-id`, `--sql-session-revision`, and `--idempotency-key` as
 ordinary batch SQL. It creates a new permission-protected receipt on a
 POSIX-capable filesystem; use a private caller-owned directory. Before
@@ -434,6 +438,23 @@ detects terminal width, with `COLUMNS` as an optional override. Below 80 columns
 the CLI switches to a compact wordmark. Color is disabled automatically for
 piped or redirected output and whenever `NO_COLOR` is set; `TERM=dumb` also
 disables it.
+
+### SQL defaults and catalog discovery
+
+List visible tables, then resolve unqualified names in a SQL file using the
+same catalog and schema.
+
+```bash
+bin/pangrova-cli.sh --catalog-action tables --catalog-name lake --schema-name training
+bin/pangrova-cli.sh --file query.sql --session-property catalog=lake --session-property schema=training
+```
+
+Session properties apply to every SQL submission in the interactive shell,
+to batch execution and to `--query-job-action submit`. Duplicate names,
+including collisions with `--catalog` or `--schema`, are rejected. Use
+nonempty values and names without whitespace. Keep credentials out of
+command-line properties. Standalone metadata and lifecycle actions reject
+`--session-property`.
 
 ### Durable SQL session lifecycle
 

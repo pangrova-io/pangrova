@@ -54,32 +54,20 @@ final class SqlShell {
     private final BufferedReader reader;
     private final PrintStream out;
     private final Duration queryTimeout;
-    private final String catalog;
-    private final String schema;
+    private final java.util.Map<String, String> sessionProps;
     private final TerminalStyle style;
 
     SqlShell(QueryClient client, BufferedReader reader, PrintStream out, Duration queryTimeout) {
-        this(client, reader, out, queryTimeout, null);
+        this(client, reader, out, queryTimeout, java.util.Map.of(), TerminalStyle.plain());
     }
 
     SqlShell(QueryClient client, BufferedReader reader, PrintStream out, Duration queryTimeout,
-             String catalog) {
-        this(client, reader, out, queryTimeout, catalog, null);
-    }
-
-    SqlShell(QueryClient client, BufferedReader reader, PrintStream out, Duration queryTimeout,
-             String catalog, String schema) {
-        this(client, reader, out, queryTimeout, catalog, schema, TerminalStyle.plain());
-    }
-
-    SqlShell(QueryClient client, BufferedReader reader, PrintStream out, Duration queryTimeout,
-             String catalog, String schema, TerminalStyle style) {
+             java.util.Map<String, String> properties, TerminalStyle style) {
         this.client = client;
         this.reader = reader;
         this.out = out;
         this.queryTimeout = queryTimeout;
-        this.catalog = catalog;
-        this.schema = schema;
+        this.sessionProps = java.util.Map.copyOf(properties);
         this.style = style;
     }
 
@@ -123,6 +111,8 @@ final class SqlShell {
         }
         output.println(style.dim("Open-source lakehouse analytics and AI retrieval."));
         output.println(style.dim("Calcite planning · Velox execution · Arrow Flight · Iceberg · Paimon · Lance"));
+        String catalog = sessionProps.get("catalog");
+        String schema = sessionProps.get("schema");
         if (catalog != null || schema != null) {
             output.println(style.dim("Session · catalog=" + valueOrDash(catalog) + " · schema=" + valueOrDash(schema)));
         }
@@ -184,7 +174,6 @@ final class SqlShell {
             throw new IllegalArgumentException("Selected SQL session requires both revision and idempotency key");
         }
         if (sql == null || sql.isBlank()) throw new IllegalArgumentException("SQL must not be blank");
-        var sessionProps = PangrovaCli.sessionProperties(catalog, schema);
         QueryExecution query = selection == null ? client.beginQuery(sql, sessionProps)
                 : client.beginSessionQuery(sql, sessionProps, selection, idempotencyKey);
         String queryId = query.submission().queryId();

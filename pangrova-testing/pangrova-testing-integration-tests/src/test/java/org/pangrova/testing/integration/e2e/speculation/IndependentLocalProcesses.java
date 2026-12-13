@@ -990,6 +990,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout) throws Exception {
+        return executeSql(sql, expectedProtocol, queryTimeout, Map.of());
+    }
+
+    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout,
+            Map<String, String> properties) throws Exception {
         String suffix = UUID.randomUUID().toString();
         Path source = privateFile("query-" + suffix, ".sql");
         Path output = workspace.resolve("query-" + suffix + ".out");
@@ -1007,6 +1012,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--user", ProcessSecurityAuthority.USER,
                 "--password", ProcessSecurityAuthority.PASSWORD,
                 "--query-timeout", queryTimeout.toSeconds() + "s"));
+        properties.forEach((key, value) -> command.addAll(List.of("--session-property", key + "=" + value)));
         if (expectedProtocol == ResultProtocol.GRPC_TLS) {
             command.addAll(List.of("--result-tls-root-ca", tls.root().toString(),
                     "--result-tls-certificate-chain", clientIdentity.certificateChain().toString(),

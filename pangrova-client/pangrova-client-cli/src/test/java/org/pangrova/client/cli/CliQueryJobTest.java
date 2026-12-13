@@ -103,11 +103,13 @@ class CliQueryJobTest {
         try (var fixture = new Fixture(receipt)) {
             fixture.selected = true;
             var submitted = process(fixture, directory, receipt, "submit", "--file", sql.toString(),
-                    "--catalog", "lake", "--schema", "raw", "--sql-session-id", SESSION_ID,
+                    "--catalog", "lake", "--schema", "raw", "--session-property", "locale=zh-CN",
+                    "--sql-session-id", SESSION_ID,
                     "--sql-session-revision", "3", "--idempotency-key", "retained-selected-key");
             assertThat(submitted.exit()).as(submitted.stderr()).isZero();
             var repeat = process(fixture, directory, receipt, "submit", "--file", sql.toString(),
-                    "--catalog", "lake", "--schema", "raw", "--sql-session-id", SESSION_ID,
+                    "--catalog", "lake", "--schema", "raw", "--session-property", "locale=zh-CN",
+                    "--sql-session-id", SESSION_ID,
                     "--sql-session-revision", "3", "--idempotency-key", "retained-selected-key");
             assertThat(repeat.exit()).isNotZero();
             assertThat(repeat.stdout()).isEmpty();
@@ -455,6 +457,7 @@ class CliQueryJobTest {
                 assertThat(body.at("/sql_session/revision").longValue()).isEqualTo(3L);
                 assertThat(body.at("/session_properties/catalog").textValue()).isEqualTo("lake");
                 assertThat(body.at("/session_properties/schema").textValue()).isEqualTo("raw");
+                assertThat(body.at("/session_properties/locale").textValue()).isEqualTo("zh-CN");
                 assertThat(exchange.getRequestHeaders().getFirst("Idempotency-Key")).isEqualTo("retained-selected-key");
             } else {
                 assertThat(UUID.fromString(key).toString()).isEqualTo(key);

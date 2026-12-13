@@ -143,6 +143,16 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         assertExactRows(baseline.output());
         assertBothWorkersFinishedAndDrained(baseline.queryId());
 
+        var unqualified = joinSql().replace("spec_catalog.default.", "");
+        var scoped = processes.requireSuccessfulExecution(
+                processes.executeSql(unqualified, ResultProtocol.GRPC_TLS, Duration.ofMinutes(5),
+                        Map.of("catalog", "spec_catalog", "schema", "default")),
+                ResultDisposition.STREAM, ResultProtocol.GRPC_TLS);
+        assertExactRows(scoped.output());
+        assertBothWorkersFinishedAndDrained(scoped.queryId());
+        org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class)
+                .info("CLI scoped join query={} baseline={} rows=10", scoped.queryId(), baseline.queryId());
+
         processes.stopAndRestartFirstWorker();
         assertThat(processes.coordinatorPid()).isEqualTo(coordinatorPid);
         assertThat(processes.pid("local-worker-1")).isNotEqualTo(firstPid);
