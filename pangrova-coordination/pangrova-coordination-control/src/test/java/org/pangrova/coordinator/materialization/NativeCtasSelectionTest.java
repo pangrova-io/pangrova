@@ -91,6 +91,14 @@ class NativeCtasSelectionTest {
         try {
             var engine = new NativeCtasExecutionEngine(context, registry, null, null, null);
             var scoped = engine.scopedContext(request, Optional.empty()).session();
+            var empty = request(new SourceSnapshotRef("iceberg", "empty:state", "schema", "policy", Instant.EPOCH, true));
+            var bound = engine.scopedContext(empty, Optional.empty()).session();
+            assertThat(bound.sourceSelection().emptySources()).containsExactlyEntriesOf(Map.of("lake.db.events", "state"));
+            assertThat(bound.sourceSnapshots()).isEmpty();
+            assertThatThrownBy(() -> caller.withSourceSelection(bound.sourceSelection()))
+                    .isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> bound.withSourceSnapshots(Map.of("lake.db.events", 3L)))
+                    .isInstanceOf(IllegalStateException.class);
             var connector = SessionContextConverter.toConnectorSession(scoped);
             var compiler = compilerWithSameNamedTables();
             assertThat(compiler.forSession(SessionContextConverter.toConnectorSession(caller))
@@ -132,11 +140,14 @@ class NativeCtasSelectionTest {
     }
 
     @Test
-    void reservedEmptySourceFailsBeforeAnyNativePlanningOrDispatch() {
+    void unheldEmptySourceFailsBeforeAnyNativePlanningOrDispatch() {
         var empty = new SourceSnapshotRef("iceberg", SourceSnapshotRef.EMPTY_TOKEN_PREFIX + "identity",
                 "schema", "policy", Instant.EPOCH, true);
         var engine = new NativeCtasExecutionEngine(null, null, null, null, null);
-        assertThatThrownBy(() -> engine.execute(request(empty))).isInstanceOf(MaterializationException.class)
+        var held = request(empty);
+        var unheld = new ExecutionRequest(held.attempt(), held.definition(), held.capability(), held.options(),
+                held.plan(), List.of(), Optional.empty());
+        assertThatThrownBy(() -> engine.execute(unheld)).isInstanceOf(MaterializationException.class)
                 .hasMessageContaining("exact empty-source selection");
     }
 

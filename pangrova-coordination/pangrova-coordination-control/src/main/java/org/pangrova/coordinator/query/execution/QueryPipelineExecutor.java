@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import org.pangrova.query.lifecycle.QueryStateMachine;
+import org.pangrova.coordinator.materialization.MaterializationSourceReadAdmission;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.execution.task.DispatchResult;
 import org.pangrova.coordinator.query.execution.phase.CompilationPhase;
@@ -620,6 +621,7 @@ final class QueryPipelineExecutor {
             Statement stmt, QuerySession session) {
         var observed = security.applyPoliciesObserved(compiler.compileStatementToPlannedQuery(stmt), session);
         PlannedQuery plan = observed.plan();
+        MaterializationSourceReadAdmission.verifyEmptySources(session, plan);
         if (stmt instanceof MergeStatement merge) {
             plan = plan.withOriginalMergeActions(merge);
             observed = new SecurityPolicyApplier.ObservedPlan(plan, observed.policies());

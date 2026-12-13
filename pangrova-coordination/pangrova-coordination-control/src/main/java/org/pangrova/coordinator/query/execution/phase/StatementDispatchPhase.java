@@ -85,7 +85,7 @@ public final class StatementDispatchPhase implements QueryExecutionPhase {
         var resolved = sourceResolver.extract(sql, session);
         var snapshots = CompilationPhase.mergeSnapshotOverrides(session.sourceSnapshots(),
                 resolved.snapshotOverrides());
-        var selection = new QuerySession.SourceSelection(snapshots, resolved.discoveries());
+        var selection = new QuerySession.SourceSelection(snapshots, resolved.discoveries(), java.util.Map.of());
         return new StatementInput(TimeTravelSqlClauses.extract(resolved.strippedSql()).statement(),
                 session.withSourceSelection(selection));
     }

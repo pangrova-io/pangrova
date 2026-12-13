@@ -2,6 +2,7 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.IcebergGenerics;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Test;
 import org.pangrova.testing.testkit.ContainerTestBase;
 import org.pangrova.testing.testkit.E2ETest;
@@ -9,6 +10,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.security.MessageDigest;
+import java.sql.SQLException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.UUID;
@@ -33,6 +36,62 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 failure.addSuppressed(new IllegalStateException(
                         "Materialization diagnostics at " + processes.retainDiagnostics()));
                 throw failure;
+            }
+        }
+    }
+
+    @Test
+    void scheduledRefreshAfterRestartPublishesTheFirstCommitOverAnEmptyGeneration() throws Exception {
+        try (var processes = new IndependentLocalProcesses()) {
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT)", GRPC_TLS);
+                processes.query("CREATE DYNAMIC TABLE " + DYNAMIC
+                        + " REFRESH_MODE = SNAPSHOT AS SELECT id FROM " + SOURCE, GRPC_TLS);
+                var empty = assertPublished(processes, DYNAMIC, "FULL", null);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SET TARGET_LAG = 'PT10S'", GRPC_TLS);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " SUSPEND", GRPC_TLS);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (42), (42), (57)", GRPC_TLS);
+                processes.restartQueryCoordinator();
+                assertThat(assertPublished(processes, DYNAMIC, "FULL", null)).isEqualTo(empty);
+                processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " RESUME", GRPC_TLS);
+                Awaitility.await("leader settles the durable scheduled refresh").atMost(Duration.ofSeconds(75))
+                        .untilAsserted(() -> assertScheduledPublication(processes, empty));
+                assertThat(assertPublished(processes, DYNAMIC, "FULL", null, 42L, 42L, 57L)).isNotEqualTo(empty);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Scheduled materialization diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void assertScheduledPublication(IndependentLocalProcesses processes, UUID empty)
+            throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT a.execution_anchor, s.consecutive_failures, s.target_lag_ms
+                        FROM materialization.schedules s
+                        JOIN materialization.objects o USING (tenant_id, object_name)
+                        JOIN materialization.generations g ON g.generation_id = o.published_generation_id
+                        JOIN materialization.attempts a ON a.attempt_id = g.producing_attempt_id
+                        WHERE s.tenant_id = ? AND s.object_name = ? AND s.state = 'ACTIVE'
+                          AND s.last_success_at IS NOT NULL AND s.lease_owner IS NULL
+                          AND g.generation_id <> ? AND g.state = 'PUBLISHED'
+                          AND a.state = 'PUBLISHED' AND a.trigger_kind = 'SCHEDULED'
+                        """)) {
+            statement.setString(1, ProcessSecurityAuthority.TENANT);
+            statement.setString(2, DYNAMIC);
+            statement.setObject(3, empty);
+            try (var result = statement.executeQuery()) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getString(1)).startsWith("mat-refresh-");
+                assertThat(result.getInt(2)).isZero();
+                assertThat(result.getLong(3)).isEqualTo(10_000L);
+                LOG.info("event=scheduled_materialization_verified queryId={}", result.getString(1));
+                assertThat(result.next()).isFalse();
             }
         }
     }

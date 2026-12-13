@@ -7,8 +7,15 @@ import org.pangrova.query.runtime.QueryManagerContext;
 
 import org.pangrova.governance.api.enums.LineageEventType;
 import org.pangrova.coordinator.testinfra.QueryManagerTestContexts;
+import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
+import org.pangrova.persistence.coordination.memory.lease.InMemoryDistributedLease;
+import org.pangrova.coordinator.testinfra.SharedPostgresContainer;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
+import org.pangrova.persistence.query.api.state.StateJournalConfig;
+import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
+import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
+import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.api.enums.QueryState;
-import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.execution.QueryDispatcherContext;
@@ -74,20 +81,50 @@ class QueryManagerLineageTest {
     }
 
     @Test
-    void internalExecutionFailureBeforeDispatchPersistsLineageAndDrains() {
+    void missingGrantRejectsInternalWriteBeforeSideEffectsAndDrains() {
         var capturedEvents = new CopyOnWriteArrayList<LineageEvent>();
         emitter = new LineageEventEmitter(new CapturingLineageBackend(capturedEvents));
         var manager = buildQueryManagerWithLineage(emitter);
-        var session = session("mat-refresh-missing-catalog");
-
-        var state = manager.registerInternalExecution(session, "SELECT id FROM unavailable.default.source");
-        assertThat(state.getAuditPrincipal()).isEqualTo(session.userIdentity().principal());
-        assertThat(state.lineageStart().sql()).isEqualTo("SELECT id FROM unavailable.default.source");
-
-        manager.onTaskFailed(session.queryId(), new QueryFailure(
-                "TEST-MISSING-CATALOG", "MATERIALIZATION_ERROR", "Catalog is unavailable"));
+        var session = session("mat-refresh-no-grant");
+        assertThatThrownBy(() -> manager.executeInternalWrite(session, "SELECT 1", context -> {
+            throw new AssertionError("A local registration cannot authorize a scheduled write");
+        })).isInstanceOf(IllegalStateException.class).hasMessageContaining("execution owner");
+        var state = manager.getStateMachine(session.queryId());
         assertThat(state.status().state()).isEqualTo(QueryState.FAILED);
         assertThat(state.status().drained()).isTrue();
+        emitter.close();
+        assertThat(capturedEvents).extracting(LineageEvent::eventType)
+                .containsExactly(LineageEventType.START, LineageEventType.FAIL);
+    }
+
+    @Test
+    @org.junit.jupiter.api.Tag("integration")
+    void internalExecutionFailureBeforeDispatchPersistsLineageAndDrains() throws java.sql.SQLException {
+        var capturedEvents = new CopyOnWriteArrayList<LineageEvent>();
+        emitter = new LineageEventEmitter(new CapturingLineageBackend(capturedEvents));
+        var session = session("mat-refresh-missing-catalog");
+        var db = SharedPostgresContainer.migratedDataSource("lineage_internal");
+        try (var owner = new HighAvailabilityCoordinationService(
+                new InMemoryDistributedLease(), new JdbcExecutionAnchorStore(db));
+                var journal = new JdbcQueryStateJournal(db, new StateJournalConfig("JDBC", null, 10, 16, 24, 1024))) {
+            var manager = buildQueryManagerWithLineage(emitter, journal);
+            owner.start("lineage-local");
+            manager.setLocalCoordinatorId("lineage-local");
+            orchestrator.setOwnershipTracking(owner, "lineage-local");
+            var observed = new java.util.concurrent.atomic.AtomicReference<QueryStateMachine>();
+            String sql = "SELECT id FROM unavailable.default.source";
+            assertThatThrownBy(() -> manager.executeInternalWrite(session, sql, context -> {
+                var state = context.stateMachine();
+                observed.set(state);
+                assertThat(state.getState()).isEqualTo(QueryState.PLANNING);
+                assertThat(state.getAuditPrincipal()).isEqualTo(session.userIdentity().principal());
+                assertThat(state.lineageStart().sql()).isEqualTo(sql);
+                assertThat(state.journalGrant().executionId()).isEqualTo(session.queryId());
+                throw new IllegalStateException("Catalog is unavailable");
+            })).isInstanceOf(IllegalStateException.class).hasMessage("Catalog is unavailable");
+            assertThat(observed.get().status().state()).isEqualTo(QueryState.FAILED);
+            assertThat(observed.get().status().drained()).isTrue();
+        }
         emitter.close();
         assertThat(capturedEvents).extracting(LineageEvent::eventType)
                 .containsExactly(LineageEventType.START, LineageEventType.FAIL);
@@ -124,6 +161,10 @@ class QueryManagerLineageTest {
     }
 
     private QueryManager buildQueryManagerWithLineage(LineageEventEmitter lineageEmitter) {
+        return buildQueryManagerWithLineage(lineageEmitter, new InMemoryQueryStateJournal());
+    }
+
+    private QueryManager buildQueryManagerWithLineage(LineageEventEmitter lineageEmitter, QueryStateJournal journal) {
         orchestrator = buildOrchestrator();
         var audit = org.pangrova.coordinator.query.QueryManagerCollaborators.audit(
                 null, null, lineageEmitter, orchestrator, null);
@@ -132,7 +173,7 @@ class QueryManagerLineageTest {
                 org.pangrova.coordinator.query.QueryManagerCollaborators.admission(null, null),
                 audit,
                 org.pangrova.coordinator.query.QueryManagerCollaborators.journal(
-                        new org.pangrova.persistence.query.memory.state.InMemoryQueryStateJournal(), audit),
+                        journal, audit),
                 null,
                 new org.pangrova.observability.sdk.tracing.otel.OtelExecutionTraceContextFactory()));
     }

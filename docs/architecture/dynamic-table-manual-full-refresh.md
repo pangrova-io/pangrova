@@ -98,6 +98,15 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
 
 ## Refresh guarantees
 
+A full refresh can publish an empty generation from an Iceberg table that has
+never had a data snapshot. The Coordinator pins the connector's empty-state
+identity and checks it in both the candidate schema plan and the protected
+INSERT. A first commit or table replacement that changes either selection
+rejects the refresh. Once the selected read is bound, later appends cannot
+enter that generation. The Worker commits an empty candidate with a real
+manifest, and subsequent rows become visible only after another refresh.
+An empty identity cannot serve as an incremental snapshot boundary.
+
 - The definition revision, its captured session defaults, and the definer
   identity are immutable; a later refresh re-plans the stored definition under
   the same authority. The candidate schema and Native INSERT use those same
@@ -128,6 +137,12 @@ DROP DYNAMIC TABLE iceberg.sales.orders_rollup CASCADE;
   enforced at write time.
 
 ## Operational notes
+
+Scheduled refreshes run on the bounded refresh executor. Each one enters
+ordinary query admission under its stored definer and tenant, obtains a
+journaled execution grant and advances to planning before CTAS dispatch.
+The scheduler waits for publication before settling the lease. A tenant
+mismatch, rejected admission or failed write cannot acknowledge a refresh.
 
 `SHOW` and `DESCRIBE` report the published revision, refresh strategy, schedule
 state, target lag, and published generation. The maintenance tick is

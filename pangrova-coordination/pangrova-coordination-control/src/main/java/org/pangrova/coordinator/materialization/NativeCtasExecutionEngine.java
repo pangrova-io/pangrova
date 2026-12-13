@@ -82,13 +82,22 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         request.capability().requireValidAt(now);
         request.capability().requireCandidate(request.attempt().candidateTable());
         // Revalidate durable attempts as well as newly planned definitions before any Native dispatch.
-        request.attempt().sourceVector().snapshots().forEach(MaterializationSourceReadAdmission::requireSource);
+        request.attempt().sourceVector().snapshots().forEach((source, snapshot) -> {
+            if (snapshot.isEmptySource()) {
+                requireEmptyHold(request, source, snapshot);
+            } else {
+                MaterializationSourceReadAdmission.requireSource(source, snapshot);
+            }
+        });
         String catalog = request.attempt().candidateTable().catalog();
         var qualified = MaterializationRetainedAdmission.selectForCtas(
                 request, context.queryId(), context.session(), catalogs, admissionAuthority);
         if (qualified.isEmpty()) {
-            request.attempt().sourceVector().snapshots()
-                    .forEach(MaterializationSourceReadAdmission::requireNumericCtas);
+            request.attempt().sourceVector().snapshots().forEach((source, snapshot) -> {
+                if (!snapshot.isEmptySource()) {
+                    MaterializationSourceReadAdmission.requireNumericCtas(source, snapshot);
+                }
+            });
         }
         StatementExecutionContext scoped = scopedContext(request, qualified);
         ensureInternalSchema(catalog);
@@ -146,11 +155,9 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
             return new StatementExecutionContext(context.stateMachine(), context.queryId(),
                     qualified.orElseThrow().bindReadSession(session));
         }
-        var snapshots = exactSnapshots(request, rangedSources(changeSets));
+        var selection = exactSnapshots(request, rangedSources(changeSets));
         var ranges = incrementalRanges(changeSets);
-        if (!snapshots.isEmpty()) {
-            session = session.withSourceSnapshots(snapshots);
-        }
+        session = session.withSourceSelection(selection);
         if (!ranges.isEmpty()) {
             session = session.withSourceIncrementalRanges(ranges);
         }
@@ -186,26 +193,45 @@ public final class NativeCtasExecutionEngine implements ExecutionEngine {
         return ranged;
     }
 
-    private Map<String, Long> exactSnapshots(ExecutionRequest request,
+    private static void requireEmptyHold(ExecutionRequest request, SourceRef source, SourceSnapshotRef snapshot) {
+        MaterializationSourceReadAdmission.emptyIdentity(source, snapshot);
+        if (request.attempt().refreshKind() != org.pangrova.materialization.api.enums.RefreshKind.FULL
+                || request.retainedRead().isPresent()
+                || request.heldSources().stream().filter(pin -> pin.source().equals(source)
+                        && pin.snapshot().equals(snapshot)).count() != 1) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Native materialization requires an exact empty-source selection for " + source.canonicalName());
+        }
+    }
+
+    private QuerySession.SourceSelection exactSnapshots(ExecutionRequest request,
             java.util.Set<SourceRef> rangedSources) {
         Map<String, Long> snapshots = new LinkedHashMap<>();
+        Map<String, String> empty = new LinkedHashMap<>();
         for (Map.Entry<SourceRef, SourceSnapshotRef> entry
                 : request.attempt().sourceVector().snapshots().entrySet()) {
             SourceRef source = entry.getKey();
             if (rangedSources.contains(source)) {
                 continue;
             }
-            long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, entry.getValue());
             requireOwningProvider(source);
             String key = PlanningSnapshotSelectors.tableKey(
                     source.catalog(), source.schema(), source.table());
+            if (entry.getValue().isEmptySource()) {
+                if (empty.putIfAbsent(key, MaterializationSourceReadAdmission.emptyIdentity(
+                        source, entry.getValue())) != null) {
+                    throw MaterializationException.evidenceMismatch("Duplicate empty source " + key);
+                }
+                continue;
+            }
+            long snapshot = MaterializationSourceReadAdmission.requireNumericCtas(source, entry.getValue());
             Long previous = snapshots.putIfAbsent(key, snapshot);
             if (previous != null && previous != snapshot) {
                 throw MaterializationException.capabilityUnavailable(
                         "conflicting planned snapshots for " + source.canonicalName());
             }
         }
-        return snapshots;
+        return new QuerySession.SourceSelection(snapshots, Map.of(), empty);
     }
 
     private Map<String, SnapshotRange> incrementalRanges(Map<SourceRef, ChangeSetPlan> changeSets) {

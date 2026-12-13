@@ -43,13 +43,17 @@ public record QuerySession(
         sessionProperties = sessionProperties == null ? Map.of() : Map.copyOf(sessionProperties);
         sourceSelection = checkNotNull(sourceSelection, "sourceSelection");
         var sourceSnapshots = sourceSelection.snapshots();
+        if (!sourceSelection.emptySources().isEmpty() && (!internalMaterializationExecution
+                || queryAuthority.isEmpty() || !sourceSelection.discoveries().isEmpty())) {
+            throw new IllegalArgumentException("Empty source selectors require an admitted materialization");
+        }
         if (!sourceSelection.discoveries().isEmpty() && queryAuthority.isEmpty()) {
             throw new IllegalArgumentException("Observed source references require an admitted query");
         }
         sourceIncrementalRanges = sourceIncrementalRanges == null
                 ? Map.of() : Map.copyOf(sourceIncrementalRanges);
         for (String table : sourceIncrementalRanges.keySet()) {
-            if (sourceSnapshots.containsKey(table)) {
+            if (sourceSnapshots.containsKey(table) || sourceSelection.emptySources().containsKey(table)) {
                 throw new IllegalArgumentException(
                         "A source cannot bind both an exact snapshot and an incremental range: " + table);
             }
@@ -94,12 +98,18 @@ public record QuerySession(
                 userIdentity == null ? null : userIdentity.principal(), properties);
     }
 
-    /** Server-resolved selectors and the connector observations used to resolve named references. */
+    /** Server-owned snapshot IDs, named reference observations and exact empty-state identities. */
     public record SourceSelection(Map<String, Long> snapshots,
-            Map<QualifiedTableName, ConnectorReadDiscovery> discoveries) {
+            Map<QualifiedTableName, ConnectorReadDiscovery> discoveries, Map<String, String> emptySources) {
         public SourceSelection {
             snapshots = Map.copyOf(snapshots);
             discoveries = Map.copyOf(discoveries);
+            emptySources = Map.copyOf(emptySources);
+            for (var entry : emptySources.entrySet()) {
+                if (entry.getKey().isBlank() || entry.getValue().isBlank() || snapshots.containsKey(entry.getKey())) {
+                    throw new IllegalArgumentException("Invalid or conflicting empty source selector");
+                }
+            }
         }
     }
 
@@ -195,7 +205,7 @@ public record QuerySession(
             boolean internalMaterializationExecution, OptionalLong publicationRevision,
             Optional<SnapshotReadFence> snapshotReadFence, Optional<StageImportWritePermit> stageImportWrite) {
         this(queryId, sessionProperties, userIdentity, tenantId, queryAuthority, traceContext,
-                new SourceSelection(sourceSnapshots, Map.of()), sourceIncrementalRanges,
+                new SourceSelection(sourceSnapshots, Map.of(), Map.of()), sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence,
                 stageImportWrite, Optional.empty());
     }
@@ -320,11 +330,14 @@ public record QuerySession(
      * @return copy carrying the trusted selectors
      */
     public QuerySession withSourceSnapshots(Map<String, Long> snapshots) {
-        return withSourceSelection(new SourceSelection(snapshots, Map.of()));
+        return withSourceSelection(new SourceSelection(snapshots, Map.of(), Map.of()));
     }
 
     /** Retains query-local discovery handles for named SQL read sources. */
     public QuerySession withSourceSelection(SourceSelection selection) {
+        if (!sourceSelection.emptySources().isEmpty() && !selection.equals(sourceSelection)) {
+            throw new IllegalStateException("Cannot replace an admitted empty source selection");
+        }
         return new QuerySession(queryId, sessionProperties, userIdentity, tenantId,
                 queryAuthority, traceContext, selection, sourceIncrementalRanges,
                 internalMaterializationExecution, publicationRevision, snapshotReadFence, stageImportWrite,

@@ -13,6 +13,9 @@ import java.util.Optional;
 /** Query lifecycle facts recorded into the sole configured state journal. */
 public interface QueryJournalLifecyclePort extends QueryStateJournalPort {
 
+    /** Fences server-authored statements before their first control-plane side effect. */
+    boolean reserveCoordinatorStatement(ExecutionAnchor anchor);
+
     void queued(String queryId, String sql, QuerySession session, QueryStateMachine state, ExecutionAnchor anchor);
 
     QueryAcceptanceAdmission accept(String queryId, String sql, QuerySession session,

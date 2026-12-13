@@ -498,6 +498,7 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
                         null);
             }
             QueryAsyncSubmission.Pending pending = asyncSubmission != null
+                    && !(admittedOperation instanceof InternalQueryWrite)
                     ? asyncSubmission.start(queryId, sql, enriched, sm, admittedOperation)
                     : executeQuerySync(queryId, sql, enriched, sm, admittedOperation);
             return new StartedSubmission(pending, operation, null);
@@ -763,16 +764,19 @@ public final class QueryManager implements AcceptedQueryControl, QueryTimeoutHan
         return queries.get(queryId);
     }
 
-    /** Registers a new internal execution whose ownership was acquired before any query journal event. */
-    public QueryStateMachine registerInternalExecution(QuerySession session, String sql) {
-        String queryId = session.queryId();
-        var state = new QueryStateMachine(false, session.userIdentity().principal());
-        state.bindSql(org.pangrova.parser.syntax.SqlDiagnostics.forReporting(sql));
-        auditBridge.prepareSubmittedLineage(queryId, state.getSql(), session, state);
-        if (!publishOwnedStateMachine(queryId, state)) {
-            throw new QueryRejectedException("Query already registered: queryId=" + queryId);
+    /**
+     * Executes a control-plane write on the caller's bounded executor. The caller owns its lease
+     * through publication, so a readiness receipt alone cannot settle this operation.
+     */
+    @org.pangrova.common.api.annotation.Internal
+    public void executeInternalWrite(QuerySession session, String sql,
+            java.util.function.Consumer<org.pangrova.query.dispatch.StatementExecutionContext> write) {
+        var operation = new InternalQueryWrite(session.tenantId(), journalLifecycle, write);
+        var result = startSubmission(session.queryId(), sql, session, null, operation)
+                .receipt().toCompletableFuture().join();
+        if (result.state() != QueryState.FINISHED) {
+            throw new QueryRejectedException("Internal write did not finish: " + result.state());
         }
-        return state;
     }
 
     /** Registers a query state under the current lifecycle gate. */

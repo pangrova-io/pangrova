@@ -4,7 +4,6 @@ import org.pangrova.materialization.usecase.enums.ScheduleSettlementStatus;
 import org.pangrova.query.runtime.QueryManager;
 
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
-import org.pangrova.query.api.enums.QueryState;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -18,11 +17,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.lifecycle.ResourceCloser;
-import org.pangrova.common.enums.PangrovaErrorCode;
-import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
-import org.pangrova.query.lifecycle.QueryStateMachine;
-import org.pangrova.query.dispatch.StatementExecutionContext;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.materialization.api.domain.ScheduleClaim;
 import org.pangrova.materialization.api.domain.CommandId;
@@ -41,7 +36,6 @@ import org.pangrova.materialization.usecase.MaterializationReconciler;
 import org.pangrova.materialization.usecase.MaterializationScheduler;
 import org.pangrova.materialization.usecase.RefreshMaterialization;
 import org.pangrova.materialization.usecase.SourcePinSweeper;
-import org.pangrova.query.api.error.QueryFailure;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -329,68 +323,14 @@ public final class MaterializationMaintenance implements AutoCloseable {
                 .findDefinition(object, header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(object.canonicalName()));
         String queryId = "mat-refresh-" + UUID.randomUUID();
-        if (!coordination.acquireQueryOwnership(queryId, coordinatorId)) {
-            throw MaterializationException.fenceRejected(
-                    "materialization refresh could not acquire query ownership for "
-                            + object.canonicalName());
-        }
-        QueryStateMachine state = null;
-        try {
-            QuerySession session = new QuerySession(
-                    queryId, definition.sessionProperties(),
-                    new UserIdentity(header.definer().name(), definition.definerGroups(),
-                            Map.of(), Instant.now()),
-                    object.tenant().value(), java.util.Optional.empty(), traceContexts.capture());
-            state = queryManager.registerInternalExecution(session, definition.sql());
-            StatementExecutionContext context = new StatementExecutionContext(
-                    state, queryId, session.withQueryAuthority(state.connectorAuthority()));
-            kernels.service(context).refresh(new RefreshMaterialization(
-                    object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim)));
-            // Nothing else owns this query: no StatementDispatcher will publish an
-            // acknowledgement, so the refresh itself performs the terminal transition
-            // after publication and hands the query to terminal cleanup.
-            finish(state, queryId);
-        } catch (RuntimeException failure) {
-            fail(state, queryId, failure);
-            throw failure;
-        } finally {
-            if (state == null) {
-                coordination.releaseQueryOwnership(queryId, coordinatorId);
-            } else if (!state.isTerminal()) {
-                fail(state, queryId, new IllegalStateException(
-                        "materialization refresh returned without a terminal query state"));
-            }
-        }
-    }
-
-    private void finish(QueryStateMachine state, String queryId) {
-        state.tryTransition(QueryState.FINISHING);
-        if (!state.tryTransition(QueryState.FINISHED)) {
-            throw new IllegalStateException(
-                    "materialization refresh did not reach FINISHED for " + queryId);
-        }
-        queryManager.onAllTasksFinished(queryId);
-    }
-
-    private void fail(QueryStateMachine state, String queryId, RuntimeException failure) {
-        if (state == null || state.isTerminal()) {
-            return;
-        }
-        try {
-            queryManager.onTaskFailed(queryId, error(failure));
-        } catch (RuntimeException settlementFailure) {
-            failure.addSuppressed(settlementFailure);
-            LOG.warn("event=materialization_refresh_terminal_failed queryId={} error={}",
-                    queryId, settlementFailure.getMessage(), settlementFailure);
-        }
-    }
-
-    private static QueryFailure error(RuntimeException failure) {
-        PangrovaErrorCode code = failure instanceof PangrovaException known
-                && known.getErrorCode() != null
-                ? known.getErrorCode() : PangrovaErrorCode.MATERIALIZATION_REPOSITORY_FAILURE;
-        return new QueryFailure(code.getCode(), "MATERIALIZATION_ERROR",
-                failure.getMessage() == null ? code.getDescription() : failure.getMessage(), null);
+        QuerySession session = new QuerySession(
+                queryId, definition.sessionProperties(),
+                new UserIdentity(header.definer().name(), definition.definerGroups(),
+                        Map.of(), Instant.now()),
+                object.tenant().value(), java.util.Optional.empty(), traceContexts.capture());
+        queryManager.executeInternalWrite(session, definition.sql(), context ->
+                kernels.service(context).refresh(new RefreshMaterialization(
+                        object, header.definer(), TriggerKind.SCHEDULED, commandId, java.util.Optional.of(claim))));
     }
 
     private boolean isElected() {

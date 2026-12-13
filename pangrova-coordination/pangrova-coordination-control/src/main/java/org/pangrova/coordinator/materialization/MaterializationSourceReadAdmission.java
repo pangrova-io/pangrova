@@ -1,13 +1,17 @@
 package org.pangrova.coordinator.materialization;
 
+import org.pangrova.connector.api.enums.ReadSnapshotState;
 import org.pangrova.connector.api.enums.RetainedReadContract;
+import org.pangrova.planner.analysis.PlannedQuery;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.connector.api.materialization.SourceProvider;
 import org.pangrova.connector.api.materialization.SourceRef;
 import org.pangrova.connector.api.materialization.SourceSnapshotRef;
 import org.pangrova.materialization.api.exception.MaterializationException;
 
 /** Retention acquisition is not sufficient to grant a source's Native CTAS execution path. */
-final class MaterializationSourceReadAdmission {
+public final class MaterializationSourceReadAdmission {
     private MaterializationSourceReadAdmission() {}
 
     static void requireSource(SourceRef source, SourceSnapshotRef snapshot) {
@@ -16,14 +20,54 @@ final class MaterializationSourceReadAdmission {
                     "Materialization snapshot belongs to another connector for " + source.canonicalName());
         }
         if (snapshot.isEmptySource()) {
-            // A first commit can occur after describing the empty table. The ordinary Native
-            // CTAS session only carries positive snapshot selectors, so omission would read latest.
+            // Only the explicit empty-state path may consume this token. Numeric and
+            // original retained paths must never interpret it as an implicit latest read.
             throw MaterializationException.capabilityUnavailable(
                     "Native materialization requires an exact empty-source selection for " + source.canonicalName());
         }
         if (!snapshot.pinnable()) {
             throw MaterializationException.capabilityUnavailable(
                     "Native materialization requires a retainable source for " + source.canonicalName());
+        }
+    }
+
+    static String emptyIdentity(SourceRef source, SourceSnapshotRef snapshot) {
+        if (!snapshot.isEmptySource() || !source.connectorId().equals(snapshot.connectorId())
+                || !snapshot.pinnable()) {
+            throw MaterializationException.capabilityUnavailable(
+                    "Empty materialization source is not retainable: " + source.canonicalName());
+        }
+        String identity = snapshot.snapshotToken().substring(SourceSnapshotRef.EMPTY_TOKEN_PREFIX.length());
+        if (identity.isBlank()) {
+            throw MaterializationException.evidenceMismatch(
+                    "Missing empty source identity for " + source.canonicalName());
+        }
+        return identity;
+    }
+
+    /**
+     * Both CTAS schema derivation and the separately compiled protected INSERT must still select
+     * the pinned empty state. Split enumeration consumes this immutable binding even if the first
+     * commit arrives after validation. Never infer emptiness from a missing split or row count.
+     */
+    public static void verifyEmptySources(QuerySession session, PlannedQuery plan) {
+        var expected = session.sourceSelection().emptySources();
+        if (expected.isEmpty()) return;
+        var observed = new java.util.HashSet<String>();
+        for (var source : plan.splitSources()) {
+            String key = PlanningSnapshotSelectors.tableKey(
+                    source.catalogName(), source.schemaName(), source.tableName());
+            String identity = expected.get(key);
+            if (identity == null) continue;
+            if (source.relationAuthority().relation().metadataKind().isPresent()
+                    || source.readBinding().filter(binding -> binding.state() == ReadSnapshotState.EMPTY
+                            && binding.sourceIdentity().equals(identity)).isEmpty()) {
+                throw MaterializationException.evidenceMismatch("Empty source selection changed for " + key);
+            }
+            observed.add(key);
+        }
+        if (!observed.equals(expected.keySet())) {
+            throw MaterializationException.evidenceMismatch("Compiled materialization omitted a pinned empty source");
         }
     }
 

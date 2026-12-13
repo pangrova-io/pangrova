@@ -367,7 +367,14 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
                         "connector " + connectorId + " returned an inconsistent snapshot identity for "
                                 + source.canonicalName());
             }
-            MaterializationSourceReadAdmission.requireSource(source, described);
+            if (empty) {
+                String identity = MaterializationSourceReadAdmission.emptyIdentity(source, described);
+                if (!identity.equals(binding.sourceIdentity())) {
+                    throw MaterializationException.evidenceMismatch("Empty source differs from the planned selection");
+                }
+            } else {
+                MaterializationSourceReadAdmission.requireSource(source, described);
+            }
             snapshots.put(source, described);
         }
     }
