@@ -6,6 +6,8 @@ import com.sun.net.httpserver.HttpsParameters;
 import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -24,6 +26,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationIssued;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
+import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
@@ -53,6 +56,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.ZoneOffset;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -96,6 +100,37 @@ class LanceFinalizationSequenceTest {
         var f = new Fixture(true, false, true);
         assertThat(f.run()).isSameAs(f.snapshot);
         assertThat(f.events).containsExactly("issue:PRODUCER", "issue:OBSERVER", "reopen:OBSERVER", "format", "adopt");
+    }
+
+    @Test
+    void reconstructedPublisherReopensTheExactAssignmentWithoutWorkerRegistrationOrDispatch() {
+        var fixture = new Fixture(true, false, true);
+        var producer = fixture.producer;
+        var observer = fixture.observer;
+        var original = new LanceCompactionFinalAssignment(producer.lease(),
+                fixture.pair.producer().origin().resolve(LanceCompactionFinalCommand.PATH), observer.lease(),
+                fixture.pair.observer().origin().resolve(LanceCompactionFinalCommand.PATH));
+        var reads = new AtomicInteger();
+        var catalog = port(LanceCompactionAuthority.class, (ignored, method, args) -> {
+            assertThat(method.getName()).isEqualTo("finalAssignment");
+            assertThat(args[0]).isEqualTo(producer.admission());
+            assertThat(args[1]).isEqualTo(producer.reservation());
+            assertThat(args[2]).isEqualTo(producer.request());
+            assertThat(args[3]).isEqualTo(Optional.empty());
+            reads.incrementAndGet();
+            return Optional.of(original);
+        });
+        var readOnly = new LanceQualifiedFinalization(new LanceFinalizationPeerEnrollments(List.of(), () -> {
+            throw new AssertionError("Original durable roles must not select or contact a live Worker");
+        }), HttpClient.newHttpClient(), "test-auth", Clock.systemUTC(),
+                port(QueryStateJournal.class, (ignored, method, args) -> { throw new AssertionError(method); }),
+                port(TaskDispatcher.class, (ignored, method, args) -> { throw new AssertionError(method); }),
+                Duration.ofSeconds(1), 1);
+        var grants = new LanceQualifiedFinalization.Grants(original.producer().owner(),
+                original.producer().controlEpoch(), original.producer().deadlineEpochMs(), MIB, MIB, 32 * MIB);
+        assertThat(readOnly.originalAssignment(catalog, producer.admission(), producer.reservation(),
+                producer.request(), grants, () -> {})).isEqualTo(original);
+        assertThat(reads).hasValue(1);
     }
 
     @Test

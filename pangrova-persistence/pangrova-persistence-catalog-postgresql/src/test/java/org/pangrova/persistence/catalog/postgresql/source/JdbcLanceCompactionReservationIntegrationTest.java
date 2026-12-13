@@ -544,13 +544,16 @@ class JdbcLanceCompactionReservationIntegrationTest {
         assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
                 .joinedSha256()).isEmpty();
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(baseline.version());
-        assertThat(catalog.reopenFinalObservation(observe, observedInvocation, settlements)).contains(reply);
+        var restartedCatalog = catalog(source, owner);
+        assertThat(restartedCatalog.finalAssignment(admission, reservation, request, Optional.empty())).contains(roles);
+        var recovered = restartedCatalog.reopenFinalObservation(observe, observedInvocation, settlements).orElseThrow();
+        assertThat(recovered).isEqualTo(reply);
         var next = new SourceTableState(baseline.key(), baseline.tableId(), baseline.datasetUri(),
                 baseline.generation(), baseline.revision() + 1, baseline.version() + 1, baseline.rows(), baseline.schemaSha256(),
                 new byte[]{2});
-        var adoption = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, reply,
+        var adoption = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, recovered,
                 observer.workerId(), observer.identity(), next);
-        var accepted = catalog.adoptFinalization(adoption);
+        var accepted = restartedCatalog.adoptFinalization(adoption);
         assertThat(accepted.reference().membershipId()).isEqualTo(reservation.fingerprint());
         assertThat(catalog.adoptFinalization(adoption).reference().membershipId()).isEqualTo(reservation.fingerprint());
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(next.version());

@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
@@ -107,15 +108,7 @@ public final class LanceQualifiedFinalization {
             var counts = originalCounts(authority, admission, settled, current);
             var publication = authority.openPublicationObjects(admission, settled);
             var reservation = publication.reservation();
-            var assignment = authority.finalAssignment(admission, reservation, original, Optional.empty())
-                    .orElseGet(() -> {
-                        var selected = peers.select().orElseThrow(() ->
-                                new IllegalStateException("No independently qualified Lance pair"));
-                        current.run();
-                        peers.requireCurrent(selected);
-                        return authority.finalAssignment(admission, reservation, original,
-                                Optional.of(assignment(grants, selected))).orElseThrow();
-                    });
+            var assignment = originalAssignment(authority, admission, reservation, original, grants, current);
             var pair = new LanceFinalizationWorkers.Pair(
                     new LanceFinalizationWorkers.Target(assignment.producer().target(),
                             origin(assignment.producerEndpoint())),
@@ -151,6 +144,21 @@ public final class LanceQualifiedFinalization {
             }
             return new CompactionMaintenance.Publication(counts[0], counts[1], false);
         };
+    }
+
+    LanceCompactionFinalAssignment originalAssignment(LanceCompactionAuthority authority,
+            LanceCompactionAuthority.Admission admission, SourcePublicationReservation reservation,
+            CompactionPlanningRequest request, Grants grants, Runnable current) {
+        current.run();
+        return authority.finalAssignment(admission, reservation, request, Optional.empty())
+                .orElseGet(() -> {
+                    var selected = peers.select().orElseThrow(() ->
+                            new IllegalStateException("No independently qualified Lance pair"));
+                    current.run();
+                    peers.requireCurrent(selected);
+                    return authority.finalAssignment(admission, reservation, request,
+                            Optional.of(assignment(grants, selected))).orElseThrow();
+                });
     }
 
     private static LanceCompactionFinalAssignment assignment(Grants grants, LanceFinalizationWorkers.Pair pair) {
