@@ -170,7 +170,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             var admission = recorded.admission();
             var publication = admission.publication();
             input = PaimonCatalogAppendSession.openOriginalCompact(admission.source(),
-                    originalMembers(source), location, () -> {
+                    originalMembers(publication.memberCount(), source, checkpoint), location, () -> {
                         provider = Objects.requireNonNull(stores.get());
                         return provider;
                     }, workerReads == null ? ignored -> {} : workerReads, checkpoint);
@@ -608,12 +608,22 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         source.requireActive();
     }
 
-    private static Iterator<CatalogObjectMembership.Receipt> originalMembers(
-            PaimonCompactionAuthority.OriginalSource source) {
+    private static List<CatalogObjectMembership.Receipt> readOriginalMembersPage(
+            PaimonCompactionAuthority.OriginalSource source, Runnable checkpoint, long start, int limit) {
+        checkpoint.run();
+        source.requireActive();
+        var rows = source.originalMembers(start, limit);
+        // A blocking lookup can outlive ownership or cancellation. Recheck before exposing the page.
+        checkpoint.run();
+        source.requireActive();
+        return rows;
+    }
+
+    static Iterator<CatalogObjectMembership.Receipt> originalMembers(long count,
+            PaimonCompactionAuthority.OriginalSource source, Runnable checkpoint) {
         // Reads at most one durable page at a time. The shared SDK view enforces the
         // existing aggregate inventory budget and validates the complete membership digest.
         return new Iterator<>() {
-            private final long count = source.recorded().admission().publication().memberCount();
             private long start;
             private Iterator<CatalogObjectMembership.Receipt> page =
                     List.<CatalogObjectMembership.Receipt>of().iterator();
@@ -623,12 +633,12 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
                 if (page.hasNext()) return true;
                 if (start == count) return false;
                 int limit = (int) Math.min(count - start, PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE);
-                var rows = source.originalMembers(start, limit);
+                var rows = readOriginalMembersPage(source, checkpoint, start, limit);
                 if (rows.size() != limit) {
                     throw new IllegalStateException("Paimon original maintenance membership page is incomplete");
                 }
                 start += rows.size();
-                page = rows.iterator();
+                page = List.copyOf(rows).iterator();
                 return true;
             }
 

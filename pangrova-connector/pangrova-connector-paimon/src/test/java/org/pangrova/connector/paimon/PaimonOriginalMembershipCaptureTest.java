@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 
 import java.util.List;
@@ -11,6 +12,7 @@ import java.util.Map;
 import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PaimonOriginalMembershipCaptureTest {
     @Test
@@ -32,6 +34,42 @@ class PaimonOriginalMembershipCaptureTest {
             }
             assertThat(captured.members()).hasSize(rows.size());
         }
+    }
+
+    @Test
+    void aBlockedMembershipPageCannotEscapeTheOriginalOwnerOrCancellationCheckpoint() {
+        var scope = scope(location(StorageType.S3));
+        var rows = rows(scope, 1);
+        var calls = new java.util.ArrayList<String>();
+        var source = new PaimonCompactionAuthority.OriginalSource() {
+            @Override public PaimonCompactionAuthority.Recorded recorded() {
+                throw new AssertionError("The caller already holds the recorded original count");
+            }
+
+            @Override public void requireActive() {
+                calls.add("require original owner");
+            }
+
+            @Override public List<CatalogObjectMembership.Receipt> originalMembers(long ordinal, int limit) {
+                assertThat(ordinal).isZero();
+                assertThat(limit).isOne();
+                calls.add("read membership page");
+                return rows;
+            }
+        };
+        var cancelled = PaimonRetainedCompactionPlanning.originalMembers(rows.size(), source, () -> {
+            if (calls.contains("read membership page")) {
+                throw new java.util.concurrent.CancellationException("cancelled while waiting");
+            }
+        });
+        assertThatThrownBy(cancelled::hasNext).isInstanceOf(java.util.concurrent.CancellationException.class);
+        assertThat(calls).containsExactly("require original owner", "read membership page");
+
+        calls.clear();
+        var active = PaimonRetainedCompactionPlanning.originalMembers(rows.size(), source, () -> {});
+        assertThat(active.next()).isEqualTo(rows.get(0));
+        assertThat(active.hasNext()).isFalse();
+        assertThat(calls).containsExactly("require original owner", "read membership page", "require original owner");
     }
 
     static ObjectLocation location(StorageType provider) {
