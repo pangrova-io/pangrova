@@ -27,8 +27,8 @@ class RetainedBlobTransferTest {
         try (var stream = RetainedBlobTransfer.open(size, offset, length, window, reader,
                 checkpoints::incrementAndGet, releases::incrementAndGet)) {
             long delivered = stream.transferTo(sink);
-            long pages = (length + window - 1) / window;
-            assertThat(checkpoints.get()).isEqualTo(length == 0 ? 1 : pages * 2);
+            long pages = Math.max(1, (length + window - 1) / window);
+            assertThat(checkpoints.get()).isEqualTo(pages * 2);
             return delivered;
         } finally {
             assertThat(releases).hasValue(1);
@@ -299,6 +299,29 @@ class RetainedBlobTransferTest {
             assertThat(reads).isEmpty();
             assertThat(releases).hasValue(2);
         }
+    }
+
+    @Test
+    void emptyExtentRechecksTheOwnerAfterJoiningTheNativeResponse() throws Exception {
+        var active = new AtomicBoolean(true);
+        var releases = new AtomicInteger();
+        var calls = new AtomicInteger();
+        try (var stream = RetainedBlobTransfer.open(PAYLOAD.length, PAYLOAD.length, 0, 3,
+                (offset, count) -> {
+                    calls.incrementAndGet();
+                    assertThat(offset).isEqualTo(PAYLOAD.length);
+                    assertThat(count).isZero();
+                    active.set(false);
+                    return page(offset, count);
+                }, () -> {
+                    if (!active.get()) throw new IllegalStateException("Original owner changed before EOF joined");
+                }, releases::incrementAndGet)) {
+            assertThatThrownBy(stream::read).isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("Original owner changed");
+            assertThatThrownBy(stream::read).isInstanceOf(IOException.class);
+        }
+        assertThat(calls).hasValue(1);
+        assertThat(releases).hasValue(1);
     }
 
     @Test
