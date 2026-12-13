@@ -1,0 +1,60 @@
+package org.pangrova.coordinator.query.statement;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.MemoryPressure;
+import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
+import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.scheduler.api.enums.HealthState;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class LanceFinalizationWorkersTest {
+    private static final int PRIVATE_PORT = 8443;
+
+    @Test
+    void selectionSkipsUnqualifiedPlainHttpAndAliasedPrivateListeners() {
+        var producer = worker("p", "worker-a", PRIVATE_PORT, 1, 1);
+        var alias = worker("alias", "worker-a", PRIVATE_PORT, 2, 2);
+        var insecure = worker("plain", "worker-b", 0, 3, 3);
+        var sameDomain = worker("clone", "worker-c", PRIVATE_PORT, 1, 4);
+        var observer = worker("observer", "worker-d", PRIVATE_PORT, 4, 5);
+        var workers = List.of(alias, observer, producer, insecure, sameDomain);
+        var pair = LanceFinalizationWorkers.select(workers,
+                (worker, role) -> role == Role.OBSERVER || worker == producer).orElseThrow();
+        assertThat(pair.producer().worker().workerId()).isEqualTo("p");
+        assertThat(pair.observer().origin().toString()).isEqualTo("https://worker-d:8443");
+        assertThat(LanceFinalizationWorkers.select(workers,
+                (worker, role) -> role == Role.PRODUCER && worker == producer)).isEmpty();
+    }
+
+    @Test
+    void previouslySelectedRoleRequiresSameRegisteredIncarnationAndAddress() {
+        var producer = worker("p", "worker-a", PRIVATE_PORT, 1, 1);
+        var observer = worker("o", "worker-b", PRIVATE_PORT, 2, 2);
+        var registered = List.of(producer, observer);
+        var pair = LanceFinalizationWorkers.select(registered, (worker, role) -> true).orElseThrow();
+        LanceFinalizationWorkers.requireCurrent(pair, registered, (worker, role) -> true);
+        var restarted = worker("o", "worker-b", PRIVATE_PORT, 2, 3);
+        var rebound = worker("o", "worker-c", PRIVATE_PORT, 2, 2);
+        assertThatThrownBy(() -> LanceFinalizationWorkers.requireCurrent(pair, List.of(producer, restarted),
+                (worker, role) -> true)).hasMessageContaining("registration has changed");
+        assertThatThrownBy(() -> LanceFinalizationWorkers.requireCurrent(pair, List.of(producer, rebound),
+                (worker, role) -> true)).hasMessageContaining("registration has changed");
+        assertThatThrownBy(() -> LanceFinalizationWorkers.requireCurrent(pair, registered,
+                (worker, role) -> role == Role.PRODUCER)).hasMessageContaining("uniquely registered Worker");
+    }
+
+    private static WorkerInfo worker(String id, String host, int port, long domain, long process) {
+        return new WorkerInfo(id, host, 8080, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE,
+                0.1, 0, 4096, Instant.EPOCH, 0.9, null, 2, null, List.of(), null,
+                TestWorkerInfoBuilder.canonicalInventory(), port, new WorkerExecutionIdentity(
+                        new UUID(1, domain).toString(), new UUID(2, process).toString()));
+    }
+}
