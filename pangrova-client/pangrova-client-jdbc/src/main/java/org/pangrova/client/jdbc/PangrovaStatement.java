@@ -17,6 +17,7 @@ import org.pangrova.transport.client.exception.TransportException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.channels.WritableByteChannel;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -76,6 +77,51 @@ public final class PangrovaStatement implements java.sql.Statement {
             SqlSessionSelection selection, Map<String, String> overrides, String idempotencyKey) throws SQLException {
         return executeQuerySql(() -> SqlParameterSubstitutor.substitute(sql, parameters), producer,
                 selected(selection, overrides, idempotencyKey));
+    }
+
+    /**
+     * Executes a query once and streams Arrow IPC to a caller-owned draft.
+     * Publish the draft only on successful return after EOF, terminal success and physical drain.
+     */
+    public long exportArrowIpc(String sql, WritableByteChannel output) throws SQLException {
+        return export(() -> sql, this::beginStateless, output);
+    }
+
+    /** Export with an explicit session revision and caller-retained idempotency key. */
+    public long exportSessionArrowIpc(String sql, SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey, WritableByteChannel output) throws SQLException {
+        return export(() -> sql, selected(selection, overrides, idempotencyKey), output);
+    }
+
+    long exportBoundArrowIpc(String sql, Map<Integer, Object> parameters, WritableByteChannel output)
+            throws SQLException {
+        return export(() -> SqlParameterSubstitutor.substitute(sql, parameters), this::beginStateless, output);
+    }
+
+    long exportBoundSessionArrowIpc(String sql, Map<Integer, Object> parameters, SqlSessionSelection selection,
+            Map<String, String> overrides, String idempotencyKey, WritableByteChannel output) throws SQLException {
+        return export(() -> SqlParameterSubstitutor.substitute(sql, parameters),
+                selected(selection, overrides, idempotencyKey), output);
+    }
+
+    private long export(SqlText sql, QueryStarter starter, WritableByteChannel output) throws SQLException {
+        checkOpen();
+        if (output == null || !output.isOpen()) throw new SQLException("An open Arrow IPC output is required", "HY009");
+        return executeOwned(sql, starter, (client, query, deadlineMs, ready) -> {
+            String queryId = query.submission().queryId();
+            if (ready.disposition() != ResultDisposition.STREAM) {
+                throw new SQLException("Query does not return a result set, queryId=" + queryId);
+            }
+            long rows;
+            try {
+                rows = client.exportArrowIpc(ready.endpoint(), deadlineMs, output);
+            } catch (TransportException failure) {
+                throw resultFailure(failure, queryId, queryTimeoutSeconds);
+            }
+            QueryCompletionWaiter.awaitExportSuccess(query, deadlineMs, queryTimeoutSeconds);
+            checkOpen();
+            return rows;
+        });
     }
 
     /** The exact accepted query receipt, if this statement received one during its latest execution. */

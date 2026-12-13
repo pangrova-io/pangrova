@@ -107,6 +107,27 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
             var submitted = statement.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class)
                     .lastAcceptedSubmission().orElseThrow();
             ClientTaskProfiles.verify(processes, http, jdbc, submitted.queryId());
+            var bound = statement.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class);
+            var draft = new java.io.ByteArrayOutputStream();
+            bound.setQueryTimeout(60);
+            assertThat(bound.exportArrowIpc(java.nio.channels.Channels.newChannel(draft))).isOne();
+            var exported = bound.lastAcceptedSubmission().orElseThrow();
+            assertThat(exported.queryId()).isNotEqualTo(submitted.queryId());
+            assertThat(processes.status(exported.queryId()).drained()).isTrue();
+            byte[] bytes = draft.toByteArray();
+            try (var allocator = new org.apache.arrow.memory.RootAllocator(8 << 20);
+                 var reader = new org.apache.arrow.vector.ipc.ArrowStreamReader(
+                         new java.io.ByteArrayInputStream(bytes), allocator)) {
+                var values = new ArrayList<Object>();
+                while (reader.loadNextBatch()) {
+                    var root = reader.getVectorSchemaRoot();
+                    assertThat(root.getFieldVectors()).hasSize(1);
+                    for (int i = 0; i < root.getRowCount(); i++) values.add(root.getVector(0).getObject(i));
+                }
+                assertThat(values).containsExactly(45L);
+            }
+            org.slf4j.LoggerFactory.getLogger(getClass()).info("JDBC IPC query={} sha256={}",
+                    exported.queryId(), org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
         }
         var cli = processes.requireSuccessfulExecution(
                 processes.executeSql(sql, ResultProtocol.GRPC_TLS, Duration.ofMinutes(1), Map.of(), parameters),

@@ -48,6 +48,7 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
     static final String TABLES = "SHOW TABLES IN \"lakehouse\".\"public\"";
     static final String EMPTY_TABLES = "SHOW TABLES IN \"lakehouse\".\"empty\"";
     static final String ORDERS = "DESCRIBE TABLE \"lakehouse\".\"public\".\"orders\"";
+    private final AtomicInteger pendingDrainPolls = new AtomicInteger();
     private final RootAllocator allocator = new RootAllocator(64L * 1024 * 1024);
     private final Map<String, SchemaRows> relations = new ConcurrentHashMap<>();
     private final Map<String, HttpFailure> failures = new ConcurrentHashMap<>();
@@ -127,6 +128,10 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
         relations.put(command, new SchemaRows(List.of("column_name", "data_type"), rows, false));
     }
 
+    void delayPhysicalDrain(int polls) {
+        pendingDrainPolls.set(polls);
+    }
+
     void failAfterRows(String command) {
         var row = relations.get(command);
         relations.put(command, new SchemaRows(row.columns(), row.rows(), true));
@@ -193,7 +198,8 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
             return;
         }
         String parameters = exchange.getRequestURI().getRawQuery();
-        if (query.sent && parameters != null && parameters.contains("until=DRAINED")) {
+        if (query.sent && parameters != null && parameters.contains("until=DRAINED")
+                && pendingDrainPolls.getAndUpdate(remaining -> Math.max(0, remaining - 1)) == 0) {
             query.drained = true;
             active.compareAndSet(query, null);
         }

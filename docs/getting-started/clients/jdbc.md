@@ -210,6 +210,33 @@ nonexistent wall-clock instants at DST transitions fail with SQLState
 represent sub-millisecond fractions; `LocalTime` preserves them. LOB streaming
 remains separate and is not silently approximated by scalar getters.
 
+### Arrow IPC query export
+
+Use an open writable channel to receive one Arrow IPC stream. The JDBC driver
+uses the statement’s existing parameter bindings, query timeout, cancellation
+and Flight TLS settings. Use a private draft destination. Only publish its
+contents after the method returns successfully and your own writes are
+durable. An exception can follow a complete IPC stream if the query fails
+after the last batch. Discard the draft on any failure.
+
+```java
+try (var prepared = connection.prepareStatement("SELECT score FROM scores WHERE id = ?")) {
+    prepared.setLong(1, 42L);
+    prepared.setQueryTimeout(60);
+    var statement = prepared.unwrap(org.pangrova.client.jdbc.PangrovaPreparedStatement.class);
+    long rows = statement.exportArrowIpc(draftChannel);
+    var receipt = statement.lastAcceptedSubmission().orElseThrow();
+}
+```
+
+For plain SQL, unwrap `PangrovaStatement` and call
+`exportArrowIpc(sql, draftChannel)`. Both statement types also support
+`exportSessionArrowIpc` with the corresponding session selection, overrides,
+idempotency key and final channel argument. Use a query that produces a result
+set. The driver returns the observed row count after EOF, terminal success and
+physical drain. The caller owns and closes the channel. A blocking output
+write needs its own timeout or interruption policy.
+
 ### Native catalog metadata
 
 For connector-specific metadata, unwrap the open connection and use its

@@ -36,7 +36,7 @@ path exists.
 | Arbitrary session properties per query | yes | yes | yes | yes |
 | Durable SQL session | yes | yes | yes | yes |
 | Query submission | yes | yes | yes | yes |
-| Arrow result stream | yes | unsupported | partial | yes |
+| Arrow result stream | yes | yes | partial | yes |
 | CSV or JSON result encoding | unsupported | unsupported | unsupported | unsupported |
 | Streaming cursor or pagination | yes | partial | partial | yes |
 | Retained task attempts for a query | yes | yes | yes | yes |
@@ -68,12 +68,12 @@ declaration or branch.
 | Secret from environment | — | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:35` | — |
 | Arbitrary session properties | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:120` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:417` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:338` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:318` |
 | Durable SQL session | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:192` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:80` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlSessionCommand.java:25` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:318` |
-| Query submission | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:120` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:38` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:351` |
-| Arrow result stream | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:385` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:29` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
+| Query submission | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:120` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:59` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:38` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:351` |
+| Arrow result stream | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:385` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:86` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:29` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
 | CSV or JSON result encoding | — | — | — | — |
 | Streaming cursor | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:380` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaResultSet.java:401` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:353` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
 | Retained task attempts | `queryDiagnostics().profile` | `PangrovaConnection.queryDiagnostics().profile` | `--query-diagnostics-action profile` | `Client.query_profile` |
-| Cancellation | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:274` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:432` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:59` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:287` |
+| Cancellation | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:274` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:476` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:59` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:287` |
 | Client-side positional values | `SqlParameters.bind` | `PreparedStatement` | `--parameters-file` | `Client.submit(sql, parameters)` |
 | Server-side prepared statements | — | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | — | — |
 | Table branches, tags and snapshots | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/CatalogMetadataClient.java:280` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:92` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/NativeCatalogCommand.java:22` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:768` |
@@ -99,6 +99,8 @@ Narrowed forms:
 
 - **CLI Arrow result stream** is available through `--query-job-output` and
   explicit `--dataset-action export`; the interactive shell renders an ASCII table.
+- **JDBC Arrow result stream** uses [statement IPC export](./jdbc.md#arrow-ipc-query-export)
+  to a caller-owned channel.
 - **JDBC streaming cursor** is forward-only; `isBeforeFirst()` and `isLast()`
   raise an unsupported-operation error.
 - **CLI streaming** renders bounded pages of the same result cursor.

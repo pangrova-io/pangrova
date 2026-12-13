@@ -90,6 +90,29 @@ final class QueryCompletionWaiter {
         }
     }
 
+    static void awaitExportSuccess(QueryExecution query, long deadlineMs, int timeoutSeconds) throws SQLException {
+        String id = query.submission().queryId();
+        checkTimeout(id, deadlineMs, timeoutSeconds);
+        var status = awaitTerminalSuccess(query, deadlineMs, timeoutSeconds);
+        requireStreamSuccess(status, id);
+        // A bounded owner long-poll may expire before physical drain. Keep the
+        // original query identity and deadline across those observations.
+        while (!Boolean.TRUE.equals(status.drained())) {
+            if (status.drained() == null) throw new SQLException("Missing drain state, queryId=" + id);
+            status = awaitStatus(query, QueryWaitTarget.DRAINED, deadlineMs, timeoutSeconds);
+            requireStreamSuccess(status, id);
+        }
+        checkTimeout(id, deadlineMs, timeoutSeconds);
+    }
+
+    private static void requireStreamSuccess(QueryStatusResponse status, String id) throws SQLException {
+        if (!id.equals(status.queryId()) || status.lifecycleState() != QueryLifecycleState.FINISHED
+                || (status.resultDisposition() != ResultDisposition.STREAM
+                    && status.resultDisposition() != ResultDisposition.UNAVAILABLE)) {
+            throw new SQLException("Contradictory Arrow IPC query completion, queryId=" + id);
+        }
+    }
+
     /** A readable endpoint can be present in the submit response itself. */
     private static ReadyResult checkImmediateResult(SubmitQueryResponse response,
                                                       String queryId) throws SQLException {

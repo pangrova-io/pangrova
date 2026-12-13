@@ -7,6 +7,7 @@ import java.io.InputStream;
 import java.io.Reader;
 import java.math.BigDecimal;
 import java.net.URL;
+import java.nio.channels.WritableByteChannel;
 import java.sql.Array;
 import java.sql.Blob;
 import java.sql.Clob;
@@ -69,6 +70,20 @@ public final class PangrovaPreparedStatement implements PreparedStatement {
             String idempotencyKey) throws SQLException {
         checkOpen();
         return delegate.executeBoundSessionQuery(originalSql, parameters, this, selection, overrides, idempotencyKey);
+    }
+
+    /** Streams this bound query to a caller-owned IPC draft, confirmed only on successful return. */
+    public long exportArrowIpc(WritableByteChannel output) throws SQLException {
+        checkOpen();
+        return delegate.exportBoundArrowIpc(originalSql, parameters, output);
+    }
+
+    /** Streams this bound query with an explicit durable SQL session selection. */
+    public long exportSessionArrowIpc(SqlSessionSelection selection, Map<String, String> overrides,
+            String idempotencyKey, WritableByteChannel output) throws SQLException {
+        checkOpen();
+        return delegate.exportBoundSessionArrowIpc(
+                originalSql, parameters, selection, overrides, idempotencyKey, output);
     }
 
     /** The exact accepted receipt of the latest execution, if received. */
