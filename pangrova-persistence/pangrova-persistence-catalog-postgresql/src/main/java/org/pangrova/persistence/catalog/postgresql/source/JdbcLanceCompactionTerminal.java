@@ -1,5 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
+import org.pangrova.common.json.CanonicalJsonMapper;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -64,7 +66,7 @@ final class JdbcLanceCompactionTerminal {
 
     static void complete(Connection connection, LanceCompactionAuthority.Admission admitted,
             SourcePublicationReservation reservation, SourceTableState next, SourcePrepareInvocation observer,
-            byte[] joinedResponse, ExecutionAnchor owner) throws SQLException {
+            byte[] joinedResponse, ExecutionAnchor owner, CompactionPublicationMetrics metrics) throws SQLException {
         if (connection.getAutoCommit() || !reservation.executionId().equals(owner.executionId())
                 || !reservation.executionId().equals(observer.executionId())
                 || !reservation.fingerprint().equals(observer.fingerprint())) {
@@ -76,7 +78,7 @@ final class JdbcLanceCompactionTerminal {
                 UPDATE table_control_maintenance_run r
                 SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp(),
                     details=r.details||jsonb_build_object('lance_compaction_membership',?,
-                        'lance_compaction_observer_invocation',?)
+                        'lance_compaction_observer_invocation',?)||CAST(? AS jsonb)
                 WHERE r.run_id=? AND r.state='RUNNING' AND r.version_before=?
                   AND r.details->>'compaction_owner_id'=?
                   AND r.details->>'compaction_owner_incarnation'=?
@@ -96,6 +98,7 @@ final class JdbcLanceCompactionTerminal {
             update.setString(i++, version.token());
             update.setString(i++, reservation.fingerprint());
             update.setString(i++, observer.invocationId());
+            update.setString(i++, CanonicalJsonMapper.writeValueAsStringUnchecked(metrics.details()));
             update.setObject(i++, plan.run().runId());
             update.setString(i++, plan.run().versionBefore());
             update.setString(i++, owner.ownerId());

@@ -481,6 +481,20 @@ class JdbcLanceCompactionReservationIntegrationTest {
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(next.version());
         assertThat(catalog.acceptedExactClosure(accepted.reference()).orElseThrow().dataObjects())
                 .isEqualTo(generated.size());
+        var replaced = catalog.acceptedExactClosure(admission.source().reference()).orElseThrow().dataObjects();
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT details->>'compaction_publication_metrics_version',
+                       details->>'compaction_publication_input_files',details->>'compaction_publication_output_files'
+                FROM table_control_maintenance_run WHERE run_id=? AND state='SUCCEEDED'
+                """)) {
+            query.setObject(1, plan.run().runId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("1");
+                assertThat(row.getLong(2)).isEqualTo(replaced);
+                assertThat(row.getLong(3)).isEqualTo(generated.size());
+            }
+        }
     }
 
     private static LanceCompactionFinalWorkerLease.Target finalWorker(String name) {

@@ -594,7 +594,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             acceptCandidate(connection, reservation, prepared, adoption.next());
             updateMutationHead(connection, original.table(), adoption.next());
             JdbcLanceCompactionTerminal.complete(connection, admission, reservation, adoption.next(),
-                    observer.issuance(), reply, expected);
+                    observer.issuance(), reply, expected, proof.publicationMetrics());
             return new SourceSnapshot(adoption.next(), prepared.candidate());
         });
     }

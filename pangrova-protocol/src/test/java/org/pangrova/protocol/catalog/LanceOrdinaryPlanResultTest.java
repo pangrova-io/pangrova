@@ -155,6 +155,9 @@ class LanceOrdinaryPlanResultTest {
                 manifest.sha256(), transaction.sha256(), List.of(retained), List.of(generated));
         var resolved = LanceCompactionVerifiedClosure.reconcile(admitted, metadata, original.source(), settled, proof);
         assertThat(resolved.members()).containsExactly(exact("data/b.lance", 569, "e".repeat(64)), newData);
+        // The original closure contains five data files; only b.lance is retained in the joined publication.
+        assertThat(resolved.publicationMetrics().inputFilesReplaced()).isEqualTo(4);
+        assertThat(resolved.publicationMetrics().outputFilesPublished()).isEqualTo(1);
         var stale = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 4, 4, 21,
                 reference.schemaSha256(), new byte[]{1});
         var oldReservation = new SourcePublicationReservation(stale, request.run().runId().toString(), intent,

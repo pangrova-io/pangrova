@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.text.Utf8Order;
+import org.pangrova.connector.api.compaction.CompactionPublicationMetrics;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 
@@ -43,19 +44,24 @@ public final class LanceCompactionVerifiedClosure {
         private final LanceCompactionAuthority.FinalMetadataReceipts finalMetadata;
         private final List<ExactReceipt> members;
         private final String membershipSha256;
+        private final CompactionPublicationMetrics publicationMetrics;
 
         private Result(Observed observation, LanceCompactionAuthority.FinalMetadataReceipts finalMetadata,
-                List<ExactReceipt> members, String membershipSha256) {
+                List<ExactReceipt> members, String membershipSha256, CompactionPublicationMetrics publicationMetrics) {
             this.observation = observation;
             this.finalMetadata = finalMetadata;
             this.members = List.copyOf(members);
             this.membershipSha256 = membershipSha256;
+            this.publicationMetrics = publicationMetrics;
         }
 
         public Observed observation() { return observation; }
         public LanceCompactionAuthority.FinalMetadataReceipts finalMetadata() { return finalMetadata; }
         public List<ExactReceipt> members() { return members; }
         public String membershipSha256() { return membershipSha256; }
+
+        /** The exact published member counts, excluding manifests, transaction objects and staging. */
+        public CompactionPublicationMetrics publicationMetrics() { return publicationMetrics; }
     }
 
     /**
@@ -111,7 +117,8 @@ public final class LanceCompactionVerifiedClosure {
         result.sort((left, right) -> Utf8Order.compareUnsigned(left.uri(), right.uri()));
         var expected = result.stream().map(r -> new Required(r.uri(), r.revision().sizeBytes()));
         var membership = CatalogObjectMembership.verifyExact(scope, expected.iterator(), result.iterator());
-        return new Result(observed, metadata, result, membership.digest(scope));
+        var metrics = new CompactionPublicationMetrics(retained.size(), observed.generated().size());
+        return new Result(observed, metadata, result, membership.digest(scope), metrics);
     }
 
     private static void requireFinalIdentity(LanceCompactionAuthority.Admission admission,
