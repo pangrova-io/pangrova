@@ -96,7 +96,7 @@ class LanceFinalizationWorkersTest {
     }
 
     @Test
-    void recordedPlanningJournalKeepsOneOriginalEventAcrossSameOwnerRetries() {
+    void recordedPlanningJournalKeepsOneOriginalEventAcrossSameOwnerRetries() throws java.io.IOException {
         var planner = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
         var run = UUID.randomUUID();
         var locator = new org.pangrova.protocol.catalog.LanceRecordedPlanningCommand(1, run, "a".repeat(64));
@@ -113,7 +113,19 @@ class LanceFinalizationWorkersTest {
         var retry = LanceRecordedPlanningIssuance.freeze(locator, anchor, planner, attempt, 500);
         assertThat(retry).isEqualTo(first);
         assertThat(first.event().workerId()).isEqualTo(planner.workerId());
+        assertThat(first.event().issuance().workerHttpPort()).isEqualTo(planner.httpPort());
         locator.requireSeal(first.seal(), 500);
+        var absent = org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.closedWithoutOwner(first.seal());
+        assertThatThrownBy(() -> LanceRecordedPlanningDispatch.requireJoined(first,
+                org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(absent)))
+                .hasMessageContaining("has not proven its release");
+        var joined = absent.toBuilder()
+                .setExecutionDrainState(org.pangrova.protocol.v2.ExecutionDrainState
+                        .EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                .setError(absent.getError().toBuilder()
+                        .setCode(org.pangrova.protocol.catalog.LanceRecordedPlanningCommand.JOINED_CODE)).build();
+        assertThat(LanceRecordedPlanningDispatch.requireJoined(first,
+                org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(joined))).isEqualTo(joined);
         var restarted = worker("planner", "worker-a", PRIVATE_PORT, 1, 2);
         assertThatThrownBy(() -> LanceRecordedPlanningIssuance.freeze(locator, anchor, restarted, attempt, 500))
                 .hasMessageContaining("exact admitted execution and Worker");

@@ -19,6 +19,7 @@ import java.util.UUID;
 public record LanceRecordedPlanningCommand(int version, UUID run, String originalScopeSha256) {
     public static final String PATH = "/v1/task/maintenance/lance-recorded-planning";
     public static final int MAX_BYTES = 4096;
+    public static final String JOINED_CODE = "RECORDED_LANCE_PLANNING_JOINED";
     private static final int VERSION = 1;
 
     public LanceRecordedPlanningCommand {

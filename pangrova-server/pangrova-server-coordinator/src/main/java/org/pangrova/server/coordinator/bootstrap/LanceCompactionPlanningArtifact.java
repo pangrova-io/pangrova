@@ -7,6 +7,8 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.query.statement.LanceQualifiedFinalization;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningClient;
+import org.pangrova.coordinator.query.statement.LanceRecordedPlanningDispatch;
+import org.pangrova.coordinator.query.statement.LanceRecordedPlanningIssuance;
 import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -36,16 +38,27 @@ public final class LanceCompactionPlanningArtifact {
     /** Resolves only the independently qualified planner already bound to this original admission. */
     @FunctionalInterface
     public interface OriginalPlannerSource {
-        LanceRecordedPlanningClient.OriginalPlanner requireOriginal(CompactionPlanningRequest request);
+        OriginalPlanner requireOriginal(CompactionPlanningRequest request,
+                LanceCompactionAuthority.StageSource retained, LanceOrdinaryRewriteGroup.Profile profile);
+    }
+
+    /** Independently qualified target and its immutable same-run issuance. */
+    public record OriginalPlanner(LanceRecordedPlanningClient.OriginalPlanner target,
+            LanceRecordedPlanningIssuance issued) {
+        public OriginalPlanner {
+            Objects.requireNonNull(target);
+            Objects.requireNonNull(issued);
+        }
     }
 
     /** Connects the recorded format SPI to the original enrolled Native Worker over the existing private channel. */
-    public static WorkerPlanner registeredWorker(LanceRecordedPlanningClient remote, OriginalPlannerSource planners) {
+    public static WorkerPlanner registeredWorker(LanceRecordedPlanningDispatch remote, OriginalPlannerSource planners) {
         Objects.requireNonNull(remote);
         Objects.requireNonNull(planners);
         return (request, retained, profile, fence) -> {
             fence.run();
-            var result = remote.prepare(planners.requireOriginal(request), request, retained, profile);
+            var original = planners.requireOriginal(request, retained, profile);
+            var result = remote.prepare(original.target(), original.issued(), request, retained, profile);
             fence.run();
             return result;
         };

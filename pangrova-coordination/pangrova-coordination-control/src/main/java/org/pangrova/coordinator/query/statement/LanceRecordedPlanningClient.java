@@ -9,6 +9,7 @@ import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceRecordedPlanObservation;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import javax.net.ssl.SSLSession;
 import java.io.IOException;
@@ -31,10 +32,15 @@ import java.util.concurrent.TimeoutException;
 @Internal
 public final class LanceRecordedPlanningClient {
     /** Trusted original endpoint, not selected from an untrusted body or a redirect. */
-    public record OriginalPlanner(URI endpoint, String leafSha256, Runnable requireCurrent) {
+    public record OriginalPlanner(URI endpoint, String leafSha256, String workerId, WorkerExecutionIdentity worker,
+            int controlPort, Runnable requireCurrent) {
         public OriginalPlanner {
             Objects.requireNonNull(endpoint);
             Objects.requireNonNull(requireCurrent);
+            Objects.requireNonNull(worker);
+            if (workerId == null || workerId.isBlank() || controlPort <= 0) {
+                throw new IllegalArgumentException("Original planner requires the registered Worker control identity");
+            }
             Sha256Digests.requireSha256(leafSha256, "original planning Worker TLS leaf");
             if (!"https".equals(endpoint.getScheme()) || endpoint.getHost() == null || endpoint.getPort() <= 0
                     || !LanceRecordedPlanningCommand.PATH.equals(endpoint.getRawPath())

@@ -1,6 +1,7 @@
 package org.pangrova.worker.task;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionError;
@@ -43,7 +44,7 @@ public final class RecordedLancePlanningAdmission {
                 .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED)
                 .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
                 .setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_CANCELLED)
-                        .setCode("RECORDED_LANCE_PLANNING_JOINED")
+                        .setCode(LanceRecordedPlanningCommand.JOINED_CODE)
                         .setMessage("Recorded Lance planning no longer owns any Native resources")
                         .setFailedComponent("lance-planning")).build();
         tasks.taskAdmissions.recordedLancePlanningJoined(seal, result);

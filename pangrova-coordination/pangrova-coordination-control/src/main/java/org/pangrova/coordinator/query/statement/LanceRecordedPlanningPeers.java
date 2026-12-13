@@ -62,7 +62,8 @@ public final class LanceRecordedPlanningPeers {
         try {
             var endpoint = new URI("https", null, admitted.host(), admitted.copyTaskTlsPort(),
                     LanceRecordedPlanningCommand.PATH, null, null);
-            return new LanceRecordedPlanningClient.OriginalPlanner(endpoint, exact.leafSha256(), current);
+            return new LanceRecordedPlanningClient.OriginalPlanner(endpoint, exact.leafSha256(), admitted.workerId(),
+                    admitted.workerExecutionIdentity(), admitted.httpPort(), current);
         } catch (URISyntaxException failure) {
             throw new IllegalStateException("Original Lance Worker has no valid private endpoint", failure);
         }
@@ -71,7 +72,8 @@ public final class LanceRecordedPlanningPeers {
     private static boolean sameWorker(WorkerInfo expected, WorkerInfo actual) {
         return actual.healthState() == HealthState.ACTIVE
                 && expected.workerExecutionIdentity().equals(actual.workerExecutionIdentity())
-                && expected.host().equals(actual.host()) && expected.copyTaskTlsPort() == actual.copyTaskTlsPort()
+                && expected.host().equals(actual.host()) && expected.httpPort() == actual.httpPort()
+                && expected.copyTaskTlsPort() == actual.copyTaskTlsPort()
                 && expected.capabilityInventory().equals(actual.capabilityInventory());
     }
 }

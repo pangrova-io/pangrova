@@ -46,7 +46,7 @@ public record LanceRecordedPlanningIssuance(TaskStateEvent event, TaskAdmissionS
         var eventId = UUID.nameUUIDFromBytes(("pangrova.lance.recorded-planning-issuance.v1:" + executionId)
                 .getBytes(StandardCharsets.UTF_8));
         var context = new JournalEventContext(eventId, owner.acquiredAt().toEpochMilli(), owner.ownerId());
-        var durable = new TaskIssuance(alreadyQualified.host(), alreadyQualified.copyTaskTlsPort(),
+        var durable = new TaskIssuance(alreadyQualified.host(), alreadyQualified.httpPort(),
                 owner.ownerIncarnation(), owner.fencingToken(), seal.toByteArray(), null, null,
                 new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(stamped.toByteArray()), false));
         return new LanceRecordedPlanningIssuance(new TaskStateEvent(context, executionId, command.taskId(),
