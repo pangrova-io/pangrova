@@ -5,9 +5,7 @@ import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
-import org.pangrova.protocol.catalog.CatalogStorageRoutingContract;
 import org.pangrova.security.api.secret.SecretResolver;
-import org.pangrova.security.secret.resolution.SecretTemplates;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.statement.IcebergWorkerStageOperations;
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
@@ -172,13 +170,7 @@ public final class IcebergCompactionCatalogs {
     }
 
     private Map<String, String> resolved(CatalogDescriptor descriptor, String tenant) {
-        var storage = plugins.sealForPublication(descriptor).storageContract();
-        CatalogStorageRoutingContract.validateRaw(storage, descriptor.properties());
-        var properties = new java.util.HashMap<String, String>();
-        descriptor.providerProperties().forEach((key, value) ->
-                properties.put(key, SecretTemplates.resolve(secrets, value, tenant)));
-        CatalogStorageRoutingContract.validateResolved(storage, descriptor.properties(), properties);
-        return Map.copyOf(properties);
+        return CompactionCatalogStorage.resolved(descriptor, tenant, plugins, secrets);
     }
 
     private IcebergCompactionFinalizationArtifact artifact(Current fixed, String tenant) {

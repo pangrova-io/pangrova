@@ -274,7 +274,7 @@ public final class CoordinatorBootstrap {
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         query.start(processStore == null ? null : processStore.identity());
         var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
-                : lanceCompactionStartup.activate(compactionDeployment, query);
+                : lanceCompactionStartup.activate(compactionDeployment, query, lanceCompactionCatalogs());
         if (installedCompaction != null) {
             query.prepareQualifiedCompactionRecovery(installedCompaction, paimonCatalogFactory);
         }
@@ -293,6 +293,14 @@ public final class CoordinatorBootstrap {
         }
         startCdcWorkerRuntime();
         http.start();
+    }
+
+    private LanceRecordedCompactionDeployment.HostedCatalogs lanceCompactionCatalogs() {
+        if (metadataBootstrap == null || connectorHandleFactory == null || nativeDatasetControl == null) {
+            throw new IllegalStateException("Lance compaction requires the initialized serving catalog owner");
+        }
+        return new LanceRecordedCompactionDeployment.HostedCatalogs(metadataBootstrap.catalogRegistry(),
+                connectorHandleFactory, secretResolver, nativeDatasetControl::sourceForCatalog);
     }
 
     private void startCdcWorkerRuntime() {

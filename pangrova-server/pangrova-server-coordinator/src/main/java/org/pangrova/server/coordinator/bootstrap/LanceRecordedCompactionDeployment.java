@@ -93,32 +93,43 @@ public final class LanceRecordedCompactionDeployment {
         }
     }
 
+    record HostedCatalogs(org.pangrova.metadata.catalog.registry.CatalogRegistry catalog,
+            org.pangrova.coordinator.metadata.PluginConnectorHandleFactory plugins,
+            org.pangrova.security.api.secret.SecretResolver secrets,
+            Function<org.pangrova.metadata.api.catalog.CatalogDescriptor, Optional<ManagedSourceCatalog>> owner) {}
+
+    private record ResolvedCatalogs(List<Catalog> scopes, ConnectorServiceAccess inventory) {
+        private ResolvedCatalogs {
+            scopes = List.copyOf(scopes);
+            Objects.requireNonNull(inventory);
+            if (scopes.isEmpty()) {
+                throw new IllegalArgumentException("Lance compaction needs an explicitly qualified catalog");
+            }
+        }
+    }
+
     /** Prepared before startup; runtime resources are resolved only from the initialized query owner. */
     public static final class Startup {
         private final LanceCoordinatorRoleEvidence evidence;
-        private final List<Catalog> catalogs;
-        private final ConnectorServiceAccess inventory;
+        private final Function<HostedCatalogs, ResolvedCatalogs> catalogSource;
         private final LanceCompactionPlanningArtifact.GrantSource grants;
         private final PrivateTransport transport;
         private final StageAdmission stages;
 
-        private Startup(LanceCoordinatorRoleEvidence evidence, List<Catalog> catalogs,
-                ConnectorServiceAccess inventory, LanceCompactionPlanningArtifact.GrantSource grants,
-                PrivateTransport transport, StageAdmission stages) {
+        private Startup(LanceCoordinatorRoleEvidence evidence, Function<HostedCatalogs, ResolvedCatalogs> catalogSource,
+                LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages) {
             this.evidence = Objects.requireNonNull(evidence);
-            this.catalogs = List.copyOf(catalogs);
-            this.inventory = Objects.requireNonNull(inventory);
+            this.catalogSource = Objects.requireNonNull(catalogSource);
             this.grants = Objects.requireNonNull(grants);
             this.transport = Objects.requireNonNull(transport);
             this.stages = Objects.requireNonNull(stages);
-            if (this.catalogs.isEmpty()) {
-                throw new IllegalArgumentException("Lance compaction needs an explicitly qualified catalog");
-            }
         }
 
-        CoordinatorCompactionDeployment activate(CoordinatorCompactionDeployment base, QueryBootstrap query) {
-            return compose(base, evidence, catalogs, query.lanceCompactionRuntime(inventory, grants),
-                    transport, stages);
+        CoordinatorCompactionDeployment activate(CoordinatorCompactionDeployment base, QueryBootstrap query,
+                HostedCatalogs hosted) {
+            var catalogs = catalogSource.apply(hosted);
+            var runtime = query.lanceCompactionRuntime(catalogs.inventory(), grants);
+            return compose(base, evidence, catalogs.scopes(), runtime, transport, stages);
         }
     }
 
@@ -131,13 +142,35 @@ public final class LanceRecordedCompactionDeployment {
             List<EnrolledPeer> peers, List<Catalog> catalogs, ConnectorServiceAccess inventory,
             LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
             throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
+        var resolved = new ResolvedCatalogs(catalogs, inventory);
+        return new Startup(verify(key, manifest, peers), ignored -> resolved, grants, transport, stages);
+    }
+
+    private static LanceCoordinatorRoleEvidence verify(java.nio.file.Path key, java.nio.file.Path manifest,
+            List<EnrolledPeer> peers)
+            throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
         var installed = org.pangrova.server.bootstrap.VerifiedRoleDeployment.runningArtifact(
                 PangrovaCoordinatorMain.class);
-        var evidence = LanceCoordinatorRoleEvidence.load(key, manifest, installed,
+        return LanceCoordinatorRoleEvidence.load(key, manifest, installed,
                 LanceCoordinatorRoleEvidence.boundedPeers(peers).stream()
-                .map(peer -> new LanceCoordinatorRoleEvidence.Peer(peer.role(), peer.worker(), peer.tlsLeafSha256()))
-                .toList());
-        return new Startup(evidence, catalogs, inventory, grants, transport, stages);
+                        .map(peer -> new LanceCoordinatorRoleEvidence.Peer(peer.role(), peer.worker(),
+                                peer.tlsLeafSha256()))
+                        .toList());
+    }
+
+    static Startup verifiedHostedStartup(java.nio.file.Path key, java.nio.file.Path releaseManifest,
+            java.nio.file.Path enrollments, List<LanceCompactionCatalogs.Scope> catalogs,
+            LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
+            throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
+        var scopes = List.copyOf(catalogs);
+        if (scopes.isEmpty() || scopes.size() > 64) {
+            throw new IllegalArgumentException("Lance compaction needs bounded, explicitly qualified catalogs");
+        }
+        var evidence = verify(key, releaseManifest, LanceCompactionEnrollmentManifest.read(enrollments));
+        return new Startup(evidence, hosted -> new ResolvedCatalogs(scopes.stream()
+                .map(scope -> LanceCompactionCatalogs.resolve(scope, hosted.catalog()::getCatalogDescriptor,
+                        hosted.plugins(), hosted.secrets(), hosted.owner()))
+                .toList(), hosted.plugins()), grants, transport, stages);
     }
 
     /** Prepares a named provider from explicit local enrollment and separate signed release evidence. */
