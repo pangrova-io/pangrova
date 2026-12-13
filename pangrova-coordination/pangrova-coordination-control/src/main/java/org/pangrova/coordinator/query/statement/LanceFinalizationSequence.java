@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalObserverDrain;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
@@ -15,6 +16,7 @@ import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import java.io.IOException;
 import java.net.URI;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.BiFunction;
 
 /** Drives only the original two durable roles; the catalog owns the only publication transaction. */
@@ -24,11 +26,21 @@ final class LanceFinalizationSequence {
     }
 
     /** The dispatcher obtains the peer from the private connection, never from the reply body. */
-    record AuthenticatedReply(String peerId, WorkerExecutionIdentity peer, LanceCompactionFinalJoin joined) {
+    record AuthenticatedReply(String peerId, WorkerExecutionIdentity peer, LanceCompactionFinalJoin joined,
+            Optional<FinalObserverDrain> drain) {
+        AuthenticatedReply(String peerId, WorkerExecutionIdentity peer, LanceCompactionFinalJoin joined) {
+            this(peerId, peer, joined, Optional.empty());
+        }
+
         AuthenticatedReply {
             Objects.requireNonNull(peerId);
             Objects.requireNonNull(peer);
             Objects.requireNonNull(joined);
+            Objects.requireNonNull(drain);
+        }
+
+        AuthenticatedReply withObserverDrain(FinalObserverDrain original) {
+            return new AuthenticatedReply(peerId, peer, joined, Optional.of(original));
         }
     }
 
@@ -66,9 +78,18 @@ final class LanceFinalizationSequence {
             join(producer, issuedProducer.invocation(), requireCurrent);
         }
         requireCurrent.run();
-        var issuedObserver = authority.issueFinalization(observer);
-        // An exact replay still needs the observer's original semantic proof, not just the stored digest.
-        var proof = reply(observer, issuedObserver.invocation(), requireCurrent);
+        var issuedObserver = authority.issueFinalization(observer).invocation();
+        var retained = authority.reopenFinalObservation(observer, issuedObserver, settlements);
+        AuthenticatedReply proof;
+        if (retained.isPresent()) {
+            var target = observer.lease().target();
+            proof = new AuthenticatedReply(target.workerId(), target.identity(), retained.orElseThrow());
+        } else {
+            proof = reply(observer, issuedObserver, requireCurrent);
+            authority.retainFinalObservation(observer, issuedObserver, settlements, proof.joined(),
+                    proof.peerId(), proof.peer(), proof.drain().orElseThrow(() ->
+                            new IllegalStateException("Original Lance observer has no physical release receipt")));
+        }
         var observed = (LanceCompactionFinalJoin.Observation) proof.joined().outcome();
         var next = replacement.apply(observer.admission(), observed.observed());
         requireCurrent.run();

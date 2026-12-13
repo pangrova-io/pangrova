@@ -29,6 +29,7 @@ import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.persistence.query.api.state.StateJournalConfig;
 import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.query.postgresql.state.JdbcTaskIssuanceTransaction;
+import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
@@ -40,7 +41,9 @@ import org.pangrova.protocol.catalog.CompactionRunIdentity;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionError;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.protocol.v2.StageResourceGrant;
@@ -513,12 +516,25 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var reply = finalReply(observedInvocation, observer, new LanceCompactionFinalJoin.Observation(observed));
         assertThatThrownBy(() -> catalog.joinFinalization(observe, reply, observer.workerId(), observer.identity()))
                 .hasMessageContaining("joins only with publication");
+        assertThat(catalog.reopenFinalObservation(observe, observedInvocation, settlements)).isEmpty();
+        var observerDrain = journalObserverRelease(source, observeLease, observedInvocation);
+        var runs = new JdbcTableControlMaintenanceStore(source);
+        var publicRun = runs.findRun(plan.run().runId()).orElseThrow();
+        catalog.retainFinalObservation(observe, observedInvocation, settlements, reply, observer.workerId(),
+                observer.identity(), observerDrain);
+        catalog.retainFinalObservation(observe, observedInvocation, settlements, reply, observer.workerId(),
+                observer.identity(), observerDrain);
+        assertThat(catalog.reopenFinalObservation(observe, observedInvocation, settlements)).contains(reply);
+        assertThat(runs.findRun(plan.run().runId())).contains(publicRun);
+        assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
+                .joinedSha256()).isEmpty();
         var stale = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, reply,
                 observer.workerId(), observer.identity(), baseline);
         assertThatThrownBy(() -> catalog.adoptFinalization(stale)).hasMessageContaining("replacement differs");
         assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
                 .joinedSha256()).isEmpty();
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(baseline.version());
+        assertThat(catalog.reopenFinalObservation(observe, observedInvocation, settlements)).contains(reply);
         var next = new SourceTableState(baseline.key(), baseline.tableId(), baseline.datasetUri(),
                 baseline.generation(), baseline.revision() + 1, baseline.version() + 1, baseline.rows(), baseline.schemaSha256(),
                 new byte[]{2});
@@ -544,6 +560,38 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 assertThat(row.getLong(3)).isEqualTo(generated.size());
             }
         }
+    }
+
+    private static LanceCompactionAuthority.FinalObserverDrain journalObserverRelease(DataSource source,
+            LanceCompactionFinalWorkerLease lease, SourcePrepareInvocation issued) {
+        var locator = LanceCompactionFinalCommand.from(lease.role(), issued);
+        var owner = lease.owner();
+        var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId())
+                .setTaskId(locator.taskId()).setControlEpoch(lease.controlEpoch()).setPlanEpoch(1).setFencingToken(1)
+                .setWorkerExecutionIdentity(lease.target().identity().toProto())
+                .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken())).build();
+        var seal = locator.seal(attempt, lease);
+        var issuance = new TaskIssuance("observer.invalid", 8443, owner.ownerIncarnation(), owner.fencingToken(),
+                seal.toByteArray(), null, null,
+                new TaskIssuance.DrainIdentity(Sha256Digests.sha256Hex(attempt.toByteArray()), false));
+        var event = new TaskStateEvent(new JournalEventContext(UUID.randomUUID(), owner.acquiredAt().toEpochMilli(),
+                owner.ownerId()), owner.executionId(), attempt.getTaskId(), lease.target().workerId(),
+                "SCHEDULED", attempt.getStageId(), 0, issuance);
+        try (var journal = new JdbcQueryStateJournal(source,
+                new StateJournalConfig("JDBC", null, 50, 20, 24, 50_000))) {
+            journal.appendTaskIssuancesSync(List.of(event));
+        }
+        // This test supplies the original canonical lifecycle receipt without claiming real Native execution.
+        var release = TaskReport.newBuilder().setAttempt(attempt).setState(TaskState.TASK_STATE_CANCELLED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                .setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_CANCELLED)
+                                .setCode(LanceCompactionFinalCommand.JOINED_CODE)
+                                .setFailedComponent("lance-finalization")
+                                .setMessage("Original observer released")).build();
+        return new LanceCompactionAuthority.FinalObserverDrain(seal, release);
     }
 
     private static LanceCompactionFinalWorkerLease.Target finalWorker(String name) {

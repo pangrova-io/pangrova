@@ -145,6 +145,48 @@ class LanceCompactionFinalJoinTest {
                 .hasMessageContaining("original Worker assignment");
     }
 
+    @Test
+    void compactObserverProofReopensItsExactOriginalRetainedSubsetAndGeneratedMembers() throws IOException {
+        var role = LanceCompactionFinalWorkerLease.Role.OBSERVER;
+        var issuance = new SourcePrepareInvocation(RUN.toString(), INTENT, INVOCATION,
+                LanceCompactionFinalCommand.pageIndex(role), LanceCompactionFinalCommand.afterPath(role),
+                "https://worker:8443/internal", HexFormat.of().parseHex(REQUEST));
+        var observer = lease(50, role);
+        var keep = compactMember("old-00", 12);
+        var remove = compactMember("old-01", 22);
+        var alsoKeep = compactMember("old-02", 32);
+        var generated = compactMember("new-00", 42);
+        var original = List.of(keep, remove, alsoKeep);
+        var facts = new LanceCompactionObservationProof.ObservationFacts(
+                2, 4, 1, INTENT, REQUEST, INTENT, REQUEST, List.of(generated));
+        var observation = new LanceCompactionVerifiedClosure.Observed(2, 4, 1, INTENT, REQUEST, INTENT, REQUEST,
+                List.of(keep, alsoKeep), List.of(generated));
+        var exact = new LanceCompactionFinalJoin(INVOCATION, REQUEST, OBSERVER, joined(MANIFEST, 42).reads(),
+                new LanceCompactionFinalJoin.Observation(observation));
+        var proof = LanceCompactionObservationProof.freeze(exact, issuance, observer, IDENTITY,
+                OBSERVER.workerId(), OBSERVER.identity(), original);
+        assertThat(proof.retainedBitmap()).hasSize(64).startsWith("05");
+        var packed = new ByteArrayOutputStream();
+        proof.encode().writeTo(packed);
+        assertThat(packed.size()).isLessThan(LanceCompactionObservationProof.MAX_BYTES);
+        assertThat(LanceCompactionObservationProof.decode(new ByteArrayInputStream(packed.toByteArray())))
+                .isEqualTo(proof);
+        assertThat(proof.reopen(issuance, observer, IDENTITY, original, facts)).isEqualTo(exact);
+        var wrongLength = List.of(compactMember("old-00", 13), remove, alsoKeep);
+        assertThatThrownBy(() -> proof.reopen(issuance, observer, IDENTITY, wrongLength, facts))
+                .hasMessageContaining("originally joined response");
+        assertThatThrownBy(() -> proof.reopen(issuance, observer, IDENTITY, List.of(keep, remove), facts))
+                .hasMessageContaining("no original data receipt");
+        assertThatThrownBy(() -> proof.reopen(ISSUED, observer, IDENTITY, original, facts))
+                .hasMessageContaining("original issuance");
+        assertThatThrownBy(() -> LanceCompactionObservationProof.freeze(exact, issuance, observer, IDENTITY,
+                PRODUCER.workerId(), PRODUCER.identity(), original)).hasMessageContaining("Worker incarnation");
+    }
+
+    private static CatalogObjectMembership.Required compactMember(String file, long size) {
+        return new CatalogObjectMembership.Required(ROOT + "/data/" + file + ".lance", size);
+    }
+
     private static LanceCompactionFinalJoin joined(String manifest, long bytes) {
         return new LanceCompactionFinalJoin(INVOCATION, REQUEST, PRODUCER,
                 new LanceCompactionFinalJoin.PhysicalReads(40, 40, 1, 2, 0),

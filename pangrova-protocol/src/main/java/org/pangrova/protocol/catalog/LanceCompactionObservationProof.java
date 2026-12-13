@@ -1,0 +1,133 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.text.Utf8Order;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.Observation;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin.PhysicalReads;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure.Observed;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Objects;
+
+/** Small evidence for reopening the original joined observer without persisting the object roster twice. */
+@Internal
+public record LanceCompactionObservationProof(String retainedBitmap, PhysicalReads reads, String responseSha256) {
+    public static final int MAX_BYTES = 512;
+    private static final int BITMAP_BYTES = SourceExactClosureAuthority.MAX_SELECTED_MEMBERS / Byte.SIZE;
+    private static final HexFormat HEX = HexFormat.of();
+
+    public LanceCompactionObservationProof {
+        if (retainedBitmap == null || retainedBitmap.length() != BITMAP_BYTES * 2) {
+            throw new IllegalArgumentException("Lance observer proof must use its original bounded retained bitmap");
+        }
+        var mask = HEX.parseHex(retainedBitmap);
+        if (!HEX.formatHex(mask).equals(retainedBitmap)) {
+            throw new IllegalArgumentException("Lance observer proof must use canonical retained bitmap bytes");
+        }
+        Objects.requireNonNull(reads);
+        Sha256Digests.requireSha256(responseSha256, "original Lance observer result");
+    }
+
+    /** Bounded canonical control metadata. No object paths or provider credentials are serialized. */
+    public CompactionStageFrames.Frame encode() throws IOException {
+        return CompactionStageFrames.encode(this, MAX_BYTES);
+    }
+
+    /** Decode a witness only. Its digest and original authority still have to be checked separately. */
+    public static LanceCompactionObservationProof decode(InputStream input) throws IOException {
+        return Objects.requireNonNull(CompactionStageFrames.read(input, MAX_BYTES,
+                LanceCompactionObservationProof.class), "Missing joined Lance observer evidence");
+    }
+
+    /**
+     * Freeze the real authenticated observation against the caller's already reopened original ordered inventory.
+     * The original reply remains authoritative; this witness is not invocation, Worker or publication permission.
+     */
+    public static LanceCompactionObservationProof freeze(LanceCompactionFinalJoin reply,
+            SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
+            LanceCompactionAuthority.FinalIdentity identity, String authenticatedWorker,
+            WorkerExecutionIdentity authenticatedProcess, List<Required> original) {
+        LanceCompactionFinalCommand.from(Role.OBSERVER, issuance);
+        byte[] response = reply.verifyOriginal(issuance, lease, identity, authenticatedWorker, authenticatedProcess);
+        if (!(reply.outcome() instanceof Observation actual)) {
+            throw new IllegalArgumentException("Expected an independently joined Lance observer");
+        }
+        requireOrderedOriginal(original);
+        byte[] mask = new byte[BITMAP_BYTES];
+        int index = 0;
+        for (var retained : actual.observed().retained()) {
+            while (index < original.size()
+                    && Utf8Order.compareUnsigned(original.get(index).uri(), retained.uri()) < 0) {
+                index++;
+            }
+            if (index == original.size() || !original.get(index).equals(retained)) {
+                throw new IllegalArgumentException(
+                        "Lance observer membership differs from original versioned receipts");
+            }
+            mask[index / Byte.SIZE] |= (byte) (1 << (index % Byte.SIZE));
+            index++;
+        }
+        return new LanceCompactionObservationProof(HEX.formatHex(mask), reply.reads(), HEX.formatHex(response));
+    }
+
+    /** Reconstructs the same reply only when the original catalog truth and all settled receipts match its digest. */
+    public LanceCompactionFinalJoin reopen(SourcePrepareInvocation issuance, LanceCompactionFinalWorkerLease lease,
+            LanceCompactionAuthority.FinalIdentity identity, List<Required> original, ObservationFacts facts) {
+        if (lease.role() != Role.OBSERVER) {
+            throw new IllegalArgumentException("A Lance finalization proof reopens only its original observer");
+        }
+        LanceCompactionFinalCommand.from(Role.OBSERVER, issuance);
+        requireOrderedOriginal(original);
+        var retained = new ArrayList<Required>();
+        byte[] mask = HEX.parseHex(retainedBitmap);
+        for (int index = 0; index < SourceExactClosureAuthority.MAX_SELECTED_MEMBERS; index++) {
+            if ((mask[index / Byte.SIZE] & (1 << (index % Byte.SIZE))) == 0) {
+                continue;
+            }
+            if (index >= original.size()) {
+                throw new IllegalArgumentException("Lance observer retained bit has no original data receipt");
+            }
+            retained.add(original.get(index));
+        }
+        var observed = new Observed(facts.version(), facts.rows(), facts.settledGroups(), facts.parentManifestSha256(),
+                facts.schemaSha256(), facts.manifestSha256(), facts.transactionSha256(), retained, facts.generated());
+        var target = lease.target();
+        var reply = new LanceCompactionFinalJoin(issuance.invocationId(), HEX.formatHex(issuance.requestSha256()),
+                target, reads, new Observation(observed));
+        byte[] originalResponse = reply.verifyOriginal(issuance, lease, identity, target.workerId(), target.identity());
+        if (!MessageDigest.isEqual(originalResponse, HEX.parseHex(responseSha256))) {
+            throw new IllegalArgumentException(
+                    "Recovered Lance observation differs from its originally joined response");
+        }
+        return reply;
+    }
+
+    /** Facts supplied by the existing exact catalog/settlement authority, never by a recovery request. */
+    public record ObservationFacts(long version, long rows, int settledGroups, String parentManifestSha256,
+            String schemaSha256, String manifestSha256, String transactionSha256, List<Required> generated) {
+        public ObservationFacts { generated = List.copyOf(generated); }
+    }
+
+    private static void requireOrderedOriginal(List<Required> original) {
+        if (original.isEmpty() || original.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
+            throw new IllegalArgumentException("Missing complete original Lance data receipts");
+        }
+        String prior = "";
+        for (var receipt : original) {
+            if (receipt.expectedBytes() <= 0 || Utf8Order.compareUnsigned(prior, receipt.uri()) >= 0) {
+                throw new IllegalArgumentException("Lance source receipts must keep their original strict order");
+            }
+            prior = receipt.uri();
+        }
+    }
+}

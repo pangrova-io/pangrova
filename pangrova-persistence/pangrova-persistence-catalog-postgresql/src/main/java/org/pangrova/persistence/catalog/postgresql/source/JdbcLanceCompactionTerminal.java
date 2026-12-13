@@ -95,7 +95,8 @@ final class JdbcLanceCompactionTerminal {
         try (var update = connection.prepareStatement("""
                 UPDATE table_control_maintenance_run r
                 SET state='SUCCEEDED',version_after=?,finished_at=clock_timestamp(),
-                    details=r.details||jsonb_build_object('lance_compaction_membership',?,
+                    details=(r.details-'_worker_result')
+                        ||jsonb_build_object('lance_compaction_membership',?,
                         'lance_compaction_observer_invocation',?)||CAST(? AS jsonb)
                 WHERE r.run_id=? AND r.state='RUNNING' AND r.version_before=?
                   AND r.details->>'compaction_owner_id'=?

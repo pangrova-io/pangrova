@@ -16,10 +16,15 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskState;
 
 import java.net.URI;
 import java.time.Instant;
@@ -264,6 +269,37 @@ public interface LanceCompactionAuthority {
     /** Records the original producer reply; an observer is joined only in the publication transaction. */
     FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
             String registeredWorker, WorkerExecutionIdentity live);
+
+    /** Actual independently authenticated release of the original Native observer, not a logical task result. */
+    record FinalObserverDrain(TaskAdmissionSealRequest seal, TaskReport release) {
+        public FinalObserverDrain {
+            Objects.requireNonNull(seal);
+            Objects.requireNonNull(release);
+            if (!seal.getAttempt().equals(release.getAttempt())
+                    || release.getState() != TaskState.TASK_STATE_CANCELLED
+                    || release.getReportOrigin() != TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED
+                    || release.getExecutionDrainState()
+                            != ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED
+                    || !LanceCompactionFinalCommand.JOINED_CODE.equals(release.getError().getCode())
+                    || !CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(release).equals(release)) {
+                throw new IllegalArgumentException("Lance final observation requires actual original Native release");
+            }
+        }
+
+        public void requireOriginal(SourcePrepareInvocation original, LanceCompactionFinalWorkerLease role) {
+            LanceCompactionFinalCommand.from(LanceCompactionFinalWorkerLease.Role.OBSERVER, original)
+                    .requireSeal(seal, role);
+        }
+    }
+
+    /** Retains a bounded witness only after the original authenticated Worker and physical exit were verified. */
+    void retainFinalObservation(FinalizationDispatch dispatch, SourcePrepareInvocation issued,
+            CompactionMaintenance.SettlementSource settlements, LanceCompactionFinalJoin observation,
+            String registeredWorker, WorkerExecutionIdentity live, FinalObserverDrain drain);
+
+    /** Reopens the original retained observation from catalog receipts without sending a physical task. */
+    Optional<LanceCompactionFinalJoin> reopenFinalObservation(FinalizationDispatch dispatch,
+            SourcePrepareInvocation issued, CompactionMaintenance.SettlementSource settlements);
 
     /** Verified observer and format-owned replacement; the catalog reopens all persisted members before adopting. */
     record FinalizationAdoption(FinalizationDispatch dispatch, CompactionMaintenance.SettlementSource settlements,

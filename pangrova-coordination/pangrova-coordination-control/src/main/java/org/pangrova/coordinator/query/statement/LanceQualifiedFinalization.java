@@ -10,6 +10,7 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalObserverDrain;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
@@ -62,6 +63,7 @@ public final class LanceQualifiedFinalization {
     private LanceFinalizationSequence.AuthenticatedReply dispatch(LanceCompactionAuthority authority,
             FinalizationDispatch dispatch, org.pangrova.connector.api.metadata.SourcePrepareInvocation issued,
             Runnable current) throws IOException {
+        current.run();
         var worker = peers.requireOriginalRegistration(dispatch);
         var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
         lifecycle.issue(event);
@@ -72,8 +74,9 @@ public final class LanceQualifiedFinalization {
         try (var scope = scopes.hold(locator, original)) {
             reply = transport.execute(dispatch, issued);
         }
-        lifecycle.retainJoined(event);
-        return reply;
+        var released = lifecycle.retainJoined(event);
+        return dispatch.lease().role() == Role.OBSERVER
+                ? reply.withObserverDrain(new FinalObserverDrain(seal, released)) : reply;
     }
 
     /** Original immutable per-role grant. It does not allocate, renew or select an execution owner. */
@@ -99,6 +102,9 @@ public final class LanceQualifiedFinalization {
             Runnable current = () -> {
                 checkpoint.run();
                 requireOwned.run();
+            };
+            Runnable currentPeer = () -> {
+                current.run();
                 peers.requireCurrent(pair);
             };
             var sequence = new LanceFinalizationSequence(authority,
@@ -106,7 +112,7 @@ public final class LanceQualifiedFinalization {
                         try (var service = format.get()) {
                             return service.call(active -> active.finalizationReplacement(admission, observed));
                         }
-                    }, (assignment, issued) -> dispatch(authority, assignment, issued, current));
+                    }, (assignment, issued) -> dispatch(authority, assignment, issued, currentPeer));
             current.run();
             var admission = admitted(original, admitted, plan);
             var counts = originalCounts(authority, admission, settled, current);

@@ -73,26 +73,26 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
             SET state=?, version_after=?, details=?, finished_at=?
             WHERE run_id=? AND table_id=? AND operation=? AND mode=? AND state='RUNNING'
               AND version_before IS NOT DISTINCT FROM ? AND version_after IS NOT DISTINCT FROM ?
-              AND details=? AND actor=? AND started_at=? AND finished_at IS NULL
+              AND (details-'_worker_result')=? AND actor=? AND started_at=? AND finished_at IS NULL
             RETURNING run_id, table_id, operation, mode, state, version_before, version_after,
-                      details, actor, started_at, finished_at
+                      (details-'_worker_result') AS details, actor, started_at, finished_at
             """;
 
     private static final String FIND_RUN = """
             SELECT run_id, table_id, operation, mode, state, version_before, version_after,
-                   details, actor, started_at, finished_at
+                   (details-'_worker_result') AS details, actor, started_at, finished_at
             FROM table_control_maintenance_run WHERE run_id=?
             """;
 
     private static final String LIST_RUNS =
             "SELECT run_id, table_id, operation, mode, state, version_before, version_after, "
-                    + "details, actor, started_at, finished_at "
+                    + "(details-'_worker_result') AS details, actor, started_at, finished_at "
                     + "FROM table_control_maintenance_run WHERE table_id=? "
                     + "ORDER BY started_at DESC, run_id DESC LIMIT ?";
 
     private static final String LATEST_OPERATION_RUN = """
             SELECT run_id, table_id, operation, mode, state, version_before, version_after,
-                   details, actor, started_at, finished_at
+                   (details-'_worker_result') AS details, actor, started_at, finished_at
             FROM table_control_maintenance_run WHERE table_id=? AND operation=?
             ORDER BY started_at DESC, run_id DESC LIMIT 1
             """;
@@ -112,7 +112,7 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
 
     private static final String PENDING_WORKER_COMPACTION = """
             SELECT run_id, table_id, operation, mode, state, version_before, version_after,
-                   details, actor, started_at, finished_at
+                   (details-'_worker_result') AS details, actor, started_at, finished_at
             FROM table_control_maintenance_run
             WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE') AND state='RUNNING'
               AND details->>'compaction_execution'='WORKER'
@@ -131,7 +131,7 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
 
     private static final String LATEST_WORKER_COMPACTION = """
             SELECT run_id, table_id, operation, mode, state, version_before, version_after,
-                   details, actor, started_at, finished_at
+                   (details-'_worker_result') AS details, actor, started_at, finished_at
             FROM table_control_maintenance_run
             WHERE table_id=? AND operation IN ('COMPACT','OPTIMIZE')
               AND details->>'compaction_execution'='WORKER' AND details->>'maintenance_tenant'=?
@@ -601,6 +601,9 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     }
 
     private static String serializeDetails(Map<String, String> details) {
+        if (details.containsKey("_worker_result")) {
+            throw new IllegalArgumentException("Private maintenance result is not a public run detail");
+        }
         try {
             return CanonicalJsonMapper.writeValueAsString(details);
         } catch (com.fasterxml.jackson.core.JsonProcessingException e) {

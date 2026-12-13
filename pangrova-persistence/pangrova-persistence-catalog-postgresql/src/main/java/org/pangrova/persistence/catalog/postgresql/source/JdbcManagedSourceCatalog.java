@@ -95,7 +95,10 @@ import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.common.text.Utf8Order;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionObservationProof;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -591,6 +594,128 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public void retainFinalObservation(LanceCompactionAuthority.FinalizationDispatch dispatch,
+            SourcePrepareInvocation issued, CompactionMaintenance.SettlementSource settlements,
+            LanceCompactionFinalJoin observation, String workerId, WorkerExecutionIdentity worker,
+            LanceCompactionAuthority.FinalObserverDrain drain) {
+        dispatch.lease().requireLocal(workerId, worker);
+        drain.requireOriginal(issued, dispatch.lease());
+        withOriginalLanceObserver(dispatch, issued, settlements, (connection, original) -> {
+            var witness = LanceCompactionObservationProof.freeze(observation, original.issuance(), dispatch.lease(),
+                    original.identity(), workerId, worker, original.originalData());
+            witness.reopen(original.issuance(), dispatch.lease(), original.identity(), original.originalData(),
+                    original.facts());
+            if (!originalLanceObserverSeal(connection, dispatch, original.issuance()).equals(drain.seal())) {
+                throw new IllegalArgumentException("Observer release differs from its original Coordinator journal");
+            }
+            JdbcLanceObserverWitness.retain(connection, dispatch.request().run().runId(), original.issuance(),
+                    witness, drain.release());
+            return null;
+        });
+    }
+
+    @Override
+    public Optional<LanceCompactionFinalJoin> reopenFinalObservation(
+            LanceCompactionAuthority.FinalizationDispatch dispatch, SourcePrepareInvocation issued,
+            CompactionMaintenance.SettlementSource settlements) {
+        return withOriginalLanceObserver(dispatch, issued, settlements, (connection, original) -> {
+            var witness = JdbcLanceObserverWitness.reopen(connection, dispatch.request().run().runId(),
+                    original.issuance());
+            if (witness.isEmpty()) return Optional.empty();
+            var retained = witness.orElseThrow();
+            var journal = originalLanceObserverSeal(connection, dispatch, original.issuance());
+            var drain = new LanceCompactionAuthority.FinalObserverDrain(journal, retained.release());
+            drain.requireOriginal(original.issuance(), dispatch.lease());
+            return Optional.of(retained.proof().reopen(original.issuance(), dispatch.lease(), original.identity(),
+                    original.originalData(), original.facts()));
+        });
+    }
+
+    private static TaskAdmissionSealRequest originalLanceObserverSeal(Connection connection,
+            LanceCompactionAuthority.FinalizationDispatch dispatch, SourcePrepareInvocation issued)
+            throws SQLException {
+        var lease = dispatch.lease();
+        var locator = LanceCompactionFinalCommand.from(lease.role(), issued);
+        try (var query = connection.prepareStatement("""
+                SELECT admission_seal FROM task_state_journal
+                WHERE query_id=? AND task_id=? AND worker_id=? AND coordinator_id=? AND owner_incarnation=?
+                  AND owner_fencing_token=? AND state='SCHEDULED' AND admission_seal IS NOT NULL
+                """)) {
+            query.setString(1, issued.executionId());
+            query.setString(2, locator.taskId());
+            query.setString(3, lease.target().workerId());
+            query.setString(4, lease.owner().ownerId());
+            query.setString(5, lease.owner().ownerIncarnation());
+            query.setLong(6, lease.owner().fencingToken());
+            try (var rows = query.executeQuery()) {
+                if (!rows.next()) throw new IllegalStateException("Original Lance observer task was not journaled");
+                var bytes = rows.getBytes(1);
+                if (bytes == null || bytes.length > LanceCompactionFinalCommand.MAX_BYTES || rows.next()) {
+                    throw new IllegalStateException("Ambiguous original Lance observer task journal");
+                }
+                var seal = TaskAdmissionSealRequest.parseFrom(bytes);
+                locator.requireSeal(seal, lease);
+                return seal;
+            } catch (java.io.IOException failure) {
+                throw new IllegalStateException("Invalid original Lance observer task seal", failure);
+            }
+        }
+    }
+
+    private record OriginalFinalObserver(SourcePrepareInvocation issuance,
+            LanceCompactionAuthority.FinalIdentity identity, List<CatalogObjectMembership.Required> originalData,
+            LanceCompactionObservationProof.ObservationFacts facts) {}
+
+    @FunctionalInterface
+    private interface FinalObserverOperation<T> {
+        T run(Connection connection, OriginalFinalObserver original) throws SQLException;
+    }
+
+    private <T> T withOriginalLanceObserver(LanceCompactionAuthority.FinalizationDispatch dispatch,
+            SourcePrepareInvocation issued, CompactionMaintenance.SettlementSource settlements,
+            FinalObserverOperation<T> operation) {
+        var lease = dispatch.lease();
+        if (lease.role() != LanceCompactionFinalWorkerLease.Role.OBSERVER) {
+            throw new IllegalArgumentException("A Lance witness belongs only to the original observer");
+        }
+        var admission = dispatch.admission();
+        var reservation = dispatch.reservation();
+        var request = dispatch.request();
+        var expected = currentOwner.apply(reservation.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, expected);
+            JdbcLanceCompactionTerminal.lock(connection, request.run().runId());
+            var base = requireOriginalCompactionSource(connection, admission, expected);
+            requireFinalCompactionReservation(connection, reservation, expected, base);
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, expected);
+            var scope = originalCompactionScope(connection, base);
+            var metadata = verifiedFinalMetadata(lockedFinalPublication(connection, admission, reservation, scope));
+            var inventory = completeCompactionInventory(connection, base.reference());
+            var original = LanceCompactionAuthority.StageSource.complete(base.reference(), request,
+                    inventory.closure(), inventory.data());
+            var hex = java.util.HexFormat.of();
+            var fingerprint = lease.digest(request, admission, metadata.identity(), original, dispatch.profile());
+            var exact = JdbcLanceFinalizationInvocations.requireIssued(connection, reservation, expected, lease,
+                    dispatch.privateEndpoint().toASCIIString(), hex.parseHex(fingerprint), issued);
+            var groups = reopenedLanceSettlements(connection, dispatch, settlements, scope);
+            var generated = groups.stream().flatMap(group -> group.data().stream())
+                    .map(JdbcManagedSourceCatalog::member)
+                    .sorted((left, right) -> Utf8Order.compareUnsigned(left.uri(), right.uri()))
+                    .toList();
+            var facts = new LanceCompactionObservationProof.ObservationFacts(Math.addExact(base.table().version(), 1),
+                    base.table().rows(), groups.size(), hex.formatHex(base.reference().manifestSha256()),
+                    hex.formatHex(base.reference().schemaSha256()), metadata.manifest().sha256(),
+                    metadata.transaction().sha256(), generated);
+            return operation.run(connection, new OriginalFinalObserver(exact.issuance(), metadata.identity(),
+                    inventory.data().stream().map(JdbcManagedSourceCatalog::member).toList(), facts));
+        });
+    }
+
+    private static CatalogObjectMembership.Required member(CatalogObjectMembership.ExactReceipt object) {
+        return new CatalogObjectMembership.Required(object.uri(), object.revision().sizeBytes());
+    }
+
+    @Override
     public SourceSnapshot adoptFinalization(LanceCompactionAuthority.FinalizationAdoption adoption) {
         var dispatch = adoption.dispatch();
         var admission = dispatch.admission();
@@ -612,7 +737,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireFinalCompactionReservation(connection, reservation, expected, original);
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, dispatch.request(), expected);
             var exactScope = originalCompactionScope(connection, original);
-            var settlements = reopenedLanceSettlements(connection, adoption, exactScope);
+            var settlements = reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope);
             var inventory = completeCompactionInventory(connection, original.reference());
             var retained = LanceCompactionAuthority.StageSource.complete(original.reference(), dispatch.request(),
                     inventory.closure(), inventory.data());
@@ -652,7 +777,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var observer = requireJoinedFinalObserver(connection, adoption, dispatch.lease().owner(), source,
                 publication.identity());
         var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication), source,
-                reopenedLanceSettlements(connection, adoption, exactScope),
+                reopenedLanceSettlements(connection, dispatch, adoption.settlements(), exactScope),
                 ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed());
         JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
                 observer.joined().orElseThrow(), proof.publicationMetrics());
@@ -671,12 +796,13 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     private static List<Settled> reopenedLanceSettlements(Connection connection,
-            LanceCompactionAuthority.FinalizationAdoption adoption, CatalogObjectMembership.Scope scope)
+            LanceCompactionAuthority.FinalizationDispatch dispatch,
+            CompactionMaintenance.SettlementSource settlements, CatalogObjectMembership.Scope scope)
             throws SQLException {
-        var admission = adoption.dispatch().admission();
+        var admission = dispatch.admission();
         var pages = new ArrayList<CompactionMaintenance.Settlement>();
         int[] groups = {0};
-        adoption.settlements().visit(page -> {
+        settlements.visit(page -> {
             groups[0] = Math.addExact(groups[0], page.receipts().size());
             if (groups[0] > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS || page.receipts().isEmpty()) {
                 throw new IllegalArgumentException("Lance finalization requires its original finite settled pages");
@@ -685,7 +811,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         });
         String digest = JdbcLanceCompactionSettlement.requireComplete(connection, admission.plan(),
                 pages::forEach, Optional.of(scope));
-        if (!admission.fingerprint(digest).equals(adoption.dispatch().reservation().fingerprint())) {
+        if (!admission.fingerprint(digest).equals(dispatch.reservation().fingerprint())) {
             throw new IllegalStateException("Lance compaction settlement differs from its original reservation");
         }
         var settled = new ArrayList<Settled>();

@@ -37,7 +37,7 @@ final class LanceFinalizationTaskLifecycle {
         journal.appendTaskIssuancesSync(List.of(event));
     }
 
-    void retainJoined(TaskStateEvent event) throws IOException {
+    TaskReport retainJoined(TaskStateEvent event) throws IOException {
         var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
         var pending = tasks.recoverTaskDrain(event);
         final SchedulerCancelResult result;
@@ -56,6 +56,7 @@ final class LanceFinalizationTaskLifecycle {
         var owner = attempt.getExecutionOwner();
         journal.retainJoinedTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(), owner.getOwnerIncarnation(),
                 owner.getFencingToken(), Sha256Digests.sha256Hex(attempt.toByteArray()), compact.toByteArray());
+        return compact;
     }
 
     static TaskReport requireJoined(TaskAdmissionSealRequest seal, SchedulerCancelResult result) throws IOException {

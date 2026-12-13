@@ -35,6 +35,14 @@ import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.ErrorClass;
+import org.pangrova.protocol.v2.ExecutionDrainState;
+import org.pangrova.protocol.v2.ExecutionError;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.protocol.v2.TaskState;
 import org.pangrova.protocol.v2.SecurityContext;
 import org.pangrova.transport.http.tls.PemMutualTls;
 
@@ -72,15 +80,22 @@ class LanceFinalizationSequenceTest {
         var f = new Fixture(false, false);
         assertThat(f.run()).isSameAs(f.snapshot);
         assertThat(f.events).containsExactly("issue:PRODUCER", "send:PRODUCER", "join:PRODUCER",
-                "issue:OBSERVER", "send:OBSERVER", "format", "adopt");
+                "issue:OBSERVER", "reopen:OBSERVER", "send:OBSERVER", "retain:OBSERVER", "format", "adopt");
     }
 
     @Test
     void aPreviouslyJoinedProducerDoesNotGetAnotherExecution() throws Exception {
         var f = new Fixture(true, false);
         assertThat(f.run()).isSameAs(f.snapshot);
-        assertThat(f.events).containsExactly("issue:PRODUCER", "issue:OBSERVER", "send:OBSERVER",
-                "format", "adopt");
+        assertThat(f.events).containsExactly("issue:PRODUCER", "issue:OBSERVER", "reopen:OBSERVER", "send:OBSERVER",
+                "retain:OBSERVER", "format", "adopt");
+    }
+
+    @Test
+    void retainedObserverProofSurvivesThePhysicalWorkerWithoutRedispatch() throws Exception {
+        var f = new Fixture(true, false, true);
+        assertThat(f.run()).isSameAs(f.snapshot);
+        assertThat(f.events).containsExactly("issue:PRODUCER", "issue:OBSERVER", "reopen:OBSERVER", "format", "adopt");
     }
 
     @Test
@@ -187,6 +202,10 @@ class LanceFinalizationSequenceTest {
         private final FinalizationDispatch observer;
 
         private Fixture(boolean drained, boolean differentPeer) {
+            this(drained, differentPeer, false);
+        }
+
+        private Fixture(boolean drained, boolean differentPeer, boolean durableObservation) {
             var request = request(snapshot);
             var profile = new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,
                     64, 64, 8 * MIB, 0);
@@ -216,6 +235,15 @@ class LanceFinalizationSequenceTest {
                     events.add("join:" + role);
                     yield new FinalizationIssued(invocation(role), Optional.of(INTENT));
                 }
+                case "reopenFinalObservation" -> {
+                    events.add("reopen:OBSERVER");
+                    yield durableObservation ? Optional.of(transportProof(observer, invocation(Role.OBSERVER)))
+                            : Optional.empty();
+                }
+                case "retainFinalObservation" -> {
+                    events.add("retain:OBSERVER");
+                    yield null;
+                }
                 case "adoptFinalization" -> {
                     events.add("adopt");
                     yield snapshot;
@@ -234,7 +262,26 @@ class LanceFinalizationSequenceTest {
                 var peer = differentPeer ? pair.observer().worker() : assigned;
                 var joined = new LanceCompactionFinalJoin(issued.invocationId(), REQUEST, assigned,
                         new LanceCompactionFinalJoin.PhysicalReads(10, 10, 1, 0, 0), outcome(role));
-                return new LanceFinalizationSequence.AuthenticatedReply(peer.workerId(), peer.identity(), joined);
+                var reply = new LanceFinalizationSequence.AuthenticatedReply(peer.workerId(), peer.identity(), joined);
+                if (role != Role.OBSERVER) return reply;
+                var lease = binding.lease();
+                var ownerIdentity = lease.owner();
+                var locator = LanceCompactionFinalCommand.from(role, issued);
+                var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(ownerIdentity.executionId())
+                        .setTaskId(locator.taskId()).setControlEpoch(lease.controlEpoch()).setPlanEpoch(1)
+                        .setFencingToken(1).setWorkerExecutionIdentity(assigned.identity().toProto())
+                        .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(ownerIdentity.ownerId())
+                                .setOwnerIncarnation(ownerIdentity.ownerIncarnation())
+                                .setFencingToken(ownerIdentity.fencingToken())).build();
+                var seal = locator.seal(attempt, lease);
+                var release = TaskReport.newBuilder().setAttempt(attempt).setState(TaskState.TASK_STATE_CANCELLED)
+                        .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED)
+                        .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
+                        .setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_CANCELLED)
+                                .setCode(LanceCompactionFinalCommand.JOINED_CODE)
+                                .setFailedComponent("lance-finalization")
+                                .setMessage("Original observer released")).build();
+                return reply.withObserverDrain(new LanceCompactionAuthority.FinalObserverDrain(seal, release));
             });
         }
 
@@ -243,6 +290,12 @@ class LanceFinalizationSequenceTest {
                     (ignored, method, args) -> { throw new AssertionError(method); });
             return sequence.execute(pair, producer, observer, settlements, () -> {});
         }
+    }
+
+    private static LanceCompactionFinalJoin transportProof(FinalizationDispatch dispatch,
+            SourcePrepareInvocation issued) {
+        return new LanceCompactionFinalJoin(issued.invocationId(), REQUEST, dispatch.lease().target(),
+                new LanceCompactionFinalJoin.PhysicalReads(10, 10, 1, 0, 0), outcome(dispatch.lease().role()));
     }
 
     private static LanceCompactionFinalJoin.Outcome outcome(Role role) {
@@ -258,7 +311,7 @@ class LanceFinalizationSequenceTest {
 
     private static SourcePrepareInvocation invocation(Role role) {
         return new SourcePrepareInvocation(RUN.toString(), INTENT, (role == Role.PRODUCER ? "a" : "b").repeat(32),
-                1, "_pangrova/maintenance/finalization/" + role.name().toLowerCase(java.util.Locale.ROOT),
+                LanceCompactionFinalCommand.pageIndex(role), LanceCompactionFinalCommand.afterPath(role),
                 "https://registered.invalid:8443/internal", hex(REQUEST));
     }
 
