@@ -131,6 +131,34 @@ class WorkerCompactionRuntimeBootstrapTest {
         }
     }
 
+    @Test
+    void qualifiedFinalizationRequiresTheOriginalPrivateListener(@TempDir Path root) throws Exception {
+        var signed = TrustedOfficialIndexWorkerReleaseTest.signed(root,
+                org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER,
+                Set.of(org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT));
+        var release = new TrustedLanceFinalizationWorkerRelease(signed);
+        var deployment = new org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment(
+                release.qualification(),
+                (catalog, tenant) -> { throw new AssertionError("No authority lookup before startup"); },
+                (cert, command) -> { throw new AssertionError("No invocation before startup"); }, 1);
+        var roles = new PangrovaWorkerMain.QualifiedLanceCatalogRoles(Optional.empty(), Optional.empty(),
+                Optional.of(new LanceFinalizationWorkerRole(release, deployment)));
+        var config = PangrovaConfiguration.fromYaml(Map.of(
+                "worker.coordinator-url", "https://coordinator.example",
+                "worker.internal-auth-secret", "fixture-internal-secret-for-catalog-control"));
+        var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(config),
+                new LoggingAuditEventWriter());
+        try {
+            assertThatThrownBy(() -> PangrovaWorkerMain.installConfiguredRoles(config, bootstrap,
+                    Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
+                    TrustedOfficialIndexWorkerRelease.unavailable(), Optional.empty(), Optional.empty(), roles))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Lance finalization requires the original private Worker deployment");
+        } finally {
+            bootstrap.shutdown();
+        }
+    }
+
     private static LanceRecordedPlanningWorkerRole planner(Path root) throws Exception {
         var verified = TrustedOfficialIndexWorkerReleaseTest.signed(root,
                 org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,

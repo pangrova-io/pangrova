@@ -169,6 +169,7 @@ public final class PangrovaWorkerMain {
             QualifiedLanceCatalogRoles lanceCatalogRoles) {
         var selectedOssAcceptance = lanceCatalogRoles.selectedOss();
         var lancePlanner = lanceCatalogRoles.lancePlanner();
+        var lanceFinalization = lanceCatalogRoles.lanceFinalization();
         var selectedOss = selectedOssAcceptance.map(PangrovaWorkerMain::lanceOssSelectedPartitionProof);
         var exactStage = exactStageAcceptance.map(verified -> new ExactStagePreparationQualification(
                 verified.exactStageBackendSha256(), verified.acceptance().acceptanceSha256(),
@@ -180,7 +181,8 @@ public final class PangrovaWorkerMain {
         var proofs = java.util.stream.Stream.concat(
                 java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance,
                                 paimonOssLogicalReadAcceptance, exactStageAcceptance, selectedOssAcceptance,
-                                lancePlanner.map(binding -> binding.release().verified()))
+                                lancePlanner.map(role -> role.release().verified()),
+                                lanceFinalization.map(role -> role.release().verified()))
                         .flatMap(java.util.Optional::stream), officialIndex.proofs().stream()).toList();
         if (!proofs.isEmpty()) proofs.forEach(proof -> requireSameWorkerRelease(proofs.get(0), proof));
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
@@ -189,6 +191,7 @@ public final class PangrovaWorkerMain {
             bootstrap.installProductionCatalogRuntime();
         }
         WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner);
+        lanceFinalization.ifPresent(role -> role.install(bootstrap));
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
@@ -201,10 +204,18 @@ public final class PangrovaWorkerMain {
     /** Optional same-release catalog installations that never activate from defaults. */
     @org.pangrova.common.api.annotation.Internal
     public record QualifiedLanceCatalogRoles(java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOss,
-            java.util.Optional<LanceRecordedPlanningWorkerRole> lancePlanner) {
+            java.util.Optional<LanceRecordedPlanningWorkerRole> lancePlanner,
+            java.util.Optional<LanceFinalizationWorkerRole> lanceFinalization) {
+        /** Retains existing recorded planner and selected-read configuration. */
+        public QualifiedLanceCatalogRoles(java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOss,
+                java.util.Optional<LanceRecordedPlanningWorkerRole> lancePlanner) {
+            this(selectedOss, lancePlanner, java.util.Optional.empty());
+        }
+
         public QualifiedLanceCatalogRoles {
             java.util.Objects.requireNonNull(selectedOss);
             java.util.Objects.requireNonNull(lancePlanner);
+            java.util.Objects.requireNonNull(lanceFinalization);
         }
     }
 
