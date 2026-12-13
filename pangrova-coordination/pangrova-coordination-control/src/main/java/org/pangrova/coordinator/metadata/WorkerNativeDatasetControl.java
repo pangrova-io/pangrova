@@ -1258,7 +1258,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var query = session.getQueryAuthority().orElseThrow();
         var worker = currentOriginalReadWorker(plannedWorker);
         var binding = catalogBinding();
-        if (!qualification.supports(snapshot, binding, worker.workerExecutionIdentity(), worker.capabilityInventory())) {
+        if (!qualification.supports(snapshot, binding, worker.workerExecutionIdentity(),
+                worker.capabilityInventory())) {
             throw new IllegalStateException("Worker lacks the independent OSS Dataset partition qualification");
         }
         try (var operation = query.enterOperation()) {

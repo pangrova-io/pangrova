@@ -1,46 +1,20 @@
 package org.pangrova.protocol.source;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
-import org.pangrova.common.file.StorageObjectScope;
-import org.pangrova.protocol.v2.CatalogExecutionBinding;
-import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadSource;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExactObjectRevisionRef;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
 
 import java.util.HashSet;
-import java.util.Objects;
 
 /** Original source identity, split shape and aggregate object budget for fixed-PK logical reads on OSS. */
 @Internal
 public final class PaimonOssLogicalReadContract {
     private PaimonOssLogicalReadContract() {}
-
-    /** Catalog, tenant and immutable provider route qualified independently of any data-object or request grant. */
-    public record Source(CatalogExecutionBinding catalog, String tenant, String tableRoot, String scopeSha256) {
-        public Source {
-            Objects.requireNonNull(catalog);
-            var root = StorageObjectScope.canonical("oss", tableRoot);
-            if (!validCatalog(catalog) || tenant == null || tenant.isBlank() || tenant.length() > 256
-                    || root.getRawPath().length() <= 1 || tableRoot.endsWith("/")
-                    || !Sha256Digests.isSha256Hex(scopeSha256)) {
-                throw new IllegalArgumentException("Expected exact retained Paimon OSS logical root");
-            }
-        }
-
-        private static boolean validCatalog(CatalogExecutionBinding catalog) {
-            var checksum = catalog.getConfigurationFingerprint();
-            return catalog.getConnectorProvider().equals("paimon") && !catalog.getCatalogName().isBlank()
-                    && !catalog.getCatalogIncarnationId().isBlank() && catalog.getCatalogRevision() > 0
-                    && catalog.getUnknownFields().asMap().isEmpty()
-                    && checksum.getAlgorithm() == Checksum.Algorithm.ALGORITHM_SHA256
-                    && checksum.getDigest().size() == 32 && checksum.getUnknownFields().asMap().isEmpty();
-        }
-    }
 
     /** Recognizes the existing complete exact logical shape, without admitting a reader or a Worker. */
     public static boolean isCandidate(DataSplit split) {
@@ -52,14 +26,16 @@ public final class PaimonOssLogicalReadContract {
         return task.getSplitsList().stream().anyMatch(PaimonOssLogicalReadContract::isCandidate);
     }
 
-    public static Source source(DataSplit split, String tenant) {
+    /** Resolves the exact retained source identity from the original logical split. */
+    public static PaimonOssLogicalReadSource source(DataSplit split, String tenant) {
         if (!isCandidate(split)) throw unsupported();
         var primary = ExactSourceReadContract.require(split);
-        return new Source(split.getCatalog(), tenant, split.getPaimonExactTableRoot(), primary.scopeSha256());
+        return new PaimonOssLogicalReadSource(split.getCatalog(), tenant, split.getPaimonExactTableRoot(),
+                primary.scopeSha256());
     }
 
     /** One original logical read covers one retained root and every exact member within the already granted budget. */
-    public static Source requireTask(TaskRequest task) {
+    public static PaimonOssLogicalReadSource requireTask(TaskRequest task) {
         requireRead(task);
         var tenant = task.getSecurity().getTenantId();
         var origin = source(task.getSplits(0), tenant);

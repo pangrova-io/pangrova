@@ -906,7 +906,18 @@ public final class CoordinatorBootstrap {
         if (!lifecycle.isRunning() || nativeDatasetControl == null) {
             throw new IllegalStateException("Original OSS Dataset read qualification requires running Native control");
         }
-        nativeDatasetControl.installOriginalOssSelectedRead(verified.lanceOssSelectedPartition());
+        nativeDatasetControl.installOriginalOssSelectedRead(lanceOssSelectedPartitionProof(verified));
+    }
+
+    /** Convert signed evidence only in the role that owns the selected-partition protocol. */
+    static org.pangrova.protocol.catalog.LanceOssSelectedReadQualification lanceOssSelectedPartitionProof(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ) {
+            throw new IllegalArgumentException("Expected independent Lance OSS selected partition acceptance");
+        }
+        return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
+                acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     /** Installs the independent signed roles using the original live registration and private query pin owner. */

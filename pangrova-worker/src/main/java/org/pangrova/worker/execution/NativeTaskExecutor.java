@@ -97,6 +97,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
         ossSelectedRead = java.util.Objects.requireNonNull(qualification);
     }
 
+    /** Installs the independent Paimon OSS logical-read role on the original executor. */
     public synchronized void installPaimonOssLogicalRead(
             org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification qualification) {
         if (paimonOssLogicalRead != null) {

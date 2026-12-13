@@ -23,7 +23,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     private final SourceCatalogDeployment deployment;
     private final JdbcPaimonRetainedPublications retained;
 
-    private final java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+    private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
 
     public JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
@@ -31,7 +31,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     }
 
     JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment,
-            java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
                     paimonOssLogicalRead) {
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
         this.selection = new JdbcPaimonCatalogSelection(db, deployment);
@@ -41,7 +41,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
 
     @Override
     public boolean supportsOssLogicalRead(
-            org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source source) {
+            org.pangrova.protocol.catalog.PaimonOssLogicalReadSource source) {
         var declaration = source.catalog();
         return declaration.getCatalogName().equals(deployment.catalog())
                 && declaration.getCatalogIncarnationId().equals(deployment.incarnation())

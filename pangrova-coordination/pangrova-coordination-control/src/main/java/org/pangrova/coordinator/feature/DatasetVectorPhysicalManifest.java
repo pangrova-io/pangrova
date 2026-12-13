@@ -186,7 +186,8 @@ final class DatasetVectorPhysicalManifest {
             var whole = route.wholeObject().orElseThrow();
             DatasetPhysicalSplitPlan.requireQualified(whole.context(), route.location(), whole.publication(), split);
         } else {
-            DatasetSelectedSourceEvidence.requirePartitionPublication(split, route.partitionPublication().orElseThrow());
+            DatasetSelectedSourceEvidence.requirePartitionPublication(split,
+                    route.partitionPublication().orElseThrow());
         }
         var physicalRows = verified.locator() instanceof DatasetPhysicalLocator.ManifestPartition partition
                 ? OptionalLong.of(partition.physicalRows())

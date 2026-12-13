@@ -5,7 +5,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
 import org.pangrova.protocol.v2.CapabilityInventory;
 
 import java.util.HexFormat;
@@ -29,7 +28,7 @@ public record PaimonOssLogicalReadQualification(Set<String> cohorts, String acce
         }
     }
 
-    public boolean supports(PaimonOssLogicalReadContract.Source source, WorkerExecutionIdentity worker) {
+    public boolean supports(PaimonOssLogicalReadSource source, WorkerExecutionIdentity worker) {
         return worker != null && cohorts.contains(cohort(source, worker));
     }
 
@@ -48,7 +47,7 @@ public record PaimonOssLogicalReadQualification(Set<String> cohorts, String acce
     }
 
     /** Canonical token signed by the independent release acceptance authority, never by a query or Worker. */
-    public static String cohort(PaimonOssLogicalReadContract.Source source, WorkerExecutionIdentity worker) {
+    public static String cohort(PaimonOssLogicalReadSource source, WorkerExecutionIdentity worker) {
         var digest = Sha256Digests.sha256();
         Sha256Digests.updateUtf8Frame(digest, "pangrova-paimon-oss-logical-read-cohort-v1");
         Sha256Digests.updateUtf8Frame(digest, source.catalog().getCatalogName());

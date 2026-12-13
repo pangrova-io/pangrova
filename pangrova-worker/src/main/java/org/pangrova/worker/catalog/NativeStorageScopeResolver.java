@@ -111,7 +111,8 @@ final class NativeStorageScopeResolver {
             String datasetUri, com.google.protobuf.ByteString acceptedScope,
             com.google.protobuf.ByteString requestSha256, Map<String, String> raw, Map<String, String> resolved) {
         var route = originalOssReadRoute(catalog, tenant, datasetUri, acceptedScope, requestSha256, raw, resolved);
-        return route.storage().toBuilder().setQualifiedLanceOssBlobRead(org.pangrova.protocol.v2.QualifiedLanceOssBlobRead
+        return route.storage().toBuilder().setQualifiedLanceOssBlobRead(
+                org.pangrova.protocol.v2.QualifiedLanceOssBlobRead
                 .newBuilder().setServerSideEncryption(route.encryption()).setKmsKeyId(route.kmsKeyId())
                 .setScopeSha256(acceptedScope).setRequestSha256(requestSha256)).build();
     }

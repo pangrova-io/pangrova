@@ -1,6 +1,5 @@
 package org.pangrova.server.bootstrap;
 
-import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
 import org.pangrova.server.bootstrap.enums.ExternalMetadataReleaseCohort;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -91,7 +90,7 @@ public final class TrustedReleaseEvidence {
                         LANCE_OSS_EXTERNAL_REGISTRATION, FILE_EXACT_STAGE_PREPARATION -> 1;
                 case OFFICIAL_INDEX_BUILD, OFFICIAL_INDEX_INDEPENDENT_OBSERVE, OFFICIAL_INDEX_SELECTED_READ -> 2;
                 case PAIMON_OSS_LOGICAL_READ -> 32;
-                case LANCE_OSS_SELECTED_PARTITION_READ -> LanceOssSelectedReadQualification.MAX_COHORTS;
+                case LANCE_OSS_SELECTED_PARTITION_READ -> 32;
                 case ICEBERG_EXTERNAL_METADATA, PAIMON_EXTERNAL_METADATA,
                         ICEBERG_OSS_EXTERNAL_METADATA, PAIMON_OSS_EXTERNAL_METADATA -> 1;
             };
@@ -99,8 +98,9 @@ public final class TrustedReleaseEvidence {
                     cohort -> !validToken(cohort))) {
                 throw new IllegalArgumentException("Expected explicit independent accepted cohort");
             }
-            if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ) {
-                LanceOssSelectedReadQualification.requireCohorts(cohorts);
+            if (role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ && cohorts.stream()
+                    .anyMatch(cohort -> !cohort.matches("LANCE:OSS:SELECTED_PARTITION_V1:[0-9a-f]{64}"))) {
+                throw new IllegalArgumentException("Expected independent Lance OSS selected read cohorts");
             }
             var externalCohort = ExternalMetadataReleaseCohort.forRole(role);
             if (externalCohort.isPresent() && !cohorts.equals(Set.of(externalCohort.orElseThrow().name()))) {
@@ -185,15 +185,6 @@ public final class TrustedReleaseEvidence {
             var backend = acceptance.cohorts().iterator().next();
             requireDigest(backend);
             return backend;
-        }
-
-        /** Convert only the independently signed selected-partition proof, not a Blob or generic Dataset role. */
-        public LanceOssSelectedReadQualification lanceOssSelectedPartition() {
-            if (acceptance.role() != TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ) {
-                throw new IllegalArgumentException("Expected independent Lance OSS selected partition acceptance");
-            }
-            return new LanceOssSelectedReadQualification(acceptance.cohorts(), acceptance.acceptanceSha256(),
-                    observed.inventorySha256());
         }
 
         public Artifacts observedArtifacts() { return observed; }

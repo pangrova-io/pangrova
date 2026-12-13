@@ -144,7 +144,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final JdbcCatalogWriteGuard guard;
     private final IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier;
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
-    private final java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+    private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
     private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
             (source, settlements, request) -> {
@@ -191,7 +191,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
             CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
-            java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
                     paimonOssLogicalRead) {
         this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
                 NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead);
@@ -202,7 +202,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
             IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
-            java.util.function.Predicate<org.pangrova.protocol.source.PaimonOssLogicalReadContract.Source>
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
                     paimonOssLogicalRead) {
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
         this.paimonMow = Objects.requireNonNull(paimonMow);

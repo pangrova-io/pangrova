@@ -178,6 +178,7 @@ public final class WorkerComponentRefs {
         return originalOssSelectedQualification;
     }
 
+    /** Installs the exact signed selected-partition role once for the original Worker. */
     public void installOriginalOssSelectedQualification(
             org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualification) {
         if (originalOssSelectedQualification.isPresent()) {

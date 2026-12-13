@@ -1,4 +1,4 @@
-package org.pangrova.server.bootstrap;
+package org.pangrova.server.coordinator.bootstrap;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,6 +17,7 @@ import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import com.google.protobuf.ByteString;
@@ -56,7 +57,7 @@ class TrustedLanceOssSelectedPartitionTest {
         var observation = new TrustedReleaseEvidence.Observation(release, coordinator, workerBinary,
                 nativeArtifact, observedInventory, report);
         var verified = TrustedReleaseEvidence.verify(keys.getPublic(), acceptance, signer.sign(), observation);
-        var role = verified.lanceOssSelectedPartition();
+        var role = CoordinatorBootstrap.lanceOssSelectedPartitionProof(verified);
         assertThat(role.supports(source, catalog, worker, inventory)).isTrue();
         assertThat(role.supports(source, catalog, replacement, inventory)).isFalse();
         assertThat(role.supports(source, catalog, worker, CapabilityInventory.getDefaultInstance())).isFalse();
@@ -66,7 +67,7 @@ class TrustedLanceOssSelectedPartitionTest {
         signer.initSign(keys.getPrivate());
         signer.update(other.canonicalPayload());
         var blob = TrustedReleaseEvidence.verify(keys.getPublic(), other, signer.sign(), observation);
-        assertThatThrownBy(blob::lanceOssSelectedPartition)
+        assertThatThrownBy(() -> CoordinatorBootstrap.lanceOssSelectedPartitionProof(blob))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independent Lance OSS selected");
         assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(
                 TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, release, artifacts,

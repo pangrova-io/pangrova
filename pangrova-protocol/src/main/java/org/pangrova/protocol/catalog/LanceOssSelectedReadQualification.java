@@ -28,6 +28,7 @@ public record LanceOssSelectedReadQualification(Set<String> cohorts, String acce
         Sha256Digests.requireSha256(nativeInventorySha256, "Lance OSS installed inventory");
     }
 
+    /** Validates the bounded set of admitted OSS selected-partition cohort identities. */
     public static Set<String> requireCohorts(Set<String> entries) {
         var validated = Set.copyOf(entries);
         if (validated.isEmpty() || validated.size() > MAX_COHORTS || validated.stream().anyMatch(
@@ -57,6 +58,7 @@ public record LanceOssSelectedReadQualification(Set<String> cohorts, String acce
                 && cohorts.contains(cohort(source, catalog, worker));
     }
 
+    /** Checks that the current Native inventory is the one observed in signed release evidence. */
     public void requireInventory(CapabilityInventory actual) {
         CapabilityInventoryCodec.validate(actual);
         if (!inventoryMatches(actual)) {

@@ -103,7 +103,8 @@ public final class NativeDatasetReadPlanCodec {
         var source = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), request.getCatalog());
         var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
         if (!request.getSecurity().getTenantId().equals(source.tenant())
-                || !source.datasetUri().startsWith(mode == Mode.ORDINARY ? "s3://" : "oss://") || !original.objects().isEmpty()
+                || !source.datasetUri().startsWith(mode == Mode.ORDINARY ? "s3://" : "oss://")
+                || !original.objects().isEmpty()
                 || partition.getExactReadReceipts().getPhysicalProjectionCount() != 0
                 || source.manifestSize() > request.getMetadataBudgetBytes()) {
             throw new IllegalArgumentException("Read plan requires its exact original manifest-only selection");

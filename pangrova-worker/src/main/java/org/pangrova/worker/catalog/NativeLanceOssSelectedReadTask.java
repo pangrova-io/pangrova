@@ -20,6 +20,7 @@ public final class NativeLanceOssSelectedReadTask {
     private final LanceOssSelectedReadQualification qualification;
     private final CapabilityInventory inventory;
 
+    /** Uses the original catalog access and the currently installed independent OSS read proof. */
     public NativeLanceOssSelectedReadTask(CurrentOwner owner, LanceOssSelectedReadQualification qualification,
             CapabilityInventory inventory) {
         this.owner = Objects.requireNonNull(owner);
@@ -32,6 +33,7 @@ public final class NativeLanceOssSelectedReadTask {
         }
     }
 
+    /** Decorates only the exact admitted read with its Worker-local storage binding. */
     public TaskRequest prepare(TaskRequest original, WorkerCatalogRuntime catalogs) {
         CanonicalTaskRequests.validateForAdmission(original);
         var selected = LanceOssSelectedPartitionContract.requirePage(original);

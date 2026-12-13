@@ -29,6 +29,7 @@ public final class NativeLanceOssSelectedPlanningControl {
     private final LanceOssSelectedReadQualification qualification;
     private final CapabilityInventory inventory;
 
+    /** Uses the existing Worker task authority and independent selected-partition release. */
     public NativeLanceOssSelectedPlanningControl(String workerId, TaskManager tasks,
             LanceOssSelectedReadQualification qualification, CapabilityInventory inventory) {
         if (workerId == null || workerId.isBlank()) {
@@ -99,7 +100,8 @@ public final class NativeLanceOssSelectedPlanningControl {
     }
 
     private void requireCurrent(LanceOssSelectedPartitionPlanOwner owner, long deadline) {
-        if (!workerId.equals(owner.getWorkerId()) || !tasks.workerExecutionIdentity().toProto().equals(owner.getWorker())
+        if (!workerId.equals(owner.getWorkerId())
+                || !tasks.workerExecutionIdentity().toProto().equals(owner.getWorker())
                 || System.currentTimeMillis() >= deadline) {
             throw new IllegalArgumentException("Original OSS Dataset metadata owner is no longer current");
         }
