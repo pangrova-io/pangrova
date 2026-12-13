@@ -291,6 +291,16 @@ class PaimonStagedFileIOTest {
                     assertThat(readAcceptedRows(compactRequest, prepared.members, location, provider,
                             fixture.store, root, schema.schema())).containsExactlyInAnyOrder(1L, 2L);
                     int afterPublication = fixture.store.reservedPuts;
+                    int publishedAttempts = prepared.publishAttempts;
+                    assertThatThrownBy(() -> planning.publish(plan, prepared, scratch, 16_000_000, 128_000_000,
+                            () -> {
+                                if (prepared.readRetainedProposal) {
+                                    throw new IllegalStateException("Compaction owner stopped during recovery");
+                                }
+                            })).hasMessageContaining("stopped during recovery");
+                    assertThat(prepared.publishAttempts).isEqualTo(publishedAttempts);
+                    assertThat(prepared.proposal).isEqualTo(compactRequest.original());
+                    assertThat(fixture.store.reservedPuts).isEqualTo(afterPublication);
                     assertThat(planning.publish(plan, prepared, scratch, 16_000_000, 128_000_000, () -> {}))
                             .isEqualTo(acceptedCompact);
                     assertThat(fixture.store.reservedPuts).isEqualTo(afterPublication);
@@ -530,6 +540,8 @@ class PaimonStagedFileIOTest {
         private List<CatalogObjectMembership.Receipt> members;
         private PaimonRetainedPublication accepted;
         private boolean started;
+        private boolean readRetainedProposal;
+        private int publishAttempts;
 
         OriginalPreparation(OriginalCompactionOwner owner, PaimonCompactionAuthority.Recorded recorded,
                 CompactionPlanPage page, CompactionStage.Attempt attempt, OriginalStageReservations staged) {
@@ -560,7 +572,10 @@ class PaimonStagedFileIOTest {
             };
         }
 
-        @Override public Optional<PaimonCatalogProposal> restore() { return Optional.ofNullable(proposal); }
+        @Override public Optional<PaimonCatalogProposal> restore() {
+            readRetainedProposal = proposal != null;
+            return Optional.ofNullable(proposal);
+        }
         @Override public void begin() {
             assertThat(started).isFalse();
             started = true;
@@ -573,6 +588,7 @@ class PaimonStagedFileIOTest {
         }
         @Override public PaimonRetainedPublication publish(PaimonCatalogProposal value) {
             assertThat(value).isEqualTo(proposal);
+            publishAttempts++;
             if (accepted == null) {
                 var source = recorded.admission().publication();
                 accepted = new PaimonRetainedPublication(source.root(), UUID.randomUUID(), source.snapshot() + 1,

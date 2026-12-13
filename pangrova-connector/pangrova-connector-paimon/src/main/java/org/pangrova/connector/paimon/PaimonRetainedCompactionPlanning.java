@@ -436,6 +436,7 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
         if (existing.isPresent()) {
             var proposal = existing.orElseThrow();
             PaimonPreparedCompactionCommit.requireProposal(stagedPlan, input.loader().snapshotUuid(), proposal);
+            active.run();
             return PaimonPreparedCompactionCommit.requirePublished(stagedPlan, proposal, preparation.publish(proposal));
         }
         var originalTable = FileStoreTableFactory.create(input.io(), new Path(publication.root().scope().tableRoot()),
