@@ -27,8 +27,20 @@ public final class WorkerCompactionRuntimeBootstrap {
 
     /** Installs the qualified stage resources before the production Worker starts accepting tasks. */
     public static void install(PangrovaConfiguration config, WorkerBootstrap bootstrap) {
+        install(config, bootstrap, Optional.empty());
+    }
+
+    /** Adds a separately accepted planner to the transport already owned by the physical stages. */
+    public static void install(PangrovaConfiguration config, WorkerBootstrap bootstrap,
+            Optional<LanceRecordedPlanningWorkerRole> planner) {
+        Objects.requireNonNull(planner);
         var configured = read(config);
-        if (configured.isEmpty()) return;
+        if (configured.isEmpty()) {
+            if (planner.isPresent()) {
+                throw new IllegalStateException("Lance planning requires configured compaction stage control");
+            }
+            return;
+        }
         var settings = configured.orElseThrow();
         if (!(bootstrap.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs)) {
             throw new IllegalStateException("Qualified compaction requires the installed Worker catalog runtime");
@@ -54,6 +66,7 @@ public final class WorkerCompactionRuntimeBootstrap {
             var resources = WorkerCompactionStageRole.selected(config.getString(WorkerOptions.COMPACTION_STAGE_ROLES))
                     .stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
                             settings.fileLimit(), settings.spoolLimit(), config)).toList();
+            planner.ifPresent(binding -> binding.install(bootstrap, stageControl, settings.concurrent()));
             // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
             bootstrap.installCompactionResources(resources, settings.concurrent(), settings.queue(),
                     closeDeployment, () -> accessors);

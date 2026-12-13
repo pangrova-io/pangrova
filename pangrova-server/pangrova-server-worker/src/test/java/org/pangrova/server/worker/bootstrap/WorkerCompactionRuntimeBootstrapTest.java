@@ -11,13 +11,31 @@ import org.pangrova.testing.testkit.security.TestTlsAuthority;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerCompactionRuntimeBootstrapTest {
     @Test
     void ordinaryRoleDoesNotEnablePhysicalStageControl() {
         assertThat(WorkerCompactionRuntimeBootstrap.read(PangrovaConfiguration.fromYaml(Map.of()))).isEmpty();
+    }
+
+    @Test
+    void signedRecordedPlannerCannotStartWithoutConfiguredStageControl(@TempDir Path root) throws Exception {
+        var binding = planner(root);
+        var configuration = PangrovaConfiguration.fromYaml(Map.of());
+        var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(configuration),
+                new LoggingAuditEventWriter());
+        try {
+            assertThatThrownBy(() -> WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap,
+                    Optional.of(binding))).isInstanceOf(IllegalStateException.class)
+                    .hasMessage("Lance planning requires configured compaction stage control");
+        } finally {
+            bootstrap.shutdown();
+        }
     }
 
     @Test
@@ -85,8 +103,50 @@ class WorkerCompactionRuntimeBootstrapTest {
         }
     }
 
+    @Test
+    void verifiedPlannerUsesTheSameBoundedStageInstallation(@TempDir Path root) throws Exception {
+        var key = Files.writeString(root.resolve("worker-credential"), "fixture-specific-peer-credential");
+        var directory = Files.createDirectory(root.resolve("drafts"));
+        try (var ca = new TestTlsAuthority(root)) {
+            var identity = ca.issue("worker", "worker.example", false);
+            var settings = new java.util.HashMap<>(stageSettings(key, directory, ca.root()));
+            settings.put("worker.copy.task-tls-port", "8443");
+            settings.put("worker.transport.tls.enabled", "true");
+            settings.put("worker.transport.tls.certificate-chain-path", identity.certificateChain().toString());
+            settings.put("worker.transport.tls.private-key-path", identity.privateKey().toString());
+            settings.put("worker.transport.tls.root-ca-path", ca.root().toString());
+            settings.put("worker.transport.tls.identity", "worker.example");
+            var configuration = PangrovaConfiguration.fromYaml(settings);
+            var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(configuration),
+                    new LoggingAuditEventWriter());
+            var binding = Optional.of(planner(root));
+            try {
+                bootstrap.installProductionCatalogRuntime();
+                WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, binding);
+                assertThatThrownBy(() -> WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, binding))
+                        .isInstanceOf(IllegalStateException.class).hasMessage("Lance planner already installed");
+            } finally {
+                bootstrap.shutdown();
+            }
+        }
+    }
+
+    private static LanceRecordedPlanningWorkerRole planner(Path root) throws Exception {
+        var verified = TrustedOfficialIndexWorkerReleaseTest.signed(root,
+                org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
+                Set.of(org.pangrova.protocol.catalog.LanceRecordedPlanningQualification.COHORT));
+        return new LanceRecordedPlanningWorkerRole(new TrustedLanceRecordedPlanningWorkerRelease(verified),
+                (catalog, revision) -> { throw new AssertionError("No authority lookup before startup"); },
+                certificate -> { throw new AssertionError("No peer authentication before startup"); },
+                () -> { throw new AssertionError("No Worker registration before startup"); });
+    }
+
     private static PangrovaConfiguration configuration(Path key, Path directory, Path rootCa) {
-        return PangrovaConfiguration.fromYaml(Map.ofEntries(
+        return PangrovaConfiguration.fromYaml(stageSettings(key, directory, rootCa));
+    }
+
+    private static Map<String, String> stageSettings(Path key, Path directory, Path rootCa) {
+        return Map.ofEntries(
                 Map.entry("worker.coordinator-url", "https://coordinator.example"),
                 Map.entry("worker.internal-auth-secret", "fixture-internal-secret-for-catalog-control"),
                 Map.entry("worker.compaction.stage.enabled", "true"),
@@ -97,6 +157,6 @@ class WorkerCompactionRuntimeBootstrapTest {
                 Map.entry("worker.compaction.stage.max-file-bytes", "4096"),
                 Map.entry("worker.compaction.stage.max-spool-bytes", "16384"),
                 Map.entry("worker.compaction.stage.max-concurrent", "2"),
-                Map.entry("worker.compaction.stage.queue-capacity", "3")));
+                Map.entry("worker.compaction.stage.queue-capacity", "3"));
     }
 }

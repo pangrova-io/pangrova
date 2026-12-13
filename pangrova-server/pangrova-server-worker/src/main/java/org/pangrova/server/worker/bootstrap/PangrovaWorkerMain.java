@@ -151,6 +151,24 @@ public final class PangrovaWorkerMain {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg, realtimeHistoryAcceptance,
+                ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance, exactStageAcceptance,
+                new QualifiedLanceCatalogRoles(selectedOssAcceptance, java.util.Optional.empty()));
+    }
+
+    /** Installs independently accepted Lance planning along the same Worker startup path. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
+            QualifiedLanceCatalogRoles lanceCatalogRoles) {
+        var selectedOssAcceptance = lanceCatalogRoles.selectedOss();
+        var lancePlanner = lanceCatalogRoles.lancePlanner();
         var selectedOss = selectedOssAcceptance.map(PangrovaWorkerMain::lanceOssSelectedPartitionProof);
         var exactStage = exactStageAcceptance.map(verified -> new ExactStagePreparationQualification(
                 verified.exactStageBackendSha256(), verified.acceptance().acceptanceSha256(),
@@ -161,7 +179,8 @@ public final class PangrovaWorkerMain {
         var officialQualifications = officialIndex.qualifications();
         var proofs = java.util.stream.Stream.concat(
                 java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance,
-                                paimonOssLogicalReadAcceptance, exactStageAcceptance, selectedOssAcceptance)
+                                paimonOssLogicalReadAcceptance, exactStageAcceptance, selectedOssAcceptance,
+                                lancePlanner.map(binding -> binding.release().verified()))
                         .flatMap(java.util.Optional::stream), officialIndex.proofs().stream()).toList();
         if (!proofs.isEmpty()) proofs.forEach(proof -> requireSameWorkerRelease(proofs.get(0), proof));
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
@@ -169,7 +188,7 @@ public final class PangrovaWorkerMain {
         } else {
             bootstrap.installProductionCatalogRuntime();
         }
-        WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap);
+        WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
@@ -177,6 +196,16 @@ public final class PangrovaWorkerMain {
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
         selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
         if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
+    }
+
+    /** Optional same-release catalog installations that never activate from defaults. */
+    @org.pangrova.common.api.annotation.Internal
+    public record QualifiedLanceCatalogRoles(java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOss,
+            java.util.Optional<LanceRecordedPlanningWorkerRole> lancePlanner) {
+        public QualifiedLanceCatalogRoles {
+            java.util.Objects.requireNonNull(selectedOss);
+            java.util.Objects.requireNonNull(lancePlanner);
+        }
     }
 
     /** Maps only independent verified OSS selected evidence to the existing Worker admission. */

@@ -24,6 +24,10 @@ public record WorkerLanceRecordedPlanningDeployment(LanceRecordedPlanningQualifi
         if (maxConcurrent <= 0) throw new IllegalArgumentException("Expected bounded planning concurrency");
     }
 
+    /** Installs the exact source authority supplied by the Worker deployment owner. */
+    @FunctionalInterface
+    public interface Authority extends BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> {}
+
     /** Builds the private endpoint against the current Worker and its independently verified inventory. */
     public LanceRecordedPlanningResource endpoint(WorkerComponentRefs refs) {
         if (!refs.nativeAvailable() || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime catalogs)) {

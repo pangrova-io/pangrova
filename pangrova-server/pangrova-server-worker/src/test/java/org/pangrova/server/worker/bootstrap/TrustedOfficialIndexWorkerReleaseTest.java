@@ -66,7 +66,7 @@ class TrustedOfficialIndexWorkerReleaseTest {
         }
     }
 
-    private static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,
+    static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,
             Set<String> cohorts) throws Exception {
         var release = new TrustedReleaseEvidence.Release("a".repeat(40), "index-fixture",
                 "linux-x86_64", "7", "1");
