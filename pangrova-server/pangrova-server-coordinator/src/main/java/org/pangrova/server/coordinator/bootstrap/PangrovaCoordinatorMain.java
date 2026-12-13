@@ -249,6 +249,19 @@ public final class PangrovaCoordinatorMain {
                 java.util.Objects.requireNonNull(deployment, "qualified compaction deployment"));
     }
 
+    /** Trusted packaged embedding: compose Lance with the same owner before recovery and public admission. */
+    @org.pangrova.common.api.annotation.Internal
+    public static CoordinatorBootstrap qualifiedLanceBootstrap(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig config, CoordinatorCompactionDeployment base,
+            LanceRecordedCompactionDeployment.Startup lance) {
+        CoordinatorCompactionDeployments.requireUnconfigured(configuration);
+        return new CoordinatorBootstrap(config,
+                Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
+                java.util.Objects.requireNonNull(base, "qualified compaction deployment"), null, null,
+                new CoordinatorQueryReleasePolicies(java.util.Optional.empty(), java.util.Optional.empty()),
+                java.util.Objects.requireNonNull(lance, "verified Lance startup"));
+    }
+
     static void validateProductionInternalAuth(CoordinatorBootstrapConfig config) {
         String secret = config.internalAuthSecret();
         if (secret == null || secret.isBlank()

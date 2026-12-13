@@ -19,6 +19,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class PangrovaCoordinatorMainTest {
 
     @Test
+    void qualifiedLanceEmbeddingCannotReplaceANamedDeployment() {
+        var configuration = PangrovaConfiguration.fromYaml(Map.of(
+                "coordinator.compaction.deployment-provider", "iceberg-static"));
+        var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.qualifiedLanceBootstrap(
+                configuration, config, null, null))
+                .hasMessageContaining("cannot also configure a provider");
+    }
+
+    @Test
     void buildBootstrapConfig_defaultsDisableTenancyWithoutSecurity() {
         PangrovaConfiguration config = PangrovaConfiguration.fromYaml(Map.of());
         CoordinatorBootstrapConfig result = PangrovaCoordinatorMain.buildBootstrapConfig(config);

@@ -69,6 +69,7 @@ public final class CoordinatorBootstrap {
     private final CoordinatorBootstrapConfig config;
     private final Path admissionStateDirectory;
     private final CoordinatorCompactionDeployment compactionDeployment;
+    private final LanceRecordedCompactionDeployment.Startup lanceCompactionStartup;
     private final PaimonOriginalSdkWriteDeployment originalSdkWriteDeployment;
     private PaimonOriginalSdkWriteRuntime originalPaimonRuntime;
     private final IcebergOriginalSdkWriteDeployment originalIcebergWriteDeployment;
@@ -155,6 +156,14 @@ public final class CoordinatorBootstrap {
     CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
             CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites,
             IcebergOriginalSdkWriteDeployment icebergWrites, CoordinatorQueryReleasePolicies releasePolicies) {
+        this(config, admissionStateDirectory, compactionDeployment, ordinaryWrites, icebergWrites, releasePolicies,
+                null);
+    }
+
+    CoordinatorBootstrap(CoordinatorBootstrapConfig config, Path admissionStateDirectory,
+            CoordinatorCompactionDeployment compactionDeployment, PaimonOriginalSdkWriteDeployment ordinaryWrites,
+            IcebergOriginalSdkWriteDeployment icebergWrites, CoordinatorQueryReleasePolicies releasePolicies,
+            LanceRecordedCompactionDeployment.Startup lanceCompactionStartup) {
         this.config = checkNotNull(config, "config must not be null");
         if (admissionStateDirectory != null && admissionStateDirectory.toString().isBlank()) {
             throw new IllegalArgumentException("Coordinator admission state directory must not be blank");
@@ -164,6 +173,11 @@ public final class CoordinatorBootstrap {
         }
         this.admissionStateDirectory = admissionStateDirectory;
         this.compactionDeployment = compactionDeployment;
+        if (lanceCompactionStartup != null
+                && (compactionDeployment == null || compactionDeployment.lancePlanning().isPresent())) {
+            throw new IllegalArgumentException("Lance COMPACT needs one unextended qualified Coordinator deployment");
+        }
+        this.lanceCompactionStartup = lanceCompactionStartup;
         this.originalSdkWriteDeployment = ordinaryWrites;
         this.originalIcebergWriteDeployment = icebergWrites;
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
@@ -259,8 +273,10 @@ public final class CoordinatorBootstrap {
         query = buildQueryBootstrap();
         query.setNativeReadReceiptPorts(nativeReadReceiptPorts);
         query.start(processStore == null ? null : processStore.identity());
-        if (compactionDeployment != null) {
-            query.prepareQualifiedCompactionRecovery(compactionDeployment, paimonCatalogFactory);
+        var installedCompaction = lanceCompactionStartup == null ? compactionDeployment
+                : lanceCompactionStartup.activate(compactionDeployment, query);
+        if (installedCompaction != null) {
+            query.prepareQualifiedCompactionRecovery(installedCompaction, paimonCatalogFactory);
         }
         http = buildHttpBootstrap();
         int boundPort = http.bind();
@@ -270,8 +286,8 @@ public final class CoordinatorBootstrap {
             invalidationPoller.start();
         }
         query.startCoordinationLoops();
-        if (compactionDeployment != null) {
-            query.startQualifiedCompaction(compactionDeployment, paimonCatalogFactory, icebergCompactionCatalogs,
+        if (installedCompaction != null) {
+            query.startQualifiedCompaction(installedCompaction, paimonCatalogFactory, icebergCompactionCatalogs,
                     nativeDatasetControl);
             if (config.role().isMaintenance()) startMaintenanceLeadership();
         }

@@ -93,6 +93,52 @@ public final class LanceRecordedCompactionDeployment {
         }
     }
 
+    /** Prepared before startup; runtime resources are resolved only from the initialized query owner. */
+    public static final class Startup {
+        private final LanceCoordinatorRoleEvidence evidence;
+        private final List<Catalog> catalogs;
+        private final ConnectorServiceAccess inventory;
+        private final LanceCompactionPlanningArtifact.GrantSource grants;
+        private final PrivateTransport transport;
+        private final StageAdmission stages;
+
+        private Startup(LanceCoordinatorRoleEvidence evidence, List<Catalog> catalogs,
+                ConnectorServiceAccess inventory, LanceCompactionPlanningArtifact.GrantSource grants,
+                PrivateTransport transport, StageAdmission stages) {
+            this.evidence = Objects.requireNonNull(evidence);
+            this.catalogs = List.copyOf(catalogs);
+            this.inventory = Objects.requireNonNull(inventory);
+            this.grants = Objects.requireNonNull(grants);
+            this.transport = Objects.requireNonNull(transport);
+            this.stages = Objects.requireNonNull(stages);
+            if (this.catalogs.isEmpty()) {
+                throw new IllegalArgumentException("Lance compaction needs an explicitly qualified catalog");
+            }
+        }
+
+        CoordinatorCompactionDeployment activate(CoordinatorCompactionDeployment base, QueryBootstrap query) {
+            return compose(base, evidence, catalogs, query.lanceCompactionRuntime(inventory, grants),
+                    transport, stages);
+        }
+    }
+
+    /** Offline peer provisioning is separate from the live registered-Worker view. */
+    public record EnrolledPeer(org.pangrova.server.bootstrap.enums.TrustedReleaseRole role,
+            org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding worker, String tlsLeafSha256) {}
+
+    /** Verifies the independent release roles against the artifact actually running this Coordinator. */
+    public static Startup verifiedStartup(java.nio.file.Path key, java.nio.file.Path manifest,
+            List<EnrolledPeer> peers, List<Catalog> catalogs, ConnectorServiceAccess inventory,
+            LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
+            throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
+        var installed = org.pangrova.server.bootstrap.VerifiedRoleDeployment.runningArtifact(
+                PangrovaCoordinatorMain.class);
+        var evidence = LanceCoordinatorRoleEvidence.load(key, manifest, installed, peers.stream()
+                .map(peer -> new LanceCoordinatorRoleEvidence.Peer(peer.role(), peer.worker(), peer.tlsLeafSha256()))
+                .toList());
+        return new Startup(evidence, catalogs, inventory, grants, transport, stages);
+    }
+
     static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
             LanceCoordinatorRoleEvidence evidence, List<Catalog> catalogs, Runtime runtime,
             PrivateTransport transport, StageAdmission stages) {

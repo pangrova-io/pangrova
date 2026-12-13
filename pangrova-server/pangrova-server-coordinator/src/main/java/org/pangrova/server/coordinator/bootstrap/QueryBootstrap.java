@@ -184,6 +184,18 @@ final class QueryBootstrap {
 
     private PaimonCompactionRecoveryRuntime compactionRecovery;
 
+    /** Supplies the initialized Coordinator owners to the explicitly qualified Lance deployment. */
+    synchronized LanceRecordedCompactionDeployment.Runtime lanceCompactionRuntime(
+            org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess inventory,
+            LanceCompactionPlanningArtifact.GrantSource grants) {
+        requireWorkerCompactionAvailable();
+        return new LanceRecordedCompactionDeployment.Runtime(
+                java.util.Objects.requireNonNull(inventory), stateJournal, queryDispatcher.taskDispatcher(),
+                queryDispatcher.workerSelector(), workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
+                request -> coordinationService.requireExecutionAnchor(request.run().runId().toString()),
+                java.util.Objects.requireNonNull(grants));
+    }
+
     /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */
     synchronized void prepareQualifiedCompactionRecovery(CoordinatorCompactionDeployment deployment,
             java.util.Optional<PaimonAuthoritativeCatalogFactory> factory) {
