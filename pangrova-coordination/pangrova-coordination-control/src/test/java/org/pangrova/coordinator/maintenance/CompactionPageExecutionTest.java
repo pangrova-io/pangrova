@@ -128,6 +128,36 @@ class CompactionPageExecutionTest {
     }
 
     @Test
+    void replaysSettledPagesFromOneWindowButRefreshesTheOutstandingAttempt() {
+        var fixture = new Fixture();
+        var third = new CompactionPlanPage.Cursor(PLAN, 3, Optional.of("continuation-2"));
+        fixture.pages.put(SECOND, new CompactionPlanPage(SECOND, List.of(group(2)), Optional.of(third)));
+        fixture.pages.put(third, new CompactionPlanPage(third, List.of(group(3)), Optional.empty()));
+        fixture.execution().advance(FIRST, fixture::requireAuthority);
+        fixture.execution().advance(SECOND, fixture::requireAuthority);
+        var outstanding = fixture.issue(fixture.pages.get(third)).issued();
+        fixture.pointReads = 0;
+        fixture.coalesce = true;
+        var replayed = new ArrayList<CompactionPageAuthority.State>();
+        var deferred = CompactionPageExecution.withDeferredStages(fixture, fixture, (issued, fence) -> {
+            assertThat(issued).isEqualTo(outstanding);
+            fence.run();
+            return Optional.empty();
+        });
+        var replay = deferred.advanceAvailableBatch(FIRST, 8, Duration.ofSeconds(30), fixture::requireAuthority,
+                replayed::add);
+
+        assertThat(replay.pending()).isTrue();
+        assertThat(replay.next()).contains(third);
+        assertThat(replay.completedPages()).isEqualTo(2);
+        assertThat(replayed).containsExactly(fixture.records.get(FIRST), fixture.records.get(SECOND));
+        assertThat(fixture.windowReads).isEqualTo(1);
+        assertThat(fixture.pointReads).isEqualTo(1);
+        assertThat(fixture.events).containsExactly("issue:0", "stage:0", "settle:0",
+                "issue:2", "stage:2", "settle:2", "issue:3");
+    }
+
+    @Test
     void advancesBoundedBatchesAndResumesThroughFreshExecutionWithoutRepeatingWorkerWork() {
         var fixture = new Fixture();
         var third = new CompactionPlanPage.Cursor(PLAN, 3, Optional.of("continuation-2"));
@@ -342,6 +372,9 @@ class CompactionPageExecutionTest {
         private final Set<CompactionStage.Identity> drained = new HashSet<>();
         private final List<String> events = new ArrayList<>();
         private int planReads;
+        private int pointReads;
+        private int windowReads;
+        private boolean coalesce;
         private int actualStages;
         private boolean failAfterIssue;
         private boolean failAfterStage;
@@ -391,7 +424,25 @@ class CompactionPageExecutionTest {
         @Override
         public Optional<State> load(CompactionPlanPage.Cursor cursor) {
             requireAuthority();
+            pointReads++;
             return Optional.ofNullable(records.get(cursor));
+        }
+
+        @Override
+        public List<State> loadWindow(CompactionPlanPage.Cursor first, int maxPages) {
+            if (!coalesce) return CompactionPageAuthority.super.loadWindow(first, maxPages);
+            requireAuthority();
+            windowReads++;
+            var states = new ArrayList<State>();
+            var next = Optional.of(first);
+            while (states.size() < maxPages && next.isPresent()) {
+                var state = records.get(next.orElseThrow());
+                if (state == null) break;
+                states.add(state);
+                if (state.settled().isEmpty()) break;
+                next = state.issued().page().next();
+            }
+            return List.copyOf(states);
         }
 
         @Override

@@ -9,6 +9,7 @@ import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 import org.pangrova.table.api.maintenance.CompactionWorkStatistics;
 
 import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
@@ -82,7 +83,13 @@ public final class CompactionPageExecution {
             Optional<CompactionPlanPage> prepared, Runnable requireAuthority) {
         Objects.requireNonNull(requested, "requested cursor");
         Objects.requireNonNull(requireAuthority, "authority fence").run();
-        var state = authority.load(requested).orElseGet(() -> issue(requested,
+        return advanceLoaded(requested, prepared, authority.load(requested), requireAuthority);
+    }
+
+    private Optional<CompactionPageAuthority.State> advanceLoaded(CompactionPlanPage.Cursor requested,
+            Optional<CompactionPlanPage> prepared, Optional<CompactionPageAuthority.State> existing,
+            Runnable requireAuthority) {
+        var state = existing.orElseGet(() -> issue(requested,
                 prepared.orElseGet(() -> plannedPage(requested, requireAuthority)), requireAuthority));
         var issued = state.issued();
         requireCursor(requested, issued.page());
@@ -214,10 +221,14 @@ public final class CompactionPageExecution {
         Objects.requireNonNull(requireAuthority, "authority fence");
         var statistics = Optional.of(CompactionWorkStatistics.empty());
         int completed = 0;
+        var window = new ArrayDeque<CompactionPageAuthority.State>();
         long started = monotonicNanos.getAsLong();
         while (completed < pageLimit && next.isPresent()) {
             if (completed > 0 && monotonicNanos.getAsLong() - started >= quantum) break;
-            var settled = advanceAvailable(next.orElseThrow(), requireAuthority);
+            var cursor = next.orElseThrow();
+            requireAuthority.run();
+            var existing = readVisitPage(cursor, pageLimit - completed, window);
+            var settled = advanceLoaded(cursor, Optional.empty(), existing, requireAuthority);
             if (settled.isEmpty()) {
                 return new VisitProgress(next, completed, statistics, true, false);
             }
@@ -228,6 +239,25 @@ public final class CompactionPageExecution {
             completed++;
         }
         return new VisitProgress(next, completed, statistics, false, false);
+    }
+
+    private Optional<CompactionPageAuthority.State> readVisitPage(CompactionPlanPage.Cursor cursor,
+            int remaining, ArrayDeque<CompactionPageAuthority.State> window) {
+        if (!window.isEmpty()) {
+            var buffered = window.removeFirst();
+            requireCursor(cursor, buffered.issued().page());
+            // Only finished outcomes can be cached across page advances. Observe outstanding
+            // attempts afresh before asking the original Worker for receipts.
+            return buffered.settled().isPresent() ? Optional.of(buffered) : authority.load(cursor);
+        }
+        int limit = CompactionPageAuthority.windowPageLimit(cursor, Math.min(16, remaining));
+        if (!prepareBeforeIssue || limit == 1) return authority.load(cursor);
+        var states = authority.loadWindow(cursor, limit);
+        if (states.size() > limit) {
+            throw new IllegalStateException("Compaction authority exceeded the visit page window");
+        }
+        window.addAll(states);
+        return Optional.ofNullable(window.pollFirst());
     }
 
     static long requireVisitBounds(int pageLimit, Duration elapsedLimit) {
