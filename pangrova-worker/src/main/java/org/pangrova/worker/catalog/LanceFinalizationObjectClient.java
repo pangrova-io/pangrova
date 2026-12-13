@@ -8,7 +8,8 @@ import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalPublication;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
@@ -47,13 +48,15 @@ public final class LanceFinalizationObjectClient {
     /** The observer receives only the independently verified immutable original pair. */
     public CatalogLanceFinalizationOwner.Observe observer(LanceCompactionFinalCommand locator,
             FinalizationDispatch dispatch, FinalIdentity identity, Runnable current) {
-        var started = requireOriginal(locator, dispatch, identity, Role.OBSERVER);
+        requireOriginal(locator, dispatch, identity, Role.OBSERVER);
         var objects = new RemoteObjects(locator, current);
-        var original = new FinalPublication(dispatch.reservation(), started, objects, objects::inventory);
-        return new CatalogLanceFinalizationOwner.Observe(original::reopenVerifiedMetadata);
+        var key = dispatch.request().key();
+        var plan = LanceFinalizationReadPlan.from(dispatch.admission());
+        return new CatalogLanceFinalizationOwner.Observe(() -> LanceCompactionAuthority.reopenObservedMetadata(
+                key, plan, identity, objects::requireActive, objects::verifiedOutputs));
     }
 
-    private static Instant requireOriginal(LanceCompactionFinalCommand locator, FinalizationDispatch dispatch,
+    private static void requireOriginal(LanceCompactionFinalCommand locator, FinalizationDispatch dispatch,
             FinalIdentity identity, Role role) {
         var reservation = dispatch.reservation();
         var started = Instant.ofEpochSecond(0, identity.timestampEpochNanos());
@@ -63,7 +66,6 @@ public final class LanceFinalizationObjectClient {
                 || !identity.equals(FinalIdentity.from(reservation, started))) {
             throw new IllegalArgumentException("Final metadata session differs from its original assigned role");
         }
-        return started;
     }
 
     private final class RemoteObjects implements Session {

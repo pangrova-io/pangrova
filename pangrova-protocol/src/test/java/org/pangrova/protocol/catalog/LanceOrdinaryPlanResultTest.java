@@ -132,6 +132,16 @@ class LanceOrdinaryPlanResultTest {
         var time = Instant.ofEpochSecond(1_700_000_000);
         var metadata = LanceCompactionFinalPublicationTest.publication(reservation, time, new AtomicInteger(),
                 List.of(manifest, transaction)).verifyMetadata(manifest, transaction);
+        var readPlan = LanceFinalizationReadPlan.from(admitted);
+        var reads = new AtomicInteger();
+        var readOnly = LanceCompactionAuthority.reopenObservedMetadata(request.key(), readPlan,
+                metadata.identity(), () -> {}, () -> {
+                    reads.incrementAndGet();
+                    return List.of(transaction, manifest);
+                });
+        readOnly.requireOriginal(admitted, original.source().accepted());
+        assertThat(readOnly.observationReceipts()).isEqualTo(metadata.observationReceipts());
+        assertThat(reads).hasValue(1);
         var attempt = new CompactionStage.Attempt(plan, pages.get(0).groups().get(0), UUID.randomUUID());
         var result = exact("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", 64, MANIFEST);
         var newData = exact("data/z.lance", 64, "a".repeat(64));
