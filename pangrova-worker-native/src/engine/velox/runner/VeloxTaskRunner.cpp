@@ -699,9 +699,9 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
   // Build spill disk options if spilling is enabled.
   std::optional<facebook::velox::common::SpillDiskOptions> spillDiskOpts;
   if (config_.spill_enabled && !config_.spill_directory.empty()) {
-    auto taskSpillDir = config_.spill_directory + "/" + config_.task_id;
+    spill_directory_.open(config_.spill_directory);
+    const auto& taskSpillDir = spill_directory_.path();
     try {
-      std::filesystem::create_directories(taskSpillDir);
       // Validate available disk space before allowing spill.
       // If max_spill_bytes is configured, check that the filesystem has
       // at least that much free space. This prevents silent spill failures
@@ -718,7 +718,7 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
       }
     } catch (const std::filesystem::filesystem_error& e) {
       throw std::runtime_error(
-          "Failed to create spill directory '" + taskSpillDir + "': " + e.what());
+          "Failed to inspect spill directory '" + taskSpillDir + "': " + e.what());
     }
     facebook::velox::common::SpillDiskOptions opts;
     opts.spillDirPath = taskSpillDir;
@@ -982,6 +982,13 @@ void VeloxTaskRunner::releaseTaskAndWaitForDeletion() {
   auto deletion_future = velox_task_->taskDeletionFuture();
   velox_task_.reset();
   deletion_future.wait();
+  std::error_code spill_cleanup_error;
+  spill_directory_.close(spill_cleanup_error);
+  if (spill_cleanup_error) {
+    PANGROVA_LOG_WARN << "spill_dir_cleanup_failed"
+                     << " task_id=" << config_.task_id
+                     << " error=" << spill_cleanup_error.message();
+  }
   if (config_.selected_lance_task) config_.selected_lance_task->retire();
 }
 
@@ -1323,24 +1330,7 @@ void VeloxTaskRunner::cleanup() {
     if (output_queue_) {
       output_queue_->close();
     }
-    // P1-VELOX-5: Clean up spill directory for this task.
-    if (config_.spill_enabled && !config_.spill_directory.empty()) {
-      auto taskSpillDir = config_.spill_directory + "/" + config_.task_id;
-      try {
-        // Remove spill directory directly without pre-traversal size
-        // computation. The previous recursive_directory_iterator scan
-        // blocked the cleanup path (including cancel) for large spill
-        // directories. Spill byte accounting is handled by Velox's
-        // SpillStats and reported via collectTaskStats() instead.
-        std::filesystem::remove_all(taskSpillDir);
-      } catch (const std::filesystem::filesystem_error& e) {
-        std::cerr << "level=WARN event=spill_dir_cleanup_failed"
-                  << " task_id=" << config_.task_id
-                  << " path=" << taskSpillDir
-                  << " error=" << e.what()
-                  << std::endl;
-      }
-    }
+    // Spill is still owned by the actual Velox task until deletion joins.
   });
 }
 
