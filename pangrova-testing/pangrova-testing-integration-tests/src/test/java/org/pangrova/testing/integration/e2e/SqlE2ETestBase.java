@@ -2947,9 +2947,11 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                             durableRewriter, null,
                             org.pangrova.planner.cost.CboConfig.DEFAULT,
                             org.pangrova.planner.cost.CostModelConfig.SSD_DEFAULT);
+                    var sessionPath = session.getCatalog().map(catalog -> session.getSchema()
+                            .map(schema -> List.of(catalog, schema)).orElse(List.of(catalog))).orElse(schemaPath);
                     return new PangrovaPlanner(new MetadataSchemaBuilder(
                             metadataBootstrap.metadataService(), metadataBootstrap.catalogRegistry())
-                            .buildRootSchema(session, bindings), schemaPath, deps);
+                            .buildRootSchema(session, bindings), sessionPath, deps);
                 });
     }
 
