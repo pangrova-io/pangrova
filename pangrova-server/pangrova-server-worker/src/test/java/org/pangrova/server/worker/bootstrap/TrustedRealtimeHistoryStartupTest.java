@@ -68,12 +68,16 @@ class TrustedRealtimeHistoryStartupTest {
         Path coordinator = root.resolve("coordinator");
         Path worker = root.resolve("worker");
 
-        assertThat(SelectedOssReleaseDeployment.load(new String[0])).isEmpty();
-        assertThatThrownBy(() -> SelectedOssReleaseDeployment.load(new String[]{"--dataset-release",
+        var defaults = OssDatasetReleaseDeployment.load(new String[0]);
+        assertThat(defaults.lanceSelected()).isEmpty();
+        assertThat(defaults.paimonLogical()).isEmpty();
+        assertThatThrownBy(() -> OssDatasetReleaseDeployment.load(new String[]{"--dataset-release",
                 manifest.toString()})).isInstanceOf(IllegalArgumentException.class);
-        var role = SelectedOssReleaseDeployment.verify(key, manifest, coordinator, worker).orElseThrow();
+        var roles = OssDatasetReleaseDeployment.verify(key, manifest, coordinator, worker);
+        assertThat(roles.paimonLogical()).isEmpty();
+        var role = roles.lanceSelected().orElseThrow();
         assertThat(role.acceptance()).isEqualTo(expected.acceptance());
-        assertThatThrownBy(() -> SelectedOssReleaseDeployment.verify(key, manifest, coordinator, coordinator))
+        assertThatThrownBy(() -> OssDatasetReleaseDeployment.verify(key, manifest, coordinator, coordinator))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
         verifyComposition(root, Optional.empty(), Optional.empty(), Optional.of(role));
     }
