@@ -3,6 +3,10 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
+import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
+import org.pangrova.protocol.catalog.LanceFinalizationQualification;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -12,10 +16,13 @@ import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.Signature;
+import java.util.ArrayList;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -160,6 +167,49 @@ class TrustedDatasetReleaseBootstrapTest {
         assertThat(qualified.acceptanceSha256()).isEqualTo(proof.acceptance().acceptanceSha256());
         assertThat(roles.selectedOssPartition()).isEmpty();
         assertThat(roles.policy(Optional.empty())).isEmpty();
+    }
+
+    @Test
+    void lanceCoordinatorPreflightRequiresAllSeparateProofsBeforeBindingLiveRoles(@TempDir Path root)
+            throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "lance-fixture",
+                "linux-x86_64", "9", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var proofs = new ArrayList<Map<String, Object>>();
+        var peers = new ArrayList<LanceCoordinatorRoleEvidence.Peer>();
+        for (var role : List.of(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
+                TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER, TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER)) {
+            var cohort = role == TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER
+                    ? LanceRecordedPlanningQualification.COHORT : LanceFinalizationQualification.COHORT;
+            var verified = fixture.verify(role, Set.of(cohort));
+            var signer = Signature.getInstance("Ed25519");
+            signer.initSign(fixture.keys.getPrivate());
+            signer.update(verified.acceptance().canonicalPayload());
+            proofs.add(Map.of("acceptance", verified.acceptance(),
+                    "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                    "report", root.resolve(role.name()).toString()));
+            String worker = "fixture-worker-" + peers.size();
+            peers.add(new LanceCoordinatorRoleEvidence.Peer(role, new LanceCompactionWorkerBinding(worker,
+                    new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()),
+                    worker + ".example", 8080, 8443, fixture.identities.inventorySha256()),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker)));
+        }
+        var mapper = org.pangrova.common.json.JsonMapperFactory.create();
+        var manifest = root.resolve("lance-release.json");
+        var values = Map.of("version", 1, "release", release, "workerArtifact", fixture.worker.toString(),
+                "nativeLibrary", fixture.nativeArtifact.toString(),
+                "registeredWorkerInventory", fixture.inventory.toString(), "proofs", proofs);
+        Files.write(manifest, mapper.writeValueAsBytes(values));
+        var preflight = LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers);
+        assertThat(preflight.planning().workers()).hasSize(1);
+        assertThat(preflight.finalization().workers()).hasSize(2);
+        assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.worker, peers))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        proofs.remove(2);
+        Files.write(manifest, mapper.writeValueAsBytes(values));
+        assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers))
+                .hasMessageContaining("Missing independent Lance planning, producer or observer evidence");
     }
 
     private static final class EvidenceFixture {

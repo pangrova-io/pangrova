@@ -99,6 +99,18 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.of(runningWorker), java.util.Set.of(role)).get(role);
     }
 
+    /** The Coordinator requires all three independently accepted Lance maintenance roles. */
+    public static Map<TrustedReleaseRole, VerifiedRole> verifiedLanceCompaction(Path key, Path manifest,
+            Path runningCoordinator) throws IOException, GeneralSecurityException {
+        var expected = java.util.Set.of(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
+                TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER, TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER);
+        var verified = verify(key, manifest, runningCoordinator, Optional.empty(), expected);
+        if (!verified.keySet().equals(expected)) {
+            throw new GeneralSecurityException("Missing independent Lance planning, producer or observer evidence");
+        }
+        return verified;
+    }
+
     private static Path absolute(String name) {
         Path path = Path.of(name);
         if (!path.isAbsolute()) throw new IllegalArgumentException("Expected absolute role deployment path");

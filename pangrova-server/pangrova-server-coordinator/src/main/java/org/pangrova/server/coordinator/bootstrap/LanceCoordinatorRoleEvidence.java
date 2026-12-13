@@ -1,0 +1,57 @@
+package org.pangrova.server.coordinator.bootstrap;
+
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
+import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+/** Resolves explicit, immutable release inputs before any Coordinator listener starts. */
+record LanceCoordinatorRoleEvidence(TrustedLanceRecordedPlanningCoordinatorRelease planning,
+        TrustedLanceFinalizationCoordinatorRelease finalization) {
+    private static final int MAX_PEERS = 64;
+
+    /** Separately provisioned binding and exact TLS leaf; never relies on a heartbeat to establish trust. */
+    record Peer(TrustedReleaseRole role, LanceCompactionWorkerBinding worker, String tlsLeafSha256) {
+        Peer {
+            Objects.requireNonNull(role);
+            Objects.requireNonNull(worker);
+            Sha256Digests.requireSha256(tlsLeafSha256, "independently observed Lance Worker leaf");
+        }
+    }
+
+    static LanceCoordinatorRoleEvidence load(Path key, Path release, Path runningCoordinator, List<Peer> peers)
+            throws IOException, GeneralSecurityException {
+        var provisioned = List.copyOf(peers);
+        if (provisioned.isEmpty() || provisioned.size() > MAX_PEERS) {
+            throw new IllegalArgumentException("Lance Coordinator needs a bounded list of enrolled peers");
+        }
+        var proofs = VerifiedRoleDeployment.verifiedLanceCompaction(key, release, runningCoordinator);
+        var planners = new ArrayList<TrustedLanceRecordedPlanningCoordinatorRelease.WorkerRelease>();
+        var finalizers = new ArrayList<TrustedLanceFinalizationCoordinatorRelease.WorkerRelease>();
+        for (var peer : provisioned) {
+            var proof = proofs.get(peer.role());
+            if (proof == null || !Sha256Digests.equalSha256(peer.worker().nativeInventorySha256(),
+                    proof.observedArtifacts().inventorySha256())) {
+                throw new GeneralSecurityException("Lance Worker role differs from independently accepted evidence");
+            }
+            switch (peer.role()) {
+                case LANCE_COMPACT_RECORDED_PLANNER -> planners.add(
+                        new TrustedLanceRecordedPlanningCoordinatorRelease.WorkerRelease(
+                                peer.worker(), proof, peer.tlsLeafSha256()));
+                case LANCE_COMPACT_FINAL_PRODUCER, LANCE_COMPACT_FINAL_OBSERVER -> finalizers.add(
+                        new TrustedLanceFinalizationCoordinatorRelease.WorkerRelease(
+                                peer.worker(), proof, peer.tlsLeafSha256()));
+                default -> throw new IllegalArgumentException("Unexpected Lance Coordinator peer role");
+            }
+        }
+        return new LanceCoordinatorRoleEvidence(new TrustedLanceRecordedPlanningCoordinatorRelease(planners),
+                new TrustedLanceFinalizationCoordinatorRelease(finalizers));
+    }
+}

@@ -93,6 +93,12 @@ public final class LanceRecordedCompactionDeployment {
         }
     }
 
+    static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
+            LanceCoordinatorRoleEvidence evidence, List<Catalog> catalogs, Runtime runtime,
+            PrivateTransport transport, StageAdmission stages) {
+        return compose(base, evidence.planning(), evidence.finalization(), catalogs, runtime, transport, stages);
+    }
+
     /** Contributes the exact Lance planning policy and reverse role to the existing deployment coordinator. */
     public static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
             TrustedLanceRecordedPlanningCoordinatorRelease planning,
