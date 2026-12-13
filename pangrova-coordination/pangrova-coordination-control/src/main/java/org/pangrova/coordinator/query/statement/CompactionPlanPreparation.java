@@ -82,7 +82,17 @@ public final class CompactionPlanPreparation implements AutoCloseable {
 
     private boolean openIfNeeded(CompactionPlanPage.Cursor requested, Runnable requireAuthority) {
         if (source != null) return true;
-        if (authority.load(requested).isPresent()) return false;
+        var issued = authority.load(requested);
+        if (issued.isPresent()) {
+            if (!requested.equals(issued.orElseThrow().issued().page().cursor())) {
+                throw new IllegalStateException("Compaction preparation observed a different issued cursor");
+            }
+            // An exact issuance already passed the metadata admission boundary. Do not
+            // point-read it again on every pending Worker visit; execution still rechecks
+            // the live fence and loads each original attempt or settlement independently.
+            complete = true;
+            return false;
+        }
         var durable = authority.planPreparation(plan);
         if (durable.isEmpty() || durable.orElseThrow().sealed()) {
             complete = true;

@@ -88,6 +88,20 @@ class CompactionPlanPreparationTest {
         assertThat(fixture.issued).isEmpty();
     }
 
+    @Test
+    void recoveredIssuanceDoesNotRepeatMetadataProbeWhileTheWorkerIsPending() {
+        var fixture = new Fixture();
+        PAGES.forEach(fixture::append);
+        fixture.issue(PAGES.get(0));
+        try (var recovered = fixture.open()) {
+            assertThat(recovered.prepareVisit(FIRST, 1, Duration.ofSeconds(30), () -> {})).isFalse();
+            assertThat(recovered.prepareVisit(FIRST, 1, Duration.ofSeconds(30), () -> {})).isFalse();
+            assertThat(fixture.issuedReads).isOne();
+            assertThat(fixture.opens).isZero();
+            assertThat(fixture.persisted.values()).containsExactlyElementsOf(PAGES);
+        }
+    }
+
     private static CompactionPlanPage.Cursor cursor(long ordinal) {
         return new CompactionPlanPage.Cursor(PLAN, ordinal, Optional.of("page-" + ordinal));
     }
@@ -109,6 +123,7 @@ class CompactionPlanPreparationTest {
         private final Map<CompactionPlanPage.Cursor, CompactionPlanPage> persisted = new LinkedHashMap<>();
         private final Map<CompactionPlanPage.Cursor, State> issued = new LinkedHashMap<>();
         private int opens;
+        private int issuedReads;
         private int closes;
 
         CompactionPlanPreparation open() {
@@ -155,6 +170,7 @@ class CompactionPlanPreparationTest {
 
         @Override
         public Optional<State> load(CompactionPlanPage.Cursor cursor) {
+            issuedReads++;
             return Optional.ofNullable(issued.get(cursor));
         }
 
