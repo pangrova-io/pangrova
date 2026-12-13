@@ -24,6 +24,23 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Private selected OSS Dataset reads
+
+The standalone Worker can load its independently signed
+`LANCE_OSS_SELECTED_PARTITION_READ` proof using the same operator-provisioned
+Dataset manifest as the [Coordinator](coordinator.md), together with an absolute
+path to the exact Coordinator role artifact.
+
+```sh
+--dataset-trust-key /etc/pangrova/acceptance.der --dataset-release /etc/pangrova/datasets.json \
+  --dataset-coordinator-artifact /opt/pangrova/coordinator.jar
+```
+
+Set all three options or none. The manifest's Worker path must identify the
+running Worker artifact; the detached signature, artifacts, report and Native
+inventory must match. Public Dataset grants present in the manifest are not
+installed by the Worker. This private route is disabled without explicit proof.
+
 ## Qualified compaction stage
 
 The optional JVM compaction stage is installed only for an explicitly qualified

@@ -59,6 +59,25 @@ class TrustedRealtimeHistoryStartupTest {
         verifyComposition(root, Optional.empty(), Optional.of(blob), Optional.of(selected));
     }
 
+    @Test
+    void standaloneDatasetDeploymentBindsTheRunningWorkerArtifact(@TempDir Path root) throws Exception {
+        String cohort = "LANCE:OSS:SELECTED_PARTITION_V1:" + "b".repeat(64);
+        var expected = signedFixture(root, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, cohort, true);
+        Path key = root.resolve("dataset.der");
+        Path manifest = root.resolve("dataset.json");
+        Path coordinator = root.resolve("coordinator");
+        Path worker = root.resolve("worker");
+
+        assertThat(SelectedOssReleaseDeployment.load(new String[0])).isEmpty();
+        assertThatThrownBy(() -> SelectedOssReleaseDeployment.load(new String[]{"--dataset-release",
+                manifest.toString()})).isInstanceOf(IllegalArgumentException.class);
+        var role = SelectedOssReleaseDeployment.verify(key, manifest, coordinator, worker).orElseThrow();
+        assertThat(role.acceptance()).isEqualTo(expected.acceptance());
+        assertThatThrownBy(() -> SelectedOssReleaseDeployment.verify(key, manifest, coordinator, coordinator))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        verifyComposition(root, Optional.empty(), Optional.empty(), Optional.of(role));
+    }
+
     private static void verifyComposition(Path root, Optional<TrustedReleaseEvidence.VerifiedRole> history,
             Optional<TrustedReleaseEvidence.VerifiedRole> oss) throws Exception {
         verifyComposition(root, history, oss, Optional.empty());
@@ -96,6 +115,11 @@ class TrustedRealtimeHistoryStartupTest {
 
     private static TrustedReleaseEvidence.VerifiedRole signedFixture(Path root,
             TrustedReleaseRole role, String provider) throws Exception {
+        return signedFixture(root, role, provider, false);
+    }
+
+    private static TrustedReleaseEvidence.VerifiedRole signedFixture(Path root,
+            TrustedReleaseRole role, String provider, boolean writeDeployment) throws Exception {
         var release = new TrustedReleaseEvidence.Release("c".repeat(40), "candidate-fixture",
                 "linux-x86_64", "3", "1");
         Path coordinator = Files.writeString(root.resolve("coordinator"), "fixture coordinator role");
@@ -111,7 +135,18 @@ class TrustedRealtimeHistoryStartupTest {
         var signature = Signature.getInstance("Ed25519");
         signature.initSign(keys.getPrivate());
         signature.update(accepted.canonicalPayload());
-        return TrustedReleaseEvidence.verify(keys.getPublic(), accepted, signature.sign(),
+        byte[] detached = signature.sign();
+        if (writeDeployment) {
+            Files.write(root.resolve("dataset.der"), keys.getPublic().getEncoded());
+            var proof = Map.of("acceptance", accepted, "signature", java.util.Base64.getEncoder().encodeToString(
+                    detached), "report", report.toString());
+            var bundle = Map.of("version", 1, "release", release, "workerArtifact", worker.toString(),
+                    "nativeLibrary", nativeArtifact.toString(), "registeredWorkerInventory", inventory.toString(),
+                    "proofs", java.util.List.of(proof));
+            Files.write(root.resolve("dataset.json"),
+                    org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(bundle));
+        }
+        return TrustedReleaseEvidence.verify(keys.getPublic(), accepted, detached,
                 new TrustedReleaseEvidence.Observation(release, coordinator, worker, nativeArtifact,
                         inventory, report));
     }
