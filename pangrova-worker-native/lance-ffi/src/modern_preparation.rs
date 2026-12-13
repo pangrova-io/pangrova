@@ -1666,6 +1666,16 @@ mod tests {
             };
             let plan = source.plan_ordinary_compaction(&options).await.unwrap();
             assert!(plan.task_count() > 1);
+            let blocked = CompactionOptions { max_source_bytes: Some(1), ..options.clone() };
+            match source.plan_ordinary_compaction(&blocked).await {
+                Ok(_) => panic!("the hard source cap must not produce an idle settlement"),
+                Err(error) => assert!(error.to_string().contains("first eligible group exceeds")),
+            }
+            let idle = CompactionOptions {
+                excluded_fragment_ids: base.fragments.iter().map(|fragment| u32::try_from(fragment.id).unwrap()).collect(),
+                ..blocked
+            };
+            assert_eq!(source.plan_ordinary_compaction(&idle).await.unwrap().task_count(), 0);
             // Capture the actual complete official SDK source for the independently
             // linked C++ role consumer. The test-only provider callback supplies
             // immutable versions and ordinary local bytes; no native cloud qualification.

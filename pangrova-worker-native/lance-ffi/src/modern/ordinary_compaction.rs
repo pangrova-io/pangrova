@@ -9,8 +9,8 @@ use std::path::Path as FsPath;
 use futures::stream::BoxStream;
 use lance::{
     dataset::{builder::DatasetBuilder, optimize::{
-        plan_compaction, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,
-        CompactionTask, CompactionTaskKind, RewriteResult, SourceBudgetMode,
+        CompactionMode, CompactionOptions, CompactionPlan, CompactionScope, CompactionTask,
+        CompactionTaskKind, DefaultCompactionPlanner, RewriteResult, SourceBudgetMode,
     }},
     session::Session, Dataset,
 };
@@ -333,7 +333,13 @@ impl SnapshotReadSession {
         sources.insert(self.manifest_object.location().clone(), self.manifest_object.clone());
         let owner = Arc::new(ExactReadOnlyStore::with_inventory(sources, self.metadata_budget)?);
         let dataset = self.rewrite_dataset(owner).await?;
-        let sdk = plan_compaction(&dataset, options).await?;
+        let planned = DefaultCompactionPlanner::new(options.clone())?.plan_with_budget(&dataset).await?;
+        // A hard source cap can leave eligible work but no admissible group.
+        // Do not seal that result as an idle run; keep any usable ordered prefix.
+        if planned.plan.num_tasks() == 0 && planned.source_budget.is_blocked() {
+            return Err(invalid("Ordinary compaction first eligible group exceeds its hard source budget"));
+        }
+        let sdk = planned.plan;
         require_options(sdk.options(), self.row_budget, self.decoded_budget)?;
         if sdk.read_version() != self.manifest.version {
             return Err(invalid("SDK plan differs from its accepted source version"));
