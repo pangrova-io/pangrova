@@ -1,5 +1,6 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.persistence.catalog.postgresql.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.connector.api.enums.ConnectorRole;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
@@ -130,7 +131,7 @@ public final class PaimonPreparedRecoveryProcess {
                     }));
             var runtime = new PaimonCompactionRecoveryRuntime(ha, leases, history, tables, retirement,
                     Optional.of(factory), qualification);
-            assertThat(retirement.hasRetainedPreparation(runId)).isTrue();
+            assertThat(retirement.observePreparation(runId)).isEqualTo(PaimonCompactionPreparationPhase.SEALED);
             assertThat(history.requireRun(runId).state()).isEqualTo(MaintenanceRunState.RUNNING);
             poll.installCompactionRecovery(runtime);
             poll.start(scheduler);

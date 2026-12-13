@@ -2,6 +2,7 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.catalog.postgresql.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.persistence.jdbc.api.JdbcConnectionSource;
 import org.pangrova.persistence.jdbc.operation.JdbcExecutionIdentityLock;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
@@ -34,64 +35,34 @@ public final class JdbcPaimonCompactionRecoveryRetirement {
         }
     }
 
-    /** Advisory discovery only; the publication transaction rechecks the full original evidence. */
-    public boolean hasRetainedPreparation(UUID runId) {
+    /** One advisory snapshot; the publication transaction still rechecks the original evidence. */
+    public PaimonCompactionPreparationPhase observePreparation(UUID runId) {
         try (var c = connections.open(); var select = c.prepareStatement("""
-                SELECT EXISTS(SELECT 1 FROM paimon_compaction_admissions a
-                    JOIN paimon_catalog_preparations p ON p.fingerprint=a.fingerprint
-                    JOIN paimon_catalog_membership_seals s ON s.fingerprint=a.fingerprint
-                    WHERE a.run_id=?)
+                SELECT CASE
+                    WHEN EXISTS(SELECT 1 FROM paimon_catalog_preparations p
+                        JOIN paimon_catalog_membership_seals s ON s.fingerprint=p.fingerprint
+                        WHERE p.fingerprint=a.fingerprint) THEN 'SEALED'
+                    WHEN EXISTS(SELECT 1 FROM paimon_compaction_preparation_starts s
+                        WHERE s.fingerprint=a.fingerprint) THEN 'ABANDONED_START'
+                    WHEN paimon_compaction_physical_completion(a)
+                        AND NOT EXISTS(SELECT 1 FROM paimon_reserved_append_objects o
+                            WHERE o.fingerprint=a.fingerprint AND o.compaction_preparation)
+                        AND NOT EXISTS(SELECT 1 FROM paimon_catalog_preparations p
+                            WHERE p.fingerprint=a.fingerprint)
+                        AND NOT EXISTS(SELECT 1 FROM paimon_catalog_membership_seals s
+                            WHERE s.fingerprint=a.fingerprint)
+                        AND NOT EXISTS(SELECT 1 FROM paimon_catalog_publications p
+                            WHERE p.fingerprint=a.fingerprint) THEN 'UNTOUCHED'
+                    ELSE 'PENDING'
+                END FROM paimon_compaction_admissions a WHERE a.run_id=?
                 """)) {
             select.setObject(1, runId);
             try (var rows = select.executeQuery()) {
-                if (!rows.next()) throw new SQLException("Missing compaction preparation observation");
-                return rows.getBoolean(1);
+                return rows.next() ? PaimonCompactionPreparationPhase.valueOf(rows.getString(1))
+                        : PaimonCompactionPreparationPhase.PENDING;
             }
         } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot observe retained Paimon preparation", failure);
-        }
-    }
-
-    /** Advisory discovery only; no preparation or retirement right is inferred. */
-    public boolean hasPreparationStart(UUID runId) {
-        try (var c = connections.open(); var select = c.prepareStatement("""
-                SELECT EXISTS(SELECT 1 FROM paimon_compaction_admissions a
-                    JOIN paimon_compaction_preparation_starts s ON s.fingerprint=a.fingerprint
-                    WHERE a.run_id=?)
-                """)) {
-            select.setObject(1, runId);
-            try (var rows = select.executeQuery()) {
-                if (!rows.next()) throw new SQLException("Missing compaction preparation start observation");
-                return rows.getBoolean(1);
-            }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot observe original Paimon preparation start", failure);
-        }
-    }
-
-    /** Observes the complete original physical chain with an untouched metadata phase. */
-    public boolean hasCompletedUnstartedPreparation(UUID runId) {
-        try (var c = connections.open(); var select = c.prepareStatement("""
-                SELECT EXISTS(SELECT 1 FROM paimon_compaction_admissions a
-                    WHERE a.run_id=? AND paimon_compaction_physical_completion(a)
-                      AND NOT EXISTS(SELECT 1 FROM paimon_compaction_preparation_starts s
-                          WHERE s.fingerprint=a.fingerprint)
-                      AND NOT EXISTS(SELECT 1 FROM paimon_reserved_append_objects o
-                          WHERE o.fingerprint=a.fingerprint AND o.compaction_preparation)
-                      AND NOT EXISTS(SELECT 1 FROM paimon_catalog_preparations p
-                          WHERE p.fingerprint=a.fingerprint)
-                      AND NOT EXISTS(SELECT 1 FROM paimon_catalog_membership_seals s
-                          WHERE s.fingerprint=a.fingerprint)
-                      AND NOT EXISTS(SELECT 1 FROM paimon_catalog_publications p
-                          WHERE p.fingerprint=a.fingerprint))
-                """)) {
-            select.setObject(1, runId);
-            try (var rows = select.executeQuery()) {
-                if (!rows.next()) throw new SQLException("Missing Paimon metadata preparation recovery observation");
-                return rows.getBoolean(1);
-            }
-        } catch (SQLException failure) {
-            throw new IllegalStateException("Cannot observe untouched original Paimon metadata phase", failure);
+            throw new IllegalStateException("Cannot observe original Paimon compaction preparation", failure);
         }
     }
 

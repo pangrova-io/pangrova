@@ -1,9 +1,9 @@
 package org.pangrova.server.coordinator.bootstrap;
 
-import org.pangrova.server.coordinator.bootstrap.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.statement.MaintenanceLeaseGuard;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.catalog.postgresql.enums.PaimonCompactionPreparationPhase;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.table.api.enums.MaintenanceRunState;
@@ -90,7 +90,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         }
         if (retirement.confirmUnstarted(claim)) return retireConfirmed(claim);
         if (unstartedTerminal(run)) return CompactionVisit.RETRY;
-        var phase = observePhase(run.runId());
+        var phase = retirement.observePreparation(run.runId());
         if (phase == PaimonCompactionPreparationPhase.PENDING) {
             // Collect only original Worker drain evidence; no new physical work is issued.
             return CompactionVisit.COLLECT_DRAINS;
@@ -119,13 +119,6 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
         }
         return recoverPublication(claim, run, recovery.orElseThrow(),
                 phase == PaimonCompactionPreparationPhase.ABANDONED_START);
-    }
-
-    private PaimonCompactionPreparationPhase observePhase(UUID run) {
-        if (retirement.hasRetainedPreparation(run)) return PaimonCompactionPreparationPhase.SEALED;
-        if (retirement.hasPreparationStart(run)) return PaimonCompactionPreparationPhase.ABANDONED_START;
-        return retirement.hasCompletedUnstartedPreparation(run)
-                ? PaimonCompactionPreparationPhase.UNTOUCHED : PaimonCompactionPreparationPhase.PENDING;
     }
 
     private CompactionVisit recoverPublication(ExecutionAnchor claim, TableMaintenanceRun run,
