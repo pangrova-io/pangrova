@@ -2,7 +2,9 @@ package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts.ScalarQualificationResolver;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -51,6 +53,25 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
                     && worker.resultServerPort() == current.resultServerPort()
                     && worker.copyTaskTlsPort() == current.copyTaskTlsPort()
                     && worker.capabilityInventory().equals(current.capabilityInventory());
+        }
+    }
+
+    /** Original retained-query authority and a separately signed selected-read process. */
+    public record SelectedRead(WorkerRole reader, ScalarQualificationResolver original) {
+        public SelectedRead {
+            Objects.requireNonNull(reader);
+            Objects.requireNonNull(original);
+            if (reader.proof().acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
+                    || !reader.proof().acceptance().cohorts().equals(Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY"))) {
+                throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
+            }
+        }
+
+        /** Confirms the exact assigned registered process and inventory; does not pick a snapshot or grant a pin. */
+        public boolean matchesTarget(ScalarReadTarget target, WorkerInfo current) {
+            return reader.matches(current) && current.workerId().equals(target.workerId())
+                    && current.workerExecutionIdentity().toProto().equals(target.identity())
+                    && current.capabilityInventory().equals(target.inventory());
         }
     }
 
