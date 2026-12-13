@@ -4,6 +4,7 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -18,11 +19,6 @@ import java.util.Set;
 
 /** Original V51 SDK issuance, isolated by the already fenced maintenance publication and role marker. */
 final class JdbcLanceFinalizationInvocations {
-    private static final int PRODUCER_PAGE = 1;
-    private static final int OBSERVER_PAGE = 2;
-    private static final String PRODUCER = "_pangrova/maintenance/finalization/producer";
-    private static final String OBSERVER = "_pangrova/maintenance/finalization/observer";
-
     private JdbcLanceFinalizationInvocations() {}
 
     record Original(SourcePrepareInvocation issuance, Optional<byte[]> joined) {
@@ -197,10 +193,10 @@ final class JdbcLanceFinalizationInvocations {
     }
 
     private static int index(LanceCompactionFinalWorkerLease.Role role) {
-        return role == LanceCompactionFinalWorkerLease.Role.PRODUCER ? PRODUCER_PAGE : OBSERVER_PAGE;
+        return LanceCompactionFinalCommand.pageIndex(role);
     }
 
     private static String path(LanceCompactionFinalWorkerLease.Role role) {
-        return role == LanceCompactionFinalWorkerLease.Role.PRODUCER ? PRODUCER : OBSERVER;
+        return LanceCompactionFinalCommand.afterPath(role);
     }
 }

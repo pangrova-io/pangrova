@@ -83,6 +83,22 @@ class LanceCompactionFinalJoinTest {
         return LanceCompactionFinalReply.decode(new ByteArrayInputStream(output.toByteArray()), role);
     }
 
+    @Test
+    void boundedCommandRetainsTheOriginalRoleAndIssuedLocator() throws IOException {
+        var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var command = LanceCompactionFinalCommand.from(role, ISSUED);
+        var output = new ByteArrayOutputStream();
+        command.encode().writeTo(output);
+        var decoded = LanceCompactionFinalCommand.decode(new ByteArrayInputStream(output.toByteArray()));
+        assertThat(decoded).isEqualTo(command);
+        decoded.requireOriginal(role, ISSUED);
+        assertThatThrownBy(() -> decoded.requireOriginal(LanceCompactionFinalWorkerLease.Role.OBSERVER, ISSUED))
+                .hasMessageContaining("original issuance");
+        assertThatThrownBy(() -> LanceCompactionFinalCommand.decode(
+                new ByteArrayInputStream(new byte[LanceCompactionFinalCommand.MAX_BYTES + 1])))
+                .isInstanceOf(IOException.class).hasMessageContaining("exceeds its bound");
+    }
+
     private static LanceCompactionFinalJoin joined(String manifest, long bytes) {
         return new LanceCompactionFinalJoin(INVOCATION, REQUEST, PRODUCER,
                 new LanceCompactionFinalJoin.PhysicalReads(40, 40, 1, 2, 0),
