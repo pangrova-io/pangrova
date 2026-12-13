@@ -927,6 +927,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "Lance Python manifest=[0-9a-f]{64} media=[0-9a-f]{64} python=[0-9.]+");
     }
 
+    void verifyInstalledHistoryClient(Path python, String definition, String execution, String event,
+            String recordDigest, String manifest, String plan, String member) throws Exception {
+        verifyInstalledClient(python, "retained_history.py", "History Python manifest=" + manifest
+                + " plan=" + plan + " member=" + member + " rows=1 replay=1",
+                definition, execution, event, recordDigest, manifest, plan, member);
+    }
+
     void verifyInstalledPhysicalClient(Path python, String manifest, String plan, int rows) throws Exception {
         verifyInstalledClient(python, "physical_dataset.py",
                 "Dataset Python manifest=" + manifest + " plan=" + plan + " members=[0-9]+ rows=" + rows + " torch=.+");

@@ -116,8 +116,9 @@ class OrdinalOracle:
 
 
 def rss_bytes(who=resource.RUSAGE_SELF):
-    # This gate targets Linux. ru_maxrss is KiB and includes native allocations.
-    return resource.getrusage(who).ru_maxrss * 1024
+    # The Linux evidence runner reports KiB. Local macOS fixtures already report bytes.
+    peak = resource.getrusage(who).ru_maxrss
+    return peak if sys.platform == "darwin" else peak * 1024
 
 
 class ScanEvidence:

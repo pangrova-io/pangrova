@@ -12,12 +12,19 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from consumer import RowOracle, OrdinalOracle, fixture_bounds, ranges_for, snapshot_token
+from consumer import rss_bytes, RowOracle, OrdinalOracle, fixture_bounds, ranges_for, snapshot_token
 from live import require_lineage, verify_deployment
 from pangrova.dataset import DatasetRangeRequest, DatasetSourceVersion, MaterializedDatasetManifest
 
 
 class ConsumerOracleTest(unittest.TestCase):
+    def test_peak_rss_converts_host_units_exactly_once(self):
+        with patch("consumer.resource.getrusage", return_value=SimpleNamespace(ru_maxrss=32768)):
+            with patch("consumer.sys.platform", "darwin"):
+                self.assertEqual(rss_bytes(), 32768)
+            with patch("consumer.sys.platform", "linux"):
+                self.assertEqual(rss_bytes(), 32768 * 1024)
+
     def test_exact_ordered_rows_and_independent_digest(self):
         oracle = RowOracle(5, 3, ordered=True)
         for number in range(5):

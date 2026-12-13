@@ -212,7 +212,36 @@ The open response contains `read` and the stage start token. Use the exact
 Flight ticket, check terminal query success and close the lease with
 `DELETE /v1/training-datasets/reads/{readId}`. A completed token retains
 the same plan and member, with position −1 and the exhausted bit set.
-The Java client handles the ticket, terminal status and lease close.
+The Java and Python clients handle the ticket, terminal status and lease close.
+
+For Python, install the Arrow extra. Use an authenticated `Client` with the
+Worker Flight credentials. The following example accepts a Dataset definition
+for the selected source and a writable binary draft from your application.
+
+```python
+from pangrova.dataset_history import (
+    enroll_retained_history, export_history_stage_arrow_ipc,
+    next_history_stage, retained_history_source,
+)
+
+source = retained_history_source(client, "orders_stream")
+table = f"{source.catalog}.{source.schema}.{source.table}"
+definition["source_snapshots"] = {table: str(source.base_snapshot_id)}
+history = enroll_retained_history(
+    client, source.catalog, source.schema, "orders_frozen", 1,
+    source.original_commit_execution_id, definition, timeout=90,
+)
+candidate = export_history_stage_arrow_ipc(client, history, draft, timeout=90)
+# Atomically commit the draft and candidate.checkpoint in your application.
+# After that commit, discover the next stage of the same publication.
+start = next_history_stage(client, history, candidate.checkpoint, timeout=90)
+```
+
+Stop when `start` is `None`. Otherwise pass `start=start` and a fresh draft
+to the next export. On failure discard that draft and retain the input start.
+To reopen the version later, reuse the original execution ID and definition
+including the retention deadline. Rediscovering the stream may select a newer
+commit.
 
 Each publication selects one committed batch. Later ingestion cannot change
 that selection. Ordinary snapshot reads and unpinned SQL scans do not grant

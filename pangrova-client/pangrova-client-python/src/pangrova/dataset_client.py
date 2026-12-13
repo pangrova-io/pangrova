@@ -256,38 +256,46 @@ def _open_snapshot_dataset(client: Client, manifest: SnapshotDatasetManifest,
     _, response = client._request_json("POST", path + "/open-snapshot",
                                       body={"manifestSha256": manifest.manifest_sha256},
                                       timeout=_remaining_timeout(deadline))
-    read_id = text(response.get("readId"), "dataset read ID")
-    close_path = "/v1/training-datasets/reads/" + _component(read_id)
-    primary = None
-    completed = False
-    try:
-        _remaining_timeout(deadline)  # The original read ID is already owned for cleanup.
-        if response.get("manifestSha256") != manifest.manifest_sha256:
-            raise ProtocolError("Snapshot read receipt differs from the immutable manifest")
-        try:
-            expires = _epoch_ms(integer(response.get("admissionDeadlineEpochMs"), "snapshot read deadline"),
-                                "snapshot read deadline")
-        except ValueError as exc:
-            raise ProtocolError("Invalid snapshot read deadline") from exc
-        if expires > manifest.retention_until:
-            raise ProtocolError("Snapshot read deadline exceeds immutable retention")
+    with _owned_read(client, response) as read_id:
+        expires = _snapshot_expiry(response, manifest.manifest_sha256, manifest.retention_until, deadline)
         with _open_dataset_query_stream(client, read_id, response.get("resultEndpoint"), expires, deadline) as stream:
             if tuple(stream.schema.names) != manifest.columns:
                 raise ProtocolError("Snapshot result schema differs from the defined projection")
             yield stream
             terminal = stream.terminal_status
-        completed = terminal is not None
+    if terminal is not None:
+        _check_expiry(expires)
+        _remaining_timeout(deadline)
+
+
+def _snapshot_expiry(response: dict, manifest: str, retention: datetime, deadline: float | None) -> datetime:
+    _remaining_timeout(deadline)
+    if response.get("manifestSha256") != manifest:
+        raise ProtocolError("Snapshot read receipt differs from the immutable manifest")
+    try:
+        expires = _epoch_ms(integer(response.get("admissionDeadlineEpochMs"), "snapshot read deadline"),
+                            "snapshot read deadline")
+    except ValueError as exc:
+        raise ProtocolError("Invalid snapshot read deadline") from exc
+    if expires > retention:
+        raise ProtocolError("Snapshot read deadline exceeds immutable retention")
+    return expires
+
+
+@contextmanager
+def _owned_read(client: Client, response: dict) -> Iterator[str]:
+    """Own cleanup from receipt of the read ID, including any subsequent admission validation failure."""
+    read_id = text(response.get("readId"), "dataset read ID")
+    close_path = "/v1/training-datasets/reads/" + _component(read_id)
+    primary = None
+    try:
+        yield read_id
     except BaseException as exc:
         primary = exc
         raise
     finally:
         try:
             client._request_json("DELETE", close_path, accepted=(204,))
-            if completed:
-                # A confirmed successful EOF still belongs to the original live
-                # lease through the accepted close, just like a materialized page.
-                _check_expiry(expires)
-                _remaining_timeout(deadline)
         except Exception as cleanup:
             if primary is None or isinstance(primary, GeneratorExit):
                 raise

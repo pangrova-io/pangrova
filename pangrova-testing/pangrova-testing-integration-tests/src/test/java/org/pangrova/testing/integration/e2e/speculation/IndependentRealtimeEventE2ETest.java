@@ -171,6 +171,14 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(candidate.checkpoint().confirmedPosition()).isEqualTo(-1);
             verifyFrozenRows(draft.toByteArray(), wal.eventId());
             assertThat(datasets.nextHistoryStage(version, candidate.checkpoint(), timeout)).isEmpty();
+            String python = System.getProperty("pangrova.e2e.dataset.python");
+            if (python != null) {
+                processes.verifyInstalledHistoryClient(java.nio.file.Path.of(python),
+                        mapper.writeValueAsString(definition), original.execution(), wal.eventId(),
+                        org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)),
+                        version.manifestSha256(), candidate.checkpoint().planSha256(),
+                        candidate.checkpoint().memberId());
+            }
             sendRecord(broker, RECORD.replace("original event", "later event"), 1);
             await("the same stream commits the next batch without changing the original training version")
                     .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifySuccessor(processes, original));
