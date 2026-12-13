@@ -34,10 +34,17 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         return new SnapshotPinOwner(DATASET_PREFIX + versionDigest, 0, "dataset-v1");
     }
 
+    /** Recognizes only the exact original Dataset member encoding. */
+    public boolean isTrainingDataset() {
+        if (!indexId.startsWith(DATASET_PREFIX)) return false;
+        String digest = indexId.substring(DATASET_PREFIX.length());
+        return org.pangrova.common.crypto.Sha256Digests.isSha256Hex(digest)
+                && equals(forTrainingDataset(digest));
+    }
+
     /** Requires the original Dataset member encoding before borrowing or releasing a retained snapshot. */
     public SnapshotPinOwner requireTrainingDataset() {
-        if (!indexId.startsWith(DATASET_PREFIX)
-                || !equals(forTrainingDataset(indexId.substring(DATASET_PREFIX.length())))) {
+        if (!isTrainingDataset()) {
             throw new IllegalArgumentException("Expected a Training Dataset snapshot owner");
         }
         return this;

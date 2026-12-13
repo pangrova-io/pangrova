@@ -135,6 +135,23 @@ public final class PangrovaWorkerMain {
             TrustedOfficialIndexWorkerRelease officialIndex,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance) {
+        installConfiguredRoles(configuration, bootstrap, originalPaimon, originalIceberg, realtimeHistoryAcceptance,
+                ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance, exactStageAcceptance,
+                java.util.Optional.empty());
+    }
+
+    /** Installs the independent selected OSS Dataset role only through verified same-release evidence. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void installConfiguredRoles(PangrovaConfiguration configuration, WorkerBootstrap bootstrap,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssAcceptance) {
+        var selectedOss = selectedOssAcceptance.map(TrustedReleaseEvidence.VerifiedRole::lanceOssSelectedPartition);
         var exactStage = exactStageAcceptance.map(verified -> new ExactStagePreparationQualification(
                 verified.exactStageBackendSha256(), verified.acceptance().acceptanceSha256(),
                 verified.observedArtifacts().inventorySha256()));
@@ -144,7 +161,7 @@ public final class PangrovaWorkerMain {
         var officialQualifications = officialIndex.qualifications();
         var proofs = java.util.stream.Stream.concat(
                 java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance,
-                                paimonOssLogicalReadAcceptance, exactStageAcceptance)
+                                paimonOssLogicalReadAcceptance, exactStageAcceptance, selectedOssAcceptance)
                         .flatMap(java.util.Optional::stream), officialIndex.proofs().stream()).toList();
         if (!proofs.isEmpty()) proofs.forEach(proof -> requireSameWorkerRelease(proofs.get(0), proof));
         if (originalPaimon.isPresent() || originalIceberg.isPresent()) {
@@ -158,6 +175,7 @@ public final class PangrovaWorkerMain {
         ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);
         paimonOssRead.ifPresent(bootstrap::installQualifiedPaimonOssLogicalRead);
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
+        selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
         if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
     }
 

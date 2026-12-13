@@ -20,6 +20,7 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     private final org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot;
     private final Optional<NativeDatasetControlPlane> control;
     private final SplitPlanningBudget budget;
+    private final Optional<NativeDatasetControlPlane.RetainedPartitionCursor> retainedCursor;
     private final long expectedWorkUnits;
     private final AtomicBoolean fetching = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
@@ -43,20 +44,27 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
     LancePartitionSplitSource(LanceSnapshotResolver.Selection selection, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control, SplitPlanningBudget budget) {
         this(selection.table(), session, control, selection.publication().orElse(null), budget,
-                selection.workUnits(), selection.firstPage().orElse(null));
+                selection.workUnits(), selection.firstPage().orElse(null), Optional.empty());
+    }
+
+    LancePartitionSplitSource(LanceSnapshotResolver.Selection selection, ConnectorSession session,
+            NativeDatasetControlPlane.RetainedPartitionCursor cursor, SplitPlanningBudget budget) {
+        this(selection.table(), session, Optional.empty(), selection.publication().orElseThrow(), budget,
+                selection.workUnits(), selection.firstPage().orElseThrow(), Optional.of(cursor));
     }
 
     LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
             long expectedWorkUnits) {
-        this(table, session, control, snapshot, budget, expectedWorkUnits, null);
+        this(table, session, control, snapshot, budget, expectedWorkUnits, null, Optional.empty());
     }
 
     private LancePartitionSplitSource(LanceTableHandle table, ConnectorSession session,
             Optional<NativeDatasetControlPlane> control,
             org.pangrova.connector.api.metadata.AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget,
-            long expectedWorkUnits, NativeDatasetScanPage firstPage) {
+            long expectedWorkUnits, NativeDatasetScanPage firstPage,
+            Optional<NativeDatasetControlPlane.RetainedPartitionCursor> retainedCursor) {
         this.table = table;
         this.snapshot = snapshot;
         this.budget = budget == null ? SplitPlanningBudget.standard() : budget;
@@ -67,8 +75,9 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
         }
         this.session = session;
         this.control = control;
+        this.retainedCursor = retainedCursor;
         finished = table.version() == 0;
-        if (!finished && control.isEmpty()) {
+        if (!finished && control.isEmpty() && retainedCursor.isEmpty()) {
             throw new IllegalStateException("Lance scan requires Native dataset control");
         }
     }
@@ -88,13 +97,17 @@ final class LancePartitionSplitSource implements ConnectorSplitSource {
             // The resolver's one-descriptor probe is already the first page
             // of this accepted snapshot. Consume it under the same source
             // cursor, current budget and identity checks as every other page.
-            var page = firstPage == null
-                    ? control.orElseThrow().scanPartitions(session, snapshot, after, limit, budget)
-                    : firstPage;
+            var page = firstPage;
+            if (page == null) {
+                page = retainedCursor.isPresent() ? retainedCursor.orElseThrow().page(after, limit, budget)
+                        : control.orElseThrow().scanPartitions(session, snapshot, after, limit, budget);
+            }
             Progress progress = validate(page, limit);
             budget.check(page.totalPartitions());
+            var catalogBinding = page.serializedCatalogBinding();
+            var manifestSha256 = page.manifestSha256();
             var splits = page.partitions().stream().<ConnectorSplit>map(partition -> new LanceDataSplit(
-                    table, partition, page.serializedCatalogBinding(), page.manifestSha256(), snapshot)).toList();
+                    table, partition, catalogBinding, manifestSha256, snapshot)).toList();
             if (closed.get()) return List.of();
             budget.check(progress.partitions());
             // Publish cursor state only after the complete page and all returned descriptors are validated.

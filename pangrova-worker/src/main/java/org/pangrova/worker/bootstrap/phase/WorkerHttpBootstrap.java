@@ -301,8 +301,13 @@ public final class WorkerHttpBootstrap {
                     new org.pangrova.worker.dataset.NativeOssBlobReadControl(config.workerId(), refs.taskManager(),
                             qualification, org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                     refs.nativeCapabilityInventory()))).orElse(null);
+            var selectedOss = refs.originalOssSelectedQualification().map(qualification ->
+                    new org.pangrova.worker.dataset.NativeLanceOssSelectedPlanningControl(
+                            config.workerId(), refs.taskManager(), qualification,
+                            org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                                    refs.nativeCapabilityInventory()))).orElse(null);
             return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null,
-                    realtime, officialIndex, officialRead, ossBlobRead, history);
+                    realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss);
         } catch (RuntimeException | Error failure) {
             closeAfterFailure(failure, history, officialRead, officialIndex, realtime, ordinary);
             throw failure;

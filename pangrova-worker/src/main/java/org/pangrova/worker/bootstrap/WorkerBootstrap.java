@@ -136,6 +136,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Explicit original OSS Dataset read, independently signed and never inferred from Blob or write roles. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedOriginalOssSelectedRead(
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof org.pangrova.worker.catalog.WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Retained OSS Dataset read requires the original catalog and mTLS");
+            }
+            refs.installOriginalOssSelectedQualification(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Independently accepted original Paimon OSS logical owner; storage configuration is not qualification. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedPaimonOssLogicalRead(

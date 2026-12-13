@@ -81,6 +81,47 @@ class LancePartitionSplitSourceTest {
     }
 
     @Test
+    void heldOssContinuationKeepsItsOriginalCursorAndMetadataBudget() {
+        var original = table(3);
+        String root = "oss://bucket/warehouse/table";
+        var oss = new LanceTableHandle(original.catalog(), original.tenantId(), original.table(), original.tableId(),
+                root, original.columns(), original.properties(), original.schemaFence(), original.version(),
+                original.revision(), original.rowCount());
+        var accepted = new AcceptedSourceSnapshot(SNAPSHOT.deployment(), SNAPSHOT.tenant(), SNAPSHOT.tableId(), 1,
+                root, SNAPSHOT.version(), SNAPSHOT.manifestRelativePath(), SNAPSHOT.manifestSha256(),
+                SNAPSHOT.schemaSha256(), SNAPSHOT.manifestSize(), SNAPSHOT.namingScheme(), MEMBERSHIP, 1,
+                "d".repeat(64));
+        var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard();
+        var first = new LanceSnapshotResolver.Selection(oss, Optional.of(accepted),
+                Optional.of(page(2, OptionalLong.of(4), new Partition(4, 1))));
+        var worker = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker(
+                "worker-one", "domain-one", "incarnation-one", "e".repeat(64));
+        var calls = new ArrayList<OptionalLong>();
+        var cursor = new org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedPartitionCursor() {
+            @Override public org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker
+                    worker() { return worker; }
+
+            @Override public NativeDatasetScanPage page(OptionalLong after, int pageSize,
+                    org.pangrova.connector.api.metadata.SplitPlanningBudget supplied) {
+                assertThat(supplied).isSameAs(budget);
+                assertThat(pageSize).isEqualTo(1);
+                calls.add(after);
+                return LancePartitionSplitSourceTest.page(2, OptionalLong.empty(), new Partition(17, 2));
+            }
+        };
+        var source = new LancePartitionSplitSource(first, session(), cursor, budget);
+        try {
+            assertThat(source.getNextBatch(1)).hasSize(1);
+            assertThat(calls).isEmpty();
+            assertThat(source.getNextBatch(1)).hasSize(1);
+            assertThat(source.isFinished()).isTrue();
+        } finally {
+            source.close();
+        }
+        assertThat(calls).containsExactly(OptionalLong.of(4));
+    }
+
+    @Test
     void manifestVisibleCountsValidateAcceptedCardinalityWithoutShrinkingPhysicalSplitBounds() {
         var first = page(3, OptionalLong.of(4), new Partition(4, 8, OptionalLong.of(3)));
         LanceSnapshotResolver.requireFirstPage(table(5), first);

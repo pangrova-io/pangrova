@@ -43,6 +43,33 @@ public interface ConnectorSnapshotMetadata {
         return Optional.empty();
     }
 
+    /** Bounded descriptor source for the already admitted named hold. No row execution capability. */
+    record RetainedPartitionSource(AcceptedSourceSnapshot publication, ConnectorSplitSource splits,
+            NativeDatasetControlPlane.RetainedReadWorker worker)
+            implements AutoCloseable {
+        public RetainedPartitionSource {
+            java.util.Objects.requireNonNull(publication);
+            java.util.Objects.requireNonNull(splits);
+            java.util.Objects.requireNonNull(worker);
+        }
+
+        @Override public void close() { splits.close(); }
+    }
+
+    /** Exact historical declaration observed through a private durable hold, not a new ordinary selection. */
+    default Optional<ConnectorReadSelection> heldPartitionSelection(ConnectorSession session,
+            ConnectorTableHandle table, org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            SplitPlanningBudget budget) {
+        return Optional.empty();
+    }
+
+    /** Reuses the exact original owner and qualified Worker for every page of this immutable source. */
+    default Optional<RetainedPartitionSource> openRetainedPartitionSource(ConnectorSession session,
+            ConnectorReadSelection selected, org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            SplitPlanningBudget budget) {
+        return Optional.empty();
+    }
+
     /**
      * The metadata-only accepted base for an explicitly selected retained event history.
      * Its declaration is not a physical event scan or a proof of shard retention.

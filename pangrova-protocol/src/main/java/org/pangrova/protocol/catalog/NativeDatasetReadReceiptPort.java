@@ -204,6 +204,13 @@ public interface NativeDatasetReadReceiptPort {
         return split.toBuilder().setFileDetail(split.getFileDetail().toBuilder().setScanPartition(selected)).build();
     }
 
+    /** The descriptor cursor's exact Worker must also plan the original selected OSS data receipts. */
+    default DataSplit planHeldOssReadSplit(ConnectorSession session, SourceTableKey key, SnapshotPinOwner owner,
+            DataSplit split, PhysicalProjection projection, ReadPlanningLimits limits,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker worker) {
+        throw new UnsupportedOperationException("The original selected OSS Dataset receipt owner is unavailable");
+    }
+
     /** The private qualification is fixed to one real current Worker incarnation and inventory. */
     /** Same original authenticated process identity for each independently qualified index role. */
     sealed interface QualifiedIndexReadTarget permits ScalarReadTarget, OfficialReadTarget {

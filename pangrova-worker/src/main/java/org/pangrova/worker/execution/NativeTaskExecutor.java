@@ -58,6 +58,7 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
     private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
+    private volatile org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask ossSelectedRead;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
     @org.pangrova.common.api.annotation.Internal
@@ -88,6 +89,14 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     /** Installs only the independently verified original Paimon OSS logical READ role. */
     @org.pangrova.common.api.annotation.Internal
+    public synchronized void installLanceOssSelectedRead(
+            org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask qualification) {
+        if (ossSelectedRead != null) {
+            throw new IllegalStateException("Original Lance OSS Dataset read is already installed");
+        }
+        ossSelectedRead = java.util.Objects.requireNonNull(qualification);
+    }
+
     public synchronized void installPaimonOssLogicalRead(
             org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification qualification) {
         if (paimonOssLogicalRead != null) {
@@ -179,6 +188,12 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
             org.pangrova.protocol.v2.TaskRequest request) {
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.source.LanceOssSelectedPartitionContract::isCandidate)) {
+            return java.util.Optional.ofNullable(ossSelectedRead).orElseThrow(() ->
+                    new IllegalStateException("Original Lance OSS Dataset read is not qualified"))
+                    .prepare(request, catalogRuntime);
+        }
         if (org.pangrova.protocol.source.PaimonOssLogicalReadContract.containsCandidate(request)) {
             return java.util.Optional.ofNullable(paimonOssLogicalRead).orElseThrow(() ->
                     new IllegalStateException("No qualified original Paimon OSS logical READ task owner"))

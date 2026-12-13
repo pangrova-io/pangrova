@@ -48,9 +48,57 @@ final class TrainingDatasetSourceRetention {
         this.paimonSourceAuthority = Objects.requireNonNull(paimonSourceAuthority);
     }
 
+    record HeldSelection(DatasetSourceHold owner, ConnectorReadSelection selection) {}
+
     record SourceContext(SourceSelector selector, ConnectorSession connector,
             RetainedCatalogDeployment deployment, Optional<ObservedMetadata> paimon,
-            boolean materializedVector) {}
+            boolean materializedVector, Optional<HeldSelection> held) {
+        SourceContext(SourceSelector selector, ConnectorSession connector, RetainedCatalogDeployment deployment,
+                Optional<ObservedMetadata> paimon, boolean materializedVector) {
+            this(selector, connector, deployment, paimon, materializedVector, Optional.empty());
+        }
+    }
+
+    /** Only an immutable, previously held single source can supply this protected compilation binding. */
+    SourceContext heldContext(QuerySession session, SourceSelector selector, DatasetSourceHold hold) {
+        var name = selector.name();
+        var source = hold.source();
+        if (!name.equals(name(source)) || !selector.snapshot().equals(source.snapshot())
+                || !"LANCE".equals(source.format()) || !source.location().startsWith("oss://")) {
+            throw new IllegalStateException("Held selection differs from the original OSS Dataset source");
+        }
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = deployment(name, connector, hold.catalogSha256());
+        var metadata = deployment.queryCatalog(connector).metadata();
+        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
+        if (table == null) throw new IllegalStateException("Retained OSS Dataset source disappeared");
+        var selected = metadata.heldPartitionSelection(connector, table.withTimeTravelSnapshot(selector.snapshot()),
+                SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(),
+                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard()).orElseThrow(() ->
+                        new IllegalStateException("Retained OSS Dataset source lacks its independent Worker"));
+        if (!hold.readIdentity().equals(selected.sourceIdentity())
+                || selected.snapshotId().isEmpty()
+                || !source.snapshot().equals(Long.toString(selected.snapshotId().orElseThrow()))
+                || !selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                        .or(() -> selected.handle().tableIdentity()).filter(expected(source)::equals).isPresent()) {
+            throw new IllegalStateException("Held OSS Dataset declaration differs from the immutable version");
+        }
+        requireRetainedSnapshotUse(metadata, connector, selected, TrainingDatasetReadStrategy.SNAPSHOT);
+        deployment.verifyCurrent();
+        return new SourceContext(selector, connector, deployment, Optional.empty(), false,
+                Optional.of(new HeldSelection(hold, selected)));
+    }
+
+    void validateDeclaredHold(Version version, DatasetSourceHold hold) {
+        var source = hold.source();
+        var name = name(source);
+        var session = retainedSession(version, source);
+        var deployment = deployment(name, session, hold.catalogSha256());
+        var metadata = deployment.serving().getMetadata(session);
+        provider(metadata, session).validateDeclaredRetainedSnapshot(name.catalog(), name.schema(), name.table(),
+                source.snapshot(), SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(), expected(source));
+        deployment.verifyCurrent();
+    }
 
     SourceContext sourceContext(QuerySession session, SourceSelector selector, boolean qualification) {
         return sourceContext(session, selector, qualification, false);
@@ -173,7 +221,8 @@ final class TrainingDatasetSourceRetention {
         var selections = new java.util.LinkedHashMap<QualifiedTableName, ConnectorReadSelection>();
         for (var context : contexts) {
             var name = context.selector().name();
-            var selected = context.paimon().map(ObservedMetadata::selection)
+            var selected = context.held().map(HeldSelection::selection)
+                    .or(() -> context.paimon().map(ObservedMetadata::selection))
                     .orElseGet(() -> selectOrdinary(name, context.connector()));
             selections.put(name, selected);
         }
@@ -213,6 +262,15 @@ final class TrainingDatasetSourceRetention {
     }
 
     Source observe(SourceContext context, TrainingDatasetReadStrategy strategy, ConnectorReadSelection selected) {
+        if (context.held().isPresent()) {
+            var held = context.held().orElseThrow();
+            if (strategy != TrainingDatasetReadStrategy.SNAPSHOT
+                    || !held.selection().withHandle(selected.handle()).equals(selected)) {
+                throw new IllegalStateException("Compiled OSS Dataset differs from its original read selection");
+            }
+            context.deployment().verifyCurrent();
+            return held.owner().source();
+        }
         var selector = context.selector();
         if (context.paimon().isPresent() && strategy != TrainingDatasetReadStrategy.SNAPSHOT) {
             if (!context.materializedVector()) {
@@ -384,6 +442,35 @@ final class TrainingDatasetSourceRetention {
                 new IllegalStateException("Partition source lacks its accepted managed publication"));
         deployment.verifyCurrent();
         return accepted;
+    }
+
+    record HeldPartitions(org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedPartitionSource
+            source, Runnable verifyDeployment) implements AutoCloseable {
+        @Override public void close() { source.close(); }
+    }
+
+    /** Borrow the original Dataset-owned provider cursor, without a normal scan or another hold. */
+    HeldPartitions openHeldPartitions(Version version, SourceHoldStatus member,
+            ConnectorReadSelection selected, ConnectorSession session,
+            org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
+        var hold = member.hold();
+        var deployment = deployment(name(hold.source()), session, hold.catalogSha256());
+        var metadata = deployment.serving().getMetadata(session);
+        requireRetainedSnapshotUse(metadata, session, selected, version.definition().strategy());
+        var source = metadata.openRetainedPartitionSource(session, selected,
+                SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(), budget).orElseThrow(() ->
+                        new IllegalStateException("Selected source lacks an independently qualified retained cursor"));
+        try {
+            deployment.verifyCurrent();
+            return new HeldPartitions(source, deployment::verifyCurrent);
+        } catch (RuntimeException | Error failed) {
+            try {
+                source.close();
+            } catch (RuntimeException | Error cleanup) {
+                failed.addSuppressed(cleanup);
+            }
+            throw failed;
+        }
     }
 
     /** Preserve the accepted membership proof for the caller's explicit descriptor use. */

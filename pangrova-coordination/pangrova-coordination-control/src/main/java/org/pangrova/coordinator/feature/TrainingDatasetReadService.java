@@ -539,6 +539,8 @@ public final class TrainingDatasetReadService {
             }
         };
         return openRetainedSnapshot(key, manifestSha256, caller, "DATASET PHYSICAL PAGE",
+                session -> publicSupply ? statements.snapshotRead(key, session, manifestSha256)
+                        : statements.heldPhysicalSnapshotRead(key, session, manifestSha256),
                 (state, read, request) -> dispatchQualificationPage(state, read, request, from, maxRows,
                         PhysicalLocatorPagePlan.Projection.resolve(request.columns(),
                                 selected.orElse(request.columns())), recordScope, publicSupply),
@@ -638,7 +640,8 @@ public final class TrainingDatasetReadService {
             boolean publicSupply) {
         return discoverRetainedMetadata(key, manifestSha256, caller, "DATASET PHYSICAL MEMBER",
                 session -> discover.apply(statements.qualificationManifest(key, manifestSha256, session,
-                        expectedPlanSha256, publicSupply ? this::requirePublicPhysical : ignored -> {})));
+                        expectedPlanSha256, publicSupply ? this::requirePublicPhysical : ignored -> {},
+                        !publicSupply)));
     }
 
     private <T> CompletionStage<T> discoverRetainedMetadata(Key key, String manifestSha256, QuerySession caller,
@@ -1019,8 +1022,12 @@ public final class TrainingDatasetReadService {
         admittedScope.accept(PhysicalPageScope.of(lease, read.version().definition().outputSchemaSha256(),
                 page.from(), maxRows, projection.columns()));
         var selector = workerPlacement.get().bindStagePlacement(read.session().tenantId());
-        var placement = selectPageWorker(selector, read.session().tenantId(),
-                page.exactObjectBytes(), PhysicalLocatorPagePlan::supportsPage);
+        var placement = plan.worker().map(target -> {
+            var exactWorker = selectPageCandidate(selector, read.session().tenantId(), page.exactObjectBytes(),
+                    PhysicalLocatorPagePlan::supportsPage, candidate -> matchesRetainedWorker(candidate, target));
+            return recheckPageWorker(selector, exactWorker, page.exactObjectBytes());
+        }).orElseGet(() -> selectPageWorker(selector, read.session().tenantId(),
+                page.exactObjectBytes(), PhysicalLocatorPagePlan::supportsPage));
         var logicalTypes = projection.logicalTypes(read.relation().stageGraph().stages().get(0).resultColumnTypes());
         var exact = DatasetReadPageTasks.nativePartition(read.session(), page, placement.grant(),
                 lease, logicalTypes, clock.instant());
@@ -1238,6 +1245,16 @@ public final class TrainingDatasetReadService {
                 return false;
             }
         });
+    }
+
+    private static boolean matchesRetainedWorker(WorkerInfo worker,
+            org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker target) {
+        var identity = worker.workerExecutionIdentity();
+        return identity != null && worker.workerId().equals(target.workerId())
+                && identity.admissionDomainId().equals(target.admissionDomainId())
+                && identity.incarnationId().equals(target.incarnationId())
+                && org.pangrova.common.crypto.Sha256Digests.matchesSha256(
+                        worker.capabilityInventory().toByteArray(), target.inventorySha256());
     }
 
     private static boolean sameWorkerIncarnation(WorkerInfo first, WorkerInfo second) {

@@ -124,6 +124,16 @@ public final class WorkerTaskBootstrap {
         refs.setTaskManager(tm);
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
+        refs.originalOssSelectedQualification().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native OSS Dataset read owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            ordinaryFileOwner.installLanceOssSelectedRead(
+                    new org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask(
+                            tm.currentAdmissionOwner(), role, actual));
+        });
         configureTaskManager(config, refs, tm, ownership);
         registerNativeWriter(refs);
         LOG.info("event=task_manager_initialized transport=native");

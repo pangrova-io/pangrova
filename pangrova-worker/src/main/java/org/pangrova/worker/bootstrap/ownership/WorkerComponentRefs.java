@@ -64,6 +64,8 @@ public final class WorkerComponentRefs {
             realtimeHistoryQualification = java.util.Optional.empty();
     private java.util.Optional<org.pangrova.protocol.catalog.LanceOssBlobReadQualification>
             originalOssBlobReadQualification = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>
+            originalOssSelectedQualification = java.util.Optional.empty();
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
@@ -169,6 +171,19 @@ public final class WorkerComponentRefs {
             throw new IllegalStateException("Original OSS Blob read already qualified");
         }
         originalOssBlobReadQualification = java.util.Optional.of(qualification);
+    }
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>
+            originalOssSelectedQualification() {
+        return originalOssSelectedQualification;
+    }
+
+    public void installOriginalOssSelectedQualification(
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualification) {
+        if (originalOssSelectedQualification.isPresent()) {
+            throw new IllegalStateException("Original OSS Dataset read is already qualified");
+        }
+        originalOssSelectedQualification = java.util.Optional.of(qualification);
     }
 
     private java.util.Optional<ExactStagePreparationQualification> exactStagePreparation = java.util.Optional.empty();

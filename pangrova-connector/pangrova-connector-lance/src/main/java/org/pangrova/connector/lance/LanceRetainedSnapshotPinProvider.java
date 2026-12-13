@@ -38,13 +38,22 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
             SnapshotPinOwner owner, TableIdentity expected) {
         var key = key(catalogName, schema, table, expected);
         // The hold precedes Native verification. On uncertain failure retain it for durable lifecycle recovery.
-        verify(store.get().retentionAuthority().pinRetainedSnapshot(key, version(snapshot), expected, owner));
+        verify(key, owner, store.get().retentionAuthority().pinRetainedSnapshot(
+                key, version(snapshot), expected, owner));
     }
 
     @Override public void validateRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
             SnapshotPinOwner owner, TableIdentity expected) {
         var key = key(catalogName, schema, table, expected);
-        verify(store.get().retentionAuthority().validateRetainedSnapshot(key, version(snapshot), expected, owner));
+        verify(key, owner, store.get().retentionAuthority().validateRetainedSnapshot(
+                key, version(snapshot), expected, owner));
+    }
+
+    @Override public void validateDeclaredRetainedSnapshot(String catalogName, String schema, String table,
+            String snapshot, SnapshotPinOwner owner, TableIdentity expected) {
+        var key = key(catalogName, schema, table, expected);
+        store.get().retentionAuthority().validateRetainedSnapshot(
+                key, version(snapshot), expected, owner.requireTrainingDataset());
     }
 
     @Override public void unpinRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
@@ -83,9 +92,12 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
         }
     }
 
-    private void verify(SourceSnapshot accepted) {
-        var page = control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1,
-                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard());
+    private void verify(SourceTableKey key, SnapshotPinOwner owner, SourceSnapshot accepted) {
+        var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard();
+        var original = control.openRetainedPartitionCursor(session, key, owner, accepted.reference());
+        var page = original.isPresent()
+                ? original.orElseThrow().page(OptionalLong.empty(), 1, budget)
+                : control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1, budget);
         if (page.version() != accepted.table().version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), accepted.table().schemaSha256())
                 || !MessageDigest.isEqual(page.manifestSha256(), accepted.reference().manifestSha256())) {

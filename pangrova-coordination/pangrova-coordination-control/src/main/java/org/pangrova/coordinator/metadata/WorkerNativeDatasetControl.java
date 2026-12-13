@@ -13,6 +13,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
 import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.FileFormat;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
@@ -275,6 +276,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private final SourcePublicationOperations sourceOperations;
     private final ManagedSourceCatalog sourceCatalog;
     private final Optional<SourceExactClosureAuthority> readReceiptAuthority;
+    private volatile Supplier<Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>>
+            ossSelectedRead;
     private final Optional<SourceSchemaMutationAuthority> schemaMutationAuthority;
     private final Optional<SourceRowDeletionAuthority> rowMutationAuthority;
     private final Optional<ManagedSourceMutationStorage> mutationStorage;
@@ -1131,6 +1134,86 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             attempt.joined();
             return input;
         }
+    }
+
+    /** Installed only by the trusted release owner of this original Coordinator catalog. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installQualifiedOssSelectedRead(
+            Supplier<Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>> qualification) {
+        if (ossSelectedRead != null) {
+            throw new IllegalStateException("Original OSS Dataset read owner already installed");
+        }
+        ossSelectedRead = Objects.requireNonNull(qualification);
+    }
+
+    @Override
+    public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedPartitionCursor>
+            openRetainedPartitionCursor(ConnectorSession session, SourceTableKey table, SnapshotPinOwner owner,
+                    AcceptedSourceSnapshot snapshot) {
+        var role = ossSelectedRead;
+        if (role == null || !owner.isTrainingDataset() || !snapshot.datasetUri().startsWith("oss://")) {
+            return Optional.empty();
+        }
+        var qualified = role.get().orElse(null);
+        if (qualified == null) return Optional.empty();
+        var query = session.getQueryAuthority().orElseThrow();
+        var binding = catalogBinding();
+        try (var operation = query.enterOperation()) {
+            selectedOssReadOwner(session, table, owner, snapshot);
+            var worker = dependencies.workers().get().stream()
+                    .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
+                            && qualified.supports(snapshot, binding, candidate.workerExecutionIdentity(),
+                                    candidate.capabilityInventory()))
+                    .min(java.util.Comparator.comparing(WorkerInfo::workerId))
+                    .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+            var selectedWorker = worker;
+            var target = retainedReadWorker(selectedWorker);
+            return Optional.of(new RetainedPartitionCursor() {
+                @Override public RetainedReadWorker worker() { return target; }
+
+                @Override public org.pangrova.connector.api.metadata.NativeDatasetScanPage page(
+                        OptionalLong after, int pageSize, SplitPlanningBudget budget) {
+                    if (role.get().filter(qualified::equals).isEmpty()) {
+                        throw new IllegalStateException("Original OSS Dataset role is no longer active");
+                    }
+                    return scanQualifiedOssSelectedPartitions(
+                            session, table, owner, snapshot, after, pageSize, budget, qualified, selectedWorker);
+                }
+            });
+        }
+    }
+
+    private static RetainedReadWorker retainedReadWorker(WorkerInfo worker) {
+        var id = worker.workerExecutionIdentity();
+        return new RetainedReadWorker(worker.workerId(), id.admissionDomainId(), id.incarnationId(),
+                Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
+    }
+
+    @Override
+    public DataSplit planHeldOssReadSplit(ConnectorSession session, SourceTableKey key, SnapshotPinOwner owner,
+            DataSplit split, NativeDatasetReadPlanCodec.PhysicalProjection finalProjection, ReadPlanningLimits limits,
+            RetainedReadWorker target) {
+        limits.requireCurrent();
+        var role = Objects.requireNonNull(ossSelectedRead, "Original OSS Dataset role is unavailable");
+        var qualification = role.get().orElseThrow();
+        var worker = dependencies.workers().get().stream()
+                .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
+                        && candidate.workerExecutionIdentity() != null && candidate.capabilityInventory() != null
+                        && retainedReadWorker(candidate).equals(target))
+                .findFirst().orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        var projection = finalProjection.requireSplit(split);
+        org.pangrova.protocol.source.DataSplitProtoCodec.requireStableSplitId(split);
+        var partition = split.getFileDetail().getScanPartition();
+        var source = org.pangrova.protocol.source.SourceSnapshotCodec.decode(
+                partition.getAcceptedSnapshot(), split.getCatalog());
+        var selected = planQualifiedOssSelectedPartition(
+                session, key, owner, partition, source, projection, limits, qualification, worker);
+        if (role.get().filter(qualification::equals).isEmpty()
+                || !selected.getExactReadReceipts().getPhysicalProjectionList().equals(projection)
+                || !selected.toBuilder().clearExactReadReceipts().build().equals(partition)) {
+            throw new IllegalStateException("Selected OSS receipts differ from the original held physical scan");
+        }
+        return split.toBuilder().setFileDetail(split.getFileDetail().toBuilder().setScanPartition(selected)).build();
     }
 
     /** Discover immutable partitions after the original Dataset hold, on the same qualified Worker. */

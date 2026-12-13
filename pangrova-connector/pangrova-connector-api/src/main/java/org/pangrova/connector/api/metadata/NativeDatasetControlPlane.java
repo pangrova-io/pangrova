@@ -86,6 +86,31 @@ public interface NativeDatasetControlPlane {
     NativeDatasetScanPage scanPartitions(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
 
+    /** Non-secret immutable Worker observation only. Never an execution credential. */
+    record RetainedReadWorker(String workerId, String admissionDomainId, String incarnationId,
+            String inventorySha256) {
+        public RetainedReadWorker {
+            if (workerId == null || workerId.isBlank() || admissionDomainId == null || admissionDomainId.isBlank()
+                    || incarnationId == null || incarnationId.isBlank()
+                    || !org.pangrova.common.crypto.Sha256Digests.isSha256Hex(inventorySha256)) {
+                throw new IllegalArgumentException("Retained partition cursor requires its exact Worker identity");
+            }
+        }
+    }
+
+    /** Continues the exact retained source on the same read Worker, not a general source scan. */
+    interface RetainedPartitionCursor {
+        RetainedReadWorker worker();
+        NativeDatasetScanPage page(OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
+    }
+
+    /** Optional private metadata lane for an already validated durable version hold. */
+    default Optional<RetainedPartitionCursor> openRetainedPartitionCursor(ConnectorSession session,
+            SourceTableKey table, org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            AcceptedSourceSnapshot snapshot) {
+        return Optional.empty();
+    }
+
     /** Retire only successfully joined, not-yet-issued original media holds at actual query cleanup. */
     default void cleanupOriginalRetainedMedia(
             org.pangrova.connector.api.query.ConnectorQueryAuthority authority) {

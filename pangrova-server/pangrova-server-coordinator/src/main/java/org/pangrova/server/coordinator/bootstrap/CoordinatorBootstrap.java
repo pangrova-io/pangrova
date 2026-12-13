@@ -900,6 +900,15 @@ public final class CoordinatorBootstrap {
         nativeDatasetControl.installPaimonOssLogicalRead(proof, nativeReadReceiptPorts);
     }
 
+    /** Supplies the independently verified original Dataset read, not an OSS or Blob feature flag. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedOriginalOssSelectedRead(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null) {
+            throw new IllegalStateException("Original OSS Dataset read qualification requires running Native control");
+        }
+        nativeDatasetControl.installOriginalOssSelectedRead(verified.lanceOssSelectedPartition());
+    }
+
     /** Installs the independent signed roles using the original live registration and private query pin owner. */
     @org.pangrova.common.api.annotation.Internal
     public void installVerifiedOfficialIndexRoles(TrustedOfficialIndexCoordinatorRelease release) {

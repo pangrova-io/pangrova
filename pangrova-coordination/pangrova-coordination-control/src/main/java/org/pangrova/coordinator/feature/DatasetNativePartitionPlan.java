@@ -6,7 +6,10 @@ import org.pangrova.ai.control.feature.DatasetPhysicalManifest;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedReadWorker;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory;
 import org.pangrova.coordinator.query.execution.split.RetainedScanEvidence;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
@@ -32,6 +35,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.Supplier;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
@@ -57,7 +61,9 @@ final class DatasetNativePartitionPlan {
                         fence.catalogSha256())) {
             throw new IllegalStateException("Partition inventory requires its original catalog deployment");
         }
-        var route = retainedSourceRoute(descriptor, source.location());
+        boolean oss = source.location().startsWith("oss://");
+        var route = oss ? retainedOssSourceRoute(descriptor, source.location())
+                : retainedSourceRoute(descriptor, source.location());
         var context = DatasetPhysicalSplitPlan.context(read.version(), fence, route, clock.instant());
         RetainedScanEvidence.requireComplete(fence, read.relation().sources());
         DatasetPhysicalSplitPlan.requireCompilation(context, read.relation());
@@ -68,25 +74,69 @@ final class DatasetNativePartitionPlan {
             var scan = read.relation().sources().get(0);
             var session = SessionContextConverter.toConnectorSession(
                     read.session(), scan.catalogName(), scan.schemaName());
-            var accepted = retention.requirePartitionPublication(read.version(), read.members().get(0),
-                    scan.readBinding().orElseThrow(), session);
-            DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(),
-                    SourceSnapshotCodec.publication(accepted));
-            var publication = SourceSnapshotCodec.encode(accepted, CatalogExecutionBindingFactory.from(descriptor));
-            var manifest = DatasetStoredManifest.open(context.manifestSha256(), context.storageScopeSha256(),
-                    lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
-                    expectedPlanSha256, visitor ->
-                            DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
-                                    read.session(), read.relation(), registry, retention, read.validateOwner(),
-                                    DatasetPhysicalSplitPlan.durableEnrollmentBudget(),
-                                    RetainedDescriptorUse.PHYSICAL_LOCATOR,
-                                    split -> {
-                                        DatasetSelectedSourceEvidence.requirePartitionPublication(split, publication);
-                                        visitor.accept(verifier.enroll(split));
-                                    }),
-                    member -> decode(verifier, member, publication));
-            return new Stored(read, context, route, manifest, descriptor);
+            var binding = scan.readBinding().orElseThrow();
+            var budget = DatasetPhysicalSplitPlan.durableEnrollmentBudget();
+            var originalMember = read.members().get(0);
+            try (var held = oss ? retention.openHeldPartitions(
+                    read.version(), originalMember, binding, session, budget) : null) {
+                var accepted = held == null
+                        ? retention.requirePartitionPublication(read.version(), originalMember, binding, session)
+                        : held.source().publication();
+                DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(),
+                        SourceSnapshotCodec.publication(accepted));
+                var publication = SourceSnapshotCodec.encode(accepted, CatalogExecutionBindingFactory.from(descriptor));
+                var manifest = DatasetStoredManifest.open(context.manifestSha256(), context.storageScopeSha256(),
+                        lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
+                        expectedPlanSha256, visitor -> {
+                            Consumer<DataSplit> enroll = split -> {
+                                DatasetSelectedSourceEvidence.requirePartitionPublication(split, publication);
+                                visitor.accept(verifier.enroll(split));
+                            };
+                            if (held == null) {
+                                DatasetRetainedSourceAuthority.visitRetainedSplits(read.version(), read.members(),
+                                        read.session(), read.relation(), registry, retention, read.validateOwner(),
+                                        budget, RetainedDescriptorUse.PHYSICAL_LOCATOR, enroll);
+                            } else {
+                                visitHeldPartitions(read, held, budget, enroll);
+                            }
+                        }, member -> decode(verifier, member, publication));
+                return new Stored(read, context, route, manifest, descriptor,
+                        Optional.ofNullable(held).map(value -> value.source().worker()));
+            }
         });
+    }
+
+    private static void visitHeldPartitions(TrainingDatasetStatementService.SnapshotRead read,
+            TrainingDatasetSourceRetention.HeldPartitions held,
+            org.pangrova.connector.api.metadata.SplitPlanningBudget budget, Consumer<DataSplit> visitor) {
+        var hold = read.members().get(0).hold();
+        var splits = held.source().splits();
+        long seen = 0;
+        while (!splits.isFinished()) {
+            budget.check(seen);
+            validateOwner(read);
+            var page = splits.getNextBatch(256);
+            held.verifyDeployment().run();
+            validateOwner(read);
+            if (page.isEmpty() && !splits.isFinished()) {
+                throw new IllegalStateException("Retained partition cursor did not advance");
+            }
+            for (var descriptor : page) {
+                seen = Math.addExact(seen, 1);
+                budget.check(seen);
+                var split = org.pangrova.protocol.source.CanonicalConnectorSplit.from(descriptor);
+                DatasetSelectedSourceEvidence.requireSplit(hold, split);
+                visitor.accept(split);
+            }
+        }
+    }
+
+    private static ObjectLocation retainedOssSourceRoute(CatalogDescriptor descriptor, String location) {
+        var properties = descriptor.properties();
+        org.pangrova.common.file.StorageObjectScope.object("oss", properties.get("warehouse"), location);
+        return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, location,
+                properties.get("native.storage.oss.endpoint"), properties.get("native.storage.oss.region"),
+                Map.of(), CatalogStorageRoutingContract.originalOssEncryptionOptions(properties));
     }
 
     /** Derive the original managed-source namespace independently of the serving split. */
@@ -133,9 +183,12 @@ final class DatasetNativePartitionPlan {
         private final ObjectLocation route;
         private final DatasetStoredManifest<DataSplit> manifest;
         private final CatalogDescriptor catalog;
+        private final Optional<RetainedReadWorker> worker;
 
         private Stored(TrainingDatasetStatementService.SnapshotRead read, DatasetPhysicalSplitPlan.Context context,
-                ObjectLocation route, DatasetStoredManifest<DataSplit> manifest, CatalogDescriptor catalog) {
+                ObjectLocation route, DatasetStoredManifest<DataSplit> manifest, CatalogDescriptor catalog,
+                Optional<RetainedReadWorker> worker) {
+            this.worker = worker;
             this.read = read;
             this.context = context;
             this.route = route;
@@ -162,6 +215,8 @@ final class DatasetNativePartitionPlan {
             return owned(read, () -> manifest.metadataPage(after, limit));
         }
 
+        Optional<RetainedReadWorker> worker() { return worker; }
+
         PreparedPage preparePage(DatasetPhysicalSplitPlan.Checkpoint checkpoint, int maxRows,
                 List<String> columns, Instant expiresAt,
                 Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> authorities) {
@@ -178,7 +233,18 @@ final class DatasetNativePartitionPlan {
                 var source = read.relation().sources().get(0);
                 var connectorSession = SessionContextConverter.toConnectorSession(
                         read.session(), source.catalogName(), source.schemaName());
-                return hydrate(checkpoint, page, partition, route, connectorSession, receipts, expiresAt);
+                if (worker.isEmpty()) {
+                    return hydrate(checkpoint, page, partition, route, connectorSession, receipts, expiresAt);
+                }
+                var hold = read.members().get(0).hold();
+                var key = new SourceTableKey(read.session().tenantId(),
+                        new org.pangrova.connector.api.metadata.table.SchemaTableName(
+                                source.schemaName(), source.tableName()));
+                var owner = SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset();
+                return hydrate(checkpoint, page, partition, route, connectorSession,
+                        (session, split, physicalProjection, limits) -> receipts.planHeldOssReadSplit(
+                                session, key, owner, split, physicalProjection, limits, worker.orElseThrow()),
+                        expiresAt);
             });
         }
     }
@@ -202,6 +268,18 @@ final class DatasetNativePartitionPlan {
     static PreparedPage hydrate(DatasetPhysicalSplitPlan.Checkpoint checkpoint, byte[] page, DataSplit split,
             ObjectLocation route, org.pangrova.connector.api.session.ConnectorSession session,
             NativeDatasetReadReceiptPort receipts, Instant expiresAt) {
+        return hydrate(checkpoint, page, split, route, session, receipts::planReadSplit, expiresAt);
+    }
+
+    @FunctionalInterface
+    private interface ReceiptPlanner {
+        DataSplit plan(org.pangrova.connector.api.session.ConnectorSession session, DataSplit split,
+                NativeDatasetReadPlanCodec.PhysicalProjection projection, ReadPlanningLimits limits);
+    }
+
+    private static PreparedPage hydrate(DatasetPhysicalSplitPlan.Checkpoint checkpoint, byte[] page, DataSplit split,
+            ObjectLocation route, org.pangrova.connector.api.session.ConnectorSession session,
+            ReceiptPlanner receipts, Instant expiresAt) {
         // The original read owns the callback deadline throughout metadata hydration.
         // Keep the port's ordinary metadata and time ceiling when that read lives longer.
         var standard = ReadPlanningLimits.standard();
@@ -210,7 +288,7 @@ final class DatasetNativePartitionPlan {
         try {
             DatasetSelectedSourceEvidence.requirePartitionRoute(split, route);
             var projection = NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(page));
-            var planned = receipts.planReadSplit(session, split, projection, limits);
+            var planned = receipts.plan(session, split, projection, limits);
             var selection = DatasetSelectedSourceEvidence.requirePartitionReceipts(planned, route);
             return new PreparedPage(checkpoint, page, planned, selectedObjectBytes(selection),
                     Math.addExact(1, selection.objects().size()));

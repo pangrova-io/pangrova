@@ -181,6 +181,29 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public Optional<ConnectorReadSelection> heldPartitionSelection(ConnectorSession session,
+            ConnectorTableHandle table, org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
+        return snapshots.selectHeld(session, requireTable(session, table), owner, budget)
+                .map(LanceSnapshotResolver.HeldSelection::selected).map(LanceReadSelection::capture);
+    }
+
+    @Override
+    public Optional<RetainedPartitionSource> openRetainedPartitionSource(ConnectorSession session,
+            ConnectorReadSelection selected, org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
+        if (!retainedSnapshotUses(session, selected).contains(RetainedSnapshotUse.DIRECT_READ)) {
+            return Optional.empty();
+        }
+        return snapshots.selectHeld(session, requireTable(session, selected.handle()), owner, budget).map(held -> {
+            LanceReadSelection.requireSame(held.selected(), selected);
+            return new RetainedPartitionSource(held.selected().publication().orElseThrow(),
+                    new LancePartitionSplitSource(held.selected(), session, held.cursor(), budget),
+                    held.cursor().worker());
+        });
+    }
+
+    @Override
     public Optional<RealtimeHistoryBase> retainedRealtimeHistoryBase(
             ConnectorSession session, ConnectorTableHandle table) {
         var selector = requireTable(session, table);

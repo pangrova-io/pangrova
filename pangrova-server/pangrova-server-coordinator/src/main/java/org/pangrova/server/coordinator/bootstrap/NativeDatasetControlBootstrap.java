@@ -47,6 +47,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
             new java.util.EnumMap<>(StorageType.class);
     private WorkerNativeDatasetControl.OriginalOssBlobReader originalOssBlobReader;
+    private org.pangrova.protocol.catalog.LanceOssSelectedReadQualification originalOssSelectedRead;
     private LanceGeneratedSourceQualification generatedSourceQualification;
     private java.util.List<WorkerNativeDatasetControl.OfficialIndexWorkerEnrollment> officialIndexRoles =
             java.util.List.of();
@@ -82,9 +83,11 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         var source = sourceCatalog(catalog);
         Optional<org.pangrova.connector.api.metadata.ExternalSourceRegistrationService> external =
                 externalRegistrationFor(catalog, source);
-        return Optional.of(new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
+        var control = new WorkerNativeDatasetControl(catalog, dependencies, client, source, secrets,
                 Optional.ofNullable(realtimeEvents), external, Optional.ofNullable(realtimeInitializer),
-                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification));
+                this::currentOriginalOssBlobReadRelease, this::currentOfficialIndexQualification);
+        control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
+        return Optional.of(control);
     }
 
     /** Separate trusted generated-source role. No ordinary startup proof or other role installs it. */
@@ -165,6 +168,20 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized Optional<WorkerNativeDatasetControl.OriginalOssBlobReader>
             currentOriginalOssBlobReadRelease() {
         return closed ? Optional.empty() : Optional.ofNullable(originalOssBlobReader);
+    }
+
+    /** Same original trusted external release boundary, with no ordinary startup activation. */
+    synchronized void installOriginalOssSelectedRead(
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification release) {
+        if (closed || originalOssSelectedRead != null) {
+            throw new IllegalStateException("Original OSS Dataset role cannot be replaced");
+        }
+        originalOssSelectedRead = java.util.Objects.requireNonNull(release);
+    }
+
+    private synchronized Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>
+            currentOriginalOssSelectedRead() {
+        return closed ? Optional.empty() : Optional.ofNullable(originalOssSelectedRead);
     }
 
     /** Existing trusted owner installs independently accepted roles for exact live registered processes. */
@@ -346,10 +363,12 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         if (closed) {
             throw new IllegalStateException("Native metadata control bootstrap is closed");
         }
-        return Optional.of(new WorkerNativeDatasetControl(
+        var control = new WorkerNativeDatasetControl(
                 catalog, dependencies, client, sourceCatalog(catalog), secrets,
                 Optional.empty(), Optional.empty(), Optional.empty(), this::currentOriginalOssBlobReadRelease,
-                this::currentOfficialIndexQualification));
+                this::currentOfficialIndexQualification);
+        control.installQualifiedOssSelectedRead(this::currentOriginalOssSelectedRead);
+        return Optional.of(control);
     }
 
     synchronized Optional<org.pangrova.connector.api.metadata.ManagedSourceCatalog> sourceForCatalog(

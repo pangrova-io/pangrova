@@ -428,7 +428,8 @@ public final class TrainingDatasetStatementService {
     private AuthorizedRelation compileSelected(String query, QuerySession session,
             List<SourceContext> contexts, DatasetCreationMode mode) {
         return mode.metadataQualification()
-                || contexts.stream().anyMatch(context -> context.materializedVector() && context.paimon().isPresent())
+                || contexts.stream().anyMatch(context -> context.held().isPresent()
+                        || (context.materializedVector() && context.paimon().isPresent()))
                 ? compiler.compile(query, session, retention.selectContexts(contexts),
                         retention.metadataOnlyDeployments(contexts))
                 : compiler.compile(query, session);
@@ -807,6 +808,11 @@ public final class TrainingDatasetStatementService {
 
     private CompiledVersion compileVersion(TrainingDatasetVersion candidate, Version version,
             List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner) {
+        return compileVersion(candidate, version, stored, session, checkOwner, false);
+    }
+
+    private CompiledVersion compileVersion(TrainingDatasetVersion candidate, Version version,
+            List<SourceHoldStatus> stored, QuerySession session, Runnable checkOwner, boolean heldOss) {
         checkOwner.run();
         var mode = storedCreationMode(version.definition(), stored.size());
         var definition = mode == DatasetCreationMode.MATERIALIZED_QUALIFICATION
@@ -819,6 +825,7 @@ public final class TrainingDatasetStatementService {
         var contexts = definition.sources().stream()
                 .map(selector -> {
                     checkOwner.run();
+                    if (heldOss) return retention.heldContext(selectedSession, selector, stored.get(0).hold());
                     return retention.sourceContext(selectedSession, selector, mode.metadataQualification(),
                             definition.strategy() == TrainingDatasetReadStrategy.MATERIALIZED
                                     && definition.sources().size() > 1);
@@ -1296,6 +1303,15 @@ public final class TrainingDatasetStatementService {
     }
 
     SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256) {
+        return snapshotRead(key, caller, manifestSha256, false);
+    }
+
+    /** Private physical read only; ordinary SQL and public physical eligibility are unchanged. */
+    SnapshotRead heldPhysicalSnapshotRead(Key key, QuerySession caller, String manifestSha256) {
+        return snapshotRead(key, caller, manifestSha256, true);
+    }
+
+    private SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256, boolean privatePhysical) {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
         var members = authorizePublicSources(version, candidate, caller);
@@ -1306,8 +1322,24 @@ public final class TrainingDatasetStatementService {
                         .filter(value -> Sha256Digests.equalSha256(value, manifestSha256)).isEmpty()) {
             throw invalid("Dataset snapshot publication is not readable");
         }
-        validateRetainedSource(version);
-        var compiled = compileVersion(candidate, version, members, caller);
+        var source = version.definition().source();
+        boolean heldOss = privatePhysical && members.size() == 1 && "LANCE".equals(source.format())
+                && source.location().startsWith("oss://");
+        Consumer<DatasetSourceHold> validateOwner;
+        if (heldOss) {
+            DatasetRetainedSourceAuthority.requireSinglePinned(version, members);
+            var original = members.get(0).hold();
+            validateOwner = hold -> {
+                if (!original.equals(hold)) throw invalid("Held OSS Dataset owner changed");
+                retention.validateDeclaredHold(version, hold);
+            };
+            validateOwner.accept(original);
+        } else {
+            validateRetainedSource(version);
+            validateOwner = retention.ownerValidator(version, members);
+        }
+        var compiled = compileVersion(candidate, version, members, caller,
+                heldOss ? () -> validateOwner.accept(members.get(0).hold()) : () -> {}, heldOss);
         var intent = compiled.intent();
         String sourceIdentity = compiled.members().get(0).readIdentity();
         if (!version.intent().orElseThrow().equals(intent)
@@ -1318,7 +1350,6 @@ public final class TrainingDatasetStatementService {
                                 : snapshotFingerprint(version.definition(), candidate, intent, sourceIdentity))) {
             throw invalid("Dataset snapshot manifest or policy identity changed");
         }
-        var validateOwner = retention.ownerValidator(version, members);
         var fence = DatasetRetainedSourceAuthority.pinnedFence(version, candidate, members, compiled.relation(),
                 validateOwner);
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
@@ -1407,9 +1438,9 @@ public final class TrainingDatasetStatementService {
      */
     @org.pangrova.common.api.annotation.Internal
     DatasetPhysicalManifestCursor qualificationManifest(Key key, String manifestSha256, QuerySession caller,
-            Optional<String> expectedPlanSha256, Consumer<SnapshotRead> requireCohort) {
+            Optional<String> expectedPlanSha256, Consumer<SnapshotRead> requireCohort, boolean privatePhysical) {
         try (var operation = caller.queryAuthority().orElseThrow().enterOperation()) {
-            var read = snapshotRead(key, caller, manifestSha256);
+            var read = snapshotRead(key, caller, manifestSha256, privatePhysical);
             requireCohort.accept(read);
             if (caller.queryAuthority().orElseThrow().isClosed()) {
                 throw invalid("Dataset physical metadata query closed during compilation");

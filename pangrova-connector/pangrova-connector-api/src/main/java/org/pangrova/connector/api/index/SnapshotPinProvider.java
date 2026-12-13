@@ -67,6 +67,12 @@ public interface SnapshotPinProvider {
         throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
     }
 
+    /** Checks only a previously persisted declaration before the caller's independent Native verification. */
+    default void validateDeclaredRetainedSnapshot(String catalog, String schema, String table, String snapshot,
+            SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
+        throw new UnsupportedOperationException("Connector does not declare a catalog-only held snapshot check");
+    }
+
     default void unpinRetainedSnapshot(String catalog, String schema, String table, String snapshot,
             SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
         throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");

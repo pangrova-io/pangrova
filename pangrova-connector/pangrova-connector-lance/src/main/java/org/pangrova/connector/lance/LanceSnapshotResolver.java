@@ -143,6 +143,34 @@ final class LanceSnapshotResolver {
         return new Selection(historical, selection.publication(), Optional.of(page));
     }
 
+    record HeldSelection(Selection selected, NativeDatasetControlPlane.RetainedPartitionCursor cursor) {}
+
+    Optional<HeldSelection> selectHeld(ConnectorSession session, LanceTableHandle selector,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner, SplitPlanningBudget budget) {
+        if (!owner.isTrainingDataset() || !selector.datasetUri().startsWith("oss://")) return Optional.empty();
+        budget.check(0);
+        var exact = exactCatalogSelection(session, selector);
+        if (exact.publication().isEmpty() || LanceRealtimeTableDeclaration.declared(exact.table().properties())) {
+            return Optional.empty();
+        }
+        var source = exact.publication().orElseThrow();
+        var key = new org.pangrova.connector.api.metadata.SourceTableKey(
+                exact.table().tenantId(), exact.table().table());
+        return control.flatMap(nativeControl -> nativeControl.openRetainedPartitionCursor(session, key, owner, source))
+                .map(cursor -> {
+                    var page = cursor.page(OptionalLong.empty(), 1, budget);
+                    if (page.version() != exact.table().version()
+                            || !MessageDigest.isEqual(page.schemaFingerprint(), exact.table().schemaFence())
+                            || !MessageDigest.isEqual(page.manifestSha256(), source.manifestSha256())) {
+                        throw new IllegalStateException("Held Lance manifest differs from its accepted publication");
+                    }
+                    requireFirstPage(exact.table(), page);
+                    budget.check(page.totalPartitions());
+                    return new HeldSelection(
+                            new Selection(exact.table(), exact.publication(), Optional.of(page)), cursor);
+                });
+    }
+
     static void requireFirstPage(LanceTableHandle table,
             org.pangrova.connector.api.metadata.NativeDatasetScanPage page) {
         long total = page.totalPartitions();
