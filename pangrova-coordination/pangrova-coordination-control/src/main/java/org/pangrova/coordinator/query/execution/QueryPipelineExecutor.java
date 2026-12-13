@@ -568,7 +568,8 @@ final class QueryPipelineExecutor {
 
     private static boolean matchedDelete(PlannedQuery plan) {
         return plan.dmlWriteTarget().filter(target -> target.operation()
-                == org.pangrova.planner.enums.PlannedDmlOperation.DELETE).map(target -> target.deleteMutationMode().selectsMatches())
+                == org.pangrova.planner.enums.PlannedDmlOperation.DELETE)
+                .map(target -> target.deleteMutationMode().selectsMatches())
                 .orElse(false);
     }
 

@@ -54,8 +54,6 @@ import org.pangrova.protocol.v2.LanceBm25TokenizerProfile;
 import org.pangrova.protocol.catalog.LanceScalarIndexEvidence;
 import org.pangrova.protocol.catalog.LanceScalarIndexAuthority;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
-import org.pangrova.filesystem.api.object.ObjectLocation;
-import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.catalog.LanceBlobCandidateCodec;
 import org.pangrova.protocol.catalog.LanceBlobStageEvidence;
@@ -2672,7 +2670,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 }
                 deletion = new SourceRowDeletionIntent(query.queryId(), base,
                         target.apply(rows.getVisibleRows() - rows.getStableRowIdsCount()), rows.getStableRowIdsList());
-                var request = rowDeleteRequest(session, base.reference(), newMutationIdentity(), deletion.stableRowIds());
+                var request = rowDeleteRequest(session, base.reference(), newMutationIdentity(),
+                        deletion.stableRowIds());
                 issued = authority.issueRowDeletion(deletion, request, endpoint.toString(), scope);
             }
             var dispatcher = new RowMutationDispatcher(authority, sources, client);

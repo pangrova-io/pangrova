@@ -343,7 +343,8 @@ final class QuerySchedulingEngine {
         var target = write.targetTable();
         var observation = write.policyObservation().orElseThrow();
         if (!"DELETE".equals(write.writeMode()) || !write.partitionSpec().isEmpty()
-                || !observation.writePrivileges().equals(java.util.Set.of(org.pangrova.security.api.enums.Privilege.DELETE))
+                || !observation.writePrivileges().equals(
+                        java.util.Set.of(org.pangrova.security.api.enums.Privilege.DELETE))
                 || observation.declaration().hasGeneratedColumns() || observation.reads().isEmpty()
                 || observation.reads().stream().anyMatch(read -> !read.table().equals(target)
                     || read.observedPolicy().rowFilter().isPresent()
@@ -356,7 +357,8 @@ final class QuerySchedulingEngine {
         var connector = org.pangrova.coordinator.query.session.SessionContextConverter
                 .toConnectorSession(session, target.catalog(), target.schema());
         var metadata = catalog.getMetadata(connector);
-        var handle = org.pangrova.metadata.resolution.ConnectorTableLookup.requireTableHandle(metadata, connector, target);
+        var handle = org.pangrova.metadata.resolution.ConnectorTableLookup
+                .requireTableHandle(metadata, connector, target);
         var selected = plan.splitSources();
         var capabilities = metadata.getTableCapabilities(connector, handle);
         if (!capabilities.supportsWrite() || !capabilities.supportsDelete()
