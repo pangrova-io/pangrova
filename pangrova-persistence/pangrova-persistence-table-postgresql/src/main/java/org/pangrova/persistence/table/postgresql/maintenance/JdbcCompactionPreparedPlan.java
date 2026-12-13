@@ -3,7 +3,9 @@ package org.pangrova.persistence.table.postgresql.maintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
+import org.pangrova.table.api.enums.MaintenanceOperation;
 import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
@@ -56,7 +58,7 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
     public void append(CompactionPlanPage page) {
         requirePlan(page.cursor());
         transaction(conn -> {
-            lockRun(conn, plan.run().runId());
+            lockRun(conn, plan.run());
             var previous = loadAny(conn, page.cursor());
             if (previous.isPresent()) {
                 requireSamePage(page, previous.orElseThrow());
@@ -213,20 +215,32 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
         throw TableControlException.staleWrite("Compaction preparation must extend its exact durable cursor chain");
     }
 
-    private static void lockRun(Connection conn, UUID runId) throws SQLException {
-        try (var statement = conn.prepareStatement("""
-                SELECT state FROM table_control_maintenance_run WHERE run_id=? FOR UPDATE
+    private static void lockRun(Connection conn, ConnectorMaintenanceRun original) throws SQLException {
+        try (var lock = conn.prepareStatement("""
+                SELECT table_id,operation,state,version_before,details->>'lease_holder' AS holder,
+                       details->>'lease_epoch' AS epoch
+                FROM table_control_maintenance_run WHERE run_id=? FOR UPDATE
                 """)) {
-            statement.setObject(1, runId);
-            try (var rows = statement.executeQuery()) {
-                if (!rows.next()) {
-                    throw TableControlException.staleWrite("Compaction preparation requires its original run");
-                }
-                if (!MaintenanceRunState.RUNNING.name().equals(rows.getString(1))) {
-                    throw TableControlException.staleWrite("Compaction preparation requires its original running run");
+            lock.setObject(1, original.runId());
+            try (var rows = lock.executeQuery()) {
+                if (!rows.next() || !MaintenanceRunState.RUNNING.name().equals(rows.getString("state"))
+                        || !original.tableId().equals(rows.getObject("table_id", UUID.class))
+                        || !original.versionBefore().equals(rows.getString("version_before"))
+                        || MaintenanceOperation.parse(rows.getString("operation"))
+                                .filter(MaintenanceOperation::isCompaction).isEmpty()
+                        || !matchesAdmittedLease(original, rows.getString("holder"), rows.getString("epoch"))) {
+                    throw TableControlException.staleWrite(
+                            "Compaction preparation requires its original running table, source and lease admission");
                 }
             }
         }
+    }
+
+    private static boolean matchesAdmittedLease(ConnectorMaintenanceRun original, String holder, String epoch) {
+        // Existing unqualified runs may have neither field. A recorded admission
+        // is exact, and a partly recorded lease is never a matching admission.
+        return holder == null && epoch == null
+                || original.holder().equals(holder) && Long.toString(original.epoch()).equals(epoch);
     }
 
     private void requirePlan(CompactionPlanPage.Cursor cursor) {

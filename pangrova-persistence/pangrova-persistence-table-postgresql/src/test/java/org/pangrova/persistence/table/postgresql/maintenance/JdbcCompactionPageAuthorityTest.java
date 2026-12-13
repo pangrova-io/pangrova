@@ -123,6 +123,33 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     }
 
     @Test
+    void preparationMustBelongToTheOriginalTableVersionAndRecordedLease() {
+        verifyPreparedRunAdmission(dataSource);
+    }
+
+    static void verifyPreparedRunAdmission(DataSource source) {
+        var cursor = createPage(source, ConnectorMaintenanceRun.admission("tenant", "holder", 1L)).cursor();
+        var original = cursor.plan();
+        var run = original.run();
+        assertRejectedPreparedRun(source, original, new ConnectorMaintenanceRun(
+                UUID.randomUUID(), run.runId(), run.holder(), run.epoch(), run.versionBefore()));
+        assertRejectedPreparedRun(source, original, new ConnectorMaintenanceRun(
+                run.tableId(), run.runId(), run.holder(), run.epoch() + 1, run.versionBefore()));
+        var preparation = new JdbcCompactionPageAuthority(source).planPreparation(original).orElseThrow();
+        preparation.append(new CompactionPlanPage(cursor, List.of(), Optional.empty()));
+        assertTrue(preparation.sealed());
+    }
+
+    private static void assertRejectedPreparedRun(DataSource source, CompactionPlan original,
+            ConnectorMaintenanceRun different) {
+        var proposed = new CompactionPlan(different, original.table(), original.source(),
+                original.fingerprint(), original.budget());
+        var candidate = new CompactionPlanPage(CompactionPlanPage.Cursor.start(proposed), List.of(), Optional.empty());
+        assertThrows(TableControlException.class, () ->
+                new JdbcCompactionPageAuthority(source).planPreparation(proposed).orElseThrow().append(candidate));
+    }
+
+    @Test
     void terminalRunRetiresOnlyUnissuedPreparedMetadata() throws Exception {
         verifyPreparedRetirement(dataSource);
     }
@@ -216,10 +243,14 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     }
 
     private static CompactionPlanPage createPage(DataSource dataSource) {
+        return createPage(dataSource, Map.of());
+    }
+
+    private static CompactionPlanPage createPage(DataSource dataSource, Map<String, String> details) {
         var source = TableVersionToken.of("ICEBERG", "uuid", "v1", "seq1", "schema1", "spec1");
         var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "holder", 1L, source.token());
         new JdbcTableControlMaintenanceStore(dataSource).createRun(new TableMaintenanceRun(run.runId(), run.tableId(),
-                MaintenanceOperation.COMPACT, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "", Map.of(),
+                MaintenanceOperation.COMPACT, "MANUAL", MaintenanceRunState.RUNNING, source.token(), "", details,
                 "holder", Instant.now(), null));
         var identity = new TableIdentity("ICEBERG", UUID.randomUUID().toString(), "/tmp/test", "schema");
         var budget = new CompactionPlan.Budget(100, 1000000, 100, 1000000000L, 2000000000L, 100, 1000000000L);
