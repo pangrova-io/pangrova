@@ -166,13 +166,29 @@ public final class DefaultWorkerSelector implements WorkerSelector {
     }
 
     @Override
-    public WorkerInfo selectForCdc(String tenantId) {
-        List<WorkerInfo> candidates = workerManager.getActiveWorkers().stream()
-                .filter(WorkerInfo::cdcIngestSupported)
-                .toList();
-        return taskScheduler.selectWorkerForTenant(MIN_TASK_MEMORY_BYTES, candidates, tenantId)
+    public int eligibleCdcWorkers(String tenantId, long fixedBytes) {
+        long required = requiredCdcBytes(fixedBytes);
+        return taskScheduler.eligibleWorkersForTenant(required, cdcCandidates(required), tenantId).size();
+    }
+
+    @Override
+    public WorkerInfo selectForCdc(String tenantId, long fixedBytes) {
+        long required = requiredCdcBytes(fixedBytes);
+        return taskScheduler.selectWorkerForTenant(required, cdcCandidates(required), tenantId)
                 .orElseThrow(() -> new NoAvailableWorkerException(
-                        "No eligible Worker advertises a CDC backend"));
+                        "No eligible CDC backend has room for the task reservation"));
+    }
+
+    private static long requiredCdcBytes(long fixedBytes) {
+        if (fixedBytes < 0) throw new IllegalArgumentException("Negative CDC memory reservation");
+        return Math.max(MIN_TASK_MEMORY_BYTES, fixedBytes);
+    }
+
+    private List<WorkerInfo> cdcCandidates(long required) {
+        return workerManager.getActiveWorkers().stream()
+                .filter(WorkerInfo::cdcIngestSupported)
+                .filter(worker -> availableForCohort(worker, preparedGrants.apply(worker)) >= required)
+                .toList();
     }
 
     @Override

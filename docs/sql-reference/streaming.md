@@ -71,6 +71,16 @@ ordinary ingestion Worker needs no history grant. Omit the realtime options
 to leave these grants disabled. A missing proof file, duplicate role, or
 artifact mismatch stops startup.
 
+Before issuing a task, the Coordinator checks eligible CDC Workers against
+the fixed Native and output buffer reservation. Memory already assigned to
+prepared work is deducted from the latest available capacity. If no Worker
+fits, processing waits for capacity without advancing the source offset.
+For an event stream, each maintenance visit bounds the publication by
+the number of eligible Workers and the existing publication limit. With
+no eligible Worker, the visit ends before acquiring a new execution owner
+or allocating a write. The next visit checks current capacity again.
+The original Iceberg SDK path sizes its grant on the chosen Worker.
+
 Each staging task must fit both event object I/O grants. The Worker counts
 the cumulative Arrow IPC bytes, including recovered fragments, before it
 requests another durable object slot. If a complete source record cannot

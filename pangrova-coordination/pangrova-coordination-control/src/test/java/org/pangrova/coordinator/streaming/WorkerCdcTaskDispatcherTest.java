@@ -90,6 +90,13 @@ class WorkerCdcTaskDispatcherTest {
             }
 
             @Override
+            public WorkerInfo selectForCdc(String tenantId, long fixedBytes) {
+                assertThat(tenantId).isEqualTo("tenant-a");
+                assertThat(fixedBytes).isEqualTo(originalSdk ? 0L : 1_048_576L);
+                return WorkerSelector.super.selectForCdc(tenantId, fixedBytes);
+            }
+
+            @Override
             public org.pangrova.protocol.v2.StageResourceGrant computeResourceLimit(
                     int parallelism, int concurrentStages, WorkerInfo selectedWorker) {
                 return org.pangrova.protocol.v2.StageResourceGrant.newBuilder()

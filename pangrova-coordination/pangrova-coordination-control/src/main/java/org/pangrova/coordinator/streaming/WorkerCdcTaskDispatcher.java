@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -77,15 +78,23 @@ public final class WorkerCdcTaskDispatcher implements CdcTaskDispatchPort {
         return submitted.withBoundTask(submitted.taskRequest().toBuilder().setResourceGrant(grant).build());
     }
 
+    /** Observe live tenant capacity before allocating a publication. Each actual placement rechecks it. */
+    public int eligibleWorkers(String tenantId, long fixedBytes) {
+        return selector.eligibleCdcWorkers(tenantId, fixedBytes);
+    }
+
     @Override
     public void dispatch(TaskRequest request) {
         Objects.requireNonNull(request, "request");
         String queryId = request.getAttempt().getQueryOrJobId();
         String taskId = request.getAttempt().getTaskId();
-        var worker = selector.selectForCdc(request.getSecurity().getTenantId());
+        // The original SDK path sizes a new grant on its selected Worker. All other
+        // CDC tasks must fit the existing reservation, including serialized output.
+        boolean qualified = qualifiedCdc.test(request);
+        long fixedBytes = qualified ? 0L : TaskMemoryGrant.totalBytes(request.getResourceGrant());
+        var worker = selector.selectForCdc(request.getSecurity().getTenantId(), fixedBytes);
         var submitted = dispatcher.bindControlIdentity(
                 dispatcher.bindWorkerIdentity(SubmitTaskRequest.from(request), worker));
-        boolean qualified = qualifiedCdc.test(submitted.taskRequest());
         if (qualified) submitted = originalResources(submitted, worker);
         org.pangrova.protocol.task.CanonicalTaskRequests.validateForAdmission(submitted.taskRequest());
         var issuedOwner = submitted.taskRequest().getAttempt().getExecutionOwner();

@@ -474,7 +474,33 @@ class DefaultWorkerSelectorMemoryFitTest {
         var selector = new DefaultWorkerSelector(recovered,
                 new TaskScheduler(new LoadBalancedStrategy(), tenant -> java.util.Optional.empty()),
                 null, new SpillBudget(0L));
-        assertThat(selector.selectForCdc("tenant").workerId()).isEqualTo("cdc-ready");
+        assertThat(selector.selectForCdc("tenant", MIN_TASK_MEMORY_BYTES).workerId()).isEqualTo("cdc-ready");
+    }
+
+    @Test
+    void fixedCdcGrantFollowsUnreservedWorkerCapacityBeforeIssuance() {
+        var manager = buildWorkerManager();
+        long bytes = 4 * MIN_TASK_MEMORY_BYTES;
+        manager.registerWorker(worker("general", bytes * 2));
+        manager.registerWorker(worker("cdc-small", bytes - 1, null, true));
+        manager.registerWorker(worker("cdc-ready", bytes, null, true));
+        var reserved = new java.util.concurrent.atomic.AtomicLong(1L);
+        var selector = new DefaultWorkerSelector(manager,
+                new TaskScheduler(new LoadBalancedStrategy(), tenant -> java.util.Optional.of("default")),
+                null, new SpillBudget(0L), null, ignored -> 0,
+                worker -> worker.workerId().equals("cdc-ready") ? reserved.get() : 0L);
+        assertThat(selector.eligibleCdcWorkers("tenant", bytes)).isZero();
+        assertThatThrownBy(() -> selector.selectForCdc("tenant", bytes))
+                .isInstanceOf(NoAvailableWorkerException.class);
+        reserved.set(0);
+        assertThat(selector.eligibleCdcWorkers("tenant", bytes)).isOne();
+        manager.registerWorker(worker("cdc-second", bytes, null, true));
+        assertThat(selector.eligibleCdcWorkers("tenant", bytes)).isEqualTo(2);
+        manager.removeWorker("cdc-second");
+        assertThat(selector.selectForCdc("tenant", bytes).workerId()).isEqualTo("cdc-ready");
+        reserved.set(bytes);
+        assertThat(selector.selectForCdc("tenant", 0).workerId()).isEqualTo("cdc-small");
+        assertThatThrownBy(() -> selector.selectForCdc("tenant", -1)).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -483,7 +509,7 @@ class DefaultWorkerSelectorMemoryFitTest {
         manager.registerWorker(worker("general", 2 * MIN_TASK_MEMORY_BYTES));
         manager.registerWorker(worker("cdc-small", MIN_TASK_MEMORY_BYTES - 1, null, true));
 
-        assertThatThrownBy(() -> newSelector(manager).selectForCdc("tenant"))
+        assertThatThrownBy(() -> newSelector(manager).selectForCdc("tenant", MIN_TASK_MEMORY_BYTES))
                 .isInstanceOf(NoAvailableWorkerException.class)
                 .hasMessageContaining("CDC backend");
     }

@@ -68,6 +68,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(JournaledCdcRuntime.class);
     private static final Duration TASK_TIMEOUT = Duration.ofMinutes(5);
     private static final int RANGES_PER_TASK = 8;
+    private static final long TASK_NATIVE_BYTES = 256L * 1024 * 1024;
     private static final int STREAM_PARALLELISM = 4;
     private static final long RECONCILE_INTERVAL_SECONDS = 5L;
     private static final long SHUTDOWN_TIMEOUT_MS = 30_000L;
@@ -329,11 +330,20 @@ final class JournaledCdcRuntime implements AutoCloseable {
             StreamState state, CatalogHandle catalog, ConnectorSession session, ConnectorMetadata metadata,
             CdcSourceReader reader, Map<TopicPartitionOffset, Long> starts,
             CdcTaskPlanner.SourceOffsets observed, long maintenanceTerm) {
+        int taskLimit = CdcPreparedExecution.MAX_TASKS;
+        if (state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE
+                && workers != null && eventIoBudget.enabled()) {
+            // Do not mint an execution owner or connector write during a transient capacity gap.
+            // The next maintenance visit re-observes both the source and the live tenant pool.
+            int ready = workers.dispatcher().eligibleWorkers(state.tenantId(), TASK_NATIVE_BYTES);
+            if (ready == 0) return false;
+            taskLimit = Math.min(ready, taskLimit);
+        }
         String executionId = "cdc-" + state.streamName() + "-" + state.epoch() + "-" + UUID.randomUUID();
         ExecutionAnchor anchor = acquire(executionId);
         try {
             long controlEpoch = workers == null ? maintenanceTerm : workers.coordination().getCurrentEpoch();
-            var owner = new BatchOwner(anchor, controlEpoch, maintenanceTerm);
+            var owner = new BatchOwner(anchor, controlEpoch, maintenanceTerm, taskLimit);
             requireCurrentOwner(state, owner);
             boolean progressed = executeBatch(state, catalog, session, metadata, reader, starts, observed, owner);
             // A successful batch has committed and acknowledged its offsets, and all issued tasks or
@@ -449,7 +459,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         var grantBuilder = StageResourceGrant.newBuilder()
                 .setGrantId(anchor.executionId() + ":grant")
                 .setCpuSlots(1)
-                .setNativeMemoryBytes(256L * 1024 * 1024)
+                .setNativeMemoryBytes(TASK_NATIVE_BYTES)
                 .setJvmHeapBytes(256L * 1024 * 1024);
         if (events) eventIoBudget.apply(grantBuilder);
         StageResourceGrant grant = grantBuilder.build();
@@ -459,8 +469,8 @@ final class JournaledCdcRuntime implements AutoCloseable {
         CdcTaskPlanner.CdcTaskPlan plan = CdcTaskPlanner.plan(
                 state, observed, writePlan, starts, StreamState.MAX_BATCH_OFFSETS_PER_PARTITION,
                 StreamState.MAX_BATCH_OFFSETS_PER_PARTITION, originalCdc.isPresent() ? 1 : RANGES_PER_TASK,
-                originalCdc.isPresent() ? new CdcTaskPlanner.BatchWindow(1, startAfter)
-                        : CdcTaskPlanner.BatchWindow.startingAfter(startAfter), baseAttempt, security, grant,
+                new CdcTaskPlanner.BatchWindow(originalCdc.isPresent() ? 1 : owner.taskLimit(), startAfter),
+                baseAttempt, security, grant,
                 System.currentTimeMillis() + TASK_TIMEOUT.toMillis(),
                 targetTableUuid, baseSnapshotId);
         if (plan.tasks().isEmpty()) return false;
@@ -597,7 +607,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         return new IllegalStateException("CDC execution lost its current owner: " + anchor.executionId());
     }
 
-    private record BatchOwner(ExecutionAnchor anchor, long controlEpoch, long maintenanceEpoch) {}
+    private record BatchOwner(ExecutionAnchor anchor, long controlEpoch, long maintenanceEpoch, int taskLimit) {}
 
     private void requireCurrentStream(StreamState state, long maintenanceTerm) {
         requireMaintenanceTerm(state, maintenanceTerm);
