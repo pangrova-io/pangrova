@@ -1,6 +1,7 @@
 package org.pangrova.worker.catalog;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -13,15 +14,28 @@ import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.filesystem.api.object.FileStat;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.filesystem.api.profile.StorageProfile;
+import org.pangrova.filesystem.s3.client.S3ClientRoutes;
+import org.pangrova.filesystem.s3.object.ObjectStoreS3ClientPolicy;
+import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+import org.pangrova.testing.testkit.file.S3VersionedMultipartFixture;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.sync.RequestBody;
+import software.amazon.awssdk.http.apache5.Apache5HttpClient;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.ServerSideEncryption;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.net.URI;
 import java.nio.channels.SeekableByteChannel;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
@@ -41,6 +55,60 @@ class LanceCompactionFinalTransferTest {
     private static final UUID RUN = UUID.fromString("12345678-90ab-4cde-8f01-23456789abcd");
     private static final Instant TIME = Instant.parse("2026-12-13T06:00:00Z");
     private static final byte[] BYTES = {11, 12, 13, 14};
+
+    @Test
+    void realSdkReplaysOriginalVersionsAfterBothCurrentObjectsChange(@TempDir Path directory) throws Exception {
+        String owner = "123456789012";
+        try (var wire = new S3VersionedMultipartFixture(directory, "bucket", owner)) {
+            var location = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
+                    wire.endpoint(), "us-east-1", Map.of(), Map.of("path-style-access", "true",
+                            StorageProfile.EXPECTED_BUCKET_OWNER, owner, "sse-type", "AES256"));
+            var reservation = reservation(location);
+            var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture"));
+            var builder = S3ClientRoutes.syncBuilder("us-east-1", URI.create(wire.endpoint()), true, credentials);
+            ObjectStoreS3ClientPolicy.configure(builder);
+            builder.httpClientBuilder(Apache5HttpClient.builder().tlsTrustManagersProvider(wire::trustManagers));
+            try (var client = S3ClientRoutes.openSync(builder, location.profile())) {
+                var manifest = originalThenOverwrite(client, location, reservation.manifestRelativePath(), owner);
+                var transaction = originalThenOverwrite(client, location,
+                        LanceCompactionAuthority.transactionRelativePath(reservation), owner);
+                var rows = List.of(manifest, transaction);
+                var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                        LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
+                var consumed = new AtomicLong();
+                int requestsBeforeReplay = wire.requests().size();
+                var result = LanceCompactionFinalTransfer.recover(slots,
+                        S3ObjectStoreAccessor.forScopedClient(client, location.profile()), location, () -> {},
+                        prospective(consumed::addAndGet)).orElseThrow();
+                assertThat(result.manifest().revision()).isEqualTo(manifest.revision().orElseThrow());
+                assertThat(result.transaction().revision()).isEqualTo(transaction.revision().orElseThrow());
+                assertThat(consumed).hasValue(2L * BYTES.length);
+                var replay = wire.requests().subList(requestsBeforeReplay, wire.requests().size());
+                assertThat(replay).allSatisfy(call -> {
+                    assertThat(call.method()).isIn("HEAD", "GET");
+                    assertThat(call.query()).contains("versionId=");
+                });
+                assertThat(replay.stream().filter(call -> call.method().equals("GET")).count()).isEqualTo(2);
+                assertThat(wire.observedSignedOwner()).isTrue();
+            }
+        }
+    }
+
+    private static MaintenanceStageObjectAuthority.Recorded originalThenOverwrite(S3Client client,
+            ObjectLocation location, String relative, String owner) {
+        var fixed = row(location, relative, CatalogWriteObjectState.ACKNOWLEDGED);
+        String key = location.key(relative);
+        var original = put(client, owner, key, BYTES);
+        var successor = put(client, owner, key, new byte[] {21, 22, 23, 24});
+        assertThat(original).isNotBlank().isNotEqualTo(successor);
+        return new MaintenanceStageObjectAuthority.Recorded(fixed.slot(), fixed.state(),
+                Optional.of(fixed.slot().target().acknowledged(original)));
+    }
+
+    private static String put(S3Client client, String owner, String key, byte[] bytes) {
+        return client.putObject(request -> request.bucket("bucket").key(key).expectedBucketOwner(owner)
+                        .serverSideEncryption(ServerSideEncryption.AES256), RequestBody.fromBytes(bytes)).versionId();
+    }
 
     @Test
     void acknowledgedAndVerifiedReplayNeverOpenCandidateAndChargeEachExactRange() throws Exception {
