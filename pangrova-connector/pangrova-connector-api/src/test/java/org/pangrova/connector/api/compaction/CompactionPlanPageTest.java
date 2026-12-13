@@ -42,6 +42,25 @@ class CompactionPlanPageTest {
     }
 
     @Test
+    void anIssuedContinuationMustNotTurnIntoAnEmptyTerminalPage() {
+        for (String format : List.of("iceberg", "paimon", "lance")) {
+            var plan = plan(format, "snapshot-1", BUDGET);
+            var start = CompactionPlanPage.Cursor.start(plan);
+            var next = new CompactionPlanPage.Cursor(plan, 1, Optional.of("position-1"));
+            var first = new CompactionPlanPage(start,
+                    List.of(group(0, OptionalInt.empty(), "inventory-0", "input")), Optional.of(next));
+            var continuation = first.next().orElseThrow();
+            assertThatIllegalArgumentException().isThrownBy(() ->
+                    new CompactionPlanPage(continuation, List.of(), Optional.empty()))
+                    .withMessageContaining("continuation");
+            assertThat(new CompactionPlanPage(start, List.of(), Optional.empty()).groups()).isEmpty();
+            var last = new CompactionPlanPage(continuation,
+                    List.of(group(1, OptionalInt.empty(), "inventory-1", "input-1")), Optional.empty());
+            assertThat(last.groups()).hasSize(1);
+        }
+    }
+
+    @Test
     void admitsBucketScopeWithoutImposingIcebergGroupingSemantics() {
         var plan = plan("paimon", "p-3", BUDGET);
         var group0 = group(0, OptionalInt.of(2), "inventory-0", "a");
