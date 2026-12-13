@@ -106,6 +106,35 @@ class TrustedDatasetReleaseBootstrapTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    @Test
+    void cliRoutesIndependentlySignedSelectedOssProofOnlyToItsPrivateRole(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("e".repeat(40), "oss-fixture",
+                "linux-x86_64", "8", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var cohort = "LANCE:OSS:SELECTED_PARTITION_V1:" + "5".repeat(64);
+        var verified = fixture.verify(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, Set.of(cohort));
+        var accepted = verified.acceptance();
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(fixture.keys.getPrivate());
+        signer.update(accepted.canonicalPayload());
+        var proof = Map.of("acceptance", accepted,
+                "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                "report", root.resolve(accepted.role().name()).toString());
+        var deployment = Map.of("version", 1, "release", release, "workerArtifact", fixture.worker.toString(),
+                "nativeLibrary", fixture.nativeArtifact.toString(),
+                "registeredWorkerInventory", fixture.inventory.toString(), "proofs", java.util.List.of(proof));
+        var mapper = org.pangrova.common.json.JsonMapperFactory.create();
+        var manifest = Files.write(root.resolve("release.json"), mapper.writeValueAsBytes(deployment));
+
+        var roles = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
+        assertThat(roles.selectedOssPartition().orElseThrow().acceptance()).isEqualTo(accepted);
+        assertThat(roles.selectedOssPolicy(java.util.stream.Stream.empty())).isPresent();
+        assertThat(roles.policy(Optional.empty())).isEmpty();
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, manifest, fixture.worker))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+    }
+
     private static final class EvidenceFixture {
         private final Path directory;
         private final TrustedReleaseEvidence.Release release;
