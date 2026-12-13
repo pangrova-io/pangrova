@@ -1,6 +1,9 @@
 package org.pangrova.coordinator.query.statement;
 
 import com.google.protobuf.ByteString;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsParameters;
+import com.sun.net.httpserver.HttpsServer;
 import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
@@ -21,7 +24,9 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationIssued;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
@@ -31,11 +36,14 @@ import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.transport.http.tls.PemMutualTls;
 
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.Instant;
@@ -44,6 +52,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -94,6 +103,78 @@ class LanceFinalizationSequenceTest {
                 HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS).build(), "test-auth",
                 (session, dispatch) -> { throw new AssertionError("No contact expected"); }, Clock.systemUTC()))
                 .hasMessageContaining("nonredirecting");
+    }
+
+    @Test
+    void truncatedObserverResponseReopensOnlyTheOriginalReplyOverMutualTls() throws Exception {
+        var fixture = new Fixture(false, false);
+        var context = PemMutualTls.context(Path.of("src/test/resources/tls/localhost-cert.pem"),
+                Path.of("src/test/resources/tls/localhost-key.pem"),
+                Path.of("src/test/resources/tls/localhost-cert.pem"));
+        var server = HttpsServer.create(new InetSocketAddress("localhost", 0), 0);
+        server.setHttpsConfigurator(new HttpsConfigurator(context) {
+            @Override public void configure(HttpsParameters parameters) {
+                var tls = context.getDefaultSSLParameters();
+                tls.setNeedClientAuth(true);
+                parameters.setSSLParameters(tls);
+            }
+        });
+        var submitted = new AtomicInteger();
+        var reopened = new AtomicInteger();
+        var endpoint = URI.create("https://localhost:" + server.getAddress().getPort() + LanceCompactionFinalCommand.PATH);
+        var dispatch = transportDispatch(fixture.observer, endpoint);
+        var issuance = transportIssuance(Role.OBSERVER, endpoint);
+        var exact = LanceCompactionFinalCommand.from(Role.OBSERVER, issuance);
+        var proof = new LanceCompactionFinalJoin(exact.invocationId(), REQUEST, dispatch.lease().target(),
+                new LanceCompactionFinalJoin.PhysicalReads(8, 8, 1, 0, 0), outcome(Role.OBSERVER));
+        var frame = LanceCompactionFinalReply.encode(proof);
+        server.createContext(LanceCompactionFinalCommand.PATH, exchange -> {
+            try (exchange) {
+                assertThat(LanceCompactionFinalCommand.decode(exchange.getRequestBody())).isEqualTo(exact);
+                exchange.getResponseHeaders().set("Content-Type", "application/json");
+                if (exchange.getRequestURI().getPath().endsWith(LanceCompactionFinalCommand.REPLY_SUFFIX)) {
+                    reopened.incrementAndGet();
+                    exchange.sendResponseHeaders(200, frame.size());
+                    frame.writeTo(exchange.getResponseBody());
+                } else {
+                    submitted.incrementAndGet();
+                    exchange.sendResponseHeaders(200, frame.size());
+                    exchange.getResponseBody().write('{');
+                    exchange.getResponseBody().flush();
+                    // End the connection before the body promised by Content-Length arrives.
+                }
+            }
+        });
+        server.start();
+        try {
+            var client = new LanceFinalizationPrivateClient(HttpClient.newBuilder().sslContext(context).build(),
+                    "test-auth", (tls, assigned) -> {
+                        assertThat(tls.getPeerCertificates()).isNotEmpty();
+                        return assigned.lease().target();
+                    }, Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
+            assertThat(client.execute(dispatch, issuance).joined()).isEqualTo(proof);
+            assertThat(submitted).hasValue(1);
+            assertThat(reopened).hasValue(1);
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    private static FinalizationDispatch transportDispatch(FinalizationDispatch original, URI endpoint) {
+        var prior = original.lease();
+        var owner = new ExecutionAnchor(RUN.toString(), "coordinator", "incarnation", 5, Instant.EPOCH,
+                Instant.ofEpochSecond(30));
+        var lease = new LanceCompactionFinalWorkerLease(owner, 1, 10_000, prior.producer(), prior.observer(),
+                prior.role(), prior.readBytes(), prior.memoryBytes());
+        return new FinalizationDispatch(original.admission(), original.reservation(), original.request(),
+                original.profile(), lease, endpoint, original.originalProducer());
+    }
+
+    private static SourcePrepareInvocation transportIssuance(Role role, URI endpoint) {
+        var original = invocation(role);
+        return new SourcePrepareInvocation(original.executionId(), original.fingerprint(), original.invocationId(),
+                LanceCompactionFinalCommand.pageIndex(role), LanceCompactionFinalCommand.afterPath(role),
+                endpoint.toASCIIString(), original.requestSha256());
     }
 
     private static final class Fixture {
