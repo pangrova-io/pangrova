@@ -29,7 +29,6 @@ sealed interface QueryJobCommand {
     String TIMEOUT = "--query-job-timeout";
     String OUTPUT = "--query-job-output";
     Set<String> OPTIONS = Set.of(ACTION, RECEIPT, TARGET, TIMEOUT, OUTPUT);
-    int MAX_SQL_BYTES = 8 * 1024 * 1024;
     Duration DEFAULT_STATUS_TIMEOUT = Duration.ofSeconds(30);
 
     Object execute(PangrovaRestClient client) throws IOException;
@@ -47,10 +46,12 @@ sealed interface QueryJobCommand {
         Path receipt = LocalReceiptStore.absoluteFile(Path.of(required(params, RECEIPT)));
         return switch (action) {
             case "submit" -> {
-                requireOnly(params, "--file", "--catalog", "--schema", "--sql-session-id",
+                requireOnly(params, "--file", "--parameters-file", "--catalog", "--schema", "--sql-session-id",
                         "--sql-session-revision", "--idempotency-key");
                 var sql = LocalReceiptStore.absoluteFile(Path.of(required(params, "--file")));
-                yield new Submit(sql, receipt, defaults, PangrovaCli.parseSelectedSession(params));
+                var values = params.containsKey("--parameters-file")
+                        ? LocalReceiptStore.absoluteFile(Path.of(required(params, "--parameters-file"))) : null;
+                yield new Submit(sql, values, receipt, defaults, PangrovaCli.parseSelectedSession(params));
             }
             case "status" -> {
                 requireOnly(params, TIMEOUT);
@@ -146,7 +147,7 @@ sealed interface QueryJobCommand {
                 : requireFinished(observation.await(query, QueryWaitTarget.DRAINED));
     }
 
-    record Submit(Path sqlFile, Path receipt, Map<String, String> properties,
+    record Submit(Path sqlFile, Path parameters, Path receipt, Map<String, String> properties,
             PangrovaCli.SelectedSession selected) implements QueryJobCommand {
         public Submit {
             properties = Map.copyOf(properties);
@@ -155,8 +156,10 @@ sealed interface QueryJobCommand {
         @Override
         public Map<String, Object> execute(PangrovaRestClient client) throws IOException {
             LocalReceiptStore.requireDistinct(sqlFile, receipt, LocalReceiptStore.lockPath(receipt));
-            String sql = LocalReceiptStore.readExact(sqlFile, MAX_SQL_BYTES);
-            if (sql.isBlank()) throw new IllegalArgumentException("SQL file must not be blank");
+            if (parameters != null) {
+                LocalReceiptStore.requireDistinct(parameters, receipt, LocalReceiptStore.lockPath(receipt));
+            }
+            String sql = SqlBatchInput.read(sqlFile, parameters);
             try (var store = new LocalReceiptStore(receipt, QueryJobReceipt.MAX_BYTES)) {
                 // Force an unconfirmed marker before the one-shot non-idempotent submission.
                 // An existing name, even an unconfirmed marker, must never silently submit again.

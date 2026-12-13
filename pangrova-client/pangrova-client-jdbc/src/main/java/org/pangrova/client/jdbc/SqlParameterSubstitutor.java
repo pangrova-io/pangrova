@@ -1,9 +1,8 @@
 package org.pangrova.client.jdbc;
 
-import org.pangrova.common.text.SqlNumericLiterals;
+import org.pangrova.client.http.SqlParameters;
+import org.pangrova.common.text.SqlText;
 
-import java.math.BigDecimal;
-import java.math.BigInteger;
 import java.sql.Date;
 import java.sql.SQLException;
 import java.sql.Time;
@@ -15,16 +14,14 @@ import java.time.LocalTime;
 import java.time.OffsetDateTime;
 import java.time.OffsetTime;
 import java.time.ZonedDateTime;
-import java.util.HexFormat;
 import java.util.Map;
-import java.util.UUID;
 
 /**
  * Inlines bound parameter values into SQL text with SQL-safe escaping.
  * Package-private helper extracted from {@link PangrovaPreparedStatement}.
  *
  * <p>Parameter markers ({@code ?}) outside of comments, single-quoted string
- * literals, and double-quoted identifiers are replaced positionally with the
+ * literals, and quoted identifiers are replaced positionally with the
  * literal form of the bound value.</p>
  */
 final class SqlParameterSubstitutor {
@@ -44,35 +41,22 @@ final class SqlParameterSubstitutor {
         if (parameters.isEmpty() && !sql.contains("?")) {
             return sql;
         }
-        SqlTextScanner scanner = new SqlTextScanner(sql);
-        StringBuilder result = new StringBuilder(sql.length() + parameters.size() * LITERAL_SIZE_ESTIMATE);
-        int paramIndex = 1;
-        while (scanner.hasMoreText()) {
-            result.append(scanner.nextSegment());
-            if (scanner.foundParameterMarker()) {
-                if (!parameters.containsKey(paramIndex)) {
-                    throw new SQLException("Parameter " + paramIndex + " not set");
-                }
-                result.append(toLiteral(parameters.get(paramIndex)));
-                paramIndex++;
-            }
+        var result = new StringBuilder(sql.length() + parameters.size() * LITERAL_SIZE_ESTIMATE);
+        int start = 0;
+        int index = 1;
+        for (int marker; (marker = SqlText.nextParameterMarker(sql, start)) >= 0; start = marker + 1) {
+            if (!parameters.containsKey(index)) throw new SQLException("Parameter " + index + " not set", "07001");
+            result.append(sql, start, marker);
+            SqlParameters.appendLiteral(result, sql, marker, toLiteral(parameters.get(index++)));
         }
-        return result.toString();
+        if (parameters.size() != index - 1) throw new SQLException("Too many SQL parameters", "07001");
+        return result.append(sql, start, sql.length()).toString();
     }
 
-    /**
-     * Counts the number of parameter placeholders in a SQL string,
-     * ignoring question marks inside comments, single-quoted string literals,
-     * and double-quoted identifiers.
-     */
     static int countPlaceholders(String sql) {
-        SqlTextScanner scanner = new SqlTextScanner(sql);
         int count = 0;
-        while (scanner.hasMoreText()) {
-            scanner.nextSegment();
-            if (scanner.foundParameterMarker()) {
-                count++;
-            }
+        for (int i = SqlText.nextParameterMarker(sql, 0); i >= 0; i = SqlText.nextParameterMarker(sql, i + 1)) {
+            count++;
         }
         return count;
     }
@@ -96,55 +80,17 @@ final class SqlParameterSubstitutor {
         if (value instanceof JdbcArrayParameter array) {
             return array.render(SqlParameterSubstitutor::toLiteral);
         }
-        if (value instanceof byte[] bytes) {
-            return "X'" + HexFormat.of().formatHex(bytes) + "'";
-        }
-        if (value instanceof UUID uuid) {
-            return "UUID '" + uuid + "'";
-        }
-        if (value instanceof Boolean b) {
-            return b ? "TRUE" : "FALSE";
-        }
-        if (value instanceof Number number) {
-            return toNumericLiteral(number);
-        }
-        if (value instanceof String s) {
-            return "'" + s.replace("'", "''") + "'";
+        if (value instanceof Number || value instanceof byte[] || value instanceof String
+                || value instanceof Boolean || value instanceof java.util.UUID) {
+            try {
+                return SqlParameters.literal(value);
+            } catch (ArithmeticException invalid) {
+                throw new SQLException(invalid.getMessage(), "22003", invalid);
+            } catch (IllegalArgumentException unsupported) {
+                throw new SQLException(unsupported.getMessage(), "07006", unsupported);
+            }
         }
         return toTemporalLiteral(value);
-    }
-
-    private static String toNumericLiteral(Number value) throws SQLException {
-        Class<?> type = value.getClass();
-        if (type == BigDecimal.class) {
-            return exactDecimalLiteral((BigDecimal) value);
-        }
-        if (type == BigInteger.class) {
-            BigInteger integer = (BigInteger) value;
-            // The canonical parser's integer alternative is signed BIGINT.
-            return integer.bitLength() <= Long.SIZE - 1
-                    ? integer.toString() : exactDecimalLiteral(new BigDecimal(integer));
-        }
-        if (type == Byte.class || type == Short.class || type == Integer.class || type == Long.class) {
-            return value.toString();
-        }
-        if (type == Float.class || type == Double.class) {
-            if (!Double.isFinite(value.doubleValue())) {
-                throw new SQLException("Non-finite numeric parameters have no SQL numeric literal", "22003");
-            }
-            return value.toString();
-        }
-        // Number (including BigDecimal/BigInteger) can be subclassed. Its virtual
-        // rendering methods must never be allowed to produce executable SQL.
-        throw new SQLException("Unsupported numeric parameter type: " + type.getName(), "07006");
-    }
-
-    private static String exactDecimalLiteral(BigDecimal value) throws SQLException {
-        try {
-            return SqlNumericLiterals.decimal(value);
-        } catch (IllegalArgumentException invalid) {
-            throw new SQLException("Decimal parameter exceeds DECIMAL(38) precision or scale", "22003", invalid);
-        }
     }
 
     private static String toTemporalLiteral(Object value) throws SQLException {
@@ -185,115 +131,5 @@ final class SqlParameterSubstitutor {
             throw new SQLException("Invalid temporal parameter", "07006", failure);
         }
         return null;
-    }
-
-    /**
-     * Walks a SQL string segment by segment, where each segment ends at an
-     * unquoted parameter marker ({@code ?}) or at the end of the text.
-     * Comments are copied into segments verbatim; quote state is tracked so
-     * markers inside literals and identifiers are ignored.
-     */
-    private static final class SqlTextScanner {
-
-        private final String sql;
-        private int index;
-        private boolean inSingleQuote;
-        private boolean inDoubleQuote;
-        private boolean markerFound;
-
-        SqlTextScanner(String sql) {
-            this.sql = sql;
-        }
-
-        boolean hasMoreText() {
-            return index < sql.length();
-        }
-
-        boolean foundParameterMarker() {
-            return markerFound;
-        }
-
-        /** Reads text up to (and consuming) the next unquoted '?' marker. */
-        String nextSegment() {
-            StringBuilder segment = new StringBuilder();
-            markerFound = false;
-            while (index < sql.length()) {
-                if (appendCommentIfPresent(segment)) {
-                    continue;
-                }
-                char c = sql.charAt(index);
-                if (c == '\'' && !inDoubleQuote) {
-                    appendSingleQuoteToken(segment);
-                } else if (c == '"' && !inSingleQuote) {
-                    inDoubleQuote = !inDoubleQuote;
-                    segment.append(c);
-                    index++;
-                } else if (isParameterMarker(c)) {
-                    index++;
-                    markerFound = true;
-                    return segment.toString();
-                } else {
-                    segment.append(c);
-                    index++;
-                }
-            }
-            return segment.toString();
-        }
-
-        private boolean isParameterMarker(char c) {
-            return c == '?' && !inSingleQuote && !inDoubleQuote;
-        }
-
-        private boolean appendCommentIfPresent(StringBuilder segment) {
-            boolean outsideQuotes = !inSingleQuote && !inDoubleQuote;
-            char c = sql.charAt(index);
-            if (outsideQuotes && c == '-' && nextCharIs('-')) {
-                appendLineComment(segment);
-                return true;
-            }
-            if (outsideQuotes && c == '/' && nextCharIs('*')) {
-                appendBlockComment(segment);
-                return true;
-            }
-            return false;
-        }
-
-        private boolean nextCharIs(char expected) {
-            return index + 1 < sql.length() && sql.charAt(index + 1) == expected;
-        }
-
-        /** Appends a single-quote char, treating '' inside a literal as an escape. */
-        private void appendSingleQuoteToken(StringBuilder segment) {
-            if (inSingleQuote && nextCharIs('\'')) {
-                segment.append("''");
-                index += 2;
-                return;
-            }
-            inSingleQuote = !inSingleQuote;
-            segment.append('\'');
-            index++;
-        }
-
-        private void appendLineComment(StringBuilder segment) {
-            int newline = sql.indexOf('\n', index);
-            if (newline < 0) {
-                segment.append(sql, index, sql.length());
-                index = sql.length();
-                return;
-            }
-            segment.append(sql, index, newline + 1);
-            index = newline + 1;
-        }
-
-        private void appendBlockComment(StringBuilder segment) {
-            int end = sql.indexOf("*/", index + 2);
-            if (end < 0) {
-                segment.append(sql, index, sql.length());
-                index = sql.length();
-                return;
-            }
-            segment.append(sql, index, end + 2);
-            index = end + 2;
-        }
     }
 }

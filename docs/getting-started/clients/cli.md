@@ -53,7 +53,8 @@ verification to connect a client.
 | `--catalog-action <list/schemas/tables>` | — | List visible catalogs, schemas or tables via REST |
 | `--catalog-name <name>` | — | Required for `schemas` and `tables` |
 | `--schema-name <name>` | — | Required for `tables` |
-| `--file <path>` | — | Execute one complete SQL statement from a UTF-8 file; failures exit nonzero |
+| `--file <path>` | — | Execute one complete statement from a regular UTF-8 SQL file up to 8 MiB. |
+| `--parameters-file <path>` | — | Bind an ordered JSON array of scalar values to `?` in the SQL file. |
 | `--output <path>` | stdout | Write batch results to a new file; requires `--file` |
 | `--execution-receipt <path>` | — | Write a new JSON execution receipt after consuming results and confirming FINISHED; requires `--file` |
 | `--sql-session-action <open/head/receipt/close>` | — | Execute one standalone durable session lifecycle operation; incompatible with SQL batch options |
@@ -215,6 +216,24 @@ save the receipt with that file. If `complete` is false, supply the returned
 a fresh output path. The `completedCheckpoint` records the stage just
 exported. It cannot start a new export. If the receipt is lost, use the
 same input checkpoint with another new output path.
+
+### Bind values to SQL
+
+For a file containing `SELECT score-? FROM orders WHERE id=?`, save
+`[-3, 42]` in a separate private JSON file. Supply both files together.
+
+```sh
+bin/pangrova-cli.sh --file query.sql --parameters-file values.json
+```
+
+Batch execution, a selected SQL session and detached job submission all
+bind before creating a receipt. The SQL digest covers the submitted text
+including rendered values. Protect SQL logs and parameter files accordingly.
+Markers inside comments, strings or quoted identifiers are ignored.
+Use null, booleans, strings and numbers within the SQL numeric range.
+The values file accepts one array of up to 65,536 scalars. Each input and
+the resulting UTF-8 SQL must fit in 8 MiB. Missing or excess values fail
+locally. Keep inputs separate from result files, receipts and locks.
 
 ### Detached query job lifecycle
 

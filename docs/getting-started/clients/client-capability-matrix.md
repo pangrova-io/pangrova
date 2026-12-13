@@ -40,6 +40,7 @@ path exists.
 | CSV or JSON result encoding | unsupported | unsupported | unsupported | unsupported |
 | Streaming cursor or pagination | yes | partial | partial | yes |
 | Query cancellation | yes | yes | yes | yes |
+| Client-side positional values | yes | yes | JSON scalars | yes |
 | Server-side prepared statements | unsupported | unsupported | unsupported | unsupported |
 | Catalog metadata listing | yes | yes | yes | yes |
 | Training-dataset API | yes | yes | partial | yes |
@@ -69,6 +70,7 @@ declaration or branch.
 | CSV or JSON result encoding | — | — | — | — |
 | Streaming cursor | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:374` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaResultSet.java:401` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:353` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
 | Cancellation | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:268` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:432` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:59` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:287` |
+| Client-side positional values | `SqlParameters.bind` | `PreparedStatement` | `--parameters-file` | `Client.submit(sql, parameters)` |
 | Server-side prepared statements | — | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | — | — |
 | Catalog metadata | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:152` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDatabaseMetaData.java:21` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/CatalogMetadataCommand.java:18` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:485` |
 | Training datasets | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:91` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetMetadataCommand.java` and `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py` |

@@ -1025,6 +1025,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     "--result-tls-private-key", clientIdentity.privateKey().toString()));
     }
 
+    void verifyInstalledSqlBinding(Path python, String sql) throws Exception {
+        verifyInstalledClient(python, "parameterized_sql.py", "Python bound query=.+ value=45", sql);
+    }
+
     void verifyInstalledServerInfo(Path python, String version) throws Exception {
         verifyInstalledClient(python, "server_info.py", "Server Python build=" + java.util.regex.Pattern.quote(version)
                 + " api=2 minimum=2", version);
@@ -1081,6 +1085,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout,
             Map<String, String> properties) throws Exception {
+        return executeSql(sql, expectedProtocol, queryTimeout, properties, null);
+    }
+
+    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout,
+            Map<String, String> properties, List<?> parameters) throws Exception {
         String suffix = UUID.randomUUID().toString();
         Path source = privateFile("query-" + suffix, ".sql");
         Path output = workspace.resolve("query-" + suffix + ".out");
@@ -1089,6 +1098,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         Files.writeString(source, sql, StandardCharsets.UTF_8);
         var command = cliCommand();
         command.addAll(List.of("--query-timeout", queryTimeout.toSeconds() + "s"));
+        if (parameters != null) {
+            Path file = privateFile("parameters-" + suffix, ".json");
+            Files.writeString(file, JsonMapperFactory.writer().writeValueAsString(parameters), StandardCharsets.UTF_8);
+            command.addAll(List.of("--parameters-file", file.toString()));
+        }
         properties.forEach((key, value) -> command.addAll(List.of("--session-property", key + "=" + value)));
         if (expectedProtocol == ResultProtocol.GRPC_TLS) {
             addResultTls(command);

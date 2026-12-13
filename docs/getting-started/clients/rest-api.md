@@ -190,6 +190,21 @@ starts after submission and measures how long the Coordinator still waits for
 the cohort; it uses the same clock as the stage transitions and reports whether
 the cohort acknowledged successfully.
 
+### Bind positional values with the Java HTTP SDK
+
+```java
+var query = client.beginQuery("SELECT score-? FROM orders WHERE id=?",
+        java.util.List.of(-3, 42), java.util.Map.of());
+```
+
+The Java client renders values before submission. Other operations such as
+`beginSessionQuery` can take the SQL returned by `SqlParameters.bind(sql, values)`.
+Supply one value per unquoted `?` outside comments. Supported values include
+null, strings, booleans, byte arrays, UUIDs, boxed primitive numbers,
+`BigInteger` and `BigDecimal` within SQL precision and scale. Non-finite
+numbers and custom numeric classes are refused. Keep identifiers in the
+template and treat submitted SQL as containing the actual values.
+
 ### Submit a Query
 
 Request:

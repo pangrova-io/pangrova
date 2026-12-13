@@ -138,6 +138,11 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 SqlSessionIdempotencyKeys.requireValid(idempotencyKey));
     }
 
+    /** Binds positional values locally before selecting the query owner. */
+    public QueryExecution beginQuery(String sql, List<?> parameters, Map<String, String> sessionProperties) {
+        return beginQuery(SqlParameters.bind(sql, parameters), sessionProperties);
+    }
+
     @Override
     public QueryExecution beginQuery(String sql, Map<String, String> sessionProperties) {
         var selection = routing.current();

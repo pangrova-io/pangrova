@@ -96,7 +96,7 @@ public final class PangrovaCli {
         out.println("SQL defaults: --catalog --schema --session-property name=value (repeatable)");
         out.println("Server discovery: --server-action info");
         out.println("Catalog metadata: --catalog-action list|schemas|tables --catalog-name --schema-name");
-        out.println("Batch: --file --output --execution-receipt");
+        out.println("Batch: --file --parameters-file --output --execution-receipt");
         out.println("History: --dataset-action history-source --dataset-stream NAME");
         out.println("  history-enroll|history-export --dataset-history-request FILE");
         out.println("  history-export --dataset-output FILE [--dataset-checkpoint TOKEN]");
@@ -286,8 +286,7 @@ public final class PangrovaCli {
         var files = batch.files();
         var selected = batch.selectedSession();
         try {
-            String sql = Files.readString(files.file(), StandardCharsets.UTF_8);
-            if (sql.isBlank()) throw new IllegalArgumentException("SQL file must not be blank");
+            String sql = SqlBatchInput.read(files.file(), files.parameters());
             if (files.receipt() != null && Files.exists(files.receipt())) {
                 throw new IllegalArgumentException("Execution receipt already exists");
             }
@@ -401,7 +400,8 @@ public final class PangrovaCli {
         var selected = parseSelectedSession(params);
         if (!params.containsKey("--file")) return new InteractiveRun();
         return new BatchRun(new BatchFiles(materialPath(params.get("--file")), materialPath(params.get("--output")),
-                materialPath(params.get("--execution-receipt"))), selected);
+                materialPath(params.get("--execution-receipt")), materialPath(params.get("--parameters-file"))),
+                selected);
     }
 
     static SelectedSession parseSelectedSession(java.util.Map<String, String> params) {
@@ -583,7 +583,8 @@ public final class PangrovaCli {
                 "--token", "--token-env", "--user", "--password", "--password-env", "--ssl", "--ssl-trust-store",
                 "--ssl-trust-store-password",
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
-                "--file", "--output", "--execution-receipt", "--sql-session-id", "--sql-session-revision",
+                "--file", "--parameters-file", "--output", "--execution-receipt",
+                "--sql-session-id", "--sql-session-revision",
                 "--idempotency-key", "--sql-session-action", "--sql-session-lifetime-ms", "--query-id",
                 "--timezone", "--locale", "--connect-timeout", "--request-timeout"));
         allowed.addAll(LineageCommand.OPTIONS);
@@ -616,10 +617,11 @@ public final class PangrovaCli {
             }
         }
         if (!params.containsKey("--file") && (params.containsKey("--output")
-                || params.containsKey("--execution-receipt"))) {
-            throw new IllegalArgumentException("Batch output and receipt require --file");
+                || params.containsKey("--execution-receipt") || params.containsKey("--parameters-file"))) {
+            throw new IllegalArgumentException("Batch parameters, output and receipt require --file");
         }
-        for (String option : java.util.List.of("--file", "--output", "--execution-receipt", "--schema", "--catalog")) {
+        for (String option : java.util.List.of("--file", "--parameters-file", "--output", "--execution-receipt",
+                "--schema", "--catalog")) {
             if (params.containsKey(option) && params.get(option).isBlank()) {
                 throw new IllegalArgumentException("CLI option must not be blank: " + option);
             }
@@ -745,13 +747,14 @@ public final class PangrovaCli {
     record SelectedSession(SqlSessionSelection selection, String idempotencyKey) {}
 
     /** File identities are checked before any SQL submission can have side effects. */
-    record BatchFiles(Path file, Path output, Path receipt) {
+    record BatchFiles(Path file, Path output, Path receipt, Path parameters) {
         BatchFiles {
             java.util.Objects.requireNonNull(file, "SQL batch input");
             var paths = new java.util.HashSet<Path>();
-            for (Path path : new Path[]{file, output, receipt}) {
+            for (Path path : new Path[]{file, output, receipt, parameters}) {
                 if (path != null && !paths.add(path.toAbsolutePath().normalize())) {
-                    throw new IllegalArgumentException("SQL input, output and receipt must use distinct paths");
+                    throw new IllegalArgumentException(
+                            "SQL input, parameters, output and receipt must use distinct paths");
                 }
             }
         }

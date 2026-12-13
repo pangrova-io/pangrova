@@ -79,6 +79,43 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void bindsPositionalValuesAcrossClientsAndReadsTheSeededScore() throws Exception {
+        String sql = "SELECT score-? AS adjusted FROM " + orders + " WHERE id=? AND ? = 'a''?--' /* ? */";
+        var parameters = List.of(-3, 42, "a'?--");
+        long deadline = System.currentTimeMillis() + Duration.ofMinutes(1).toMillis();
+        String queryId;
+        try (var http = processes.coordinatorClientBuilder().build();
+                var jdbc = processes.openJdbc();
+                var statement = jdbc.prepareStatement(sql)) {
+            var read = http.beginQuery(sql, parameters, Map.of());
+            queryId = read.submission().queryId();
+            try (var cursor = http.openResult(ProcessQueryResults.awaitResult(read, deadline), deadline)) {
+                assertThat(cursor.next()).isTrue();
+                assertThat(cursor.value(0)).isEqualTo(45L);
+                assertThat(cursor.next()).isFalse();
+            }
+            assertThat(awaitPhysicalDrain(read, deadline).state()).isEqualTo("FINISHED");
+            assertThat(statement.getParameterMetaData().getParameterCount()).isEqualTo(3);
+            statement.setInt(1, -3);
+            statement.setInt(2, 42);
+            statement.setString(3, "a'?--");
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getLong(1)).isEqualTo(45L);
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        var cli = processes.requireSuccessfulExecution(
+                processes.executeSql(sql, ResultProtocol.GRPC_TLS, Duration.ofMinutes(1), Map.of(), parameters),
+                ResultDisposition.STREAM, ResultProtocol.GRPC_TLS);
+        assertThat(outputRows(cli.output())).containsExactly(List.of("45"));
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) processes.verifyInstalledSqlBinding(java.nio.file.Path.of(python), sql);
+        org.slf4j.LoggerFactory.getLogger(IndependentLocalProcessesE2ETest.class)
+                .info("Bound score HTTP={} CLI={} table={} expected=45", queryId, cli.queryId(), orders);
+    }
+
+    @Test
     void twoWorkerShuffleAndGracefulWorkerRestartUseRealProcesses() throws Exception {
         try {
             exerciseTwoWorkerAndRestart();
@@ -217,7 +254,7 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
         assertThat(processes.status(queryId).state()).isEqualTo("FINISHED");
     }
 
-    private static void assertExactRows(String output) {
+    private static List<List<String>> outputRows(String output) {
         List<List<String>> rows = new ArrayList<>();
         boolean headerSeen = false;
         for (String line : output.split("\\R")) {
@@ -231,6 +268,11 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
                     .map(String::trim).toList();
             rows.add(values);
         }
+        return rows;
+    }
+
+    private static void assertExactRows(String output) {
+        var rows = outputRows(output);
         assertThat(output).contains("10 rows");
         assertThat(rows).hasSize(10);
         for (int index = 0; index < 10; index++) {

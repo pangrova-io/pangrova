@@ -51,6 +51,24 @@ class CliQueryJobTest {
     private static final String LONG_VALUE = "warehouse".repeat(20);
 
     @Test
+    void jobIntentAndRequestUseBoundValuesOnlyAfterSuccessfulValidation(@TempDir Path directory)
+            throws Exception {
+        Path template = Files.writeString(directory.resolve("template.sql"), "SELECT ?");
+        Path values = Files.writeString(directory.resolve("values.json"), "[]");
+        Path receipt = directory.resolve("job.json");
+        try (var fixture = new Fixture(receipt)) {
+            String[] options = {"--file", template.toString(), "--parameters-file", values.toString()};
+            assertThat(process(fixture, directory, receipt, "submit", options).exit()).isNotZero();
+            assertThat(receipt).doesNotExist();
+            Files.writeString(values, "[1]");
+            var submitted = process(fixture, directory, receipt, "submit", options);
+            assertThat(submitted.exit()).as(submitted.stderr()).isZero();
+            assertThat(json(Files.readString(receipt)).get("sql_sha256").textValue())
+                    .isEqualTo(Sha256Digests.sha256Hex(SQL));
+        }
+    }
+
+    @Test
     void crossProcessSubmitObservationCancelAndDrainRetainTheSameOwnerReceipt(@TempDir Path directory)
             throws Exception {
         Path sql = sql(directory);

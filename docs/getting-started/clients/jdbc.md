@@ -241,6 +241,12 @@ The original column ordinal is preserved before applying the JDBC column pattern
 
 ### Prepared Parameter Admission
 
+Metadata and execution count the same positional markers. Single-quoted
+strings, double-quoted and backtick identifiers, doubled delimiters and SQL
+comments preserve literal question marks. A line comment ends at CR or LF.
+A negative parameter in `score-?` remains a subtraction when rendered.
+
+
 Supported prepared-statement setters accept only the actual one-based parameter
 markers in the SQL text. Question marks in quoted strings, quoted identifiers,
 and comments are not markers. An invalid index fails immediately with SQLState
