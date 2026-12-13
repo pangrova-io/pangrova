@@ -50,14 +50,7 @@ public final class LanceFinalizationObjectClient {
         var started = requireOriginal(locator, dispatch, identity, Role.OBSERVER);
         var objects = new RemoteObjects(locator, current);
         var original = new FinalPublication(dispatch.reservation(), started, objects, objects::inventory);
-        return new CatalogLanceFinalizationOwner.Observe(() -> {
-            var outputs = original.objects().verifiedOutputs();
-            if (outputs.size() != 2 || !identity.manifestUri().equals(outputs.get(0).uri())
-                    || !identity.transactionUri().equals(outputs.get(1).uri())) {
-                throw new IllegalStateException("Original Lance observer requires the exact verified metadata pair");
-            }
-            return original.verifyMetadata(outputs.get(0), outputs.get(1));
-        });
+        return new CatalogLanceFinalizationOwner.Observe(original::reopenVerifiedMetadata);
     }
 
     private static Instant requireOriginal(LanceCompactionFinalCommand locator, FinalizationDispatch dispatch,

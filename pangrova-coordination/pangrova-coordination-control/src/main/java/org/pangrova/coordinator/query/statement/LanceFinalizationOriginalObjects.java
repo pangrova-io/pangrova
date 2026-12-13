@@ -58,14 +58,8 @@ final class LanceFinalizationOriginalObjects {
 
     private static List<org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt> verified(
             LanceCompactionAuthority.FinalPublication publication) {
-        var identity = publication.identity();
-        var outputs = publication.objects().verifiedOutputs();
-        var manifest = outputs.stream().filter(output -> identity.manifestUri().equals(output.uri()))
-                .findFirst().orElseThrow(() -> new IllegalStateException("Original Lance manifest is not verified"));
-        var transaction = outputs.stream().filter(output -> identity.transactionUri().equals(output.uri()))
-                .findFirst().orElseThrow(() -> new IllegalStateException("Original Lance transaction is not verified"));
-        publication.verifyMetadata(manifest, transaction);
-        return List.of(manifest, transaction);
+        var confirmed = publication.reopenVerifiedMetadata();
+        return List.of(confirmed.manifest(), confirmed.transaction());
     }
 
     private static void requirePair(LanceCompactionAuthority.FinalIdentity identity, List<Output> outputs) {
