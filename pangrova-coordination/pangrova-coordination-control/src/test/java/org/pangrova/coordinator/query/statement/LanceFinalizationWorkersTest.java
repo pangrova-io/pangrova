@@ -7,6 +7,7 @@ import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.scheduler.api.enums.HealthState;
 
@@ -71,6 +72,27 @@ class LanceFinalizationWorkersTest {
         live.set(List.of(producer, worker("observer", "worker-b", PRIVATE_PORT, 2, 3)));
         assertThat(bindings.select()).isEmpty();
         assertThatThrownBy(() -> bindings.requireCurrent(pair)).hasMessageContaining("registered Worker");
+    }
+
+    @Test
+    void recordedPlannerRequiresItsIndependentCohortAndOriginalAdmission() {
+        var planner = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
+        var alternate = worker("other", "worker-b", PRIVATE_PORT, 2, 2);
+        var live = new AtomicReference<>(List.of(planner, alternate));
+        var inventory = Sha256Digests.sha256Hex(planner.capabilityInventory().toByteArray());
+        assertThatThrownBy(() -> LanceRecordedPlanningQualification.fromVerifiedCohorts(
+                java.util.Set.of(LanceFinalizationQualification.COHORT), "a".repeat(64), inventory))
+                .hasMessageContaining("original Lance S3 SDK planning cohort");
+        var qualification = LanceRecordedPlanningQualification.fromVerifiedCohorts(
+                java.util.Set.of(LanceRecordedPlanningQualification.COHORT), "a".repeat(64), inventory);
+        var peers = new LanceRecordedPlanningPeers(List.of(
+                new LanceRecordedPlanningPeers.Enrollment(planner, qualification, "b".repeat(64))), live::get);
+        var original = peers.requireOriginal(planner);
+        assertThat(original.endpoint().toString())
+                .isEqualTo("https://worker-a:8443/v1/task/maintenance/lance-recorded-planning");
+        assertThatThrownBy(() -> peers.requireOriginal(alternate)).hasMessageContaining("no matching");
+        live.set(List.of(worker("planner", "worker-a", PRIVATE_PORT, 1, 3), alternate));
+        assertThatThrownBy(original.requireCurrent()::run).hasMessageContaining("not the active Worker");
     }
 
     private static WorkerInfo worker(String id, String host, int port, long domain, long process) {

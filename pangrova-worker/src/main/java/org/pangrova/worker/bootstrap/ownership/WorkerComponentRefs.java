@@ -78,6 +78,19 @@ public final class WorkerComponentRefs {
         lanceFinalization = java.util.Optional.of(deployment);
     }
 
+    private java.util.Optional<WorkerLanceRecordedPlanningDeployment> lanceRecordedPlanning =
+            java.util.Optional.empty();
+
+    public java.util.Optional<WorkerLanceRecordedPlanningDeployment> lanceRecordedPlanning() {
+        return lanceRecordedPlanning;
+    }
+
+    /** Retains the independently accepted planning role for this Worker process only. */
+    public void installLanceRecordedPlanning(WorkerLanceRecordedPlanningDeployment deployment) {
+        if (lanceRecordedPlanning.isPresent()) throw new IllegalStateException("Lance planner already installed");
+        lanceRecordedPlanning = java.util.Optional.of(deployment);
+    }
+
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;

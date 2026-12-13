@@ -200,6 +200,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Installs the independent authenticated planning role before Worker registration. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedLanceRecordedPlanning(
+            org.pangrova.worker.bootstrap.ownership.WorkerLanceRecordedPlanningDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Lance planning requires the original private Worker deployment");
+            }
+            refs.installLanceRecordedPlanning(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Executes the ordered startup sequence. */
     public void start() {
         lifecycle.beginStart();

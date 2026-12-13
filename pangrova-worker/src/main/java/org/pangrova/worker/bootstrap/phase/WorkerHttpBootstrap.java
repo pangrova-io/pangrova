@@ -106,6 +106,8 @@ public final class WorkerHttpBootstrap {
             try {
                 refs.lanceFinalization().ifPresent(role ->
                         server.installOriginalLanceFinalization(role.endpoint(refs, config.workerId())));
+                refs.lanceRecordedPlanning().ifPresent(role ->
+                        server.installOriginalLancePlanning(role.endpoint(refs)));
             } catch (RuntimeException | Error failure) {
                 try {
                     server.stop();
