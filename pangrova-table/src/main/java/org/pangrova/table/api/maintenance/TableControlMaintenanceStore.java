@@ -72,6 +72,13 @@ public interface TableControlMaintenanceStore {
                 .map(run -> new WorkerCompactionStatus(run, Optional.empty()));
     }
 
+    /** Exact page evidence for recovery routing only; it cannot authorize publication or retirement. */
+    default boolean hasWorkerCompactionPage(UUID tableId, String tenant, UUID runId) {
+        return findWorkerCompactionStatus(tableId, tenant, Optional.of(runId))
+                .flatMap(status -> status.observation().flatMap(WorkerCompactionStatus.Observation::latestPage))
+                .isPresent();
+    }
+
     Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation);
 
     /**

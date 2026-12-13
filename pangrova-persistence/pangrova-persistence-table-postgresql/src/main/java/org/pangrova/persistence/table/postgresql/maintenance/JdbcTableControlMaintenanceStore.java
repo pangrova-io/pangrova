@@ -484,6 +484,33 @@ public final class JdbcTableControlMaintenanceStore implements TableControlMaint
     }
 
     @Override
+    public boolean hasWorkerCompactionPage(UUID tableId, String tenant, UUID runId) {
+        try (var conn = dataSource.getConnection()) {
+            conn.setReadOnly(true);
+            conn.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ);
+            conn.setAutoCommit(false);
+            try (var select = conn.prepareStatement(EXACT_WORKER_COMPACTION)) {
+                select.setObject(1, runId);
+                select.setObject(2, tableId);
+                select.setString(3, tenant);
+                boolean original;
+                try (var rows = select.executeQuery()) {
+                    original = rows.next();
+                }
+                // Do not load lease or execution-history diagnostics just to choose the recovery route.
+                boolean observed = original && JdbcWorkerCompactionObservation.page(conn, runId).isPresent();
+                conn.commit();
+                return observed;
+            } catch (SQLException | RuntimeException failure) {
+                JdbcOperations.rollbackAfterFailure(conn, failure);
+                throw failure;
+            }
+        } catch (SQLException failure) {
+            throw new TableControlException("Failed to observe original compaction page for routing", failure);
+        }
+    }
+
+    @Override
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         try (Connection conn = dataSource.getConnection();
              PreparedStatement ps = conn.prepareStatement(LATEST_OPERATION_RUN)) {

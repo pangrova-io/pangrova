@@ -40,7 +40,7 @@ final class JdbcWorkerCompactionObservation {
 
     static WorkerCompactionStatus.Observation read(Connection conn, TableMaintenanceRun original) throws SQLException {
         return new WorkerCompactionStatus.Observation(execution(conn, original), lease(conn, original),
-                page(conn, original));
+                page(conn, original.runId()));
     }
 
     private static ExecutionState execution(Connection conn, TableMaintenanceRun original) throws SQLException {
@@ -81,10 +81,10 @@ final class JdbcWorkerCompactionObservation {
         }
     }
 
-    private static Optional<WorkerCompactionStatus.Page> page(Connection conn, TableMaintenanceRun original)
+    static Optional<WorkerCompactionStatus.Page> page(Connection conn, java.util.UUID runId)
             throws SQLException {
         try (var select = conn.prepareStatement(LATEST_PAGE)) {
-            select.setObject(1, original.runId());
+            select.setObject(1, runId);
             try (var rows = select.executeQuery()) {
                 if (!rows.next()) return Optional.empty();
                 if (rows.getLong("groups") != rows.getLong("group_count")) {

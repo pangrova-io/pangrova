@@ -31,6 +31,7 @@ import java.util.OptionalInt;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -97,6 +98,24 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     @Test
     void preparationSealsOnlyAfterItsExactDurablePredecessor() {
         verifyPreparedPrefix(dataSource);
+    }
+
+    @Test
+    void recoveryRoutingRequiresTheExactIssuedPage() {
+        verifyRecoveryRoutingPage(dataSource);
+    }
+
+    static void verifyRecoveryRoutingPage(DataSource source) {
+        var details = new java.util.HashMap<>(ConnectorMaintenanceRun.admission("tenant", "holder", 1L));
+        details.put("compaction_execution", "WORKER");
+        var page = createPage(source, details);
+        var run = page.cursor().plan().run();
+        var history = new JdbcTableControlMaintenanceStore(source);
+        assertFalse(history.hasWorkerCompactionPage(run.tableId(), "tenant", run.runId()));
+        new JdbcCompactionPageAuthority(source).issue(page);
+        assertTrue(history.hasWorkerCompactionPage(run.tableId(), "tenant", run.runId()));
+        assertFalse(history.hasWorkerCompactionPage(run.tableId(), "different", run.runId()));
+        assertFalse(history.hasWorkerCompactionPage(UUID.randomUUID(), "tenant", run.runId()));
     }
 
     static void verifyPreparedPrefix(DataSource dataSource) {
