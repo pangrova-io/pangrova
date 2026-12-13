@@ -21,6 +21,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Independent read-only evidence reaches the real existing mTLS Worker composition, using test evidence only. */
 class TrustedRealtimeHistoryStartupTest {
@@ -44,8 +45,28 @@ class TrustedRealtimeHistoryStartupTest {
         verifyComposition(root, Optional.of(history), Optional.of(oss));
     }
 
+    @Test
+    void selectedOssStartupRequiresItsOwnVerifiedRole(@TempDir Path root) throws Exception {
+        String cohort = "LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64);
+        var selected = signedFixture(root, TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ, cohort);
+        var blob = signedFixture(root, TrustedReleaseRole.OSS_RETAINED_BLOB_READ, "OSS");
+        var qualification = PangrovaWorkerMain.lanceOssSelectedPartitionProof(selected);
+        assertThat(qualification.cohorts()).containsExactly(cohort);
+        assertThat(qualification.acceptanceSha256()).isEqualTo(selected.acceptance().acceptanceSha256());
+        assertThat(qualification.nativeInventorySha256()).isEqualTo(selected.observedArtifacts().inventorySha256());
+        assertThatThrownBy(() -> PangrovaWorkerMain.lanceOssSelectedPartitionProof(blob))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("independent Lance OSS selected");
+        verifyComposition(root, Optional.empty(), Optional.of(blob), Optional.of(selected));
+    }
+
     private static void verifyComposition(Path root, Optional<TrustedReleaseEvidence.VerifiedRole> history,
             Optional<TrustedReleaseEvidence.VerifiedRole> oss) throws Exception {
+        verifyComposition(root, history, oss, Optional.empty());
+    }
+
+    private static void verifyComposition(Path root, Optional<TrustedReleaseEvidence.VerifiedRole> history,
+            Optional<TrustedReleaseEvidence.VerifiedRole> oss,
+            Optional<TrustedReleaseEvidence.VerifiedRole> selected) throws Exception {
         Path plugins = Files.createDirectory(root.resolve("plugins"));
         try (var ca = new TestTlsAuthority(root)) {
             var identity = ca.issue("worker", "worker.example.test", false);
@@ -63,7 +84,8 @@ class TrustedRealtimeHistoryStartupTest {
                     new LoggingAuditEventWriter());
             try {
                 PangrovaWorkerMain.installConfiguredRoles(configuration, bootstrap, Optional.empty(),
-                        Optional.empty(), history, oss);
+                        Optional.empty(), history, oss, TrustedOfficialIndexWorkerRelease.unavailable(),
+                        Optional.empty(), Optional.empty(), selected);
                 assertThat(bootstrap.catalogResourceResolver()).isInstanceOf(WorkerCatalogRuntime.class);
             } finally {
                 bootstrap.shutdown();

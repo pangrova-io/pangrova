@@ -151,7 +151,7 @@ public final class PangrovaWorkerMain {
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssAcceptance) {
-        var selectedOss = selectedOssAcceptance.map(TrustedReleaseEvidence.VerifiedRole::lanceOssSelectedPartition);
+        var selectedOss = selectedOssAcceptance.map(PangrovaWorkerMain::lanceOssSelectedPartitionProof);
         var exactStage = exactStageAcceptance.map(verified -> new ExactStagePreparationQualification(
                 verified.exactStageBackendSha256(), verified.acceptance().acceptanceSha256(),
                 verified.observedArtifacts().inventorySha256()));
@@ -177,6 +177,17 @@ public final class PangrovaWorkerMain {
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
         selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
         if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
+    }
+
+    /** Maps only independent verified OSS selected evidence to the existing Worker admission. */
+    static org.pangrova.protocol.catalog.LanceOssSelectedReadQualification lanceOssSelectedPartitionProof(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ) {
+            throw new IllegalArgumentException("Expected independent Lance OSS selected partition acceptance");
+        }
+        return new org.pangrova.protocol.catalog.LanceOssSelectedReadQualification(
+                acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     static org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalReadQualification(
