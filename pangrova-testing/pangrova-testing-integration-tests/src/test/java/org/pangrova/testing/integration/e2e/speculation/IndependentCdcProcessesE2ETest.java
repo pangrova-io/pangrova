@@ -180,7 +180,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             assertThat(payload(processes)).contains("cdc-visible");
             long before = icebergSnapshotCount(processes);
 
-            rejectJournalCompletion(processes);
+            CdcJournalCompletionFault.rejectJournalCompletion(processes);
             producer.send(new ProducerRecord<>(topic, null, "{\"op\":\"u\","
                     + "\"before\":{\"id\":42,\"payload\":\"cdc-visible\"},"
                     + "\"after\":{\"id\":42,\"payload\":\"cdc-updated\"}}")).get(30, TimeUnit.SECONDS);
@@ -198,7 +198,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
                             && delivery.report().writeResult() != null
                             && !delivery.report().writeResult().commitFragments().isEmpty());
             processes.switchToMaintenanceOnly();
-            dropCompletionTrigger(processes);
+            CdcJournalCompletionFault.dropCompletionTrigger(processes);
             awaitPublication(processes, 2);
             assertThat(receiptFingerprint(processes, "COMMITTED", 2, 2)).isEqualTo(fingerprint);
 
@@ -531,7 +531,7 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
             }
 
             if (streamingOnly) {
-                rejectJournalCompletion(processes);
+                CdcJournalCompletionFault.rejectJournalCompletion(processes);
             }
             var update = new ProducerRecord<String, String>(topic, null, "{\"op\":\"u\","
                     + "\"before\":{\"id\":42,\"payload\":\"cdc-visible\"},"
@@ -856,26 +856,6 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void rejectJournalCompletion(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("""
-                    CREATE FUNCTION reject_cdc_journal_completion() RETURNS trigger LANGUAGE plpgsql AS $$
-                    BEGIN
-                        IF NEW.cdc_stream_id = 'orders_stream' AND NEW.state = 'COMMITTED' THEN
-                            RAISE EXCEPTION 'injected failure after CDC catalog publication';
-                        END IF;
-                        RETURN NEW;
-                    END;
-                    $$
-                    """);
-            statement.execute("""
-                    CREATE TRIGGER reject_cdc_journal_completion BEFORE UPDATE ON write_commit_journal
-                    FOR EACH ROW EXECUTE FUNCTION reject_cdc_journal_completion()
-                    """);
-        }
-    }
-
     private static void verifyMaintenanceRecovery(IndependentLocalProcesses processes) throws Exception {
         await("Paimon UPDATE visible while journal completion is unavailable").atMost(Duration.ofSeconds(45))
                 .until(() -> receiptFingerprint(processes, "PENDING", 2, 1) != null
@@ -884,19 +864,12 @@ class IndependentCdcProcessesE2ETest extends ContainerTestBase {
         long snapshot = paimonSnapshot(processes);
         processes.stopCoordinator();
         assertThat(receiptFingerprint(processes, "PENDING", 2, 1)).isEqualTo(fingerprint);
-        dropCompletionTrigger(processes);
+        CdcJournalCompletionFault.dropCompletionTrigger(processes);
         processes.startMaintenanceOnly();
         awaitPublication(processes, 2);
         assertThat(receiptFingerprint(processes, "COMMITTED", 2, 2)).isEqualTo(fingerprint);
         assertThat(paimonSnapshot(processes)).isEqualTo(snapshot);
         assertThat(paimonPayloads(processes)).containsExactly("cdc-updated");
-    }
-
-    private static void dropCompletionTrigger(IndependentLocalProcesses processes) throws SQLException {
-        try (var connection = processes.metadataDataSource().getConnection();
-                var statement = connection.createStatement()) {
-            statement.execute("DROP TRIGGER reject_cdc_journal_completion ON write_commit_journal");
-        }
     }
 
     /** Compact receipts outlive the redo row. Verify the exact batch and its independently acknowledged offset. */

@@ -71,6 +71,13 @@ ordinary ingestion Worker needs no history grant. Omit the realtime options
 to leave these grants disabled. A missing proof file, duplicate role, or
 artifact mismatch stops startup.
 
+On failover, journal recovery starts after the Coordinator can receive
+authenticated Worker callbacks. A committed shard whose journal entry
+is still pending must be reopened at its recorded version and writer epoch.
+The successor checks the original evidence before acknowledging the Kafka
+offset. While that evidence remains unresolved, the stream cannot admit
+another batch.
+
 When a batch finds incompatible target kinds, the Coordinator records
 `FAILED` on that stream revision before allocating a write. The committed
 offset stays unchanged. Correct the stream settings or the destination

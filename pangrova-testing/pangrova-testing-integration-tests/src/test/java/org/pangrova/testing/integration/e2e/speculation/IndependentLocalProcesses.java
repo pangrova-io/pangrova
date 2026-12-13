@@ -13,6 +13,7 @@ import org.pangrova.config.constants.ConnectorOptions;
 import org.pangrova.config.enums.ShuffleMode;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
+import org.pangrova.server.coordinator.bootstrap.RealtimeEventQualificationMain;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
@@ -90,7 +91,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean tlsClosed;
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
-    private List<String> datasetReleaseArguments = List.of();
+    private List<String> coordinatorReleaseArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
     private String artifactRoot;
@@ -296,6 +297,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void enrollOrdinaryWorkers() throws Exception {
+        enrollOrdinaryWorkers(false);
+    }
+
+    void enrollRealtimeEventWorkers() throws Exception {
+        enrollOrdinaryWorkers(true);
+    }
+
+    private void enrollOrdinaryWorkers(boolean qualifyRealtimeEvents) throws Exception {
         var peers = new LinkedHashMap<String, org.pangrova.coordination.api.membership.WorkerRegistrationIdentity>();
         for (var worker : workers.entrySet()) {
             requireAlive(worker.getValue());
@@ -317,6 +326,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         reports.setMembershipUnavailable(true);
         try {
             stopCoordinator();
+            if (qualifyRealtimeEvents) configureRealtimeEventProbe();
             JsonMapperFactory.shared().writeValue(ordinaryRoster().toFile(),
                     Map.of("version", 1, "port", ordinaryReceiptPort, "peers", peers));
             launchQueryCoordinator();
@@ -485,6 +495,42 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startMaintenanceOnly();
     }
 
+    private void configureRealtimeEventProbe() throws Exception {
+        var initial = acceptedWorkers.get(workerId(1)).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(initial.capabilityInventory()).toByteArray();
+        var second = acceptedWorkers.get(workerId(2)).request();
+        if (!java.util.Arrays.equals(inventory, CapabilityInventoryCodec.decode(second.capabilityInventory())
+                .toByteArray())) {
+            throw new IllegalStateException("Realtime event Workers have different inventories");
+        }
+        coordinator = null;
+        Path directory = enableCoordinatorQualification(RealtimeEventQualificationMain.class,
+                RealtimeEventQualificationMain.DIRECTORY_PROPERTY, "realtime-events");
+        var registration = Files.write(directory.resolve("registered-worker.pb"), inventory);
+        var probe = new RealtimeEventQualificationMain.Preflight(
+                LocalRuntimeArtifacts.hash(artifacts.roleArtifact("coordinator")),
+                LocalRuntimeArtifacts.hash(artifacts.roleArtifact("worker")), artifacts.nativeSha256(),
+                artifacts.manifestSha256(), LocalRuntimeArtifacts.hash(registration));
+        JsonMapperFactory.shared().writeValue(directory.resolve("preflight.json").toFile(), probe);
+    }
+
+    void useVerifiedRealtimeResults(String createId, String fingerprint, String shard, long version,
+            long writerEpoch, String nativeRequest, String walSha256) throws Exception {
+        Path root = coordinatorQualification.directory();
+        var mapper = JsonMapperFactory.shared();
+        var initialization = Files.write(root.resolve("initialization.json"), mapper.writeValueAsBytes(Map.of(
+                "queryId", createId, "emptyVersion", 1, "acceptedVersion", 2)));
+        var publication = Files.write(root.resolve("frozen-shard.json"), mapper.writeValueAsBytes(Map.of(
+                "commit", fingerprint, "shard", shard, "version", version, "writerEpoch", writerEpoch,
+                "nativeRequest", nativeRequest, "walSha256", walSha256)));
+        coordinatorReleaseArguments = LocalReleaseEvidence.REALTIME.signedArguments(root, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"), "S3",
+                Map.of(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION, initialization,
+                        TrustedReleaseRole.REALTIME_EVENT_PUBLICATION, publication),
+                Files.readAllBytes(root.resolve("registered-worker.pb")));
+        coordinatorQualification = null;
+    }
+
     Path startMixedMaterializationProbe(Map<String, String> snapshots,
             MaterializedDatasetQualificationMain.Probe mode) throws Exception {
         var initial = acceptedWorkers.get(workerId(1)).request();
@@ -520,7 +566,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void restartWithMaterializedAcceptance(String source, Map<TrustedReleaseRole, Path> reports) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
-        datasetReleaseArguments = PhysicalVectorAcceptance.signedArguments(workspace, artifacts, source,
+        coordinatorReleaseArguments = LocalReleaseEvidence.DATASET.signedArguments(workspace, artifacts, source,
                 "ICEBERG:LANCE:PAIMON", reports, inventory);
         coordinatorQualification = null;
         restartQueryCoordinator();
@@ -531,7 +577,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
             List<Long> verified) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
-        datasetReleaseArguments = PhysicalVectorAcceptance.arguments(workspace, artifacts, source, cohort,
+        coordinatorReleaseArguments = PhysicalVectorAcceptance.arguments(workspace, artifacts, source, cohort,
                 manifest, plan, verified, inventory);
         physicalDatasetQualification = false;
         restartQueryCoordinator();
@@ -1101,7 +1147,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", classpath, mainClass, "--config", config.toString()));
-        if ("coordinator".equals(name)) command.addAll(datasetReleaseArguments);
+        if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
@@ -1126,6 +1172,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     private String coordinatorYaml(String role) {
+        boolean realtime = coordinatorReleaseArguments.contains("--realtime-release")
+                || coordinatorQualification != null && coordinatorQualification.launcher()
+                        == RealtimeEventQualificationMain.class;
         boolean originalInputTasks = ordinaryReceiptPort != 0 || (coordinatorQualification != null
                 && coordinatorQualification.launcher()
                         == org.pangrova.server.coordinator.bootstrap.ManagedBlobQualificationMain.class);
@@ -1183,6 +1232,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
                 + (artifactRoot != null && artifactRoot.startsWith("s3://")
                         ? "coordinator.training-dataset.source-read.max-bytes-per-task: 67108864\n" : "")
+                + (realtime ? "coordinator.cdc.event-stage.read.max-bytes-per-task: 67108864\n"
+                        + "coordinator.cdc.event-stage.write.max-bytes-per-task: 67108864\n" : "")
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");

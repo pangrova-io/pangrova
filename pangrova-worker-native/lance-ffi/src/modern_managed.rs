@@ -700,6 +700,9 @@ where
     let handler = handler_for(base.clone(), manifest_location);
     let dataset = DatasetBuilder::from_uri(&reference.dataset_uri)
         .with_version(reference.version)
+        // Lance derives MemWAL generation stores by dropping the injected base
+        // store. Keep the same admitted endpoint and credentials on those opens.
+        .with_store_params(storage.static_params())
         .with_object_store(cache, location, handler)
         .load()
         .await

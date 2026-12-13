@@ -1,0 +1,286 @@
+package org.pangrova.testing.integration.e2e.speculation;
+
+import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.kafka.clients.admin.AdminClient;
+import org.apache.kafka.clients.admin.NewTopic;
+import org.apache.kafka.clients.producer.KafkaProducer;
+import org.apache.kafka.clients.producer.ProducerRecord;
+import org.apache.kafka.common.serialization.StringSerializer;
+import org.pangrova.connector.api.metadata.RealtimeCdcEventSchema;
+import org.pangrova.testing.testkit.ContainerTestBase;
+import org.pangrova.testing.testkit.E2ETest;
+import org.junit.jupiter.api.Test;
+import org.testcontainers.containers.KafkaContainer;
+import org.testcontainers.utility.DockerImageName;
+import org.pangrova.testing.testkit.MinioContainer;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
+
+import java.io.ByteArrayInputStream;
+import java.net.URI;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.sql.SQLException;
+import java.time.Duration;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
+import static org.pangrova.common.client.enums.ResultProtocol.GRPC_TLS;
+
+/** Actual HTTP Worker staging and official MemWAL terminal observation in a versioned warehouse. */
+@E2ETest
+class IndependentRealtimeEventE2ETest extends ContainerTestBase {
+    private static final String BUCKET = "fixture-bucket";
+    private static final String TOPIC = "observed-events";
+    private static final String TABLE = "events_catalog.default.orders";
+
+    private static final String RECORD = """
+            {"schema":{"type":"struct","fields":[
+              {"type":"struct","field":"before","optional":true,"fields":[
+                {"type":"int64","field":"id","optional":false},{"type":"string","field":"payload","optional":true}]},
+              {"type":"struct","field":"after","optional":true,"fields":[
+                {"type":"int64","field":"id","optional":false},{"type":"string","field":"payload","optional":true}]},
+              {"type":"string","field":"op","optional":false},
+              {"type":"struct","field":"source","fields":[{"type":"string","field":"table"}]}]},
+             "payload":{"op":"c","before":null,"after":{"id":42,"payload":"original event"},"source":{"table":"orders"}}}
+            """;
+
+    @Test
+    void publishesTheAdmittedKafkaRecordBeforeAcknowledgingItsOffset() throws Exception {
+        try (var kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.0"));
+                var objects = MinioContainer.create().withExposedPorts(9000)
+                        .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                        .withCommand("server", "/data")) {
+            kafka.start();
+            objects.start();
+            String broker = kafka.getBootstrapServers();
+            var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
+            var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
+            try (var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                        .region(Region.US_EAST_1).credentialsProvider(credentials).build();
+                    var processes = IndependentLocalProcesses.cdc(broker);
+                    var admin = AdminClient.create(Map.of("bootstrap.servers", broker))) {
+                s3.createBucket(request -> request.bucket(BUCKET));
+                s3.putBucketVersioning(request -> request.bucket(BUCKET)
+                        .versioningConfiguration(version -> version.status(BucketVersioningStatus.ENABLED)));
+                admin.createTopics(List.of(new NewTopic(TOPIC, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
+                try {
+                    processes.allowCatalog("events_catalog", "default");
+                    processes.enableOrdinaryWriteReceipts();
+                    processes.startCoordinatorAndFirstWorker();
+                    processes.startSecondWorker();
+                    processes.enrollRealtimeEventWorkers();
+                    String createId = createEvents(processes, endpoint);
+                    CdcJournalCompletionFault.rejectJournalCompletion(processes);
+                    ingest(processes, broker);
+                    await("terminal shard before source acknowledgement").atMost(Duration.ofSeconds(90))
+                            .untilAsserted(() -> verifyReceipt(processes, "PENDING", 0));
+                    var original = verifyReceipt(processes, "PENDING", 0);
+                    String wal = verifyOriginalEvent(s3, original);
+                    processes.useVerifiedRealtimeResults(createId, original.fingerprint(), original.shard(),
+                            original.version(), original.writerEpoch(), original.request(), wal);
+                    processes.restartQueryCoordinatorAfterCrash(() ->
+                            CdcJournalCompletionFault.dropCompletionTrigger(processes));
+                    await("successor confirms the original frozen shard and acknowledges one offset")
+                            .atMost(Duration.ofSeconds(120)).untilAsserted(() ->
+                                    assertThat(verifyReceipt(processes, "COMMITTED", 1)).isEqualTo(original));
+                    assertThat(verifyOriginalEvent(s3, original)).isEqualTo(wal);
+                    await("incompatible target is fenced before allocation").atMost(Duration.ofSeconds(45))
+                            .untilAsserted(() -> verifyRejectedStream(processes));
+                    var unpinned = processes.executeSql("SELECT event_id FROM " + TABLE, GRPC_TLS);
+                    assertThat(unpinned.exitCode()).isNotZero();
+                    assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
+                } catch (Exception | Error failure) {
+                    failure.addSuppressed(new IllegalStateException(
+                            "Realtime event diagnostics at " + processes.retainDiagnostics()));
+                    throw failure;
+                }
+            }
+        }
+    }
+
+    private static String createEvents(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        processes.command("CREATE CATALOG events_catalog WITH ('connector'='lance',"
+                + "'warehouse'='s3://" + BUCKET + "/warehouse',"
+                + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
+                + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')", GRPC_TLS);
+        processes.command("CREATE SCHEMA IF NOT EXISTS events_catalog.default", GRPC_TLS);
+        String columns = RealtimeCdcEventSchema.columns().stream()
+                .map(c -> "\"" + c.name() + "\" " + c.type().name() + (c.nullable() ? "" : " NOT NULL"))
+                .collect(Collectors.joining(", "));
+        var create = processes.command("CREATE TABLE " + TABLE + " (" + columns + ", PRIMARY KEY (event_id))"
+                + " WITH ('cdc.target.kind'='EVENT_TABLE')", GRPC_TLS);
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT b.fingerprint, p.fingerprint, p.inherited_membership, p.base_version,
+                               p.published_version, b.row_count, p.row_count, p.state
+                        FROM managed_source_publications b
+                        JOIN managed_source_publications p ON p.execution_id=b.execution_id
+                        WHERE b.execution_id=? AND NOT b.realtime_initialization AND p.realtime_initialization
+                          AND b.state='ACCEPTED' AND b.published_version=1 AND b.table_id=p.table_id
+                          AND b.catalog_name='events_catalog' AND b.table_name='orders'
+                        """)) {
+            statement.setString(1, create.queryId());
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(rows.getString(3)).isNotEqualTo(rows.getString(2));
+                assertThat(rows.getLong(4)).isOne();
+                assertThat(rows.getLong(5)).isEqualTo(2);
+                assertThat(rows.getLong(6)).isZero();
+                assertThat(rows.getLong(7)).isZero();
+                assertThat(rows.getString(8)).isEqualTo("ACCEPTED");
+                assertThat(rows.next()).isFalse();
+            }
+        }
+        return create.queryId();
+    }
+
+    private static void ingest(IndependentLocalProcesses processes, String broker) throws Exception {
+        processes.query("CREATE STREAM wrong_target FROM KAFKA ('bootstrap.servers'='" + broker
+                + "', 'topic'='" + TOPIC + "', 'group.id'='wrong-target-test') FORMAT 'debezium-json' INTO "
+                + TABLE + " WITH ('cdc.write.privileges'='INSERT')", GRPC_TLS);
+        processes.query("CREATE STREAM orders_stream FROM KAFKA ('bootstrap.servers'='" + broker
+                + "', 'topic'='" + TOPIC + "', 'group.id'='realtime-event-test') FORMAT 'debezium-json' INTO "
+                + TABLE + " WITH ('cdc.write.privileges'='INSERT','cdc.target.kind'='EVENT_TABLE')", GRPC_TLS);
+        try (var producer = new KafkaProducer<String, String>(Map.of("bootstrap.servers", broker,
+                "key.serializer", StringSerializer.class.getName(), "value.serializer", StringSerializer.class.getName()))) {
+            var record = producer.send(new ProducerRecord<>(TOPIC, null, RECORD)).get(30, TimeUnit.SECONDS);
+            assertThat(record.offset()).isZero();
+        }
+    }
+
+    private static void verifyRejectedStream(IndependentLocalProcesses processes) throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT lifecycle_state, epoch, error_message
+                        FROM ingestion_stream_state s WHERE stream_name='wrong_target'
+                          AND NOT EXISTS (SELECT 1 FROM ingestion_stream_offsets o
+                              WHERE o.stream_name=s.stream_name AND o.committed_offset>0)
+                          AND NOT EXISTS (SELECT 1 FROM write_commit_receipts r
+                              WHERE r.cdc_stream_id=s.stream_name)
+                        """);
+                var rows = statement.executeQuery()) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("FAILED");
+            assertThat(rows.getLong(2)).isOne();
+            assertThat(rows.getString(3)).contains("different CDC target kinds");
+            assertThat(rows.next()).isFalse();
+        }
+    }
+
+    private record Receipt(String fingerprint, String shard, long version, long writerEpoch, String request) {}
+
+    private static Receipt verifyReceipt(IndependentLocalProcesses processes, String state, long offset)
+            throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT r.commit_fingerprint, o.committed_offset, s.realtime_event_terminal->>'matchedRows',
+                               s.realtime_event_terminal->>'shardVersion', s.realtime_event_terminal->>'shardId',
+                               s.realtime_event_terminal->'observation'->>'nativeRequestSha256',
+                               s.realtime_event_terminal->>'writerEpoch'
+                        FROM write_commit_receipts r
+                        JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
+                        CROSS JOIN LATERAL jsonb_array_elements(r.cdc_offset_ranges) part
+                        JOIN ingestion_stream_offsets o ON o.topic=part->>'topic'
+                          AND o.partition_id=(part->>'partition')::integer
+                        WHERE r.cdc_write AND r.cdc_stream_id='orders_stream' AND r.state=?
+                          AND o.stream_name=r.cdc_stream_id AND o.topic=? AND o.partition_id=0
+                          AND (part->>'endOffset')::bigint=1 AND s.state='VERIFIED'
+                          AND s.realtime_event_terminal->>'commitFingerprint'=r.commit_fingerprint
+                        """)) {
+            statement.setString(1, state);
+            statement.setString(2, TOPIC);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).matches("[0-9a-f]{64}");
+                assertThat(rows.getLong(2)).isEqualTo(offset);
+                assertThat(rows.getLong(3)).isOne();
+                assertThat(rows.getLong(4)).isPositive();
+                assertThat(rows.getString(5)).matches("[0-9a-f]{32}");
+                assertThat(rows.getString(6)).matches("[0-9a-f]{64}");
+                assertThat(rows.getLong(7)).isPositive();
+                var receipt = new Receipt(rows.getString(1), rows.getString(5), rows.getLong(4),
+                        rows.getLong(7), rows.getString(6));
+                assertThat(rows.next()).isFalse();
+                return receipt;
+            }
+        }
+    }
+
+    private static String verifyOriginalEvent(S3Client s3, Receipt receipt) throws Exception {
+        var identity = ByteBuffer.wrap(HexFormat.of().parseHex(receipt.shard()));
+        String shard = new UUID(identity.getLong(), identity.getLong()).toString();
+        var keys = s3.listObjectsV2Paginator(request -> request.bucket(BUCKET)).contents().stream()
+                .map(software.amazon.awssdk.services.s3.model.S3Object::key).toList();
+        String bits = Long.toBinaryString(Long.reverse(receipt.version()));
+        String manifest = "/" + shard + "/manifest/" + "0".repeat(Long.SIZE - bits.length()) + bits + ".binpb";
+        assertThat(keys).filteredOn(key -> key.endsWith(manifest)).hasSize(1);
+        var wal = keys.stream().filter(key -> key.contains("/" + shard + "/wal/") && key.endsWith(".arrow")).toList();
+        assertThat(wal).as("Original shard WAL among %s", keys).hasSize(1);
+        byte[] ipc = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(wal.get(0))).asByteArray();
+        try (var allocator = new RootAllocator(8L * 1024 * 1024);
+                var reader = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
+            assertThat(reader.loadNextBatch()).isTrue();
+            var root = reader.getVectorSchemaRoot();
+            assertThat(root.getRowCount()).isOne();
+            assertThat(root.getSchema().getCustomMetadata()).containsEntry("writer_epoch",
+                    Long.toString(receipt.writerEpoch()));
+            String provider = root.getVector("source_provider").getObject(0).toString();
+            String source = root.getVector("source_incarnation").getObject(0).toString();
+            var event = partitionDigest("pangrova.realtime-event.v1", provider, source);
+            event.update(new byte[Long.BYTES + Integer.BYTES]);
+            assertThat(root.getVector("event_id").getObject(0).toString())
+                    .isEqualTo(HexFormat.of().formatHex(event.digest()));
+            byte[] digest = partitionDigest("pangrova.realtime-shard.v1", provider, source).digest();
+            digest[6] = (byte) ((digest[6] & 0x0f) | 0x80);
+            digest[8] = (byte) ((digest[8] & 0x3f) | 0x80);
+            var bytes = ByteBuffer.wrap(digest);
+            assertThat(shard).isEqualTo(new UUID(bytes.getLong(), bytes.getLong()).toString());
+            assertThat(root.getVector("decode_ordinal").getObject(0)).isEqualTo(0);
+            assertThat(root.getVector("before_image").isNull(0)).isTrue();
+            byte[] after = (byte[]) root.getVector("after_image").getObject(0);
+            try (var image = new ArrowStreamReader(new ByteArrayInputStream(after), allocator)) {
+                assertThat(image.loadNextBatch()).isTrue();
+                var row = image.getVectorSchemaRoot();
+                assertThat(row.getRowCount()).isOne();
+                assertThat(row.getVector("id").getObject(0)).isEqualTo(42L);
+                assertThat(row.getVector("payload").getObject(0).toString()).isEqualTo("original event");
+                assertThat(image.loadNextBatch()).isFalse();
+            }
+            assertThat(root.getVector("source_table").getObject(0).toString()).isEqualTo("orders");
+            assertThat(root.getVector("topic").getObject(0).toString()).isEqualTo(TOPIC);
+            assertThat(root.getVector("partition").getObject(0)).isEqualTo(0);
+            assertThat(root.getVector("offset").getObject(0)).isEqualTo(0L);
+            assertThat(root.getVector("operation").getObject(0).toString()).isEqualTo("INSERT");
+            assertThat(root.getVector("source_record_sha256").getObject(0).toString()).isEqualTo(
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)));
+            assertThat(reader.loadNextBatch()).isFalse();
+        }
+        return org.pangrova.common.crypto.Sha256Digests.sha256Hex(ipc);
+    }
+
+    private static MessageDigest partitionDigest(String domain, String provider, String incarnation)
+            throws java.security.NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        digest.update(domain.getBytes(StandardCharsets.UTF_8));
+        for (String field : List.of(provider, incarnation, TOPIC)) {
+            byte[] value = field.getBytes(StandardCharsets.UTF_8);
+            digest.update(ByteBuffer.allocate(Integer.BYTES).putInt(value.length).array());
+            digest.update(value);
+        }
+        digest.update(new byte[Integer.BYTES]);
+        return digest;
+    }
+}

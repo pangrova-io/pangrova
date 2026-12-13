@@ -293,6 +293,7 @@ public final class CoordinatorBootstrap {
         }
         startCdcWorkerRuntime();
         http.start();
+        ha.startJournalRecovery();
     }
 
     private LanceRecordedCompactionDeployment.HostedCatalogs lanceCompactionCatalogs() {

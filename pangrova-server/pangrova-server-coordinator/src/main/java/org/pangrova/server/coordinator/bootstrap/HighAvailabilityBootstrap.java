@@ -149,24 +149,22 @@ final class HighAvailabilityBootstrap {
             // Task 38 / G-META-02: reconcile catalog registry with authoritative store
             // on leader promotion to detect and repair peer divergence.
             reconcileCatalogRegistry();
-            // Query coordinators are active-active. A control-leader transition
-            // must never replay live peers' journals; recover only explicitly
-            // orphaned owners claimed atomically from the durable store.
-            recoverExpiredJournalState();
+            // Election can run inline at startup. A recovered Worker must be able to
+            // call back for its original file and publication authority first.
+            if (recoveryFuture != null) recoverExpiredJournalState();
         });
         haService.start(config.coordinatorId());
-        if (durableExecutionAnchors) {
-            recoveryFuture = schedulerExecutor.scheduleWithFixedDelay(
-                    () -> org.pangrova.common.concurrency.ExecutorDrain.runOwned(
-                            schedulerExecutor, this::recoverExecutionsIfControlLeader),
-                    config.workerHealthCheckIntervalMs(),
-                    config.workerHealthCheckIntervalMs(),
-                    TimeUnit.MILLISECONDS);
-        }
-        // Recovery is driven by the singleton callback, but it consumes only
-        // explicit orphan records. It never performs an unscoped replay of the
-        // shared journal, because other active Coordinators may own those rows.
         LOG.info("Phase: HA -- coordinator registered as leader candidate");
+    }
+
+    /** Start only after the authenticated HTTP and file custody endpoints accept callbacks. */
+    void startJournalRecovery() {
+        if (!durableExecutionAnchors) return;
+        // The initial poll also covers an election that completed before the transport started.
+        recoveryFuture = schedulerExecutor.scheduleWithFixedDelay(
+                () -> org.pangrova.common.concurrency.ExecutorDrain.runOwned(
+                        schedulerExecutor, this::recoverExecutionsIfControlLeader),
+                0, config.workerHealthCheckIntervalMs(), TimeUnit.MILLISECONDS);
     }
 
     /**
