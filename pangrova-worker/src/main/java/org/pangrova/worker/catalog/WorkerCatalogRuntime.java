@@ -562,6 +562,19 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return new CatalogLancePlanningResources(catalogs, plugins, authorities);
     }
 
+    /** Constructs only an explicitly owned finalization route; ordinary discovery never advertises it. */
+    @Internal
+    public CatalogLanceFinalizationOwner lanceFinalizationOwner(
+            java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration, String,
+                    org.pangrova.connector.api.metadata.ManagedSourceCatalog> authority,
+            org.pangrova.worker.resource.memory.NodeMemoryPool memory,
+            org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator, String workerId,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner,
+            CatalogLanceFinalizationOwner.OriginalResolver resolver) {
+        return new CatalogLanceFinalizationOwner(new CatalogLanceFinalizationResources(catalogs, plugins, authority),
+                memory, arbitrator, workerId, owner, resolver);
+    }
+
     public int cachedCatalogRevisionCount() {
         return catalogs.size();
     }

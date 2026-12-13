@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.metadata;
+package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.file.ExactObjectRevision;
@@ -33,6 +33,13 @@ public final class LanceCompactionFinalTransfer {
         SeekableByteChannel open(int ordinal) throws IOException;
     }
 
+    /** Charges and finishes the one exact response in the original Native Worker budget. */
+    public interface ReadAccounting {
+        void begin(long bytes);
+        void finish(long verifiedBytes);
+        void abort();
+    }
+
     /** Verified uploads for independent native observation; not a catalog publication or terminal proof. */
     public record Uploaded(ExactReceipt manifest, ExactReceipt transaction) {}
 
@@ -40,10 +47,10 @@ public final class LanceCompactionFinalTransfer {
      * Keep the original two-object reservation and exact retained bytes on replay.
      * A known acknowledgement can be recovered without reading the candidate's local spool.
      */
-    public static Uploaded transfer(LanceCompactionAuthority.FinalPublication publication,
+    static Uploaded transfer(LanceCompactionAuthority.FinalPublication publication,
             ObjectStoreAccessor accessor, ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint,
-            LongConsumer reserveRead) throws IOException {
-        var recovered = recover(publication, accessor, location, checkpoint, reserveRead);
+            ReadAccounting accounting) throws IOException {
+        var recovered = recover(publication, accessor, location, checkpoint, accounting);
         if (recovered.isPresent()) return recovered.orElseThrow();
         var original = publication.identity();
         var manifest = metadata.output(MANIFEST);
@@ -63,9 +70,9 @@ public final class LanceCompactionFinalTransfer {
         preflight(accessor, location, original.root(), txn);
         preflight(accessor, location, original.root(), man);
         var transactionReceipt = transferOne(session, txn, TRANSACTION, original.root(), accessor, location,
-                metadata, checkpoint, reserveRead);
+                metadata, checkpoint, accounting);
         var manifestReceipt = transferOne(session, man, MANIFEST, original.root(), accessor, location,
-                metadata, checkpoint, reserveRead);
+                metadata, checkpoint, accounting);
         session.requireActive();
         checkpoint.run();
         return new Uploaded(manifestReceipt, transactionReceipt);
@@ -75,10 +82,10 @@ public final class LanceCompactionFinalTransfer {
      * Reopen a fully acknowledged pair without constructing or reading a private SDK candidate.
      * A missing or RESERVED member still needs its original, reproducible candidate bytes.
      */
-    public static Optional<Uploaded> recover(LanceCompactionAuthority.FinalPublication publication,
-            ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, LongConsumer reserveRead)
+    static Optional<Uploaded> recover(LanceCompactionAuthority.FinalPublication publication,
+            ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, ReadAccounting accounting)
             throws IOException {
-        Objects.requireNonNull(reserveRead, "original cumulative readback budget");
+        Objects.requireNonNull(accounting, "original cumulative readback budget");
         var original = publication.identity();
         requireRoute(location, original, accessor);
         checkpoint.run();
@@ -91,8 +98,8 @@ public final class LanceCompactionFinalTransfer {
         requireRetryable(man);
         if (txn.revision().isEmpty() || man.revision().isEmpty()) return Optional.empty();
         var session = publication.objects();
-        var transaction = recoverOne(session, txn, original.root(), accessor, location, checkpoint, reserveRead);
-        var manifest = recoverOne(session, man, original.root(), accessor, location, checkpoint, reserveRead);
+        var transaction = recoverOne(session, txn, original.root(), accessor, location, checkpoint, accounting);
+        var manifest = recoverOne(session, man, original.root(), accessor, location, checkpoint, accounting);
         session.requireActive();
         checkpoint.run();
         return Optional.of(new Uploaded(manifest, transaction));
@@ -120,10 +127,11 @@ public final class LanceCompactionFinalTransfer {
 
     private static ExactReceipt recoverOne(MaintenanceStageObjectAuthority.Session session,
             MaintenanceStageObjectAuthority.Recorded row, String root, ObjectStoreAccessor accessor,
-            ObjectLocation location, Runnable checkpoint, LongConsumer reserveRead) throws IOException {
+            ObjectLocation location, Runnable checkpoint, ReadAccounting accounting) throws IOException {
         var slot = row.slot();
-        var verified = ReservedObjectTransfer.recoverAcknowledged(accessor, location, relative(root, slot.output()),
-                new OriginalSlot(session, slot, checkpoint), reserveRead);
+        var verified = verifyRange(slot.output().bytes(), accounting,
+                reserve -> ReservedObjectTransfer.recoverAcknowledged(accessor, location, relative(root, slot.output()),
+                        new OriginalSlot(session, slot, checkpoint), reserve));
         return new ExactReceipt(slot.output().uri(), verified.revision(), verified.sha256());
     }
 
@@ -167,25 +175,57 @@ public final class LanceCompactionFinalTransfer {
 
     private static ExactReceipt transferOne(MaintenanceStageObjectAuthority.Session session,
             MaintenanceStageObjectAuthority.Recorded row, int ordinal, String root, ObjectStoreAccessor accessor,
-            ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint, LongConsumer reserveRead)
+            ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint, ReadAccounting accounting)
             throws IOException {
         var slot = row.slot();
         var reservation = new OriginalSlot(session, slot, checkpoint);
         var path = relative(root, slot.output());
         checkpoint.run();
         session.requireActive();
-        var verified = switch (row.state()) {
+        var verified = verifyRange(slot.output().bytes(), accounting, reserve -> switch (row.state()) {
             case RESERVED -> {
                 try (var bytes = metadata.open(ordinal)) {
                     yield ReservedObjectTransfer.submitPrepared(accessor, location, path, reservation, bytes,
-                            CONTENT_TYPE, reserveRead);
+                            CONTENT_TYPE, reserve);
                 }
             }
             case ACKNOWLEDGED, VERIFIED ->
-                ReservedObjectTransfer.recoverAcknowledged(accessor, location, path, reservation, reserveRead);
+                ReservedObjectTransfer.recoverAcknowledged(accessor, location, path, reservation, reserve);
             case STARTED -> throw new IllegalStateException("Final COMPACT PUT outcome is unknown");
-        };
+        });
         return new ExactReceipt(slot.output().uri(), verified.revision(), verified.sha256());
+    }
+
+    @FunctionalInterface
+    private interface Verify {
+        ReservedObjectTransfer.Verified read(LongConsumer reserve) throws IOException;
+    }
+
+    private static ReservedObjectTransfer.Verified verifyRange(long bytes, ReadAccounting accounting, Verify verify)
+            throws IOException {
+        boolean[] started = {false};
+        try {
+            var verified = verify.read(requested -> {
+                // Each final metadata slot fits in the exact reader's one 8 MiB window.
+                if (started[0] || requested != bytes) {
+                    throw new IllegalStateException("Unexpected original Lance metadata verification range");
+                }
+                accounting.begin(requested);
+                started[0] = true;
+            });
+            if (!started[0]) throw new IllegalStateException("Original Lance metadata readback did not run");
+            accounting.finish(bytes);
+            return verified;
+        } catch (IOException | RuntimeException | Error failure) {
+            if (started[0]) {
+                try {
+                    accounting.abort();
+                } catch (RuntimeException | Error abortFailure) {
+                    if (abortFailure != failure) failure.addSuppressed(abortFailure);
+                }
+            }
+            throw failure;
+        }
     }
 
     private record OriginalSlot(MaintenanceStageObjectAuthority.Session session,

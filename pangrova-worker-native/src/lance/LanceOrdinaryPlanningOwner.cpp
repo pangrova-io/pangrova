@@ -1,8 +1,10 @@
-#include "engine/resource/OrdinaryMaintenancePlanner.h"
+#include "engine/resource/OrdinaryMaintenanceFinalization.h"
+#include "lance/LanceOrdinaryFinalOwner.h"
 #include "lance/LanceOrdinaryPlanningOwner.h"
 
 namespace pangrova::resource {
-std::unique_ptr<OrdinaryMaintenancePlanner> openLanceOrdinaryMaintenancePlanner(
+namespace {
+std::unique_ptr<lance::LanceOrdinaryPlanningOwner> openOriginalPlanningOwner(
     std::string accepted, std::vector<std::string> receipts, std::string completeDigest,
     std::string storage, OrdinaryMaintenancePlanningOptions options, uint64_t deadline,
     uint64_t readBytes) {
@@ -17,6 +19,25 @@ std::unique_ptr<OrdinaryMaintenancePlanner> openLanceOrdinaryMaintenancePlanner(
           options.max_source_fragments, options.max_source_rows, options.max_source_bytes,
           options.deletion_threshold_bits},
       deadline, options.row_bound, options.metadata_bytes, options.decoded_bytes, readBytes);
+}
+
+}  // namespace
+
+std::unique_ptr<OrdinaryMaintenancePlanner> openLanceOrdinaryMaintenancePlanner(
+    std::string accepted, std::vector<std::string> receipts, std::string completeDigest,
+    std::string storage, OrdinaryMaintenancePlanningOptions options, uint64_t deadline,
+    uint64_t readBytes) {
+  return openOriginalPlanningOwner(std::move(accepted), std::move(receipts), std::move(completeDigest),
+      std::move(storage), options, deadline, readBytes);
+}
+
+std::unique_ptr<OrdinaryMaintenanceFinalization> openLanceOrdinaryMaintenanceFinalization(
+    std::string accepted, std::vector<std::string> receipts, std::string completeDigest,
+    std::string storage, OrdinaryMaintenancePlanningOptions options, uint64_t deadline,
+    uint64_t readBytes, OrdinaryMaintenanceFinalization::Role role) {
+  auto original = openOriginalPlanningOwner(std::move(accepted), std::move(receipts), std::move(completeDigest),
+      std::move(storage), options, deadline, readBytes);
+  return std::make_unique<lance::LanceOrdinaryFinalOwner>(std::move(original), role);
 }
 
 }  // namespace pangrova::resource

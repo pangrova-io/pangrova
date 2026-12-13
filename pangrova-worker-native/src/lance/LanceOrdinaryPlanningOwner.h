@@ -115,6 +115,8 @@ class LanceOrdinaryPlanningOwner final : public resource::OrdinaryMaintenancePla
   }
 
  private:
+  friend class LanceOrdinaryFinalOwner;
+
   static std::array<uint8_t, 32> digest(const uint8_t (&value)[32]) {
     std::array<uint8_t, 32> result{};
     std::copy_n(value, result.size(), result.begin());

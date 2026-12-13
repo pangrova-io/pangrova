@@ -1,4 +1,4 @@
-package org.pangrova.coordinator.metadata;
+package org.pangrova.worker.catalog;
 
 import org.junit.jupiter.api.Test;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -19,14 +19,17 @@ import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.nio.channels.SeekableByteChannel;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -49,7 +52,7 @@ class LanceCompactionFinalTransferTest {
         var consumed = new AtomicLong();
         var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
         var result = LanceCompactionFinalTransfer.recover(publication, provider(location), location,
-                () -> {}, consumed::addAndGet).orElseThrow();
+                () -> {}, prospective(consumed::addAndGet)).orElseThrow();
         assertThat(result.manifest().revision()).isEqualTo(rows.get(0).revision().orElseThrow());
         assertThat(result.transaction().revision()).isEqualTo(rows.get(1).revision().orElseThrow());
         assertThat(consumed).hasValue(2L * BYTES.length);
@@ -65,12 +68,12 @@ class LanceCompactionFinalTransferTest {
         var consumed = new AtomicLong();
         var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
         assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
-                frozen(rows), () -> {}, length -> {
+                frozen(rows), () -> {}, prospective(length -> {
                     if (consumed.get() + length > BYTES.length) {
                         throw new IllegalStateException("Original retained range budget exhausted");
                     }
                     consumed.addAndGet(length);
-                })).hasMessageContaining("budget exhausted");
+                }))).hasMessageContaining("budget exhausted");
         assertThat(consumed).hasValue(BYTES.length);
     }
 
@@ -83,7 +86,7 @@ class LanceCompactionFinalTransferTest {
                         CatalogWriteObjectState.ACKNOWLEDGED));
         var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
         assertThat(LanceCompactionFinalTransfer.recover(publication, provider(location), location, () -> {},
-                ignored -> { throw new AssertionError("A partial roster cannot be recovered as final"); })).isEmpty();
+                prospective(ignored -> { throw new AssertionError("Partial roster cannot be recovered"); }))).isEmpty();
     }
 
     @Test
@@ -95,8 +98,39 @@ class LanceCompactionFinalTransferTest {
                         CatalogWriteObjectState.RESERVED));
         var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
         assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
-                frozen(rows), () -> {}, ignored -> { throw new AssertionError("No read should start"); }))
+                frozen(rows), () -> {}, prospective(ignored -> { throw new AssertionError("No read expected"); })))
                 .hasMessageContaining("unknown");
+    }
+
+    @Test
+    void onlyCompleteVerifiedProviderRangesJoinAndFailedRangesAbort() throws Exception {
+        var location = location();
+        var reservation = reservation(location);
+        var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.VERIFIED),
+                row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
+                        CatalogWriteObjectState.VERIFIED));
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
+        var events = new ArrayList<String>();
+        var accounting = new LanceCompactionFinalTransfer.ReadAccounting() {
+            @Override public void begin(long bytes) { events.add("begin:" + bytes); }
+            @Override public void finish(long bytes) { events.add("finish:" + bytes); }
+            @Override public void abort() { events.add("abort"); }
+        };
+        LanceCompactionFinalTransfer.recover(publication, provider(location), location, () -> {}, accounting);
+        assertThat(events).containsExactly("begin:4", "finish:4", "begin:4", "finish:4");
+        events.clear();
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.recover(
+                publication, provider(location, new byte[]{0, 0, 0, 0}), location, () -> {}, accounting))
+                .isInstanceOf(IOException.class).hasMessageContaining("original expected content");
+        assertThat(events).containsExactly("begin:4", "abort");
+    }
+
+    private static LanceCompactionFinalTransfer.ReadAccounting prospective(LongConsumer reserveRead) {
+        return new LanceCompactionFinalTransfer.ReadAccounting() {
+            @Override public void begin(long bytes) { reserveRead.accept(bytes); }
+            @Override public void finish(long verifiedBytes) {}
+            @Override public void abort() {}
+        };
     }
 
     private static LanceCompactionFinalTransfer.FrozenMetadata frozen(
@@ -128,6 +162,10 @@ class LanceCompactionFinalTransferTest {
     }
 
     private static ObjectStoreAccessor provider(ObjectLocation location) {
+        return provider(location, BYTES);
+    }
+
+    private static ObjectStoreAccessor provider(ObjectLocation location, byte[] bytes) {
         return (ObjectStoreAccessor) Proxy.newProxyInstance(ObjectStoreAccessor.class.getClassLoader(),
                 new Class<?>[] {ObjectStoreAccessor.class}, (proxy, method, args) -> switch (method.getName()) {
                     case "storageType" -> StorageType.S3;
@@ -137,7 +175,7 @@ class LanceCompactionFinalTransferTest {
                         yield new FileStat(location.requireRevisionPath(StorageType.S3, revision), BYTES.length, TIME,
                                 "etag", "application/octet-stream", revision.versionId(), null, revision.versionId());
                     }
-                    case "openRevisionRange" -> new ByteArrayInputStream(BYTES,
+                    case "openRevisionRange" -> new ByteArrayInputStream(bytes,
                             Math.toIntExact((long) args[2]), Math.toIntExact((long) args[3]));
                     default -> throw new AssertionError("Unexpected provider operation " + method);
                 });

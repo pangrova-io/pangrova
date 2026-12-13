@@ -1,0 +1,161 @@
+package org.pangrova.worker.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
+import org.pangrova.worker.resource.memory.MemoryArbitrator;
+import org.pangrova.worker.resource.memory.NodeMemoryPool;
+import org.pangrova.worker.task.admission.WorkerAdmissionFences;
+
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.channels.SeekableByteChannel;
+import java.security.cert.X509Certificate;
+import java.util.List;
+import java.util.Objects;
+
+/** Uses Worker-local catalog and Native ownership only after a trusted host resolves the issued role. */
+@Internal
+public final class CatalogLanceFinalizationOwner implements LanceFinalizationResource.Owner {
+    /** The serving host authenticates the Coordinator certificate and resolves the original current task. */
+    @FunctionalInterface
+    public interface OriginalResolver {
+        Issued requireIssued(X509Certificate coordinator, LanceCompactionFinalCommand locator) throws IOException;
+    }
+
+    public record Stage(CompactionStage.Attempt attempt, MaintenanceStageObjectAuthority.Settled receipt) {}
+
+    /** Scoped frozen bytes only: exposes neither the SDK handle nor a provider's write permission. */
+    @FunctionalInterface
+    public interface FrozenReader {
+        void read(int index, long offset, byte[] target);
+
+        /** Provides only bounded reads of one frozen SDK output until the original role is closed. */
+        default SeekableByteChannel open(int index, long bytes) {
+            return new LanceFrozenMetadataChannel(this, index, bytes);
+        }
+    }
+
+    /** Uses the original two-slot publication route while the local SDK scope is still open. */
+    @FunctionalInterface
+    public interface FrozenTransfer {
+        void transfer(FrozenReader reader, LanceCompactionFinalJoin.Frozen frozen,
+                LanceCompactionFinalTransfer.ReadAccounting readAccounting);
+    }
+
+    public sealed interface Completion permits Produce, Observe {}
+
+    public record Produce(FrozenTransfer transfer) implements Completion {
+        public Produce { Objects.requireNonNull(transfer); }
+
+        /** Transfers only the already reserved metadata slots, with reopens charged to the original I/O grant. */
+        public static Produce original(LanceCompactionAuthority.FinalPublication publication,
+                ObjectStoreAccessor accessor, ObjectLocation location, Runnable current) {
+            Objects.requireNonNull(publication);
+            Objects.requireNonNull(accessor);
+            Objects.requireNonNull(location);
+            Objects.requireNonNull(current);
+            return new Produce((reader, frozen, readAccounting) -> {
+                var metadata = new LanceCompactionFinalTransfer.FrozenMetadata() {
+                    private LanceCompactionFinalJoin.Metadata member(int index) {
+                        return switch (index) {
+                            case 0 -> frozen.manifest();
+                            case 1 -> frozen.transaction();
+                            default -> throw new IllegalArgumentException("Unexpected frozen Lance metadata output");
+                        };
+                    }
+
+                    @Override public MaintenanceStageObjectAuthority.Output output(int index) {
+                        var value = member(index);
+                        return new MaintenanceStageObjectAuthority.Output(value.uri(), value.bytes(), value.sha256());
+                    }
+
+                    @Override public SeekableByteChannel open(int index) {
+                        return reader.open(index, member(index).bytes());
+                    }
+                };
+                try {
+                    LanceCompactionFinalTransfer.transfer(publication, accessor, location, metadata, current,
+                            readAccounting);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            });
+        }
+    }
+
+    public record Observe(LanceCompactionAuthority.FinalMetadataReceipts receipts) implements Completion {
+        public Observe { Objects.requireNonNull(receipts); }
+    }
+
+    /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
+    public record Issued(FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
+            SourcePrepareInvocation invocation, TaskAttemptId task, List<Stage> stages, Completion completion,
+            Runnable requireLiveRegistration) {
+        public Issued {
+            Objects.requireNonNull(dispatch);
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(invocation);
+            Objects.requireNonNull(task);
+            Objects.requireNonNull(completion);
+            Objects.requireNonNull(requireLiveRegistration);
+            if (stages.isEmpty() || stages.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
+                    || (completion instanceof Produce) != (dispatch.lease().role() == Role.PRODUCER)) {
+                throw new IllegalArgumentException(
+                        "Lance finalization differs from its original bounded assigned role");
+            }
+            stages = List.copyOf(stages);
+        }
+    }
+
+    private final CatalogLanceFinalizationResources catalog;
+    private final NodeMemoryPool memory;
+    private final MemoryArbitrator arbitrator;
+    private final String workerId;
+    private final WorkerAdmissionFences.CurrentOwner owner;
+    private final OriginalResolver resolver;
+
+    CatalogLanceFinalizationOwner(CatalogLanceFinalizationResources catalog, NodeMemoryPool memory,
+            MemoryArbitrator arbitrator, String workerId, WorkerAdmissionFences.CurrentOwner owner,
+            OriginalResolver resolver) {
+        this.catalog = Objects.requireNonNull(catalog);
+        this.memory = Objects.requireNonNull(memory);
+        this.arbitrator = Objects.requireNonNull(arbitrator);
+        this.workerId = Objects.requireNonNull(workerId);
+        this.owner = Objects.requireNonNull(owner);
+        this.resolver = Objects.requireNonNull(resolver);
+    }
+
+    @Override
+    public LanceCompactionFinalJoin execute(X509Certificate caller, LanceCompactionFinalCommand locator)
+            throws IOException {
+        var issued = resolver.requireIssued(caller, locator);
+        var dispatch = issued.dispatch();
+        locator.requireOriginal(dispatch.lease().role(), issued.invocation());
+        var original = new CatalogLanceFinalizationResources.Original(dispatch, issued.identity(),
+                issued.invocation(), issued.task());
+        var stages = issued.stages().stream()
+                .map(stage -> new CatalogLanceFinalizationResources.Stage(stage.attempt(), stage.receipt()))
+                .toList();
+        try (var scope = catalog.open(
+                original, memory, arbitrator, workerId, owner, issued.requireLiveRegistration())) {
+            if (issued.completion() instanceof Produce writer) {
+                return scope.freezeAndTransfer(
+                        stages, (reader, frozen, accounting) ->
+                                writer.transfer().transfer(reader::read, frozen, accounting));
+            }
+            return scope.observe(stages, ((Observe) issued.completion()).receipts());
+        }
+    }
+}
