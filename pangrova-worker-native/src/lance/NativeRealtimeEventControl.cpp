@@ -257,8 +257,9 @@ void requireInitializationReceipt(const pb::AcceptedSourceSnapshotRef& accepted,
   require(revision.scope_sha256() == accepted.exact_revision_scope_sha256() &&
       revision.provider() == ordinaryFileProvider(local) && validExactObjectRevisionEnvelope(revision));
   const auto uri = accepted.dataset_uri() + "/" + receipt.relative_path();
+  const auto catalog = accepted.catalog().SerializeAsString();
   (void)requireOrdinaryFileRoute({revision.provider(), uri, revision.object_key(),
-      accepted.exact_revision_scope_sha256(), accepted.catalog().SerializeAsString(), accepted.dataset_uri(),
+      accepted.exact_revision_scope_sha256(), catalog, accepted.dataset_uri(),
       ExactObjectRouteProfile::ManagedSource}, local, tenant);
 }
 

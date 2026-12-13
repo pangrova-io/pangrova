@@ -209,10 +209,17 @@ static std::pair<ExactObjectRoute, std::string> resolveExactObjectRoute(const Ex
   if ((source.profile == ExactObjectRouteProfile::OrdinarySource) != source.root_uri.empty()) {
     throw std::invalid_argument("Exact object profile requires its original root");
   }
-  if (!storage.has_catalog() || !known(storage) || !known(storage.catalog())
-      || storage.catalog().SerializeAsString() != source.catalog
-      || !boundedExactObjectField(tenant, 4096) || storage.tenant_id() != tenant || storage.has_s3() == storage.has_oss()) {
-    throw std::invalid_argument("Exact source differs from the local catalog or tenant authority");
+  if (!storage.has_catalog() || !known(storage) || !known(storage.catalog())) {
+    throw std::invalid_argument("Exact source requires a known local storage binding");
+  }
+  if (storage.catalog().SerializeAsString() != source.catalog) {
+    throw std::invalid_argument("Exact source differs from the local catalog");
+  }
+  if (!boundedExactObjectField(tenant, 4096) || storage.tenant_id() != tenant) {
+    throw std::invalid_argument("Exact source differs from the local tenant");
+  }
+  if (storage.has_s3() == storage.has_oss()) {
+    throw std::invalid_argument("Exact source requires one local provider");
   }
   const auto [bucket, warehousePrefix] = requireExactObjectLocation(source.provider, storage.warehouse_uri(), true);
   const auto [objectBucket, key] = requireExactObjectLocation(source.provider, source.uri, false);

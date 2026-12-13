@@ -98,7 +98,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                         throw new ControlAdmissionRejectedException();
                     }
                     var response = callNative(command, lease);
-                    var result = response(response).getPayload().unpack(PrepareRealtimeEventInitializationResult.class);
+                    var result = response(command, response).getPayload()
+                            .unpack(PrepareRealtimeEventInitializationResult.class);
                     NativeRealtimeEventInitializationCodec.requireCandidate(request, result);
                     requireInitializationFence(request.getExecutionId(), request.getExecutionOwner(),
                             request.getControlEpoch(), request.getTargetWorkerId(), request.getTargetWorker(),
@@ -125,7 +126,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
             try {
                 if (granted != requested) throw new ControlAdmissionRejectedException();
                 var response = callNative(command, lease);
-                var result = response(response).getPayload().unpack(ObserveRealtimeEventInitializationResult.class);
+                var result = response(command, response).getPayload()
+                        .unpack(ObserveRealtimeEventInitializationResult.class);
                 NativeRealtimeEventInitializationCodec.requireObservationResult(request, result);
                 requireInitializationFence(original.getExecutionId(), request.getExecutionOwner(),
                         request.getControlEpoch(), request.getTargetWorkerId(), request.getTargetWorker(),
@@ -168,7 +170,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
             if (granted != requested) throw new ControlAdmissionRejectedException();
             requireTarget(request.getTargetWorkerId(), request.getTargetWorker(), request.getDeadlineEpochMs());
             byte[] response = callNative(command, lease);
-            var result = response(response).getPayload().unpack(LanceRealtimeEventStoreObserveResult.class);
+            var result = response(command, response).getPayload().unpack(LanceRealtimeEventStoreObserveResult.class);
             if (!ProtocolChecksums.sha256(request.toByteArray()).getDigest().equals(result.getRequestSha256())
                     || result.getEventStoreIncarnation().isBlank()
                     || result.getEventStoreIncarnation().length() > 1024) {
@@ -212,7 +214,7 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
             if (granted != requested) throw new ControlAdmissionRejectedException();
             requireFence(request);
             byte[] response = callNative(command, lease);
-            var result = response(response).getPayload().unpack(LanceRealtimeEventPublishResult.class);
+            var result = response(command, response).getPayload().unpack(LanceRealtimeEventPublishResult.class);
             if (!ProtocolChecksums.sha256(request.toByteArray()).getDigest().equals(result.getRequestSha256())
                     || !request.getStage().getContentSha256().equals(result.getFragmentSha256())
                     || request.getOutput().getAcceptedBase().getVersion() != result.getBaseVersion()
@@ -272,7 +274,8 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
                 .addWorkerLocalStorageBindings(lease.storageBinding()).build().toByteArray());
     }
 
-    private static RuntimeCommandResponse response(byte[] bytes) throws InvalidProtocolBufferException {
+    static RuntimeCommandResponse response(RuntimeCommand command, byte[] bytes)
+            throws InvalidProtocolBufferException {
         if (bytes == null || bytes.length == 0 || bytes.length > NativeDatasetControlService.MAX_REQUEST_BYTES) {
             throw new IllegalStateException("Original Native event response exceeds its control envelope");
         }
@@ -280,7 +283,13 @@ public final class NativeRealtimeEventControl implements AutoCloseable {
         if (!response.getSuccess() || !response.hasPayload() || response.hasError()
                 || !response.getUnknownFields().asMap().isEmpty()) {
             // Retain the original PENDING journal. No offset can be acknowledged by this failure.
-            throw new IllegalStateException("Original Native event outcome remains unconfirmed");
+            // The SDK diagnostic can contain object names or provider configuration.
+            // Return only the local operation and the bounded protocol classification.
+            String failure = response.hasError() && !response.getSuccess() && !response.hasPayload()
+                    && "native-realtime-event-control".equals(response.getError().getFailedComponent())
+                    ? response.getError().getErrorClass().name() : "INVALID_RESPONSE";
+            throw new IllegalStateException("Original Native event outcome remains unconfirmed for "
+                    + command.getCommandType().name() + " (" + failure + ")");
         }
         return response;
     }

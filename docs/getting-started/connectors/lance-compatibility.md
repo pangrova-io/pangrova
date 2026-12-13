@@ -16,7 +16,7 @@ The private scalar index publication API admits BTree. The connector records the
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 40 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 41 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -46,6 +46,11 @@ Version 2 initializes MemWAL against that exact accepted version. The catalog
 checks the initialization intent, table identity, schema, storage scope and
 execution owner before admitting the second phase. A committed empty write
 alone cannot authorize ingestion or offset advancement.
+
+The Worker checks the original catalog revision, tenant and storage provider
+before opening an initialization receipt. A route mismatch rejects the
+operation. The Worker reports the command and error class without passing
+SDK diagnostics or storage credentials to the Coordinator.
 
 The Lance 15.0.0 MemWAL qualification checks compaction of a frozen shard
 prefix with the SDK's merge insert operation. The base rows and compacted

@@ -169,6 +169,21 @@ TEST(ExactObjectRouteTest, PreservesTheSharedManagedRootScopeForBothProviders) {
           scope, catalog, root, ExactObjectRouteProfile::ManagedSource}, storage, "tenant");
       EXPECT_EQ(ordinary.endpoint, route.endpoint);
       EXPECT_EQ(ordinary.region, route.region);
+      const auto manifest = root + "/_pangrova/prepared/" + std::string(64, 'a') + ".manifest";
+      const auto key = manifest.substr(std::string("s3://bucket/").size());
+      const ExactObjectRouteIdentity source{provider, manifest, key, scope, catalog, root,
+          ExactObjectRouteProfile::ManagedSource};
+      EXPECT_EQ(requireOrdinaryFileRoute(source, storage, "tenant").endpoint, endpoint);
+      EXPECT_THROW(requireOrdinaryFileRoute(source, storage, "another"), std::invalid_argument);
+      auto changed = storage;
+      changed.mutable_catalog()->set_catalog_revision(storage.catalog().catalog_revision() + 1);
+      EXPECT_THROW(requireOrdinaryFileRoute(source, changed, "tenant"), std::invalid_argument);
+      changed = storage;
+      changed.GetReflection()->MutableUnknownFields(&changed)->AddVarint(5000, 1);
+      EXPECT_THROW(requireOrdinaryFileRoute(source, changed, "tenant"), std::invalid_argument);
+      changed = storage;
+      changed.mutable_oss();
+      EXPECT_THROW(requireOrdinaryFileRoute(source, changed, "tenant"), std::invalid_argument);
     }
   }
 }
