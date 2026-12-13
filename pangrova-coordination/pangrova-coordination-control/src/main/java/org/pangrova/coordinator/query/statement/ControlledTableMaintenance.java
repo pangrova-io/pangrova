@@ -500,8 +500,14 @@ public final class ControlledTableMaintenance {
                 context, ref.catalog(), ref.schema());
         ConnectorMetadata metadata = ConnectorTableLookup.getMetadata(
                 catalogs, ref.catalog(), session);
-        ConnectorTableHandle handle = ConnectorTableLookup.requireTableHandle(metadata, session, ref);
         boolean automatic = MODE_AUTOMATIC.equals(mode);
+        // A write notification carries only a name. It cannot grant the system principal
+        // the writer's tenant or guarantee that the table still exists at dispatch time.
+        ConnectorTableHandle handle = ConnectorTableLookup.resolveTableHandle(metadata, session, ref, automatic);
+        if (handle == null) {
+            LOG.info("event=automatic_maintenance_target_absent table={} operation={}", ref, operation);
+            return List.of();
+        }
         var automaticSource = new WorkerCompactionStatement.Source(ref, record, metadata, session, handle);
         var automaticCapabilities = automatic ? metadata.getTableCapabilities(session, handle)
                 : TableCapabilities.UNSUPPORTED;

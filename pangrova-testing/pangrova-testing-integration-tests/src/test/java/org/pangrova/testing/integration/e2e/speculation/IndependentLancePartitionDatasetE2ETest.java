@@ -219,6 +219,9 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyDeletion(db, CATALOG, before, s3, oracle);
                 }
+                await().atMost(Duration.ofSeconds(10)).until(() -> processes.coordinatorLogged(
+                        "event=maintenance_cycle_finished table=" + SOURCE + " priority=INTERVAL outcome=SKIPPED"));
+                assertThat(processes.coordinatorLog()).doesNotContain("event=maintenance_failed table=" + SOURCE);
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 processes.stopWorkers();
             } catch (Exception | Error failure) {

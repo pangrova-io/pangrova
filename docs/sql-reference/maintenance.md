@@ -50,6 +50,12 @@ implementation, not safe physical-reclamation qualification. Review the
 maintenance policy before deployment; the current orphan-cleanup path is not a
 production-qualified exact-version collector.
 
+Write-triggered maintenance resolves the table in the maintenance service's
+own tenant. A write notification supplies a table name and grants no access to
+the writer's tenant. If the table is absent in that scope, the scheduler skips
+the operation before acquiring a lease or creating a run. Lookup failures remain
+errors, and manual statements still report missing tables.
+
 Automatic runs use the same `ControlledTableMaintenance` path as a manual
 statement: distributed lease keyed by `table_id`, identity fence, double version
 observation for LINKED tables, and a durable `table_control_maintenance_run`

@@ -245,6 +245,28 @@ class CoordinatorTableMaintenanceTest {
     }
 
     @Test
+    void writeNoticeCannotBorrowAnotherTenantWhenSystemHasNoTarget() {
+        var record = managed("orders");
+        metadata.tables.remove("default.orders");
+        assertThat(spi.isScheduledMaintenanceDue(record.qualifiedName())).isFalse();
+        var result = spi.compact(record.qualifiedName(), () -> { });
+        assertThat(result.outcome()).isEqualTo(MaintenanceOutcome.SKIPPED);
+        assertThat(result.filesCompacted()).isEmpty();
+        assertThat(metadata.procedures()).isEmpty();
+        assertThat(policies.listRuns(record.tableId(), 10)).isEmpty();
+    }
+
+    @Test
+    void failingLookupCannotBeReportedAsAnAbsentAutomaticTarget() {
+        var record = managed("orders");
+        metadata.lookupFailure = new IllegalStateException("catalog unavailable");
+        assertThatThrownBy(() -> spi.compact(record.qualifiedName(), () -> { }))
+                .isSameAs(metadata.lookupFailure);
+        assertThat(metadata.procedures()).isEmpty();
+        assertThat(policies.listRuns(record.tableId(), 10)).isEmpty();
+    }
+
+    @Test
     void writeTriggeredCompactionForUncontrolledTableReportsSkippedWithoutMetrics() {
         CompactionResult result = spi.compact("test_cat.default.orders", () -> { });
 
@@ -528,6 +550,7 @@ class CoordinatorTableMaintenanceTest {
         private Runnable afterProcedure = () -> {};
         private Set<String> maintenanceOperations = Set.of("COMPACT", "EXPIRE_SNAPSHOTS", "REMOVE_ORPHAN_FILES");
         private boolean workerOnlyCompaction;
+        private RuntimeException lookupFailure;
 
         void create(String schema, String table, String uuid, String format) {
             SchemaTableName name = new SchemaTableName(schema, table);
@@ -558,6 +581,7 @@ class CoordinatorTableMaintenanceTest {
 
         @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
+            if (lookupFailure != null) throw lookupFailure;
             return tables.containsKey(key(name)) ? new Handle(key(name)) : null;
         }
 
