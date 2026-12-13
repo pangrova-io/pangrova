@@ -26,10 +26,10 @@ context is stopped directly instead of attempting graceful request drain.
 
 ## Private selected OSS Dataset reads
 
-The standalone Worker can load its independently signed
-`LANCE_OSS_SELECTED_PARTITION_READ` proof using the same operator-provisioned
-Dataset manifest as the [Coordinator](coordinator.md), together with an absolute
-path to the exact Coordinator role artifact.
+The standalone Worker can load independently signed
+`LANCE_OSS_SELECTED_PARTITION_READ` and `PAIMON_OSS_LOGICAL_READ` proofs using
+the same operator-provisioned Dataset manifest as the [Coordinator](coordinator.md),
+together with an absolute path to the exact Coordinator role artifact.
 
 ```sh
 --dataset-trust-key /etc/pangrova/acceptance.der --dataset-release /etc/pangrova/datasets.json \
@@ -39,7 +39,7 @@ path to the exact Coordinator role artifact.
 Set all three options or none. The manifest's Worker path must identify the
 running Worker artifact; the detached signature, artifacts, report and Native
 inventory must match. Public Dataset grants present in the manifest are not
-installed by the Worker. This private route is disabled without explicit proof.
+installed by the Worker. Each private route is disabled without its own proof.
 
 ## Qualified compaction stage
 

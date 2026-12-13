@@ -102,6 +102,12 @@ It does not enable public Dataset serving or qualify a Worker. A matching
 independently qualified live Worker and the original retained read authorization
 are still required.
 
+`PAIMON_OSS_LOGICAL_READ` is a separate private role for exact Paimon 2.1.1
+fixed-primary-key OSS input. Use the `PAIMON211:OSS:FIXED_PK_LOGICAL_V1:`
+cohort from its independent acceptance report. The original read scope and
+a matching qualified Worker are required. Neither this role nor the Lance OSS
+role enables public Dataset serving.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

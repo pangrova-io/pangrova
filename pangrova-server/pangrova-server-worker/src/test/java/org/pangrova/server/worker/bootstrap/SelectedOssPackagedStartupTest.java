@@ -1,6 +1,7 @@
 package org.pangrova.server.worker.bootstrap;
 
-import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
@@ -25,8 +26,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Exercises the standalone proof loader using the Worker entrypoint's actual child-JVM code source. */
 class SelectedOssPackagedStartupTest {
-    @Test
-    void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(@TempDir Path directory) throws Exception {
+    @ParameterizedTest
+    @EnumSource(value = TrustedReleaseRole.class, names = {
+            "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ"})
+    void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(TrustedReleaseRole role, @TempDir Path directory)
+            throws Exception {
         var worker = packageWorkerEntrypoint(directory);
         var coordinator = Files.writeString(directory.resolve("coordinator.jar"), "fixture coordinator");
         var nativeLibrary = Files.writeString(directory.resolve("native"), "fixture native");
@@ -36,9 +40,10 @@ class SelectedOssPackagedStartupTest {
                 "linux-x86_64", "9", "1");
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                 digest(nativeLibrary), digest(inventory));
-        var role = TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ;
+        String prefix = role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ
+                ? "LANCE:OSS:SELECTED_PARTITION_V1:" : "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:";
         var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, artifacts, "worker-fixture",
-                digest(report), Set.of("LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64)));
+                digest(report), Set.of(prefix + "a".repeat(64)));
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signing = Signature.getInstance("Ed25519");
         signing.initSign(key.getPrivate());
@@ -62,7 +67,8 @@ class SelectedOssPackagedStartupTest {
         try {
             assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("Worker verifier should exit").isTrue();
             assertThat(process.exitValue()).as(Files.readString(log)).isZero();
-            assertThat(Files.readString(log)).contains("VERIFIED_ROLE=" + role.name());
+            assertThat(Files.readAllLines(log).stream().filter(line -> line.startsWith("VERIFIED_ROLE=")))
+                    .containsExactly("VERIFIED_ROLE=" + role.name());
         } finally {
             if (process.isAlive()) process.destroyForcibly();
         }
@@ -91,8 +97,9 @@ class SelectedOssPackagedStartupTest {
 
         /** Runs only the packaged Worker deployment verifier. */
         public static void main(String[] args) throws Exception {
-            var verified = SelectedOssReleaseDeployment.load(args).orElseThrow();
-            System.out.println("VERIFIED_ROLE=" + verified.acceptance().role().name());
+            var roles = OssDatasetReleaseDeployment.load(args);
+            roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
+            roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
         }
     }
 }

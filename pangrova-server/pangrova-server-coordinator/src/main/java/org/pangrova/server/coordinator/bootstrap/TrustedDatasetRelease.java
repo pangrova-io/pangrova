@@ -5,6 +5,7 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
 import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
+import org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -23,13 +24,24 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> terminalExport,
         Optional<TrustedReleaseEvidence.VerifiedRole> computeExport,
         Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized,
-        Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition,
+        Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalRead) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(terminalExport);
         Objects.requireNonNull(computeExport);
         Objects.requireNonNull(publicMaterialized);
         Objects.requireNonNull(selectedOssPartition);
+        Objects.requireNonNull(paimonOssLogicalRead);
+    }
+
+    /** Existing proof construction never infers Paimon qualification from the Lance role. */
+    public TrustedDatasetRelease(Optional<TrustedReleaseEvidence.VerifiedRole> physicalVector,
+            Optional<TrustedReleaseEvidence.VerifiedRole> terminalExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> computeExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized,
+            Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition) {
+        this(physicalVector, terminalExport, computeExport, publicMaterialized, selectedOssPartition, Optional.empty());
     }
 
     /** Existing Dataset release roles do not imply qualification of OSS selected partitions. */
@@ -47,6 +59,16 @@ public record TrustedDatasetRelease(
             var proof = CoordinatorBootstrap.lanceOssSelectedPartitionProof(verified);
             otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
             return proof;
+        });
+    }
+
+    /** Separate private fixed-PK logical read; never enables public Dataset serving. */
+    Optional<PaimonOssLogicalReadQualification> paimonOssPolicy(
+            Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
+        return paimonOssLogicalRead.map(verified -> {
+            var qualification = CoordinatorBootstrap.paimonOssLogicalReadProof(verified);
+            otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
+            return qualification;
         });
     }
 

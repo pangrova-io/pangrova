@@ -135,6 +135,33 @@ class TrustedDatasetReleaseBootstrapTest {
                 .isInstanceOf(java.security.GeneralSecurityException.class);
     }
 
+    @Test
+    void cliKeepsQualifiedPaimonOssLogicalReadsSeparateFromPublicRoles(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("f".repeat(40), "paimon-fixture",
+                "linux-x86_64", "9", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var role = TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ;
+        var proof = fixture.verify(role, Set.of("PAIMON211:OSS:FIXED_PK_LOGICAL_V1:" + "d".repeat(64)));
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(fixture.keys.getPrivate());
+        signer.update(proof.acceptance().canonicalPayload());
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var signed = Map.of("acceptance", proof.acceptance(),
+                "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                "report", root.resolve(role.name()).toString());
+        var manifest = Files.write(root.resolve("release.json"),
+                org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(Map.of(
+                        "version", 1, "release", release, "workerArtifact", fixture.worker.toString(),
+                        "nativeLibrary", fixture.nativeArtifact.toString(),
+                        "registeredWorkerInventory", fixture.inventory.toString(),
+                        "proofs", java.util.List.of(signed))));
+        var roles = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
+        var qualified = roles.paimonOssPolicy(java.util.stream.Stream.empty()).orElseThrow();
+        assertThat(qualified.acceptanceSha256()).isEqualTo(proof.acceptance().acceptanceSha256());
+        assertThat(roles.selectedOssPartition()).isEmpty();
+        assertThat(roles.policy(Optional.empty())).isEmpty();
+    }
+
     private static final class EvidenceFixture {
         private final Path directory;
         private final TrustedReleaseEvidence.Release release;
