@@ -7,6 +7,8 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationTaskExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 
 import java.io.IOException;
@@ -42,10 +44,22 @@ public final class LanceFinalizationTaskClient {
     /** Resolves the original catalog identity over the separately authenticated Coordinator channel. */
     public static org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened readOriginalCatalog(
             CompactionStageChannel channel, LanceCompactionFinalCommand locator) throws IOException {
-        var reply = channel.exchange(org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.PATH, locator,
-                org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened.class);
-        reply.reopen(locator);
-        return reply;
+        var reply = openOriginalContext(channel, locator);
+        reply.catalog().reopen(locator);
+        return reply.catalog();
+    }
+
+    /** Reconstructs the original immutable request before separately reopening its exact Worker catalog. */
+    public static LanceFinalizationPlanContext.Expected readOriginalContext(
+            CompactionStageChannel channel, LanceCompactionFinalCommand locator) throws IOException {
+        return openOriginalContext(channel, locator).reopen(locator);
+    }
+
+    private static LanceFinalizationCatalogExchange.Resolved openOriginalContext(
+            CompactionStageChannel channel, LanceCompactionFinalCommand locator) {
+        return channel.exchange(LanceFinalizationCatalogExchange.PATH, locator,
+                LanceFinalizationCatalogExchange.Resolved.class,
+                LanceFinalizationCatalogExchange.MAX_CONTEXT_FRAME_BYTES);
     }
 
     public record SettlementGroup(int groupsInPage, Optional<LanceFinalizationSettlementExchange.Opened> stage) {}

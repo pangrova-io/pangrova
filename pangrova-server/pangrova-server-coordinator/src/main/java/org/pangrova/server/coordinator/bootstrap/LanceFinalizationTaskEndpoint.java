@@ -31,7 +31,7 @@ final class LanceFinalizationTaskEndpoint {
 
     @FunctionalInterface
     interface OriginalCatalog {
-        LanceFinalizationCatalogExchange.Opened reopen(
+        LanceFinalizationCatalogExchange.Resolved reopen(
                 IssuedCompactionStages.Peer peer, LanceCompactionFinalCommand locator) throws IOException;
     }
 
@@ -39,7 +39,7 @@ final class LanceFinalizationTaskEndpoint {
         Objects.requireNonNull(tasks);
         return new CompactionStageControlTransport.Endpoint<>(LanceFinalizationCatalogExchange.PATH,
                 LanceCompactionFinalCommand.class, (peer, locator) -> CompactionStageFrames.encode(
-                        tasks.reopen(peer, locator), LanceFinalizationCatalogExchange.MAX_FRAME_BYTES));
+                        tasks.reopen(peer, locator), LanceFinalizationCatalogExchange.MAX_CONTEXT_FRAME_BYTES));
     }
 
     @FunctionalInterface

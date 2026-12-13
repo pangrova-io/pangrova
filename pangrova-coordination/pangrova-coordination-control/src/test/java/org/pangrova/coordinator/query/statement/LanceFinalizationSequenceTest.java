@@ -23,6 +23,9 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
+import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationIssued;
@@ -79,6 +82,34 @@ class LanceFinalizationSequenceTest {
     private static final String REQUEST = "e".repeat(64);
     private static final long MIB = 1024 * 1024;
     private static final UUID RUN = new UUID(0, 21);
+
+    @Test
+    void originalContextRestoresTheExactRoleOnlyAgainstTheSameLocalCatalogSnapshot() throws Exception {
+        var fixture = new Fixture(false, false);
+        for (var dispatch : List.of(fixture.producer, fixture.observer)) {
+            var role = dispatch.lease().role();
+            var registered = invocation(role);
+            var issued = new SourcePrepareInvocation(registered.executionId(), registered.fingerprint(),
+                    registered.invocationId(), registered.pageIndex(), registered.afterPath(),
+                    dispatch.privateEndpoint().toString(), registered.requestSha256());
+            var locator = LanceCompactionFinalCommand.from(role, issued);
+            var catalog = LanceFinalizationCatalogExchange.Opened.from(locator, dispatch.request().tenant(),
+                    dispatch.request().catalog(),
+                    new LanceFinalizationCatalogExchange.RoleInput(dispatch.lease(), issued));
+            var identity = LanceCompactionAuthority.FinalIdentity.from(dispatch.reservation(),
+                    Instant.ofEpochSecond(123));
+            var wire = new LanceFinalizationCatalogExchange.Resolved(catalog,
+                    LanceFinalizationPlanContext.from(dispatch, identity));
+            var decoded = CompactionStageFrames.encode(wire, LanceFinalizationCatalogExchange.MAX_CONTEXT_FRAME_BYTES)
+                    .read(LanceFinalizationCatalogExchange.Resolved.class);
+            var expected = decoded.reopen(locator);
+            assertThat(expected.identity()).isEqualTo(identity);
+            assertThat(expected.bind(fixture.snapshot)).isEqualTo(dispatch);
+            var wrongRole = role == Role.PRODUCER ? Role.OBSERVER : Role.PRODUCER;
+            assertThatThrownBy(() -> decoded.reopen(LanceCompactionFinalCommand.from(wrongRole, invocation(wrongRole))))
+                    .isInstanceOf(java.io.IOException.class);
+        }
+    }
 
     @Test
     void originalDispatchRetainsOnlyOneReceiptPageAndRechecksTheFenceOnRetry() {
@@ -400,7 +431,7 @@ class LanceFinalizationSequenceTest {
                         .setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
                         .setDigest(ByteString.copyFrom(hex(SCOPE)))).build();
         var version = LanceCompactionAuthority.version("table-id", 4, 5);
-        return new CompactionPlanningRequest(new ConnectorMaintenanceRun(RUN, new UUID(0, 22), "owner", 1,
+        return new CompactionPlanningRequest(new ConnectorMaintenanceRun(new UUID(0, 22), RUN, "owner", 1,
                 version.token()), source.table().key(), new TableIdentity("LANCE", "table-id", ROOT, SCHEMA),
                 new CompactionPlan.Budget(1, 4096, 64, 8 * MIB, 32 * MIB, 8, 8 * MIB), binding,
                 SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader").build(), 10);

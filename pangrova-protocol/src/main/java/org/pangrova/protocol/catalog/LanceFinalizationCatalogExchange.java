@@ -14,9 +14,23 @@ import java.util.Objects;
 public final class LanceFinalizationCatalogExchange {
     public static final String PATH = "/v1/internal/lance-finalization-catalog";
     public static final int MAX_FRAME_BYTES = 8192;
+    public static final int MAX_CONTEXT_FRAME_BYTES = 64 * 1024;
     private static final int MAX_CATALOG_BYTES = 2048;
 
     private LanceFinalizationCatalogExchange() {}
+
+    /** Original catalog and plan metadata are returned together by the same qualified listener. */
+    public record Resolved(Opened catalog, LanceFinalizationPlanContext plan) {
+        public Resolved {
+            Objects.requireNonNull(catalog);
+            Objects.requireNonNull(plan);
+        }
+
+        /** Rebuilds the immutable request, still subject to the independently reopened Worker catalog. */
+        public LanceFinalizationPlanContext.Expected reopen(LanceCompactionFinalCommand locator) throws IOException {
+            return plan.reopen(locator, catalog);
+        }
+    }
 
     /** Original finite role assignment and persisted invocation, separate from the canonical journal seal. */
     public record RoleInput(LanceCompactionFinalWorkerLease assignment, SourcePrepareInvocation invocation) {
