@@ -3,3 +3,4 @@ org.pangrova.worker.catalog.IcebergWorkerCompactionStageRole
 org.pangrova.worker.catalog.IcebergNativeSortWorkerRole
 org.pangrova.worker.catalog.IcebergDeleteAwareWorkerRole
 org.pangrova.worker.catalog.PaimonMowWorkerRole
+org.pangrova.worker.catalog.LanceOrdinaryWorkerCompactionStageRole

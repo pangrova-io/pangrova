@@ -15,6 +15,15 @@ public final class CoordinatorStageServices {
         this.roles = Map.copyOf(roles);
     }
 
+    /** Explicit choice for an already qualified deployment's separate authenticated stage listener. */
+    public CompactionStageControlTransport.Endpoint<
+            org.pangrova.protocol.catalog.LanceCompactionStageExchange.Call> lanceOrdinaryEndpoint() {
+        var operations = require(org.pangrova.coordinator.query.statement.LanceWorkerStageOperations.class);
+        return new CompactionStageControlTransport.Endpoint<>(
+                org.pangrova.protocol.catalog.LanceCompactionStageExchange.PATH,
+                org.pangrova.protocol.catalog.LanceCompactionStageExchange.Call.class, operations::execute);
+    }
+
     /** Resolve only an explicitly installed host role; an absent role cannot open a listener. */
     public <T> T require(Class<T> type) {
         return type.cast(Optional.ofNullable(roles.get(type)).orElseThrow(

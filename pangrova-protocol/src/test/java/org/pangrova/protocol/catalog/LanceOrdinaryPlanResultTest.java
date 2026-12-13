@@ -22,6 +22,7 @@ import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceOrdinaryPlanResultTest {
     private static final String ROOT = "s3://bucket/warehouse/table.lance";
@@ -71,6 +72,31 @@ class LanceOrdinaryPlanResultTest {
         assertThat(pages.get(0).groups()).isEmpty();
         assertThat(pages.get(0).next()).isEmpty();
         assertThat(pages.get(0).cursor().plan().fingerprint()).isEqualTo(PLAN);
+    }
+
+    @Test
+    void stageWireKeepsTheOriginalLocatorAndCorroboratesTheFullManifestInventory() throws Exception {
+        var original = sourceFixture();
+        var request = original.request();
+        var locator = new CompactionStageLocator(request.run().runId(), 0, 0, UUID.randomUUID(), "1".repeat(64));
+        var source = LanceCompactionStageExchange.Source.from(locator, original.source());
+        var serialized = CompactionStageFrames.write(source, CompactionStageFrames.MAX_REPLY_BYTES);
+        var restored = CompactionStageFrames.read(new java.io.ByteArrayInputStream(serialized),
+                CompactionStageFrames.MAX_REPLY_BYTES, LanceCompactionStageExchange.Source.class);
+        var decoded = restored.decode(locator, request.catalog(), request.key(), request.table());
+        var rebuilt = LanceCompactionAuthority.StageSource.complete(decoded.reference(), request, decoded.closure(),
+                decoded.members());
+        assertThat(rebuilt.accepted()).isEqualTo(original.source().accepted());
+        assertThat(rebuilt.orderedReceipts()).isEqualTo(original.source().orderedReceipts());
+        assertThat(decoded.closure().dataMembershipSha256()).isEqualTo(original.source().completeMembershipSha256());
+
+        var other = new CompactionStageLocator(locator.run(), 0, 0, UUID.randomUUID(), locator.requestSha256());
+        assertThatThrownBy(() -> restored.decode(other, request.catalog(), request.key(), request.table()))
+                .hasMessageContaining("issued attempt");
+        var differentSeal = new LanceCompactionStageExchange.Source(locator, restored.accepted(), restored.receipts(),
+                "e".repeat(64)).decode(locator, request.catalog(), request.key(), request.table());
+        assertThatThrownBy(() -> LanceCompactionAuthority.StageSource.complete(differentSeal.reference(), request,
+                differentSeal.closure(), differentSeal.members())).hasMessageContaining("original seal");
     }
 
     private static LanceOrdinaryRewriteGroup.Profile profile() {

@@ -460,6 +460,14 @@ publication. A cross-provider receipt is not a fallback. Worker selection,
 durable output verification and publication must be qualified in the original
 maintenance lifecycle before this route is available in production.
 
+A separately configured `lance-ordinary` Worker stage can borrow the existing
+authenticated maintenance channel when the trusted deployment installs the
+matching Coordinator endpoint. For its current S3 cohort, every operation
+reopens the exact issued task for the registered Worker, and the remote source
+is rebound to that attempt, table, manifest and complete receipt digest. The
+connector receives a bounded stage callback, not a mutable catalog. Discovery
+does not activate the role, and this control transport excludes OSS stages.
+
 ```java
 /**
  * Table Maintenance SPI — the caller owns the actual execution until return.

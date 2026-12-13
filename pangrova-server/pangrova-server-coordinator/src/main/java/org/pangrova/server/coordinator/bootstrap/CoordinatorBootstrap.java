@@ -260,7 +260,8 @@ public final class CoordinatorBootstrap {
         }
         query.startCoordinationLoops();
         if (compactionDeployment != null) {
-            query.startQualifiedCompaction(compactionDeployment, paimonCatalogFactory, icebergCompactionCatalogs);
+            query.startQualifiedCompaction(compactionDeployment, paimonCatalogFactory, icebergCompactionCatalogs,
+                    nativeDatasetControl);
             if (config.role().isMaintenance()) startMaintenanceLeadership();
         }
         startCdcWorkerRuntime();

@@ -2,7 +2,6 @@ package org.pangrova.connector.lance.compaction;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
@@ -79,32 +78,30 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
     }
 
     @Override public CompactionWorkerResources workerCompactionResources(SourceCatalogDeclaration declaration,
-            String tenant, Map<String, String> resolvedCatalog, ManagedSourceCatalog catalog,
+            String tenant, Map<String, String> resolvedCatalog, WorkerAccess original,
             Path drafts, long fileLimit, long spoolLimit) {
         // Existing explicit host selects this service and resolves its declaration. Connector does not receive
         // or construct a second Native/provider owner or act on these raw settings.
         Objects.requireNonNull(resolvedCatalog);
-        Objects.requireNonNull(catalog);
-        if (!(catalog instanceof LanceCompactionAuthority.Provider provider) || tenant == null || tenant.isBlank()
+        Objects.requireNonNull(original);
+        if (tenant == null || tenant.isBlank()
                 || !drafts.isAbsolute() || !Files.isDirectory(drafts) || fileLimit <= 0 || spoolLimit < fileLimit) {
             throw new IllegalArgumentException("Original Lance maintenance authority is not installed");
         }
-        return new Resources(declaration, tenant, catalog, provider.lanceCompactionAuthority(), spoolLimit);
+        return new Resources(declaration, tenant, original, spoolLimit);
     }
 
     private final class Resources implements CompactionWorkerResources {
         private final SourceCatalogDeclaration declaration;
         private final String tenant;
-        private final ManagedSourceCatalog catalog;
-        private final LanceCompactionAuthority authority;
+        private final WorkerAccess original;
         private final long spoolLimit;
 
-        private Resources(SourceCatalogDeclaration declaration, String tenant, ManagedSourceCatalog catalog,
-                LanceCompactionAuthority authority, long spoolLimit) {
+        private Resources(SourceCatalogDeclaration declaration, String tenant, WorkerAccess original,
+                long spoolLimit) {
             this.declaration = declaration;
             this.tenant = tenant;
-            this.catalog = catalog;
-            this.authority = Objects.requireNonNull(authority);
+            this.original = original;
             this.spoolLimit = spoolLimit;
         }
 
@@ -116,11 +113,9 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
         @Override public Lease open(TaskRequest request, CompactionStageCodec.Work work) {
             if (!supports(request, work)) throw new IllegalArgumentException("Original Lance maintenance differs");
             var stageRequest = CompactionStageRequest.admitted(request);
-            var head = catalog.load(stageRequest.key()).orElseThrow();
-            var source = catalog.snapshot(head);
-            var admission = new LanceCompactionAuthority.Admission(
-                    stageRequest.principal(), work.attempt().plan(), source);
-            var opened = authority.openStage(admission, stageRequest);
+            var opened = Objects.requireNonNull(original.open(stageRequest));
+            LanceOrdinaryRewriteGroup.fromAttempt(work.attempt())
+                    .requireOriginal(opened.source(), work.attempt(), request.getResourceGrant());
             return new StageLease(work.attempt(), opened);
         }
     }

@@ -32,7 +32,8 @@ class CoordinatorCompactionDeploymentTest {
     void missingDurableOwnersDoNotOpenStageChannel() {
         var owner = query();
         try {
-            assertThatThrownBy(() -> owner.startQualifiedCompaction(deployment(), Optional.empty(), Optional.empty()))
+            assertThatThrownBy(() -> owner.startQualifiedCompaction(
+                    deployment(), Optional.empty(), Optional.empty(), null))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("composition is unavailable");
         } finally {
             owner.shutdown();
@@ -46,7 +47,7 @@ class CoordinatorCompactionDeploymentTest {
         // Worker host itself was not installed. No actual Worker resource is qualified by this test.
         var transportField = QueryBootstrap.class.getDeclaredField("compactionStageTransport");
         transportField.setAccessible(true);
-        var stageClosedField = QueryBootstrap.class.getDeclaredField("paimonStageControlClosed");
+        var stageClosedField = QueryBootstrap.class.getDeclaredField("compactionStageOperationsClosed");
         stageClosedField.setAccessible(true);
         var closes = new AtomicInteger();
         CoordinatorCompactionDeployment.StageControlLifetime transport = () -> {

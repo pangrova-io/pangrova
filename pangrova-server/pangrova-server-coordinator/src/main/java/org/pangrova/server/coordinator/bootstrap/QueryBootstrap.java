@@ -5,6 +5,7 @@ import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
 
 import org.pangrova.coordinator.query.statement.IcebergWorkerStageOperations;
+import org.pangrova.coordinator.query.statement.LanceWorkerStageOperations;
 
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService.PaimonSourceAuthority;
 
@@ -144,12 +145,13 @@ final class QueryBootstrap {
     private CoordinatorSpeculativeTaskRegistry speculativeTaskRegistry;
     private QueryExecutionBootstrap queryExecutionBootstrap;
     private PaimonWorkerStageOperations paimonStageOperations;
-    private boolean paimonStageControlClosed;
+    private boolean compactionStageOperationsClosed;
     private IcebergWorkerStageOperations icebergStageOperations;
+    private LanceWorkerStageOperations lanceStageOperations;
 
     synchronized PaimonWorkerStageOperations paimonStageOperations(
             PaimonAuthoritativeCatalogFactory factory) {
-        if (paimonStageControlClosed || metadataDataSource == null || stateJournal == null) {
+        if (compactionStageOperationsClosed || metadataDataSource == null || stateJournal == null) {
             throw new IllegalStateException("Qualified compaction stage control is unavailable");
         }
         if (paimonStageOperations == null) {
@@ -161,10 +163,11 @@ final class QueryBootstrap {
         return paimonStageOperations;
     }
 
-    private synchronized void closePaimonStageOperations() {
-        paimonStageControlClosed = true;
+    private synchronized void closeCompactionStageOperations() {
+        compactionStageOperationsClosed = true;
         if (paimonStageOperations != null) paimonStageOperations.close();
         if (icebergStageOperations != null) icebergStageOperations.close();
+        if (lanceStageOperations != null) lanceStageOperations.close();
     }
 
     private org.pangrova.coordinator.query.statement.WorkerCompactionRunHost workerCompactionHost;
@@ -193,7 +196,7 @@ final class QueryBootstrap {
     /** The transport and Worker route become live before any public query or maintenance entry. */
     synchronized void startQualifiedCompaction(CoordinatorCompactionDeployment deployment,
             java.util.Optional<PaimonAuthoritativeCatalogFactory> factory,
-            java.util.Optional<IcebergCompactionCatalogs> iceberg) {
+            java.util.Optional<IcebergCompactionCatalogs> iceberg, NativeDatasetControlBootstrap lance) {
         requireWorkerCompactionAvailable();
         config.requireAuthenticatedTenancy();
         var roles = new java.util.HashMap<Class<?>, java.util.function.Supplier<?>>();
@@ -205,6 +208,16 @@ final class QueryBootstrap {
                             metadataDataSource)));
             icebergStageOperations = operations;
             roles.put(IcebergWorkerStageOperations.class, () -> operations);
+        }
+        if (lance != null) {
+            // Exposed only if the independent StageControlFactory explicitly selects the authenticated endpoint.
+            lanceStageOperations = new LanceWorkerStageOperations(
+                    new IssuedCompactionStages(
+                            new org.pangrova.persistence.workflow.postgresql.maintenance.JdbcCompactionWorkerAuthority(
+                                    metadataDataSource)),
+                    (original, tenant) -> lance.catalogAuthority(original));
+            roles.put(LanceWorkerStageOperations.class,
+                    () -> lanceStageOperations);
         }
         compactionStageTransport = java.util.Objects.requireNonNull(
                 deployment.stageControl().start(new CoordinatorStageServices(roles)), "qualified stage transport");
@@ -615,7 +628,7 @@ final class QueryBootstrap {
         sealAdmission();
         closeWorkerCompaction();
         closeCompactionStageTransport();
-        closePaimonStageOperations();
+        closeCompactionStageOperations();
         if (stageImportPoll != null) stageImportPoll.cancel(false);
         if (stageImports != null) stageImports.close();
         if (trainingReadPoll != null) trainingReadPoll.cancel(false);
