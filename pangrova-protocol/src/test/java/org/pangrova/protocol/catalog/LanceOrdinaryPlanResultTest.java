@@ -10,14 +10,19 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.SecurityContext;
 
+import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
@@ -99,6 +104,46 @@ class LanceOrdinaryPlanResultTest {
                 List.of(), Optional.empty());
         assertThatThrownBy(() -> actual.requireNoRewrite(actual.plan(), noWorkPage))
                 .hasMessageContaining("original Native plan");
+    }
+
+    @Test
+    void finalObservationReconcilesRetainedAndGeneratedExactOriginalReceipts() {
+        var original = sourceFixture();
+        var request = original.request();
+        var reference = SourceSnapshotCodec.decode(original.source().accepted(), request.catalog());
+        var state = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 5, 4, 21,
+                reference.schemaSha256(), new byte[]{1});
+        var pages = new LanceOrdinaryPlanResult(PLAN, List.of(new LanceOrdinaryPlanResult.GroupFact(
+                0, "5".repeat(64), "6".repeat(64), 1, 569, 1))).pages(request, original.source(), profile());
+        var plan = pages.get(0).cursor().plan();
+        var admitted = new LanceCompactionAuthority.Admission(request.principal(), plan,
+                new SourceSnapshot(state, reference));
+        var intent = "7".repeat(64);
+        var reservation = new SourcePublicationReservation(state, request.run().runId().toString(), intent,
+                "_pangrova/prepared/" + intent + ".manifest", Optional.of(reference), SCOPE);
+        var identity = LanceCompactionAuthority.FinalIdentity.from(reservation, Instant.ofEpochSecond(1_700_000_000));
+        var manifest = exact(reservation.manifestRelativePath(), 512, "8".repeat(64));
+        var transaction = exact(LanceCompactionAuthority.transactionRelativePath(reservation), 64, "9".repeat(64));
+        var metadata = new LanceCompactionAuthority.FinalMetadataReceipts(identity, manifest, transaction);
+        var attempt = new CompactionStage.Attempt(plan, pages.get(0).groups().get(0), UUID.randomUUID());
+        var result = exact("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", 64, MANIFEST);
+        var newData = exact("data/z.lance", 64, "a".repeat(64));
+        var receipt = new CompactionStage.Receipt(attempt.identity(), MEMBERSHIP,
+                MaintenanceStageObjectAuthority.resultReference(result), 2, 128);
+        var settled = List.of(new MaintenanceStageObjectAuthority.Settled(receipt, result, List.of(newData)));
+        var retained = new CatalogObjectMembership.Required(ROOT + "/data/b.lance", 569);
+        var generated = new CatalogObjectMembership.Required(newData.uri(), newData.revision().sizeBytes());
+        var proof = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA,
+                manifest.sha256(), transaction.sha256(), List.of(retained), List.of(generated));
+        var resolved = LanceCompactionVerifiedClosure.reconcile(admitted, metadata, original.source(), settled, proof);
+        assertThat(resolved.members()).containsExactly(exact("data/b.lance", 569, "e".repeat(64)), newData);
+        assertThatThrownBy(() -> LanceCompactionVerifiedClosure.reconcile(
+                admitted, metadata, original.source(), List.of(), proof)).hasMessageContaining("all original");
+        var wrongDomain = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA,
+                manifest.sha256(), transaction.sha256(), List.of(generated), List.of(retained));
+        assertThatThrownBy(() -> LanceCompactionVerifiedClosure.reconcile(
+                admitted, metadata, original.source(), settled, wrongDomain))
+                .hasMessageContaining("exact original receipt");
     }
 
     @Test
