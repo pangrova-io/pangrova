@@ -54,7 +54,8 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
 
     void seal() { serving = false; }
 
-    @Override public boolean owns(ExecutionAnchor claim) {
+    /** Checks the idle-claim handoff without running its recovery decision. */
+    boolean owns(ExecutionAnchor claim) {
         return original(claim).isPresent();
     }
 

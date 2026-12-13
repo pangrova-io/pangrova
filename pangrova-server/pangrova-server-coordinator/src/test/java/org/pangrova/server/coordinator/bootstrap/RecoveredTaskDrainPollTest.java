@@ -195,18 +195,25 @@ class RecoveredTaskDrainPollTest {
     @Test
     void formatTerminalDecisionUsesTheExistingBoundedOwnerWithoutASecondWorkerRequest() {
         var original = claim("prepared-compaction", 4);
+        var ordinary = claim("ordinary-query", 5);
         var journal = new SingleAttemptJournal();
         var scheduler = Executors.newSingleThreadScheduledExecutor();
         var executor = Executors.newSingleThreadExecutor();
         var visited = new CompletableFuture<ExecutionAnchor>();
+        var retired = new CompletableFuture<ExecutionAnchor>();
+        var receipt = TaskReport.newBuilder()
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_WORKER_TASK_COMPLETED).build();
         try (var poll = new RecoveredTaskDrainPoll(journal, event -> {
-            throw new AssertionError("Already proven format terminal must not request another Worker drain");
+            assertThat(event.queryId()).isEqualTo(ordinary.executionId());
+            return CompletableFuture.completedFuture(SchedulerCancelResult.drained(receipt));
         }, anchor -> {
-            throw new AssertionError("Generic retirement must not replace the format-owned decision");
+            assertThat(anchor).isEqualTo(ordinary);
+            retired.complete(anchor);
+            return true;
         }, executor, 25)) {
             poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
-                @Override public boolean owns(ExecutionAnchor claim) { return original.equals(claim); }
                 @Override public CompactionVisit visit(ExecutionAnchor claim) {
+                    if (!original.equals(claim)) return CompactionVisit.OTHER;
                     // Routing-only test; the format/PG terminal proof is independently verified.
                     visited.complete(claim);
                     return CompactionVisit.RETIRED;
@@ -216,10 +223,12 @@ class RecoveredTaskDrainPollTest {
                 }
             });
             poll.start(scheduler);
-            poll.track(List.of(original));
+            poll.track(List.of(original, ordinary));
             await().atMost(Duration.ofSeconds(5)).until(visited::isDone);
+            await().atMost(Duration.ofSeconds(5)).until(retired::isDone);
             assertThat(visited.join()).isEqualTo(original);
-            assertThat(journal.read).isEmpty();
+            assertThat(retired.join()).isEqualTo(ordinary);
+            assertThat(journal.read).containsExactly(ordinary);
         } finally {
             executor.shutdownNow();
             scheduler.shutdownNow();
@@ -240,8 +249,8 @@ class RecoveredTaskDrainPollTest {
                     throw new AssertionError("Incomplete original must not retire");
                 }, executor, 25)) {
             poll.installCompactionRecovery(new RecoveredTaskDrainPoll.CompactionRecovery() {
-                @Override public boolean owns(ExecutionAnchor claim) { return original.equals(claim); }
                 @Override public CompactionVisit visit(ExecutionAnchor claim) {
+                    if (!original.equals(claim)) return CompactionVisit.OTHER;
                     return CompactionVisit.COLLECT_DRAINS;
                 }
                 @Override public void defer(ExecutionAnchor claim) { deferred.complete(claim); }

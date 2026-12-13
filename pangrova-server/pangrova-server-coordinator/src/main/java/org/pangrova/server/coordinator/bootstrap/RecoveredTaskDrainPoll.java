@@ -34,7 +34,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
 
     /** Separate format-owned terminal decision, never a generic SQL retirement inference. */
     interface CompactionRecovery {
-        boolean owns(ExecutionAnchor claim);
+        /** Resolves the original format owner and decision together; OTHER leaves normal SQL recovery in charge. */
         CompactionVisit visit(ExecutionAnchor claim);
         void defer(ExecutionAnchor claim);
     }
@@ -183,7 +183,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
                 }
             }
             var compaction = compactionRecovery;
-            if (compaction != null && compaction.owns(current.claim())) {
+            if (compaction != null) {
                 switch (compaction.visit(current.claim())) {
                     case RETIRED, DEFERRED -> {
                         submitted = true;
@@ -292,7 +292,7 @@ final class RecoveredTaskDrainPoll implements AutoCloseable {
 
     private Scan finishCompactionDrain(Scan current) {
         var compaction = compactionRecovery;
-        if (compaction == null || !compaction.owns(current.claim())) return null;
+        if (compaction == null) return null;
         return switch (compaction.visit(current.claim())) {
             case RETIRED, DEFERRED, OTHER -> null;
             case RETRY -> retrySweep(current);
