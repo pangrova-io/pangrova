@@ -70,8 +70,11 @@ class WorkerCdcTaskDispatcherTest {
                             .isEqualTo(CanonicalTaskAdmissionSeals.create(request.taskRequest()).toByteArray());
                     if (originalSdk) {
                         var original = original(request.taskRequest());
-                        assertThat(event.issuance().physicalWrite().outputLocations())
-                                .containsExactlyElementsOf(original.allocation().uris());
+                        var inventory = event.issuance().physicalWrite();
+                        assertThat(inventory.allocationSha256()).isEqualTo(original.allocation().allocationSha256());
+                        assertThat(inventory.objectLocation()).isEqualTo(original.allocation().uri());
+                        assertThat(inventory.outputLocations()).isEmpty();
+                        assertThat(inventory.locations()).containsExactlyElementsOf(original.allocation().uris());
                     }
 
                 });

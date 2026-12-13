@@ -368,8 +368,13 @@ class CdcCommittedOffsetReceiptIntegrationTest extends ContainerTestBase {
             statement.setString(1, offsetOnly.streamName());
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
-        var flyway = org.flywaydb.core.Flyway.configure().dataSource(db).locations(location).target("235").load();
-        assertThat(flyway.migrate().migrationsExecuted).isEqualTo(1);
+        var upgrade = org.flywaydb.core.Flyway.configure().dataSource(db).locations(location).target("235").load();
+        assertThat(upgrade.migrate().migrationsExecuted).isEqualTo(1);
+        assertThat(upgrade.migrate().migrationsExecuted).isZero();
+        assertThat(upgrade.validateWithResult().validationSuccessful).isTrue();
+        // Exercise the current receipt DAO against its complete schema, including terminal cohort checks.
+        var flyway = org.flywaydb.core.Flyway.configure().dataSource(db).locations(location).load();
+        assertThat(flyway.migrate().migrationsExecuted).isPositive();
         assertThat(flyway.migrate().migrationsExecuted).isZero();
         var offsets = new JdbcStreamOffsetStore(db);
         var journal = new JdbcWriteCommitJournal(db);

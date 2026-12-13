@@ -1234,8 +1234,8 @@ public class CdcCheckpointPublicationIntegrationTest extends ContainerTestBase {
         return WriteOutputBinding.newBuilder().setConnector(ConnectorWriteBinding.newBuilder()
                 .setOutputHandle(SerializedConnectorOutputHandle.newBuilder().setTypeUrl(codec.typeUrl())
                         .setCodecVersion(codec.codecVersion()).setPayload(ByteString.copyFrom(bytes))
-                        .setPayloadChecksum(ProtocolChecksums.sha256(bytes)).addAllWriteColumnNames(
-                                List.of("id", "region", "value")))).build();
+                        .setPayloadChecksum(ProtocolChecksums.sha256(bytes))
+                        .addAllWriteColumnNames(codec.writeColumnNames(output)))).build();
     }
 
     private static TaskAttemptId attempt(ExecutionAnchor anchor) {
