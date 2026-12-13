@@ -811,6 +811,53 @@ readback and a SQLite application receipt/checkpoint transaction. A fresh
 reader following a committed shard opens only the remaining Dataset range.
 This is not a deployed Native Worker or a distributed training benchmark.
 
+## Ray Data from an ordered materialized range
+
+The external example `examples/python/ray_dataset.py` builds a Ray Data
+`Datasource` over an existing `DatasetRangeRequest`. Install the same SDK
+wheel with Arrow support and make the example module importable on each
+Ray worker. The application provides Ray Data. The SDK has no Ray runtime
+dependency.
+
+Use a top-level factory that obtains authentication and transport settings
+inside the worker. Keep credentials and live clients out of serialized tasks.
+In this example each worker has its own configured environment. Run the driver
+with a frozen `manifest` obtained as shown under
+[ordered materialized range](#ordered-materialized-range).
+
+```python
+import os
+import ray.data
+from pangrova import Client
+from pangrova.dataset import DatasetRangeRequest
+from ray_dataset import datasource, ORDINAL
+
+def connect():
+    return Client(os.environ["PANGROVA_URL"], token=os.environ["PANGROVA_TOKEN"],
+                  max_batch_bytes=8 * 1024 * 1024)
+
+request = DatasetRangeRequest(manifest, 0, manifest.row_count, ("id", "label"))
+source = datasource(connect, request, timeout=120, max_block_bytes=16 * 1024 * 1024)
+dataset = ray.data.read_datasource(source, override_num_blocks=8, concurrency=2)
+for block in dataset.iter_batches(batch_format="pyarrow", batch_size=256, prefetch_batches=0):
+    print(block.column(ORDINAL), block.column("id"))
+```
+
+Choose a nonempty interval and 1 to 4,096 tasks. The SDK partitions that
+interval into disjoint ranges. Each task opens its own Flight reads with a
+single observation timeout and emits typed Arrow tables with a signed 64-bit
+`__pangrova_ordinal` column. Reserve that name outside the input projection.
+A block whose retained Arrow buffers plus ordinals exceed the configured
+limit fails before delivery. Ray's object store, task scheduling, transformed
+data and application memory have separate budgets.
+
+Ray can reorder or re-execute tasks. Keep transformations free of writes.
+Commit outputs and progress together using the immutable version, manifest,
+projection and ordinal. A retry can return the same ordinal again. The
+`ray_rgbd.py` acceptance driver uses two local CPUs, checks a bounded set of
+12 positions and frame IDs, then writes features from the driver and queries
+Lance. Its in-process duplicate check is scoped to this single execution.
+
 ## External typed Parquet interchange
 
 Applications using Arrow Dataset, Hugging Face Datasets, Ray Data, Spark, or

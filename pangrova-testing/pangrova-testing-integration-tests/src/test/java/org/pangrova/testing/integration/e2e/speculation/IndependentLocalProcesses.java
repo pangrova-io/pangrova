@@ -957,14 +957,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "materialized");
     }
 
-    private void verifyInstalledClient(Path python, String program, String evidence, String... arguments) throws Exception {
+    private String verifyInstalledClient(Path python, String program, String evidence, String... arguments)
+            throws Exception {
         var script = TestProjectPaths.findProjectRoot().resolve("pangrova-client/pangrova-client-python/acceptance")
                 .resolve(program).toRealPath();
-        runInstalledClient(new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString()),
+        return runInstalledClient(new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString()),
                 program, evidence, arguments);
     }
 
-    private void runInstalledClient(ProcessBuilder builder, String program, String evidence, String... arguments)
+    private String runInstalledClient(ProcessBuilder builder, String program, String evidence, String... arguments)
             throws Exception {
         Path log = privateFile("python-" + program, ".log");
         builder.redirectErrorStream(true).redirectOutput(log.toFile());
@@ -987,6 +988,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                     .filter(line -> line.matches(evidence))
                     .findFirst().orElseThrow();
             org.slf4j.LoggerFactory.getLogger(IndependentLocalProcesses.class).info("{}", receipt);
+            return receipt;
         } finally {
             if (process.isAlive()) process.destroyForcibly().waitFor();
         }
@@ -1033,7 +1035,13 @@ final class IndependentLocalProcesses implements AutoCloseable {
     void verifyRgbdObservations() throws Exception {
         var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
         String evidence = "RGB-D manifest=[a-f0-9]{64} digest=[a-f0-9]{64} frames=12 nearest=7 query=.+";
-        runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval", evidence, String.join(",", workers));
+        String direct = runArrowAcceptance("rgbd_retrieval.py", "--rgbd-retrieval", evidence, String.join(",", workers));
+        String ray = System.getProperty("pangrova.e2e.ray.python");
+        if (ray != null) {
+            String expected = java.util.regex.Pattern.quote(direct.substring(0, direct.indexOf(" query=")));
+            verifyInstalledClient(Path.of(ray), "ray_rgbd.py", "Ray " + expected + " query=.+ workers=.+ version=.+",
+                    String.join(",", workers));
+        }
     }
 
     void cancelAcceptedSubmission(Path receipt, String queryId) throws Exception {
@@ -1042,16 +1050,15 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 receipt.toString(), queryId);
     }
 
-    private void runArrowAcceptance(String program, String option, String evidence, String... arguments)
+    private String runArrowAcceptance(String program, String option, String evidence, String... arguments)
             throws Exception {
         String python = System.getProperty("pangrova.e2e.dataset.python");
         if (python != null) {
-            verifyInstalledClient(Path.of(python), program, evidence, arguments);
-            return;
+            return verifyInstalledClient(Path.of(python), program, evidence, arguments);
         }
         var installer = TestProjectPaths.findProjectRoot()
                 .resolve("pangrova-client/pangrova-client-python/acceptance/run.sh").toRealPath();
-        runInstalledClient(new ProcessBuilder("bash", installer.toString(), option), program, evidence, arguments);
+        return runInstalledClient(new ProcessBuilder("bash", installer.toString(), option), program, evidence, arguments);
     }
 
     void verifyInstalledTaskProfile(Path python, String queryId, String expected) throws Exception {

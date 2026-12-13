@@ -54,6 +54,35 @@ class ExternalTrainingFrameworkExamplesTest(unittest.TestCase):
         self.assertEqual(closed, opened)
         self.assertGreater(opened, 0)
 
+    def test_ray_read_task_ranges_preserve_global_positions_and_replay(self):
+        from ray_dataset import ORDINAL, _blocks, _partitions
+
+        request = DatasetRangeRequest(self.manifest, 1, 7, ("id",))
+        parts = _partitions(request, 2)
+        self.assertEqual([(p.start, p.stop) for p in parts], [(1, 4), (4, 7)])
+        self.assertEqual(len(_partitions(request, 20)), 6)
+        for part in (*reversed(parts), parts[0]):
+            rows = []
+            for block in _blocks(lambda: self.rest.client("framework-token"), part, 15, 1024):
+                self.assertEqual(block.column_names, ["id", ORDINAL])
+                rows.extend(zip(block["id"].to_pylist(), block[ORDINAL].to_pylist()))
+            self.assertEqual(rows, [(self.flight.rows[i], i) for i in range(part.start, part.stop)])
+        self.exact_reads_closed()
+
+    def test_ray_blocks_enforce_task_and_buffer_limits_before_returning_rows(self):
+        from ray_dataset import _blocks, _partitions, datasource
+
+        request = DatasetRangeRequest(self.manifest, 0, 7, ("id",))
+        for count in (0, -1, 4097, True):
+            with self.assertRaises(ValueError):
+                _partitions(request, count)
+        for option in ({"timeout": float("nan")}, {"max_block_bytes": 0}):
+            with self.assertRaises(ValueError):
+                datasource(self.rest.client, request, **option)
+        with self.assertRaisesRegex(ValueError, "byte budget"):
+            next(_blocks(lambda: self.rest.client("framework-token"), request, 15, 8))
+        self.exact_reads_closed()
+
     def test_jax_consumes_standard_arrow_reader_without_int64_conversion_loss(self):
         import jax
         import numpy as np
