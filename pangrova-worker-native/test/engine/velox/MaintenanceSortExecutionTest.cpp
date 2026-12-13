@@ -13,6 +13,7 @@
 
 #include "TestMemoryHelper.h"
 #include "engine/velox/runner/MaintenanceSortExecution.h"
+#include "engine/velox/runner/TaskSpillDirectory.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -110,6 +111,9 @@ TEST(MaintenanceSortExecutionTest, NativeTaskSpillsBeyondItsOwnFiniteMemoryAndRe
     EXPECT_FALSE(error) << error.message();
   });
 
+  TaskSpillDirectory unrelated;
+  unrelated.open(spill);
+  const auto unrelatedPath = std::filesystem::path(unrelated.path());
   int64_t position = 0;
   auto schema = arrow::schema({arrow::field("key", arrow::int64(), false),
       arrow::field("ordinal", arrow::int64(), false), arrow::field("payload", arrow::utf8(), false)});
@@ -174,7 +178,15 @@ TEST(MaintenanceSortExecutionTest, NativeTaskSpillsBeyondItsOwnFiniteMemoryAndRe
   EXPECT_GT(counters.spill_runs, 0);
   EXPECT_GT(counters.task_peak_bytes, 0);
   EXPECT_LE(counters.task_peak_bytes, memory);
+  std::vector<std::filesystem::path> taskScratch;
+  for (const auto& entry : std::filesystem::directory_iterator(spill)) {
+    if (entry.path() != unrelatedPath) taskScratch.push_back(entry.path());
+  }
+  ASSERT_EQ(taskScratch.size(), 1);
+  EXPECT_TRUE(std::filesystem::is_directory(taskScratch.front()));
   execution.close();
+  EXPECT_FALSE(std::filesystem::exists(taskScratch.front()));
+  EXPECT_TRUE(std::filesystem::is_directory(unrelatedPath));
 }
 }  // namespace
 }  // namespace pangrova::velox::test

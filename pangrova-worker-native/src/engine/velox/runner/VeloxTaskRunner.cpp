@@ -696,11 +696,15 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
     }
   }
 
-  // Build spill disk options if spilling is enabled.
+  // Keep scratch local until the Velox Task takes ownership of its path.
+  // If inspection or creation throws, no Driver can refer to this directory.
+  std::unique_ptr<TaskSpillDirectory> pendingSpillDirectory;
   std::optional<facebook::velox::common::SpillDiskOptions> spillDiskOpts;
   if (config_.spill_enabled && !config_.spill_directory.empty()) {
-    spill_directory_.open(config_.spill_directory);
-    const auto& taskSpillDir = spill_directory_.path();
+    if (spill_directory_) throw std::logic_error("Task spill directory is already open");
+    pendingSpillDirectory = std::make_unique<TaskSpillDirectory>();
+    pendingSpillDirectory->open(config_.spill_directory);
+    const auto& taskSpillDir = pendingSpillDirectory->path();
     try {
       // Validate available disk space before allowing spill.
       // If max_spill_bytes is configured, check that the filesystem has
@@ -735,6 +739,7 @@ void VeloxTaskRunner::start(const std::vector<split::SplitConfig>& splits) {
       std::move(consumer),
       0,  // memoryArbitrationPriority
       std::move(spillDiskOpts));
+  if (pendingSpillDirectory) spill_directory_ = std::move(pendingSpillDirectory);
 
   // Construct the one producer and register its exact schema and authority
   // before Drivers can publish payloads.
@@ -982,14 +987,21 @@ void VeloxTaskRunner::releaseTaskAndWaitForDeletion() {
   auto deletion_future = velox_task_->taskDeletionFuture();
   velox_task_.reset();
   deletion_future.wait();
+  closeSpillDirectory();
+  if (config_.selected_lance_task) config_.selected_lance_task->retire();
+}
+
+void VeloxTaskRunner::closeSpillDirectory() {
+  if (!spill_directory_) return;
   std::error_code spill_cleanup_error;
-  spill_directory_.close(spill_cleanup_error);
+  spill_directory_->close(spill_cleanup_error);
   if (spill_cleanup_error) {
     PANGROVA_LOG_WARN << "spill_dir_cleanup_failed"
                      << " task_id=" << config_.task_id
                      << " error=" << spill_cleanup_error.message();
+    return;
   }
-  if (config_.selected_lance_task) config_.selected_lance_task->retire();
+  spill_directory_.reset();
 }
 
 bool VeloxTaskRunner::startInitializedTask() {

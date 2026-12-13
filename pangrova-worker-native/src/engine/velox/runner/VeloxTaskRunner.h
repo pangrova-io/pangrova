@@ -267,6 +267,8 @@ class VeloxTaskRunner
   void releaseTaskAndWaitForDeletion();
 
  private:
+  void closeSpillDirectory();
+
   // Completion handler invoked from startAsync() continuation.
   // Checks task state and sets finished_/error_message_ accordingly.
   // Called on Velox's internal executor thread — must be thread-safe.
@@ -280,7 +282,7 @@ class VeloxTaskRunner
   std::unordered_map<std::string, std::vector<split::SplitConfig>>
       scan_split_overrides_;
   // Owned scratch must outlive the runner's reference to its Velox task.
-  TaskSpillDirectory spill_directory_;
+  std::unique_ptr<TaskSpillDirectory> spill_directory_;
   std::shared_ptr<facebook::velox::exec::Task> velox_task_;
   pangrova::executor::OutputQueue* output_queue_;
   pangrova::shuffle::SerializedShuffleQueue* shuffle_queue_{nullptr};
