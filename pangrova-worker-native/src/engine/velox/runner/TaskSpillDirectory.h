@@ -7,6 +7,7 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <unistd.h>
 
 namespace pangrova::velox {
 
