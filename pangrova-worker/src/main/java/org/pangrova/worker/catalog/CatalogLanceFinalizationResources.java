@@ -34,9 +34,12 @@ final class CatalogLanceFinalizationResources {
     }
 
     /** Both budgets are already granted by the caller's original qualified execution; do not infer them per group. */
-    record Original(LanceCompactionAuthority.FinalizationDispatch dispatch,
+    record Original(CompactionPlanningRequest request, LanceFinalizationReadPlan readPlan,
+            LanceCompactionFinalWorkerLease lease, LanceOrdinaryRewriteGroup.Profile profile,
             LanceCompactionAuthority.FinalIdentity identity, SourcePrepareInvocation invocation, TaskAttemptId issued) {
-        Original {
+        static Original from(LanceCompactionAuthority.FinalizationDispatch dispatch,
+                LanceCompactionAuthority.FinalIdentity identity, SourcePrepareInvocation invocation,
+                TaskAttemptId issued) {
             var request = dispatch.request();
             var admission = dispatch.admission();
             var lease = dispatch.lease();
@@ -59,12 +62,9 @@ final class CatalogLanceFinalizationResources {
                     || !issued.getExecutionOwner().getOwnerIncarnation().equals(lease.owner().ownerIncarnation())) {
                 throw new IllegalArgumentException("Finalization changed the original recorded maintenance request");
             }
+            return new Original(request, LanceFinalizationReadPlan.from(admission), lease, dispatch.profile(),
+                    identity, invocation, issued);
         }
-
-        CompactionPlanningRequest request() { return dispatch.request(); }
-        LanceCompactionAuthority.Admission admission() { return dispatch.admission(); }
-        LanceCompactionFinalWorkerLease lease() { return dispatch.lease(); }
-        LanceOrdinaryRewriteGroup.Profile profile() { return dispatch.profile(); }
     }
 
     Scope open(Original original, NodeMemoryPool node, MemoryArbitrator arbitrator, String registeredWorker,
@@ -107,15 +107,14 @@ final class CatalogLanceFinalizationResources {
                         })));
                 requireOwned.run();
                 var lease = original.lease();
-                String digest = lease.digest(request, original.admission(), original.identity(), source,
+                String digest = lease.digest(request, original.readPlan(), original.identity(), source,
                         original.profile());
                 if (!MessageDigest.isEqual(original.invocation().requestSha256(), HexFormat.of().parseHex(digest))) {
                     throw new IllegalStateException("Lance finalization request differs from its durable issuance");
                 }
                 var storage = NativeStorageScopeResolver.create(
                         request.catalog(), request.tenant(), exposed.resolved());
-                var run = new LanceFinalizationSession.Run(LanceFinalizationReadPlan.from(original.admission()), source,
-                        original.identity(),
+                var run = new LanceFinalizationSession.Run(original.readPlan(), source, original.identity(),
                         original.profile(), storage, lease.deadlineEpochMs(), lease.readBytes(), lease.memoryBytes(),
                         lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER
                                 ? LanceFinalizationSession.Role.OBSERVER : LanceFinalizationSession.Role.PRODUCER);

@@ -367,18 +367,41 @@ public interface LanceCompactionAuthority {
         private FinalMetadataReceipts verifyMetadataPair(
                 Optional<CatalogObjectMembership.ExactReceipt> observedManifest,
                 Optional<CatalogObjectMembership.ExactReceipt> observedTransaction) {
-            objects.requireActive();
-            var identity = identity();
-            var verified = List.copyOf(objects.verifiedOutputs());
-            if (verified.size() != 2) {
-                throw new IllegalStateException("Final rewrite requires its two original verified objects");
-            }
-            var manifest = identity.requireObject(verified, identity.manifestUri(), observedManifest);
-            var transaction = identity.requireObject(verified, identity.transactionUri(), observedTransaction);
-            objects.requireActive();
-            return new FinalMetadataReceipts(reservation.base().key(), reservation.base().revision(),
-                    reservation.baseSnapshot().orElseThrow(), identity, manifest, transaction);
+            return reopenFinalMetadata(reservation.base().key(), reservation.base().revision(),
+                    reservation.baseSnapshot().orElseThrow(), identity(), objects::requireActive,
+                    objects::verifiedOutputs, observedManifest, observedTransaction);
         }
+    }
+
+    /** Read-only Worker evidence; no publication reservation or slot mutation crosses this boundary. */
+    static FinalMetadataReceipts reopenObservedMetadata(SourceTableKey key, LanceFinalizationReadPlan readPlan,
+            FinalIdentity identity, Runnable requireCurrent,
+            Supplier<List<CatalogObjectMembership.ExactReceipt>> readVerified) {
+        var source = readPlan.source();
+        if (!key.tenant().equals(source.tenant())
+                || !identity.transactionId().equals(readPlan.plan().run().runId())
+                || !identity.root().equals(source.datasetUri())
+                || !identity.scopeSha256().equals(source.exactRevisionScopeSha256())) {
+            throw new IllegalArgumentException("Observer metadata is outside the original accepted source");
+        }
+        return reopenFinalMetadata(key, readPlan.tableRevision(), source, identity, requireCurrent, readVerified,
+                Optional.empty(), Optional.empty());
+    }
+
+    private static FinalMetadataReceipts reopenFinalMetadata(SourceTableKey key, long tableRevision,
+            AcceptedSourceSnapshot source, FinalIdentity identity, Runnable requireCurrent,
+            Supplier<List<CatalogObjectMembership.ExactReceipt>> readVerified,
+            Optional<CatalogObjectMembership.ExactReceipt> observedManifest,
+            Optional<CatalogObjectMembership.ExactReceipt> observedTransaction) {
+        requireCurrent.run();
+        var verified = List.copyOf(readVerified.get());
+        if (verified.size() != 2) {
+            throw new IllegalStateException("Final rewrite requires its two original verified objects");
+        }
+        var manifest = identity.requireObject(verified, identity.manifestUri(), observedManifest);
+        var transaction = identity.requireObject(verified, identity.transactionUri(), observedTransaction);
+        requireCurrent.run();
+        return new FinalMetadataReceipts(key, tableRevision, source, identity, manifest, transaction);
     }
 
     /** Reopens the bounded original inventory under the same live slot-session fence. */
