@@ -13,6 +13,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalObserverDrain;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
+import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
@@ -21,6 +22,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Clock;
 import java.time.Duration;
@@ -95,32 +97,53 @@ public final class LanceQualifiedFinalization {
                 || !admitted.table().datasetUri().startsWith("s3://")) {
             throw new IllegalArgumentException("Lance finalization must retain the original recorded S3 run");
         }
-        var pair = peers.select().orElseThrow(() -> new IllegalStateException("No independently qualified Lance pair"));
-        var producer = lease(grants, pair, Role.PRODUCER, grants.producerReadBytes());
-        var observer = lease(grants, pair, Role.OBSERVER, grants.observerReadBytes());
         return (plan, settled, checkpoint) -> {
             Runnable current = () -> {
                 checkpoint.run();
                 requireOwned.run();
             };
+            current.run();
+            var admission = admitted(original, admitted, plan);
+            var counts = originalCounts(authority, admission, settled, current);
+            var publication = authority.openPublicationObjects(admission, settled);
+            var reservation = publication.reservation();
+            var assignment = authority.finalAssignment(admission, reservation, original, Optional.empty())
+                    .orElseGet(() -> {
+                        var selected = peers.select().orElseThrow(() ->
+                                new IllegalStateException("No independently qualified Lance pair"));
+                        current.run();
+                        peers.requireCurrent(selected);
+                        return authority.finalAssignment(admission, reservation, original,
+                                Optional.of(assignment(grants, selected))).orElseThrow();
+                    });
+            var pair = new LanceFinalizationWorkers.Pair(
+                    new LanceFinalizationWorkers.Target(assignment.producer().target(),
+                            origin(assignment.producerEndpoint())),
+                    new LanceFinalizationWorkers.Target(assignment.observer().target(),
+                            origin(assignment.observerEndpoint())));
+            assignment.requireOwner(grants.owner());
+            if (assignment.producer().controlEpoch() != grants.controlEpoch()
+                    || assignment.producer().deadlineEpochMs() != grants.deadlineEpochMs()
+                    || assignment.producer().readBytes() != grants.producerReadBytes()
+                    || assignment.observer().readBytes() != grants.observerReadBytes()
+                    || assignment.producer().memoryBytes() != grants.memoryBytes()) {
+                throw new IllegalStateException("Recovered Lance final roles changed the original resource grant");
+            }
             Runnable currentPeer = () -> {
                 current.run();
                 peers.requireCurrent(pair);
             };
             var sequence = new LanceFinalizationSequence(authority,
-                    (admission, observed) -> {
+
+                    (bound, observed) -> {
                         try (var service = format.get()) {
-                            return service.call(active -> active.finalizationReplacement(admission, observed));
+                            return service.call(active -> active.finalizationReplacement(bound, observed));
                         }
-                    }, (assignment, issued) -> dispatch(authority, assignment, issued, currentPeer));
-            current.run();
-            var admission = admitted(original, admitted, plan);
-            var counts = originalCounts(authority, admission, settled, current);
-            var publication = authority.openPublicationObjects(admission, settled);
-            var produce = new FinalizationDispatch(admission, publication.reservation(), original, profile, producer,
-                    pair.producer().origin().resolve(LanceCompactionFinalCommand.PATH), Optional.empty());
-            var observe = new FinalizationDispatch(admission, publication.reservation(), original, profile, observer,
-                    pair.observer().origin().resolve(LanceCompactionFinalCommand.PATH), Optional.of(producer));
+                    }, (assigned, issued) -> dispatch(authority, assigned, issued, currentPeer));
+            var produce = new FinalizationDispatch(admission, reservation, original, profile, assignment.producer(),
+                    assignment.producerEndpoint(), Optional.empty());
+            var observe = new FinalizationDispatch(admission, reservation, original, profile, assignment.observer(),
+                    assignment.observerEndpoint(), Optional.of(assignment.producer()));
             try {
                 sequence.execute(pair, produce, observe, settled, current);
             } catch (IOException failure) {
@@ -128,6 +151,17 @@ public final class LanceQualifiedFinalization {
             }
             return new CompactionMaintenance.Publication(counts[0], counts[1], false);
         };
+    }
+
+    private static LanceCompactionFinalAssignment assignment(Grants grants, LanceFinalizationWorkers.Pair pair) {
+        return new LanceCompactionFinalAssignment(lease(grants, pair, Role.PRODUCER, grants.producerReadBytes()),
+                pair.producer().origin().resolve(LanceCompactionFinalCommand.PATH),
+                lease(grants, pair, Role.OBSERVER, grants.observerReadBytes()),
+                pair.observer().origin().resolve(LanceCompactionFinalCommand.PATH));
+    }
+
+    private static URI origin(URI endpoint) {
+        return URI.create(endpoint.getScheme() + "://" + endpoint.getRawAuthority());
     }
 
     private static LanceCompactionFinalWorkerLease lease(Grants grants, LanceFinalizationWorkers.Pair pair,

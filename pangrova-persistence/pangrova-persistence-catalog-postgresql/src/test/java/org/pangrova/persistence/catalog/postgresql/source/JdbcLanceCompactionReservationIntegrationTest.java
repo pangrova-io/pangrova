@@ -66,6 +66,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
@@ -484,9 +485,18 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var observeLease = new LanceCompactionFinalWorkerLease(owner, 1, request.deadlineEpochMs(), producer, observer,
                 LanceCompactionFinalWorkerLease.Role.OBSERVER, BYTE_BUDGET, 12 * BYTE_BUDGET);
         var produce = new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,
-                produceLease, URI.create("https://producer.invalid:8443/internal"), Optional.empty());
+                produceLease, URI.create("https://producer.invalid:8443" + LanceCompactionFinalCommand.PATH), Optional.empty());
         var observe = new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,
-                observeLease, URI.create("https://observer.invalid:8443/internal"), Optional.of(produceLease));
+                observeLease, URI.create("https://observer.invalid:8443" + LanceCompactionFinalCommand.PATH), Optional.of(produceLease));
+        var roles = new LanceCompactionFinalAssignment(produceLease, produce.privateEndpoint(),
+                observeLease, observe.privateEndpoint());
+        assertThat(catalog.finalAssignment(admission, reservation, request, Optional.empty())).isEmpty();
+        assertThat(catalog.finalAssignment(admission, reservation, request, Optional.of(roles))).contains(roles);
+        assertThat(catalog.finalAssignment(admission, reservation, request, Optional.empty())).contains(roles);
+        var changed = new LanceCompactionFinalAssignment(produceLease, produce.privateEndpoint(), observeLease,
+                URI.create("https://other.invalid:8443" + LanceCompactionFinalCommand.PATH));
+        assertThatThrownBy(() -> catalog.finalAssignment(admission, reservation, request, Optional.of(changed)))
+                .hasMessageContaining("Cannot replace the original Lance final role assignment");
         assertThatThrownBy(() -> catalog.issueFinalization(observe)).hasMessageContaining("joined producer");
         var issued = catalog.issueFinalization(produce).invocation();
         assertThat(catalog.issueFinalization(produce).invocation().invocationId()).isEqualTo(issued.invocationId());

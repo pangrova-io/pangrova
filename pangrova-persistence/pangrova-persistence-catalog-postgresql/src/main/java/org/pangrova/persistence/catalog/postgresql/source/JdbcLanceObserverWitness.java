@@ -43,10 +43,11 @@ final class JdbcLanceObserverWitness {
                     'observer_invocation',CAST(? AS text), 'observer_proof',CAST(? AS jsonb),
                     'observer_release',CAST(? AS text)) AS witness)
                 UPDATE table_control_maintenance_run r
-                SET details=jsonb_set(r.details,'{_worker_result}',original.witness)
+                SET details=jsonb_set(r.details,'{_worker_result,observer}',original.witness)
                 FROM original WHERE r.run_id=? AND r.state='RUNNING'
-                  AND (NOT jsonb_exists(r.details,'_worker_result')
-                       OR r.details->'_worker_result'=original.witness)
+                  AND jsonb_typeof(r.details->'_worker_result')='object'
+                  AND (r.details->'_worker_result'->'observer' IS NULL
+                       OR r.details->'_worker_result'->'observer'=original.witness)
                 """)) {
             write.setString(1, issued.invocationId());
             write.setString(2, encoded);
@@ -61,9 +62,9 @@ final class JdbcLanceObserverWitness {
     static Optional<Retained> reopen(
             Connection connection, UUID run, SourcePrepareInvocation issued) throws SQLException {
         try (var query = connection.prepareStatement("""
-                SELECT details->'_worker_result'->>'observer_invocation',
-                       details->'_worker_result'->>'observer_proof',
-                       details->'_worker_result'->>'observer_release'
+                SELECT details->'_worker_result'->'observer'->>'observer_invocation',
+                       details->'_worker_result'->'observer'->>'observer_proof',
+                       details->'_worker_result'->'observer'->>'observer_release'
                 FROM table_control_maintenance_run WHERE run_id=? AND state='RUNNING'
                 """)) {
             query.setObject(1, run);

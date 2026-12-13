@@ -98,6 +98,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.common.text.Utf8Order;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionObservationProof;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
@@ -514,6 +515,40 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public Optional<LanceCompactionFinalAssignment> finalAssignment(LanceCompactionAuthority.Admission admission,
+            SourcePublicationReservation reservation, CompactionPlanningRequest request,
+            Optional<LanceCompactionFinalAssignment> proposal) {
+        var plan = admission.plan();
+        if (!request.run().equals(plan.run()) || !request.budget().equals(plan.budget())
+                || !request.table().equals(plan.table()) || !request.principal().equals(admission.principal())) {
+            throw new IllegalArgumentException("Lance role assignment differs from its original admitted work");
+        }
+        var owner = currentOwner.apply(reservation.executionId());
+        return transaction(connection -> {
+            requireExecutionOwner(connection, owner);
+            JdbcLanceCompactionTerminal.lock(connection, request.run().runId());
+            var source = requireOriginalCompactionSource(connection, admission, owner);
+            requireFinalCompactionReservation(connection, reservation, owner, source);
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, owner);
+            proposal.ifPresent(pair -> {
+                pair.requireOwner(owner);
+                if (pair.producer().deadlineEpochMs() > request.deadlineEpochMs()) {
+                    throw new IllegalArgumentException(
+                            "Lance final roles require the unchanged original owner and grant");
+                }
+            });
+            return JdbcLanceFinalAssignment.access(connection, request.run().runId(), reservation, proposal);
+        });
+    }
+
+    private static void requireOriginalLanceAssignment(Connection connection,
+            LanceCompactionAuthority.FinalizationDispatch dispatch) throws SQLException {
+        JdbcLanceFinalAssignment.read(connection, dispatch.request().run().runId(), dispatch.reservation())
+                .orElseThrow(() -> new IllegalStateException("Original Lance final roles were not retained"))
+                .requireDispatch(dispatch);
+    }
+
+    @Override
     public LanceCompactionAuthority.FinalizationIssued issueFinalization(
             LanceCompactionAuthority.FinalizationDispatch dispatch) {
         return finalizeInvocation(dispatch, (connection, prepared) ->
@@ -585,6 +620,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var producer = dispatch.originalProducer()
                     .map(value -> value.digest(request, admission, identity, source, dispatch.profile()))
                     .map(hex::parseHex);
+            requireOriginalLanceAssignment(connection, dispatch);
             var context = new FinalizationContext(expected, dispatch.privateEndpoint().toASCIIString(),
                     hex.parseHex(sha256), producer, identity);
             var result = operation.run(connection, context);
@@ -689,6 +725,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             requireFinalCompactionReservation(connection, reservation, expected, base);
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, expected);
             var scope = originalCompactionScope(connection, base);
+            requireOriginalLanceAssignment(connection, dispatch);
             var metadata = verifiedFinalMetadata(lockedFinalPublication(connection, admission, reservation, scope));
             var inventory = completeCompactionInventory(connection, base.reference());
             var original = LanceCompactionAuthority.StageSource.complete(base.reference(), request,
@@ -733,6 +770,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             if (accepted.isPresent()) {
                 return replayLanceFinalization(connection, adoption, accepted.orElseThrow());
             }
+            requireOriginalLanceAssignment(connection, dispatch);
             var original = requireOriginalCompactionSource(connection, admission, expected);
             requireFinalCompactionReservation(connection, reservation, expected, original);
             JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, dispatch.request(), expected);

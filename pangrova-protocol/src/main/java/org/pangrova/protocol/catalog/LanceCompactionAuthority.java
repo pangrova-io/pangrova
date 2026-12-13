@@ -255,6 +255,14 @@ public interface LanceCompactionAuthority {
         }
     }
 
+    /**
+     * Reads the existing final role assignment, or binds a previously unassigned exact publication once.
+     * Merely reading cannot enroll any Worker or allocate another publication.
+     */
+    Optional<LanceCompactionFinalAssignment> finalAssignment(Admission admission,
+            SourcePublicationReservation reservation, CompactionPlanningRequest request,
+            Optional<LanceCompactionFinalAssignment> proposal);
+
     /** Issue or reopen one exact final Worker role, without publishing or replacing any object. */
     FinalizationIssued issueFinalization(FinalizationDispatch request);
 

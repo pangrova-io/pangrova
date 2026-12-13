@@ -187,6 +187,29 @@ class LanceCompactionFinalJoinTest {
         return new CatalogObjectMembership.Required(ROOT + "/data/" + file + ".lance", size);
     }
 
+    @Test
+    void originalFinalRoleAssignmentRoundTripsItsExactEndpointsAndGrants() throws IOException {
+        var producer = lease(61, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        var observer = lease(42, LanceCompactionFinalWorkerLease.Role.OBSERVER);
+        var producerEndpoint = java.net.URI.create("https://producer.invalid:8721" + LanceCompactionFinalCommand.PATH);
+        var observerEndpoint = java.net.URI.create("https://observer.invalid:8127" + LanceCompactionFinalCommand.PATH);
+        var exact = new LanceCompactionFinalAssignment(producer, producerEndpoint, observer, observerEndpoint);
+        byte[] recorded = CompactionStageFrames.write(exact, LanceCompactionFinalCommand.MAX_BYTES);
+        assertThat(CompactionStageFrames.read(new ByteArrayInputStream(recorded),
+                LanceCompactionFinalCommand.MAX_BYTES, LanceCompactionFinalAssignment.class)).isEqualTo(exact);
+        var owner = producer.owner();
+        exact.requireOwner(new ExecutionAnchor(owner.executionId(), owner.ownerId(), owner.ownerIncarnation(),
+                owner.fencingToken(), owner.acquiredAt(), owner.expiresAt().plusMillis(20)));
+        assertThatThrownBy(() -> exact.requireOwner(new ExecutionAnchor(owner.executionId(), owner.ownerId(),
+                "replacement", owner.fencingToken() + 1, owner.acquiredAt(), owner.expiresAt())))
+                .hasMessageContaining("original execution owner");
+        assertThatThrownBy(() -> new LanceCompactionFinalAssignment(producer, producerEndpoint, observer,
+                java.net.URI.create(observerEndpoint + "?other=1")))
+                .hasMessageContaining("Invalid original registered Lance finalization endpoint");
+        assertThatThrownBy(() -> new LanceCompactionFinalAssignment(producer, producerEndpoint, observer,
+                producerEndpoint)).hasMessageContaining("exact distinct original roles");
+    }
+
     private static LanceCompactionFinalJoin joined(String manifest, long bytes) {
         return new LanceCompactionFinalJoin(INVOCATION, REQUEST, PRODUCER,
                 new LanceCompactionFinalJoin.PhysicalReads(40, 40, 1, 2, 0),
