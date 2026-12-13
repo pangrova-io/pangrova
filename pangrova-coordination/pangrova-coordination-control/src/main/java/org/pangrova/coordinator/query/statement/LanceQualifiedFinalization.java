@@ -21,6 +21,7 @@ import java.net.http.HttpClient;
 import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Binds the qualified private publisher to the already recorded compaction run and planner SPI. */
 @Internal
@@ -41,7 +42,7 @@ public final class LanceQualifiedFinalization {
 
     /** Selects the qualified pair once under the original recorded planner; retries retain that exact pair. */
     public WorkerCompactionPlanningLease.PublicationInvoker originalPublisher(
-            LanceCompactionAuthority authority, ConnectorServiceLease<LanceCompactionCatalogFormat> format,
+            LanceCompactionAuthority authority, Supplier<ConnectorServiceLease<LanceCompactionCatalogFormat>> format,
             CompactionPlanningRequest original, SourceSnapshot admitted, LanceOrdinaryRewriteGroup.Profile profile,
             Grants grants, Runnable requireOwned) {
         requireOwned.run();
@@ -55,8 +56,11 @@ public final class LanceQualifiedFinalization {
         var producer = lease(grants, pair, Role.PRODUCER, grants.producerReadBytes());
         var observer = lease(grants, pair, Role.OBSERVER, grants.observerReadBytes());
         var sequence = new LanceFinalizationSequence(authority,
-                (admission, observed) -> format.call(service -> service.finalizationReplacement(admission, observed)),
-                client);
+                (admission, observed) -> {
+                    try (var service = format.get()) {
+                        return service.call(active -> active.finalizationReplacement(admission, observed));
+                    }
+                }, client);
         return (plan, settled, checkpoint) -> {
             Runnable current = () -> {
                 checkpoint.run();

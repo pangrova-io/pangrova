@@ -3,6 +3,7 @@ package org.pangrova.protocol.catalog;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
@@ -160,6 +161,28 @@ public interface LanceCompactionAuthority {
             Objects.requireNonNull(objects);
         }
     }
+
+    /** Actual zero-group SDK plan before settlement; no physical object or successor version is allocated. */
+    record NoRewrite(Admission admission, CompactionPlanningRequest request, LanceOrdinaryPlanResult.Prepared prepared,
+            CompactionPlanPage empty) {
+        public NoRewrite {
+            Objects.requireNonNull(admission);
+            Objects.requireNonNull(request);
+            Objects.requireNonNull(prepared);
+            Objects.requireNonNull(empty);
+            var plan = admission.plan();
+            if (!request.run().equals(plan.run()) || !request.budget().equals(plan.budget())
+                    || !request.table().equals(plan.table()) || !request.principal().equals(admission.principal())
+                    || !request.key().equals(admission.source().table().key())
+                    || !request.table().location().startsWith("s3://")) {
+                throw new IllegalArgumentException("Empty Lance plan differs from the original recorded S3 run");
+            }
+            prepared.requireNoRewrite(plan, empty);
+        }
+    }
+
+    /** Complete only the exact settled original empty page from the qualified Native planner. */
+    void completeNoRewrite(NoRewrite original);
 
     /** Historical stage evidence, under the current original run; never reopens a live Worker stage. */
     MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(Admission admission, long pageOrdinal,

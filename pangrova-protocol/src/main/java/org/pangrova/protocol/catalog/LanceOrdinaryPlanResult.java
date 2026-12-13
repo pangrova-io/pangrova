@@ -94,7 +94,8 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
     /** Freeze the observed Native result with its exact recorded request and retained source. */
     public Prepared prepare(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource original,
             LanceOrdinaryRewriteGroup.Profile profile) {
-        return new Prepared(request, original, admission(request), pages(request, original, profile), groups.isEmpty());
+        return new Prepared(request, original, admission(request), pages(request, original, profile), groups.isEmpty(),
+                LanceRecordedPlanObservation.from(request, original, profile, this));
     }
 
     /**
@@ -107,18 +108,24 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
         private final CompactionPlan plan;
         private final List<CompactionPlanPage> pages;
         private final boolean noGroups;
+        private final LanceRecordedPlanObservation observation;
 
         private Prepared(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource original,
-                CompactionPlan plan, List<CompactionPlanPage> pages, boolean noGroups) {
+                CompactionPlan plan, List<CompactionPlanPage> pages, boolean noGroups,
+                LanceRecordedPlanObservation observation) {
             this.request = request;
             this.original = original;
             this.plan = plan;
             this.pages = pages;
             this.noGroups = noGroups;
+            this.observation = observation;
         }
 
         public CompactionPlan plan() { return plan; }
         public List<CompactionPlanPage> pages() { return pages; }
+
+        /** Wire projection only; the serving Worker retains authentication and the original join checkpoint. */
+        public LanceRecordedPlanObservation observation() { return observation; }
 
         /** Only the source originally consumed by this run may survive the post-Native recheck. */
         public void requireOriginal(CompactionPlanningRequest current, LanceCompactionAuthority.StageSource observed) {

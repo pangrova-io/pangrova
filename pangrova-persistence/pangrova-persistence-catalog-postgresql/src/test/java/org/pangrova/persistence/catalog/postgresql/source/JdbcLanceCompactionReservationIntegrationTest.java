@@ -64,6 +64,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
+import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope.ModelSnapshot;
 import org.pangrova.testing.testkit.postgres.MigratedPostgres;
@@ -141,6 +142,59 @@ class JdbcLanceCompactionReservationIntegrationTest {
         assertThat(replay.manifestRelativePath()).isEqualTo(reservation.manifestRelativePath());
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(2);
         verifyReservation(source, original, owner, reservation);
+    }
+
+    @Test
+    void exactSettledEmptyLancePlanKeepsTheAcceptedHeadAndCreatesNoPublication() throws Exception {
+        var source = MigratedPostgres.create();
+        createOrdinarySource(source, "https://fixture.invalid");
+        UUID runId = UUID.randomUUID();
+        String principal = "compaction-user";
+        var version = LanceCompactionAuthority.version("table-id", 2, 3);
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), runId, "compaction-lease", 1, version.token());
+        var owner = new JdbcExecutionAnchorStore(source)
+                .tryAcquire(runId.toString(), "coordinator", "process", Duration.ofMinutes(5)).orElseThrow();
+        CatalogExecutionBinding binding;
+        try (var connection = source.getConnection()) {
+            binding = originalCatalogBinding(connection);
+        }
+        var physical = new TableIdentity("LANCE", "table-id", ROOT, HexFormat.of().formatHex(SHA));
+        var budget = new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET, BYTE_BUDGET, 4, BYTE_BUDGET);
+        var request = new CompactionPlanningRequest(run, KEY, physical, budget, binding,
+                originalSecurity(principal), owner.expiresAt().toEpochMilli());
+        // Synthetic zero-group SDK observation for the JDBC terminal test; not physical Native evidence.
+        var result = new LanceOrdinaryPlanResult(Sha256Digests.sha256Hex("fixture empty ordinary plan"), List.of());
+        var plan = result.admission(request);
+        admitCompaction(source, plan, owner, principal);
+        var catalog = catalog(source, owner);
+        var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
+        var retained = catalog.openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(request, base));
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
+                1024, 1024, 4, 64, BYTE_BUDGET, 0);
+        var prepared = result.prepare(request, retained, profile);
+        var empty = prepared.pages().get(0);
+        var input = new LanceCompactionAuthority.NoRewrite(new LanceCompactionAuthority.Admission(
+                principal, plan, base), request, prepared, empty);
+        assertThatThrownBy(() -> catalog.completeNoRewrite(input)).hasMessageContaining("settled empty page");
+        var pages = new JdbcCompactionPageAuthority(source);
+        var issued = pages.issue(empty).issued();
+        assertThat(pages.settleAfterDrains(issued, List.of()).settled()).contains(List.of());
+        catalog.completeNoRewrite(input);
+        catalog.completeNoRewrite(input);
+        assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(base.table().version());
+        try (var connection = source.getConnection(); var statement = connection.prepareStatement("""
+                SELECT state,version_after,
+                    (SELECT count(*) FROM managed_source_publications WHERE execution_id=r.run_id::text)
+                FROM table_control_maintenance_run r WHERE run_id=?
+                """)) {
+            statement.setObject(1, runId);
+            try (var row = statement.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getString(1)).isEqualTo("SKIPPED");
+                assertThat(row.getString(2)).isEqualTo(run.versionBefore());
+                assertThat(row.getLong(3)).isZero();
+            }
+        }
     }
 
     @Test

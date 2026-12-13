@@ -399,6 +399,33 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public void completeNoRewrite(LanceCompactionAuthority.NoRewrite empty) {
+        var request = empty.request();
+        var admission = empty.admission();
+        var expected = currentOwner.apply(request.run().runId().toString());
+        transaction(c -> {
+            AuthorizationTransactionGate.lockPublication(c);
+            requireExecutionOwner(c, expected);
+            guard.requireCatalog(c, request.tenant());
+            if (!request.matchesDeployment(guard.currentDeclaration(c))) {
+                throw new SecurityException("Empty Lance plan differs from its original deployment");
+            }
+            JdbcLanceCompactionTerminal.lock(c, request.run().runId());
+            if (JdbcLanceNoRewrite.completed(c, empty)) return null;
+            JdbcCatalogMaintenanceFence.requirePlanningCurrent(c, deployment, request, expected);
+            var live = requireOriginalCompactionSource(c, admission, expected);
+            var source = completeCompactionInventory(c, live.reference());
+            empty.prepared().requireOriginal(request, LanceCompactionAuthority.StageSource.complete(live.reference(),
+                    request, source.closure(), source.data()));
+            JdbcLanceNoRewrite.complete(c, empty, expected);
+            if (!JdbcLanceNoRewrite.completed(c, empty)) {
+                throw new IllegalStateException("Original Lance empty settlement is not durably completed");
+            }
+            return null;
+        });
+    }
+
+    @Override
     public MaintenanceStageObjectAuthority.Settled reopenSettledStageObjects(
             LanceCompactionAuthority.Admission admission, long pageOrdinal, CompactionStage.Receipt receipt) {
         Objects.requireNonNull(admission);

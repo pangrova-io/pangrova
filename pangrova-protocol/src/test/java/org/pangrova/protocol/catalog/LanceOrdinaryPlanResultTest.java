@@ -24,6 +24,9 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.SecurityContext;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
@@ -193,6 +196,24 @@ class LanceOrdinaryPlanResultTest {
                 "e".repeat(64)).decode(locator, request.catalog(), request.key(), request.table());
         assertThatThrownBy(() -> LanceCompactionAuthority.StageSource.complete(differentSeal.reference(), request,
                 differentSeal.closure(), differentSeal.members())).hasMessageContaining("original seal");
+    }
+
+    @Test
+    void boundedPlanningObservationReopensOnlyItsOriginalRecordedRequest() throws IOException {
+        var fixture = sourceFixture();
+        var original = new LanceOrdinaryPlanResult(PLAN, List.of());
+        var profile = profile();
+        var evidence = original.prepare(fixture.request(), fixture.source(), profile);
+        var bytes = new ByteArrayOutputStream();
+        evidence.observation().encode().writeTo(bytes);
+        var decoded = LanceRecordedPlanObservation.decode(new ByteArrayInputStream(bytes.toByteArray()));
+        assertThat(decoded.requireOriginal(fixture.request(), fixture.source(), profile).pages())
+                .isEqualTo(evidence.pages());
+        var request = fixture.request();
+        var changed = new CompactionPlanningRequest(request.run(), request.key(), request.table(), request.budget(),
+                request.catalog(), request.security(), request.deadlineEpochMs() + 1);
+        assertThatThrownBy(() -> decoded.requireOriginal(changed, fixture.source(), profile))
+                .hasMessageContaining("original recorded source and grant");
     }
 
     private static LanceOrdinaryRewriteGroup.Profile profile() {

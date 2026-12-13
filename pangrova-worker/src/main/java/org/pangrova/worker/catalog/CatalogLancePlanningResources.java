@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
+import org.pangrova.protocol.catalog.LanceRecordedPlanObservation;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
 
@@ -105,6 +106,11 @@ public final class CatalogLancePlanningResources {
         /** Retain the original plan evidence needed to distinguish no eligible work from a missing result. */
         public LanceOrdinaryPlanResult.Prepared prepare(Runnable requireOwned) {
             return lifetime.run(() -> prepareOriginal(requireOwned));
+        }
+
+        /** Exports only the bounded facts after the actual Native join and original read-only source recheck. */
+        public LanceRecordedPlanObservation prepareObservation(Runnable requireOwned) {
+            return prepare(requireOwned).observation();
         }
 
         private LanceOrdinaryPlanResult.Prepared prepareOriginal(Runnable requireOwned) {

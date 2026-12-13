@@ -728,6 +728,8 @@ artifacts:
         - org.pangrova.connector.lance.LanceConnectorFactory
       "org.pangrova.protocol.catalog.LanceCompactionCatalogFormat":
         - org.pangrova.connector.lance.compaction.LanceSdkCompactionCatalogFormat
+      "org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat":
+        - org.pangrova.connector.lance.compaction.LanceSdkRecordedCompactionPlanning
   pangrova-connector-paimon:
     path: pangrova-connector/pangrova-connector-paimon
     mainPackages:
