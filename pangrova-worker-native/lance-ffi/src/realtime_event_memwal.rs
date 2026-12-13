@@ -898,9 +898,46 @@ mod tests {
             assert_eq!(retained.writer_epoch, first.writer_epoch);
             assert_eq!((retained.matched_rows, retained.inserted_rows), (2, 0));
             let current = EventLookup { epoch: later.writer_epoch, ..historical };
-            let current_observation = current.observe(reader).await.unwrap();
+            let current_observation = current.observe(reader.clone()).await.unwrap();
             assert_eq!(current_observation.found.len(), 3);
             assert!(current_observation.found.contains(&later_key));
+
+            // Compact only the retained prefix into the base. The later interval
+            // must stay visible through its shard, never through the base scan.
+            use lance::dataset::{MergeInsertBuilder, WhenNotMatched};
+            use lance_table::system_index::mem_wal::CompactedSsTable;
+            assert_eq!(original.sstables.len(), 1);
+            let prefix = CompactedSsTable::new(shard, original.sstables[0].generation);
+            let (committed, _) = MergeInsertBuilder::try_new(reader.clone(), vec![EVENT_KEY.to_owned()])
+                .unwrap().when_not_matched(WhenNotMatched::InsertAll)
+                .mark_sstables_as_compacted(details.dir_id.clone(), vec![prefix.clone()])
+                .try_build().unwrap().execute_batches(vec![actual]).await.unwrap();
+            let merged = Arc::new(Dataset::open(&uri).await.unwrap());
+            assert_eq!(merged.version_id(), committed.version_id());
+            assert!(merged.version_id() > reader.version_id());
+            assert_eq!(merged.count_rows(None).await.unwrap(), 2);
+            let base = merged.take(&[0, 1], merged.schema().clone()).await.unwrap();
+            let positions = event_positions(&base, 4 << 20, shard).unwrap();
+            for (row, key) in ids.iter().enumerate() {
+                compare_row(&events, row, &base, positions[key]).unwrap();
+            }
+            let progress = merged.mem_wal_index_details().await.unwrap().unwrap();
+            assert_eq!(progress.dir_id, details.dir_id);
+            assert_eq!(progress.compacted_sstables, vec![prefix]);
+            let after = EventLookup { original: merged.as_ref(), ..current };
+            let visible = after.observe(merged.clone()).await.unwrap();
+            assert_eq!(visible.found, current_observation.found);
+            let replay = publish_events(&merged, &root, shard, events.clone(), extent, 4 << 20, || {
+                let uri = uri.clone();
+                async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
+            }).await.unwrap();
+            assert_eq!((replay.matched_rows, replay.inserted_rows), (2, 0));
+            let historical_base = Arc::new(merged.checkout_version(first.base_version).await.unwrap());
+            assert_eq!(historical_base.count_rows(None).await.unwrap(), 0);
+            let old = observe_retained_events(&dataset, historical_base, &root, &details.dir_id,
+                shard, events.clone(), extent, 4 << 20, first.shard_version, first.writer_epoch,
+                None, None).await.unwrap();
+            assert_eq!((old.matched_rows, old.inserted_rows), (2, 0));
             std::fs::remove_dir_all(directory).unwrap();
         });
         // The same official retained publication now also exercises its

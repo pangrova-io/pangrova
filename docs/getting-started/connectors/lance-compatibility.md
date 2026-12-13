@@ -37,6 +37,13 @@ three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
 
+The Lance 15.0.0 MemWAL qualification checks compaction of a frozen shard
+prefix with the SDK's merge insert operation. The base rows and compacted
+generations commit together. A separate reader checks both event images in
+the reopened base, the later interval in the live shard and the original
+pre-compaction version. This test covers the SDK operation. Scheduled
+maintenance and release approval require separate verification.
+
 The MemWAL writer reserves the SDK's primary-key Bloom filter inside the
 admitted memtable budget. Reopening a prepared index verifies its persisted
 metadata, including the SDK's millisecond creation timestamp. BM25 validation
