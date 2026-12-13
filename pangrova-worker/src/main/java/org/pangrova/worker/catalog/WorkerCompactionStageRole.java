@@ -16,6 +16,9 @@ import java.util.ServiceLoader;
 public interface WorkerCompactionStageRole {
     String name();
 
+    /** A role may need the original Worker certificate on its private reverse channel. */
+    default boolean needsRegisteredWorkerCertificate() { return false; }
+
     CompactionWorkerResources resources(WorkerCatalogRuntime catalogs, CompactionStageChannel channel,
             Path directory, long fileLimit, long spoolLimit, PangrovaConfiguration config);
 

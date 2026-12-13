@@ -52,6 +52,28 @@ class WorkerCompactionRuntimeBootstrapTest {
     }
 
     @Test
+    void configuredLancePhysicalRewriteCannotStartWithoutItsExistingWorkerCertificate(@TempDir Path root)
+            throws Exception {
+        var credential = Files.writeString(root.resolve("worker-credential"), "original-stage-credential");
+        var directory = Files.createDirectory(root.resolve("drafts"));
+        try (var ca = new TestTlsAuthority(root)) {
+            var values = new java.util.HashMap<>(stageSettings(credential, directory, ca.root()));
+            values.put("worker.compaction.stage.roles", "lance-ordinary");
+            var config = PangrovaConfiguration.fromYaml(values);
+            var bootstrap = new WorkerBootstrap(PangrovaWorkerMain.buildBootstrapConfig(config),
+                    new LoggingAuditEventWriter());
+            try {
+                bootstrap.installProductionCatalogRuntime();
+                assertThatThrownBy(() -> WorkerCompactionRuntimeBootstrap.install(config, bootstrap))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("original Worker TLS identity");
+            } finally {
+                bootstrap.shutdown();
+            }
+        }
+    }
+
+    @Test
     void explicitStageRoleRequiresItsOwnTrustRoots(@TempDir Path root) throws Exception {
         var key = Files.writeString(root.resolve("worker-credential"), "fixture-specific-peer-credential");
         var directory = Files.createDirectory(root.resolve("drafts"));

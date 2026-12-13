@@ -43,7 +43,7 @@ installed by the Worker. Each private route is disabled without its own proof.
 
 ## Qualified compaction stage
 
-Separately qualified Lance planning and finalization Workers present their
+Separately qualified Lance planning, rewrite, and finalization Workers present their
 existing Worker transport certificate on the private Coordinator stage channel.
 The channel still uses the dedicated stage CA and the original stage peer
 credential. This does not enable a Lance role or change other stage clients.

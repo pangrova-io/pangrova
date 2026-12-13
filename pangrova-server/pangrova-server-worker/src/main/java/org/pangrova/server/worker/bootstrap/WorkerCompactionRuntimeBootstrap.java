@@ -59,8 +59,11 @@ public final class WorkerCompactionRuntimeBootstrap {
         if (credential.equals(config.getString(WorkerOptions.INTERNAL_AUTH_SECRET))) {
             throw new IllegalStateException("Compaction peer credential must be independently provisioned");
         }
+        var selected = WorkerCompactionStageRole.selected(config.getString(WorkerOptions.COMPACTION_STAGE_ROLES));
+        boolean requireWorkerIdentity = planner.isPresent() || finalization.isPresent()
+                || selected.stream().anyMatch(WorkerCompactionStageRole::needsRegisteredWorkerCertificate);
         var stageControl = new CompactionStageChannel(settings.origin(), credential, settings.concurrent(),
-                stageTls(config, settings.rootCa(), planner.isPresent() || finalization.isPresent()));
+                stageTls(config, settings.rootCa(), requireWorkerIdentity));
         // A Native rewrite role transfers its staged output through the Worker's own object-store
         // accessors, so this deployment owns one factory and retires it with the backend.
         ObjectStoreAccessorFactory accessors;
@@ -73,8 +76,7 @@ public final class WorkerCompactionRuntimeBootstrap {
         }
         Runnable closeDeployment = () -> ResourceCloser.closeAll(null, stageControl::close, accessors::close);
         try {
-            var resources = WorkerCompactionStageRole.selected(config.getString(WorkerOptions.COMPACTION_STAGE_ROLES))
-                    .stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
+            var resources = selected.stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
                             settings.fileLimit(), settings.spoolLimit(), config)).toList();
             planner.ifPresent(binding -> binding.install(bootstrap, stageControl, settings.concurrent()));
             finalization.ifPresent(role -> role.install(bootstrap, stageControl, settings.concurrent()));

@@ -11,6 +11,8 @@ import org.pangrova.protocol.maintenance.CompactionWorkerResources;
 public final class LanceOrdinaryWorkerCompactionStageRole implements WorkerCompactionStageRole {
     @Override public String name() { return "lance-ordinary"; }
 
+    @Override public boolean needsRegisteredWorkerCertificate() { return true; }
+
     @Override public CompactionWorkerResources resources(WorkerCatalogRuntime catalogs, CompactionStageChannel channel,
             Path directory, long fileLimit, long spoolLimit, PangrovaConfiguration config) {
         var client = new LanceCompactionStageControlClient(channel);
