@@ -173,10 +173,29 @@ class IndependentPublicationDirectoryE2ETest extends ContainerTestBase {
             writer.query("DROP DYNAMIC TABLE " + DYNAMIC, ResultProtocol.GRPC_TLS);
             requireAbsent(reader);
             writer.query("CREATE DYNAMIC TABLE " + DYNAMIC
-                    + " TARGET_LAG = 'PT5M' AS SELECT id + 1 AS id FROM " + SOURCE, ResultProtocol.GRPC_TLS);
-            assertThat(catalog.findPublished(name).orElseThrow().generation().value()).isNotEqualTo(original);
+                    + " TARGET_LAG = 'PT5M' REFRESH_MODE = SNAPSHOT AS SELECT id + 1 AS id FROM " + SOURCE, ResultProtocol.GRPC_TLS);
+            var successor = catalog.findPublished(name).orElseThrow().generation().value();
+            assertThat(successor).isNotEqualTo(original);
             var recreated = client.beginQuery(READ_DYNAMIC, Map.of());
-            consumeAndDrain(client, recreated, awaitResult(recreated, deadline), List.of(42L), deadline);
+            var priorEndpoint = awaitResult(recreated, deadline);
+            String priorQueryId = recreated.submission().queryId();
+            assertThat(readerPins(writer.metadataDataSource(), priorQueryId)).containsExactly(successor);
+
+            // An admitted reader must still receive its own generation after a second Coordinator publishes.
+            writer.command("INSERT INTO " + SOURCE + " VALUES (70)", ResultProtocol.GRPC_TLS);
+            writer.query("ALTER DYNAMIC TABLE " + DYNAMIC + " REFRESH", ResultProtocol.GRPC_TLS);
+            var latest = ProcessMaterializationOracle.assertPublished(writer, DYNAMIC, "FULL", null, 42L, 71L);
+            assertThat(latest).isNotIn(original, successor);
+            var refreshed = client.beginQuery(READ_DYNAMIC + " ORDER BY id", Map.of());
+            var latestEndpoint = awaitResult(refreshed, deadline);
+            String latestQueryId = refreshed.submission().queryId();
+            assertThat(readerPins(writer.metadataDataSource(), latestQueryId)).containsExactly(latest);
+            assertThat(readerPins(writer.metadataDataSource(), priorQueryId)).containsExactly(successor);
+            consumeAndDrain(client, refreshed, latestEndpoint, List.of(42L, 71L), deadline);
+            assertThat(readerPins(writer.metadataDataSource(), latestQueryId)).isEmpty();
+            assertThat(readerPins(writer.metadataDataSource(), priorQueryId)).containsExactly(successor);
+            consumeAndDrain(client, recreated, priorEndpoint, List.of(42L), deadline);
+            assertThat(readerPins(writer.metadataDataSource(), priorQueryId)).isEmpty();
             assertThat(writer.activeTenantReservations()).isZero();
         }
     }
