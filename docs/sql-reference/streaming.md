@@ -196,8 +196,11 @@ through the requested retention deadline. Bucket versioning alone is insufficien
 1. Call `client.trainingDatasets().retainedHistorySource("orders_stream")`
    or `GET /v1/training-datasets/retained-history/sources/orders_stream`.
    The caller needs table read and metadata access. Keep the returned
-   `originalCommitExecutionId` and `baseSnapshotId` together. A pending
-   checkpoint or a missing history role gives no source.
+   `originalCommitExecutionId` and `baseSnapshotId` together. Discovery selects
+   the latest committed receipt for the current tenant and stream generation.
+   While the next batch awaits confirmation, readers still see the previous
+   commit. A stream with only pending work or a missing history role gives no
+   source. A replacement stream cannot inherit the previous generation's receipt.
 2. Call `enrollRetainedHistory(id, executionId, definition, timeout)` with
    a new Dataset version ID and a single-source `SNAPSHOT` definition.
    Use the returned table and decimal base snapshot in `source_snapshots`.

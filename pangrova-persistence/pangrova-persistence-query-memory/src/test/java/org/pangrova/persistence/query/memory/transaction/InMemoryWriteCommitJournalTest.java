@@ -57,6 +57,7 @@ class InMemoryWriteCommitJournalTest {
                 List.of(new CdcSourceCommitIdentity.OffsetRange("orders", 0, 10, 20)), Optional.empty(), Optional.empty(), Optional.empty());
         var intent = intent(cdc);
         journal.recordIntent(intent);
+        assertThat(journal.findCommittedCdcCheckpoint(intent.tenantId(), cdc.streamId(), cdc.sourceEpoch())).isEmpty();
 
         assertThat(journal.getEntry(intent.queryId())).get()
                 .extracting(WriteCommitEntry::cdcSource).isEqualTo(cdc);
@@ -67,6 +68,8 @@ class InMemoryWriteCommitJournalTest {
         journal.purge(intent.queryId());
         assertThat(journal.getEntry(intent.queryId())).isEmpty();
         assertThat(journal.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(cdc);
+        assertThat(journal.findCommittedCdcCheckpoint(intent.tenantId(), cdc.streamId(), cdc.sourceEpoch()))
+                .isEqualTo(journal.findCdcCheckpoint(intent.tenantId(), cdc.streamId(), cdc.sourceEpoch()));
         assertThat(journal.findCdcCheckpoint(intent.tenantId(), cdc.streamId(), cdc.sourceEpoch()))
                 .get().satisfies(checkpoint -> {
                     assertThat(checkpoint.state()).isEqualTo(WriteCommitState.COMMITTED);

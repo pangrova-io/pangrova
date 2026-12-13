@@ -257,6 +257,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         var olderPending = pending("cdc-pending", 1_000L, source);
         var confirmed = pending("cdc-confirmed", 2_000L, source);
         journal.recordIntent(olderPending);
+        assertThat(journal.findCommittedCdcCheckpoint("tenant-a", "orders", "stream:orders-v1")).isEmpty();
         journal.recordIntent(confirmed);
         journal.markCommitted(confirmed.queryId());
         var reopened = new JdbcWriteCommitJournal(dataSource);
@@ -266,6 +267,11 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "stream:orders-v2")).isEmpty();
         assertThat(reopened.findCdcCheckpoint("tenant-b", "orders", "stream:orders-v1")).isEmpty();
 
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "stream:orders-v1"))
+                .contains(new CdcWriteCheckpoint(
+                        confirmed.queryId(), confirmed.commitFingerprint(), WriteCommitState.COMMITTED, source));
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "stream:orders-v2")).isEmpty();
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-b", "orders", "stream:orders-v1")).isEmpty();
         journal.markAborted(olderPending.queryId(), olderPending.commitFingerprint());
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "stream:orders-v1"))
                 .contains(new CdcWriteCheckpoint(
@@ -292,6 +298,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.getEntry(intent.queryId())).isEmpty();
         assertThat(reopened.getReceipt(intent.queryId()).orElseThrow().cdcSource()).isEqualTo(source);
         assertThat(reopened.findCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
+        assertThat(reopened.findCommittedCdcCheckpoint("tenant-a", "orders", "orders-v1")).contains(expected);
         assertThat(reopened.findCdcCheckpoint("other", "orders", "orders-v1")).isEmpty();
         assertThat(reopened.findCdcCheckpoint("tenant-a", "other", "orders-v1")).isEmpty();
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement(

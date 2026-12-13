@@ -1185,7 +1185,7 @@ final class QueryBootstrap {
         var table = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
                 java.util.List.of(state.targetTable().split("\\.")));
         var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
-        return writeCommitJournal.findCdcCheckpoint(session.tenantId(), stream, state.checkpointId())
+        return writeCommitJournal.findCommittedCdcCheckpoint(session.tenantId(), stream, state.checkpointId())
                 .filter(checkpoint -> checkpoint.cdcSource().streamId().equals(stream)
                         && checkpoint.cdcSource().sourceEpoch().equals(state.checkpointId()))
                 .flatMap(checkpoint -> history.committedBase(session, table, checkpoint)

@@ -185,9 +185,23 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                         version.manifestSha256(), candidate.checkpoint().planSha256(),
                         candidate.checkpoint().memberId());
             }
-            sendRecord(broker, RECORD.replace("original event", "later event"), 1);
+            CdcJournalCompletionFault.holdSuccessor(processes);
+            try (var reader = processes.metadataDataSource().getConnection()) {
+                reader.setAutoCommit(false);
+                try (var gate = reader.createStatement()) {
+                    gate.execute("SELECT pg_advisory_xact_lock(161, 66)");
+                    sendRecord(broker, RECORD.replace("original event", "later event"), 1);
+                    await("pending successor before journal completion").atMost(Duration.ofSeconds(90))
+                            .until(() -> CdcJournalCompletionFault.successorAwaitingCommit(reader));
+                    assertThat(datasets.retainedHistorySource("orders_stream")).isEqualTo(source);
+                    assertThat(CdcJournalCompletionFault.successorAwaitingCommit(reader)).isTrue();
+                } finally {
+                    reader.rollback();
+                }
+            }
             await("the same stream commits the next batch without changing the original training version")
                     .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifySuccessor(processes, original));
+            CdcJournalCompletionFault.dropCompletionTrigger(processes);
             try (var connection = processes.openJdbc()) {
                 var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
                 var reopened = jdbc.enrollRetainedHistory(id, original.execution(), definition, timeout);

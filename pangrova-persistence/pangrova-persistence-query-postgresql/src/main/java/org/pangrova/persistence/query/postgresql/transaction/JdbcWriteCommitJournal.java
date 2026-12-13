@@ -187,12 +187,14 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
                     + "cdc_source_provider, cdc_source_incarnation "
                     + "FROM write_commit_journal WHERE state = 'PENDING' AND query_id IN (";
 
-    private static final String SELECT_CDC_CHECKPOINT = """
+    private static final String CDC_RECEIPTS = """
             SELECT query_id, commit_fingerprint, state, cdc_stream_id, cdc_source_epoch, cdc_offset_ranges::text,
                 cdc_event_time_evidence::text, cdc_watermark_policy_evidence::text,
                 cdc_source_provider, cdc_source_incarnation
             FROM write_commit_receipts
             WHERE tenant_id = ? AND cdc_stream_id = ? AND cdc_source_epoch = ? AND state IN ('PENDING', 'COMMITTED')
+            """;
+    private static final String CHECKPOINT_ORDER = """
             ORDER BY (state = 'PENDING') DESC, cdc_checkpoint_timestamp_ms DESC, query_id DESC LIMIT 1
             """;
 
@@ -845,8 +847,20 @@ public final class JdbcWriteCommitJournal implements WriteCommitJournal {
 
     @Override
     public Optional<CdcWriteCheckpoint> findCdcCheckpoint(String tenantId, String streamId, String sourceEpoch) {
+        return checkpoint(tenantId, streamId, sourceEpoch, CDC_RECEIPTS + CHECKPOINT_ORDER);
+    }
+
+    @Override
+    public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
+            String tenantId, String streamId, String sourceEpoch) {
+        return checkpoint(tenantId, streamId, sourceEpoch,
+                CDC_RECEIPTS + "AND state = 'COMMITTED' " + CHECKPOINT_ORDER);
+    }
+
+    private Optional<CdcWriteCheckpoint> checkpoint(String tenantId, String streamId, String sourceEpoch,
+            String statementSql) {
         try (var connection = dataSource.getConnection();
-                var statement = connection.prepareStatement(SELECT_CDC_CHECKPOINT)) {
+                var statement = connection.prepareStatement(statementSql)) {
             statement.setString(1, tenantId);
             statement.setString(2, streamId);
             statement.setString(3, sourceEpoch);

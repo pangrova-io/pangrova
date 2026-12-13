@@ -199,14 +199,20 @@ public final class InMemoryWriteCommitJournal implements WriteCommitJournal {
                         .thenComparing(WriteCommitEntry::queryId))
                 .map(entry -> new CdcWriteCheckpoint(
                         entry.queryId(), entry.commitFingerprint(), entry.state(), entry.cdcSource()));
-        return pending.or(() -> receipts.values().stream()
+        return pending.or(() -> findCommittedCdcCheckpoint(tenantId, streamId, sourceEpoch));
+    }
+
+    @Override
+    public Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(
+            String tenantId, String streamId, String sourceEpoch) {
+        return receipts.values().stream()
                 .filter(receipt -> receipt.state() == WriteCommitState.COMMITTED && receipt.cdcSource() != null
                         && receipt.tenantId().equals(tenantId) && receipt.cdcSource().streamId().equals(streamId)
                         && receipt.cdcSource().sourceEpoch().equals(sourceEpoch))
                 .max(java.util.Comparator.comparingLong(WriteCommitReceipt::finalizedAtMs)
                         .thenComparing(WriteCommitReceipt::queryId))
                 .map(receipt -> new CdcWriteCheckpoint(
-                        receipt.queryId(), receipt.commitFingerprint(), receipt.state(), receipt.cdcSource())));
+                        receipt.queryId(), receipt.commitFingerprint(), receipt.state(), receipt.cdcSource()));
     }
 
     @Override

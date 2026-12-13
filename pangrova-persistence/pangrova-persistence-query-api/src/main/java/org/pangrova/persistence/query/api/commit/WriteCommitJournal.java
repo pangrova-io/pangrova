@@ -132,6 +132,13 @@ public interface WriteCommitJournal extends WriteCommitOutbox {
     Optional<CdcWriteCheckpoint> findCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
 
     /**
+     * Resolves the last committed source for readers in this exact tenant and stream incarnation.
+     * Pending work never grants visibility or hides the prior committed batch. This lookup cannot
+     * be used to admit writes, which must first reconcile any pending checkpoint.
+     */
+    Optional<CdcWriteCheckpoint> findCommittedCdcCheckpoint(String tenantId, String streamId, String sourceEpoch);
+
+    /**
      * Replays PENDING entries only for executions atomically claimed by the
      * recovering process.
      * Returns entries that were recorded but not yet marked COMMITTED,
