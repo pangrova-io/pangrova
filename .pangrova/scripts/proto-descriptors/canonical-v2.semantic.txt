@@ -5090,7 +5090,9 @@ file {
     field { name: "retained_manifest" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceReadObjectReceipt" json_name: "retainedManifest" }
     field { name: "retained_metadata_read_bytes" number: 10 label: LABEL_OPTIONAL type: TYPE_UINT64 oneof_index: 0 json_name: "retainedMetadataReadBytes" proto3_optional: true }
     field { name: "original_fields" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOriginalSourceField" json_name: "originalFields" }
+    field { name: "next_field_id" number: 12 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 1 json_name: "nextFieldId" proto3_optional: true }
     oneof_decl { name: "_retained_metadata_read_bytes" }
+    oneof_decl { name: "_next_field_id" }
   }
   message_type {
     name: "LanceOriginalSourceField"

@@ -3,14 +3,15 @@ package org.pangrova.protocol.catalog;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.NativeDatasetOriginalField;
+import org.pangrova.connector.api.metadata.NativeDatasetOriginalSchema;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
 import org.pangrova.protocol.v2.DatasetScanPartitionsResult;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 
-import java.util.HashSet;
-import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
 
 /** Original immutable manifest-only discovery. No data object, current-path access or row read is authorized. */
 public final class NativeRetainedManifestScan {
@@ -137,10 +138,20 @@ public final class NativeRetainedManifestScan {
 
     /** A joined exact-revision echo is required before releasing the metadata owner or handing out a partition. */
     public static long requireResult(DatasetScanPartitionsRequest request, RuntimeCommandResponse response) {
+        return observation(request, response).consumedBytes();
+    }
+
+    /** Retain the field allocation boundary only alongside its joined exact revision receipt. */
+    @org.pangrova.common.api.annotation.Internal
+    public record Observation(long consumedBytes, Optional<NativeDatasetOriginalSchema> schema) {}
+
+    /** Join the exact response, validating its requested field roster before returning any read credit. */
+    @org.pangrova.common.api.annotation.Internal
+    public static Observation observation(DatasetScanPartitionsRequest request, RuntimeCommandResponse response) {
         try {
             if (!response.getSuccess()) throw new IllegalArgumentException("Manifest discovery did not succeed");
             var result = response.getPayload().unpack(DatasetScanPartitionsResult.class);
-            originalFields(request, result);
+            var schema = originalSchema(request, result);
             if (request.hasRetainedManifest() != result.hasRetainedManifest() || (request.hasRetainedManifest()
                     && (!request.getRetainedManifest().equals(result.getRetainedManifest())
                     || !request.getAcceptedSnapshot().equals(result.getAcceptedSnapshot())
@@ -153,7 +164,7 @@ public final class NativeRetainedManifestScan {
                 if (result.hasRetainedMetadataReadBytes()) {
                     throw new IllegalArgumentException("Ordinary manifest discovery has no retained byte receipt");
                 }
-                return 0;
+                return new Observation(0, schema);
             }
             long consumed = result.getRetainedMetadataReadBytes();
             if (!result.hasRetainedMetadataReadBytes()
@@ -161,38 +172,33 @@ public final class NativeRetainedManifestScan {
                     || consumed > request.getMetadataBudgetBytes()) {
                 throw new IllegalArgumentException("Manifest discovery lacks its actual bounded joined read receipt");
             }
-            return consumed;
+            return new Observation(consumed, schema);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Native manifest discovery response is malformed", malformed);
         }
     }
 
-    /** Validates and returns only the official fields from a joined, exact original response. */
-    @org.pangrova.common.api.annotation.Internal
-    public static List<NativeDatasetOriginalField> originalFields(DatasetScanPartitionsRequest request,
-            RuntimeCommandResponse response) {
-        requireResult(request, response);
-        try {
-            return originalFields(request, response.getPayload().unpack(DatasetScanPartitionsResult.class));
-        } catch (InvalidProtocolBufferException malformed) {
-            throw new IllegalArgumentException("Native original field response is malformed", malformed);
-        }
-    }
-
-    private static List<NativeDatasetOriginalField> originalFields(DatasetScanPartitionsRequest request,
+    private static Optional<NativeDatasetOriginalSchema> originalSchema(DatasetScanPartitionsRequest request,
             DatasetScanPartitionsResult result) {
         int count = result.getOriginalFieldsCount();
-        if (request.getIncludeOriginalFields() ? count == 0 || count > 256 : count != 0) {
+        if (!request.getIncludeOriginalFields()) {
+            if (count != 0 || result.hasNextFieldId()) {
+                throw new IllegalArgumentException("Unrequested original dataset fields or allocation boundary");
+            }
+            return Optional.empty();
+        }
+        if (!request.hasRetainedManifest() || !request.getDatasetUri().startsWith("s3://")
+                || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0
+                || count == 0 || count > 256) {
             throw new IllegalArgumentException("Original field roster differs from its bounded request");
         }
-        var ids = new HashSet<Integer>();
-        var names = new HashSet<String>();
-        return result.getOriginalFieldsList().stream().map(field -> {
-            if (!field.hasFieldId() || !field.getUnknownFields().asMap().isEmpty()
-                    || !ids.add(field.getFieldId()) || !names.add(field.getName())) {
-                throw new IllegalArgumentException("Original dataset field is absent or duplicated");
+        var fields = result.getOriginalFieldsList().stream().map(field -> {
+            if (!field.hasFieldId() || !field.getUnknownFields().asMap().isEmpty()) {
+                throw new IllegalArgumentException("Invalid original dataset field");
             }
             return new NativeDatasetOriginalField(field.getFieldId(), field.getName());
         }).toList();
+        return Optional.of(new NativeDatasetOriginalSchema(fields,
+                result.hasNextFieldId() ? OptionalInt.of(result.getNextFieldId()) : OptionalInt.empty()));
     }
 }

@@ -3,7 +3,9 @@ package org.pangrova.worker.dataset;
 import com.google.protobuf.Any;
 import com.google.protobuf.Message;
 import org.pangrova.protocol.catalog.NativeDatasetMutationCodec;
+import org.pangrova.protocol.catalog.NativeRetainedManifestScan;
 import org.pangrova.protocol.catalog.NativeSchemaMutationObservationCodec;
+import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.ObserveSchemaMutationRequest;
@@ -53,6 +55,24 @@ public final class LanceSchemaEvolutionSdkProbe {
                 Files.readAllBytes(directory.resolve(prefix + "-result.pb")));
         var preparation = request.getPreparation();
         NativeDatasetMutationCodec.requireRequest(preparation);
+        var source = preparation.getSource();
+        var scan = DatasetScanPartitionsRequest.newBuilder().setCatalog(preparation.getCatalog())
+                .setSecurity(preparation.getSecurity()).setDatasetUri(preparation.getDatasetUri())
+                .setVersion(preparation.getVersion()).setAcceptedSnapshot(source.getAcceptedSnapshot())
+                .setPhysicalSchemaSha256(source.getAcceptedSnapshot().getPhysicalSchemaSha256())
+                .setDeadlineEpochMs(preparation.getDeadlineEpochMs()).setPageSize(1).setIncludeOriginalFields(true)
+                .setRetainedManifest(source.getExactReceipts().getManifest())
+                .setMetadataBudgetBytes(source.getMetadataBudgetBytes()).build();
+        var observed = NativeRetainedManifestScan.observation(scan,
+                call(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan, binding));
+        var schema = observed.schema().orElseThrow();
+        assertThat(schema.fields()).containsExactlyElementsOf(expected.getBase().getFieldsList().stream()
+                .filter(field -> field.getParentFieldId() == -1)
+                .map(field -> new org.pangrova.connector.api.metadata.NativeDatasetOriginalField(
+                        field.getFieldId(), field.getName())).toList());
+        if (preparation.hasAddNullableField()) {
+            assertThat(schema.nextFieldId()).hasValue(preparation.getAddNullableField().getAllocatedFieldId());
+        }
         var prepared = call(RuntimeCommandType.RUNTIME_COMMAND_TYPE_PREPARE_SCHEMA_EVOLUTION, preparation, binding)
                 .getPayload().unpack(PrepareSchemaEvolutionResult.class);
         var candidate = NativeDatasetMutationCodec.requireCandidate(preparation, prepared);

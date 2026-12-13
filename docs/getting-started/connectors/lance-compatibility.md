@@ -81,7 +81,8 @@ full Rust/C++/JNI/package requalification.
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
 | Row `UPDATE`/`DELETE`/`MERGE` | Unsupported | Unsupported | Unsupported | Connector declares no row-level mutation capability |
 | Column DDL before first publication | Not applicable | Catalog-only V0 | Not applicable | ADD, DROP, RENAME, and exact CHANGE TYPE of an unpublished definition; no physical manifest mutation |
-| Published column DDL, views, system tables, maintenance | Unsupported | Unsupported | Unsupported | Published schema evolution and these operations are not qualified |
+| Published column DDL | Unsupported | Not qualified | Not qualified | Ordinary managed S3 V2.0 permits exact top-level RENAME, DROP and nullable scalar ADD under the [connector conditions](lance.md) |
+| Views, system tables, maintenance | Unsupported | Unsupported | Unsupported | No general production qualification |
 
 The file format version V2.0 is not the Blob v2 logical type. The current upstream
 [Blob v2 specification](https://lance.org/format/table/blob/) describes a logical
@@ -683,12 +684,11 @@ the new manifest. The latter is outside this private cohort; the original
 membership remains retained. Neither a drop intent nor structural proof
 authorizes publication, physical cleanup or public Native DDL.
 
-The managed Lance 0.20 publication path currently retains typed winner-sidecar
-receipts, not the complete original provider revisions of every manifest/data
-dependency. An unscoped or incompletely admitted historical publication cannot
+Historical Lance 0.20 winner-sidecar receipts alone do not identify the complete
+original provider revisions of every manifest and data dependency. An unscoped or incompletely admitted historical publication cannot
 be promoted by observing today's object keys. Actual Native manifest/transaction
 validation, complete producer object receipts and the fenced schema-specific
-acceptance/abort lifecycle remain prerequisites to public schema evolution.
+acceptance/abort lifecycle are required for each published schema change.
 
 V191 retains a private, pre-issuance complete closure cohort in the same
 fenced catalog authority. Normal Native preparation now registers object pages
@@ -809,7 +809,7 @@ or infer ownership from a path. The following remain explicit gaps:
 - external Lance registration and copy-by-default import;
 - stable business row identity through mutation and compaction;
 - Blob v2 managed copy, authorized range reads, retention, and reclamation;
-- row mutation, schema evolution, views, system tables, and maintenance;
+- row mutation, published type changes, views, system tables, and maintenance;
 - V2.1 nested/Blob encoding qualification;
 - external native scalar/vector/full-text index qualification.
 
@@ -968,8 +968,12 @@ changes. The Worker passes both through JNI to the Lance writer. The writer
 checks the proposal against the allocator in the exact accepted manifest.
 Adoption requires an independent read of the candidate manifest and transaction,
 the original fields in order, the allocated root field, the expected schema
-digest, and the original row count and data-object receipts. Public SQL support
-for selecting that allocation on published datasets remains pending.
+digest, and the original row count and data-object receipts. SQL ALTER requests the first page of the exact retained S3 manifest with its
+ordered original fields. The Worker reports the next field ID only when the
+official manifest tracks a non-reusable allocation boundary. A deleted field or
+a nested field can occupy an ID above every visible top-level field. The
+Coordinator never derives the next ID from the visible columns. Reopening an
+existing proposal preserves the recorded ID and Arrow declaration.
 
 To verify the Worker JNI boundary, use the schema fixture produced by
 `official_schema_rename_drop_and_historical_reads_via_c_abi`. Keep its MinIO

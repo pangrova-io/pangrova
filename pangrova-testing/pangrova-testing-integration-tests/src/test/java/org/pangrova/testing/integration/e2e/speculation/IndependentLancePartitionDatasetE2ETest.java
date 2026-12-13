@@ -54,15 +54,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
              var secondWorker = new ProcessWorkerHttpRelay(secondTarget::get);
              var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var relays = List.of(firstWorker, secondWorker);
-            objects.start();
-            var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
-            var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
-            try (var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
-                    .region(Region.US_EAST_1).credentialsProvider(credentials).build()) {
-                s3.createBucket(r -> r.bucket("fixture-bucket"));
-                s3.putBucketVersioning(r -> r.bucket("fixture-bucket").versioningConfiguration(v ->
-                        v.status(BucketVersioningStatus.ENABLED)));
-            }
+            var endpoint = versionedBucket(objects);
             try {
                 processes.allowCatalog(CATALOG, "default");
                 processes.enablePhysicalDatasetQualification();
@@ -77,15 +69,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.enableOrdinaryWriteReceipts();
                 processes.startCoordinatorAndFirstWorker();
                 processes.enrollOrdinaryWorkers();
-                processes.createSourceCatalog();
-                processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
-                        + "'warehouse'='s3://fixture-bucket/warehouse',"
-                        + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
-                        + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
-                        + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
-                        FLIGHT);
-                processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
-                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
+                createLanceTable(processes, endpoint);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100), (2, 20, 200), (3, 30, 300)", FLIGHT);
                 processes.command("INSERT INTO " + SOURCE + " VALUES (4, 40, 400), (5, 50, 500), (6, -1, 600)", FLIGHT);
                 long snapshot = acceptedVersion(processes.metadataDataSource());
@@ -142,6 +126,86 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    @Test
+    void publishedAlterPreservesHistoryAndAllocatesBeyondDroppedFields(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (1, 10, 100)", FLIGHT);
+                long before = acceptedVersion(processes.metadataDataSource());
+                assertThat(before).isPositive();
+                processes.command("ALTER TABLE " + SOURCE + " RENAME COLUMN score TO points", FLIGHT);
+                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 1);
+                processes.command("ALTER TABLE " + SOURCE + " DROP COLUMN payload", FLIGHT);
+                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 2);
+                processes.command("ALTER TABLE " + SOURCE + " ADD COLUMN quality BIGINT", FLIGHT);
+                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 3);
+                try (var s3 = client(endpoint)) {
+                    PublishedLanceSchemaOracle.verify(processes.metadataDataSource(), CATALOG, before, s3, oracle);
+                }
+                try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+                    try (var rows = sql.executeQuery("SELECT id, points, quality FROM " + SOURCE)) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getLong(1)).isEqualTo(1);
+                        assertThat(rows.getLong(2)).isEqualTo(10);
+                        assertThat(rows.getObject(3)).isNull();
+                        assertThat(rows.next()).isFalse();
+                    }
+                    try (var rows = sql.executeQuery("SELECT score, payload FROM " + SOURCE
+                            + " FOR VERSION AS OF " + before)) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getLong(1)).isEqualTo(10);
+                        assertThat(rows.getLong(2)).isEqualTo(100);
+                        assertThat(rows.next()).isFalse();
+                    }
+                }
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance ALTER diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static URI versionedBucket(org.testcontainers.containers.GenericContainer<?> objects) {
+        objects.start();
+        var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
+        try (var s3 = client(endpoint)) {
+            s3.createBucket(r -> r.bucket("fixture-bucket"));
+            s3.putBucketVersioning(r -> r.bucket("fixture-bucket").versioningConfiguration(v ->
+                    v.status(BucketVersioningStatus.ENABLED)));
+        }
+        return endpoint;
+    }
+
+    private static S3Client client(URI endpoint) {
+        var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
+        return S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                .region(Region.US_EAST_1).credentialsProvider(credentials).build();
+    }
+
+    private static void createLanceTable(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        processes.createSourceCatalog();
+        processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
+                + "'warehouse'='s3://fixture-bucket/warehouse',"
+                + "'native.storage.s3.endpoint'='" + endpoint + "','native.storage.s3.region'='us-east-1',"
+                + "'native.storage.s3.path-style-access'='true','native.storage.s3.tls-enabled'='false',"
+                + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
+                FLIGHT);
+        processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
+        processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
     }
 
     private static long acceptedVersion(DataSource db) throws Exception {

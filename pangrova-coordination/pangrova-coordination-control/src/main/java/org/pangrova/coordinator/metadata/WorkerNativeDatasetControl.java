@@ -98,6 +98,10 @@ import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.commit.DistributedWriteCommitContext;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
 import org.pangrova.connector.api.metadata.NativeDatasetOriginalField;
+import org.pangrova.connector.api.metadata.NativeDatasetOriginalSchema;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
+import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
@@ -805,16 +809,41 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                             && proof.supportsInventory(current.capabilityInventory()))) {
                 throw new IllegalStateException("Generated-source Worker release changed during observation");
             }
-            return Optional.of(observed.fields());
+            return Optional.of(observed.schema().orElseThrow().fields());
         }
     }
 
-    private record ScanObservation(org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
-            List<NativeDatasetOriginalField> fields) {
-        ScanObservation {
-            fields = List.copyOf(fields);
+    @Override
+    public NativeDatasetOriginalSchema schemaEvolutionFields(ConnectorSession session,
+            AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+        if (schemaMutationAuthority.isEmpty() || mutationStorage.isEmpty() || readReceiptAuthority.isEmpty()
+                || !snapshot.datasetUri().startsWith("s3://") || snapshot.exactRevisionScopeSha256().isEmpty()) {
+            throw new UnsupportedOperationException("Published schema alteration requires exact managed S3 storage");
+        }
+        var query = session.getQueryAuthority().orElseThrow();
+        try (var ignored = query.enterOperation()) {
+            var lease = mutationLease(query, query.queryId());
+            var producer = schemaProducer();
+            var observed = scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(producer));
+            currentOriginalReadWorker(producer);
+            lease.requireCurrent().run();
+            return observed.schema().orElseThrow();
         }
     }
+
+    private WorkerInfo schemaProducer() {
+        var workers = dependencies.workers().get().stream()
+                .filter(worker -> worker.healthState() == HealthState.ACTIVE
+                        && worker.workerExecutionIdentity() != null).toList();
+        var producer = workers.stream()
+                .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
+                .orElseThrow(NativeDatasetWorkerUnavailableException::new);
+        selectIndependentObserverWorker(workers, workerEndpoint(producer));
+        return producer;
+    }
+
+    private record ScanObservation(org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
+            Optional<NativeDatasetOriginalSchema> schema) {}
 
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
@@ -869,15 +898,13 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             budget.check(0);
             entered = true;
             var response = client.call(worker, command, deadline);
-            long consumed = NativeRetainedManifestScan.requireResult(scan, response);
+            var observation = NativeRetainedManifestScan.observation(scan, response);
             var page = NativeDatasetScanPages.decode(response, binding, snapshot, afterPartitionId, pageSize);
-            var fields = scan.getIncludeOriginalFields()
-                    ? NativeRetainedManifestScan.originalFields(scan, response) : List.<NativeDatasetOriginalField>of();
             // Only a complete, original joined response can return unused
             // physical read credit. Failed or uncertain calls retain their grant.
-            if (grant != 0) budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
+            if (grant != 0) budget.encodedMetadata().refund(Math.toIntExact(grant - observation.consumedBytes()));
             budget.check(0);
-            return new ScanObservation(page, fields);
+            return new ScanObservation(page, observation.schema());
         } finally {
             if (!entered && grant != 0) budget.encodedMetadata().refund(grant);
         }
@@ -2291,15 +2318,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     || !security(session).equals(issued.request().getSecurity())) {
                 throw new IllegalArgumentException("Schema mutation retry differs from original request");
             }
-            return issued;
+            // The catalog must also compare the original authorization bytes. Reopening never
+            // supplies another first-dispatch permit, even if the original response was lost.
+            return authority.issueSchemaMutation(change, issued.request(),
+                    issued.invocation().workerEndpoint(), authorizationScope);
         }
         return authority.issueSchemaMutation(change, schemaEvolutionRequest(session, change, intent),
-                endpoint().toString(), authorizationScope);
+                workerEndpoint(schemaProducer()).toString(), authorizationScope);
     }
 
     @Override
-    public SourceSnapshot publishSchemaEvolution(ConnectorSession session, SourceSchemaEvolutionIntent change,
-            byte[] originalAuthorizationScope) {
+    public SourceSnapshot publishSchemaAlter(ConnectorSession session, SourceSchemaEvolutionIntent change,
+            Set<String> originalColumns) {
+        var name = change.base().table().key().table();
+        var table = new QualifiedTableName(catalog.name(), name.schema(), name.table());
+        var scope = DeferredAuthorizationScope.raw(table, Set.copyOf(originalColumns), table);
+        var originalAuthorizationScope = DeferredAuthorizationScopeCodec.encode(scope);
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             if (!query.queryId().equals(change.executionId())
@@ -2329,10 +2363,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     /**
-     * Private exact metadata mutation host. Only the original committed issuance can dispatch
+     * Exact metadata mutation host. Only the original committed issuance can dispatch
      * the SDK once. Reopening a joined result stages the same frozen bytes and performs a new
      * read-only independent observation; neither an unknown SDK outcome nor a transport receipt
-     * is treated as a publication. No public SQL capability is registered by this path.
+     * is treated as a publication.
      */
     SourceSnapshot executeSchemaMutation(ConnectorSession session, SourceSchemaEvolutionIntent change,
             LanceMutationIntent intent, byte[] authorizationScope,

@@ -767,10 +767,13 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
   require(request.include_original_fields() ? result.original_fields_size() > 0 &&
             result.original_fields_size() <= 256 : result.original_fields_size() == 0,
         "Original field observation differs from its bounded request");
+  require(!result.has_next_field_id() || (request.include_original_fields() && result.next_field_id() > 0),
+      "Unexpected or exhausted original field allocator");
   std::unordered_set<int32_t> fieldIds;
   std::unordered_set<std::string> fieldNames;
   for (const auto& field : result.original_fields()) {
     require(field.has_field_id() && field.field_id() >= 0 && text(field.name(), 1024)
+        && (!result.has_next_field_id() || field.field_id() < result.next_field_id())
         && fieldIds.insert(field.field_id()).second && fieldNames.insert(field.name()).second,
         "Original manifest field identity is invalid or duplicated");
   }

@@ -1240,7 +1240,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
                     total_partitions: page.total_partitions as u64, partitions,
                     has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
                     accepted_snapshot: Some(accepted.clone()), retained_manifest: Some(manifest.clone()),
-                    retained_metadata_read_bytes: None, original_fields: Vec::new(),
+                    retained_metadata_read_bytes: None, original_fields: Vec::new(), next_field_id: None,
                 }.encode_to_vec())
             }.await;
             task.close().await.map_err(|error| error.to_string())?;

@@ -91,11 +91,20 @@ class NativeLanceBlobCodecTest {
                 .addOriginalFields(org.pangrova.protocol.v2.LanceOriginalSourceField.newBuilder()
                         .setFieldId(0).setName("id"))
                 .addOriginalFields(org.pangrova.protocol.v2.LanceOriginalSourceField.newBuilder()
-                        .setFieldId(42).setName("payload")).build();
-        assertThat(NativeRetainedManifestScan.originalFields(originalFields,
+                        .setFieldId(42).setName("payload")).setNextFieldId(57).build();
+        var roster = NativeRetainedManifestScan.observation(originalFields,
                 RuntimeCommandResponse.newBuilder().setSuccess(true)
-                        .setPayload(com.google.protobuf.Any.pack(fieldResponse)).build()))
-                .containsExactly(new org.pangrova.connector.api.metadata.NativeDatasetOriginalField(0, "id"),
+                        .setPayload(com.google.protobuf.Any.pack(fieldResponse)).build()).schema().orElseThrow();
+        assertThat(roster.nextFieldId()).hasValue(57);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireResult(originalFields,
+                RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(com.google.protobuf.Any.pack(
+                        fieldResponse.toBuilder().setNextFieldId(42).build())).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireResult(discovery,
+                RuntimeCommandResponse.newBuilder().setSuccess(true).setPayload(com.google.protobuf.Any.pack(
+                        discovered.toBuilder().setNextFieldId(57).build())).build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(roster.fields()).containsExactly(new org.pangrova.connector.api.metadata.NativeDatasetOriginalField(0, "id"),
                         new org.pangrova.connector.api.metadata.NativeDatasetOriginalField(42, "payload"));
         var noObjects = new NativeDatasetReadReceiptPort.Requirements(SourceRetentionIdentity.from(snapshot),
                 4, 3, List.of());

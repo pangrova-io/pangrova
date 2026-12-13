@@ -510,6 +510,23 @@ mod initial_ordinary_tests {
                 ..Default::default()
             };
             let base = read_original_ordinary_base(&frozen.manifest_bytes, &exact).await.unwrap();
+            // A SQL table has V2.0 carriers. Dropping its highest visible field
+            // must not make the ID available to the next nullable addition.
+            let mut projected = base.schema.clone();
+            let removed = projected.fields.pop().unwrap();
+            let dropped = prepare_field_project(&base, frozen.candidate_manifest_sha256,
+                projected, &"b".repeat(64), Uuid::new_v4(), base.timestamp_nanos + 1, 8 << 20).unwrap();
+            let dropped_manifest = dropped.manifest.clone();
+            let dropped_sha = dropped.freeze_in_memory(8 << 20).await.unwrap().candidate_manifest_sha256;
+            let quality = Field::new("quality", DataType::Int64, true);
+            let allocate = |id| prepare_nullable_field(&dropped_manifest, dropped_sha, &quality, id,
+                &"c".repeat(64), Uuid::new_v4(), base.timestamp_nanos + 2, 8 << 20);
+            assert!(allocate(removed.id).is_err());
+            let added = allocate(removed.id + 1).unwrap();
+            assert_eq!(added.manifest.fragments, base.fragments);
+            assert_eq!(added.manifest.max_allocated_field_id, Some(removed.id + 1));
+            assert_eq!(added.manifest.data_storage_format.lance_file_format(), ConcreteFileVersion::V2_0);
+            assert_eq!(added.freeze_in_memory(8 << 20).await.unwrap().version, base.version + 2);
             let mut s3 = exact.clone();
             s3.dataset_uri = "s3://bucket/original".into();
             assert_eq!(read_original_ordinary_base(&frozen.manifest_bytes, &s3).await.unwrap().version, base.version);
@@ -909,7 +926,10 @@ pub(crate) fn plan_nullable_field(
         .ok_or_else(|| invalid("Nullable-field allocation exhausted persistent field identities"))?;
     if !original.uses_non_reusable_field_ids()
         || original.max_allocated_field_id.is_none()
-        || original.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_2
+        // Lance 15 supports metadata-only nulls on V2. The ordinary production
+        // writer emits V2.0 and the independent modern writer emits V2.2.
+        || !matches!(original.data_storage_format.lance_file_format(),
+            ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_2)
         || original.has_managed_blobs()
         || !original.base_paths.is_empty()
         || original.fragments.iter().any(|fragment| !fragment.overlays.is_empty())
@@ -950,7 +970,7 @@ pub(crate) fn plan_nullable_field(
     Ok(schema)
 }
 
-/// Prepare one newly allocated nullable scalar on an already accepted V2.2
+/// Prepare one newly allocated nullable scalar on an already accepted V2.0 or V2.2
 /// stable snapshot. Lance 15's metadata-only AllNulls path is a schema merge
 /// over the unchanged fragments, not a Project or a data-file rewrite.
 /// The caller must still separately own the durable field allocation and CAS

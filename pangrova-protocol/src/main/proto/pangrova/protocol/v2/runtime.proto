@@ -242,7 +242,7 @@ message DatasetScanPartitionsRequest {
   uint64 metadata_budget_bytes = 12;
   // Private held-media source only; the actual registered read Worker joins this exact manifest.
   LanceOssBlobManifestOwner original_oss_blob_owner = 13;
-  // Private generated-value provenance: only the first exact S3 retained page.
+  // Original field identity and allocator observation on the first exact S3 retained page.
   bool include_original_fields = 14;
   // Separately qualified exact retained partition enumeration; never a Blob permit.
   LanceOssSelectedPartitionPlanOwner original_oss_selected_owner = 15;
@@ -264,6 +264,9 @@ message DatasetScanPartitionsResult {
   optional uint64 retained_metadata_read_bytes = 10;
   // Official SDK top-level field identities of the exact original manifest.
   repeated LanceOriginalSourceField original_fields = 11;
+  // Present only for a non-reusable SDK allocator with an available next ID.
+  // This observation is checked again on the same exact base during ADD.
+  optional int32 next_field_id = 12;
 }
 
 // A format-owned field identity, never a SQL declaration ordinal.

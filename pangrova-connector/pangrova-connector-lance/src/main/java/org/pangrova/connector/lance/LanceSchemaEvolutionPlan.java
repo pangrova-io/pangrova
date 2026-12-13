@@ -22,7 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
 
-/** Ordered logical declarations shared by V0 DDL and future exact published schema intents. */
+/** Ordered logical declarations shared by V0 DDL and exact published schema intents. */
 final class LanceSchemaEvolutionPlan {
     static final List<String> STRUCTURAL_COLUMN_PROPERTIES = List.of(
             "pangrova.vector.dimension.", "pangrova.array.element.",
@@ -70,6 +70,7 @@ final class LanceSchemaEvolutionPlan {
     }
 
     static Declaration rename(LanceTableHandle current, String from, String to) {
+        requireUserColumnName(from);
         requireUserColumnName(to);
         if (current.columns().stream().noneMatch(value -> value.name().equals(from))
                 || current.columns().stream().anyMatch(value -> value.name().equals(to))) {

@@ -111,14 +111,14 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         } else {
             SnapshotReadSession::retained_partition_page(input, request.has_cursor.then_some(request.after_partition_id),
                 request.page_size as usize, request.metadata_budget_bytes).await
-                .map(|page| (page, Vec::new())).map_err(|error| error.to_string())
+                .map(|page| (page, Vec::new(), None)).map_err(|error| error.to_string())
         }
     }.await;
     // Never drop a timed-out future around this owner. Join entered provider
     // calls before returning metadata, even on a failed/expired request.
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
-    let (page, original_fields) = result?;
+    let (page, original_fields, next_field_id) = result?;
     let consumed = request.metadata_budget_bytes.checked_sub(source.remaining_read_bytes())
         .filter(|bytes| *bytes >= reference.size_bytes)
         .ok_or("Joined retained manifest read did not account for its complete original bytes")?;
@@ -135,6 +135,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
         accepted_snapshot: Some(reference.clone()), retained_manifest: Some(receipt.clone()),
         retained_metadata_read_bytes: Some(consumed),
+        next_field_id,
         original_fields: original_fields.into_iter().map(|field|
             crate::canonical::pangrova::protocol::v2::LanceOriginalSourceField {
                 field_id: Some(field.field_id), name: field.name,
@@ -202,7 +203,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         accepted_snapshot: Some(reference.clone()),
         retained_manifest: None,
         retained_metadata_read_bytes: None,
-        original_fields: Vec::new(),
+        original_fields: Vec::new(), next_field_id: None,
     }
     .encode_to_vec())
 }

@@ -1348,8 +1348,10 @@ fn native_private_semantic_membership_reads_actual_blob_snapshot() {
                 version: actual.version, manifest_sha256: sha, manifest: exact.clone(),
                 dataset_root: accepted.dataset_root.clone(), bases: HashMap::new(), objects: HashMap::new(),
             };
-            let (first_page, original_fields) = SnapshotReadSession::retained_partition_page_with_fields(
+            let (first_page, original_fields, next_id) = SnapshotReadSession::retained_partition_page_with_fields(
                 manifest_only(physical), 8 << 20).await.unwrap();
+            assert_eq!(next_id, actual.max_allocated_field_id
+                .filter(|_| actual.uses_non_reusable_field_ids()).and_then(|id| id.checked_add(1)));
             assert_eq!(first_page.manifest_sha256, sha);
             assert_eq!(first_page.version, actual.version);
             assert_eq!(original_fields.iter().map(|field| (field.field_id, field.name.as_str()))

@@ -1007,7 +1007,7 @@ impl SnapshotReadSession {
     /// bounded first page, without assigning IDs from Arrow/declaration ordinals.
     pub(crate) async fn retained_partition_page_with_fields(
         input: SnapshotReadInput, metadata_budget: u64,
-    ) -> Result<(ManifestPartitionPage, Vec<ManifestSourceField>)> {
+    ) -> Result<(ManifestPartitionPage, Vec<ManifestSourceField>, Option<i32>)> {
         let session = Self::open_retained_metadata(input, metadata_budget).await?;
         let fields = &session.manifest.schema.fields;
         if fields.is_empty() || fields.len() > MAX_FIELDS {
@@ -1023,7 +1023,11 @@ impl SnapshotReadSession {
             }
             Ok(ManifestSourceField { field_id: field.id, name: field.name.clone() })
         }).collect::<Result<Vec<_>>>()?;
-        Ok((session.partition_page(None, 1)?, original_fields))
+        // Deleted and nested fields can have higher IDs than all visible roots.
+        let next_field_id = session.manifest.max_allocated_field_id
+            .filter(|_| session.manifest.uses_non_reusable_field_ids())
+            .and_then(|last| last.checked_add(1));
+        Ok((session.partition_page(None, 1)?, original_fields, next_field_id))
     }
 
     async fn open_retained_metadata(input: SnapshotReadInput, metadata_budget: u64) -> Result<Arc<Self>> {

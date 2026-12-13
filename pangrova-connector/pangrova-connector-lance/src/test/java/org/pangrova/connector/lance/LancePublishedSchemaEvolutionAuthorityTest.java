@@ -108,7 +108,7 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         assertThat(same.change()).isEqualTo(addition);
         assertThat(same.target().payload()).containsExactly(intent.target().payload());
         assertThat(same.target().schemaSha256()).containsExactly(intent.target().schemaSha256());
-        verifyRecoveredNullableDispatch(warehouse, reopenedStore, current, same);
+        verifyRecoveredNullableDispatch(same);
         assertThat(fixture.catalog().load(intent.base().table().key()).orElseThrow().version()).isOne();
         try (var connection = source.getConnection(); var query = connection.prepareStatement("""
                 SELECT field_id,field_arrow_schema,field_allocation_id FROM managed_source_mutation_intents
@@ -125,11 +125,9 @@ class LancePublishedSchemaEvolutionAuthorityTest {
         }
     }
 
-    /** The real SDK target and durable recovered field proposal cross the existing private port unchanged. */
-    private static void verifyRecoveredNullableDispatch(Path warehouse, LanceCatalogStore store,
-            LanceCatalogStore.Snapshot current, SourceSchemaEvolutionIntent recovered) {
+    /** Dispatch the recovered proposal through the SQL publication gate and reject an unchanged head. */
+    private static void verifyRecoveredNullableDispatch(SourceSchemaEvolutionIntent recovered) {
         var query = new AdmittedFixtureSession();
-        var scope = digest("fixture-original-authorization".getBytes(StandardCharsets.UTF_8));
         var dispatched = new AtomicInteger();
         var control = new NativeDatasetControlPlane() {
             @Override public byte[] schemaFingerprint(ConnectorSession session,
@@ -153,8 +151,8 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 throw new AssertionError("Recovered proposal must not use ordinary write preparation");
             }
 
-            @Override public SourceSnapshot publishSchemaEvolution(ConnectorSession session,
-                    SourceSchemaEvolutionIntent actual, byte[] originalAuthorizationScope) {
+            @Override public SourceSnapshot publishSchemaAlter(ConnectorSession session,
+                    SourceSchemaEvolutionIntent actual, java.util.Set<String> originalColumns) {
                 assertThat(session).isSameAs(query);
                 assertThat(query.operations).hasValue(1);
                 assertThat(actual.executionId()).isEqualTo(EXECUTION);
@@ -164,16 +162,17 @@ class LancePublishedSchemaEvolutionAuthorityTest {
                 assertThat(actual.target().schemaSha256()).containsExactly(recovered.target().schemaSha256());
                 assertThat(actual.base().reference().manifestSha256())
                         .containsExactly(recovered.base().reference().manifestSha256());
-                assertThat(originalAuthorizationScope).containsExactly(scope);
+                assertThat(originalColumns).containsExactlyInAnyOrder("id", "label");
                 dispatched.incrementAndGet();
                 // This connector-port fixture returns an actual accepted base as a sentinel.
                 // The existing Coordinator performs the independent Native publication; no new target is accepted here.
                 return recovered.base();
             }
         };
-        var metadata = new LanceMetadata(CATALOG, warehouse.toString(), () -> store, Optional.of(control));
-        var result = metadata.publishQualifiedSchemaChange(query, current.table(), recovered.change(), scope);
-        assertThat(result).isSameAs(recovered.base());
+        try (var ignored = query.enterOperation()) {
+            assertThatThrownBy(() -> LancePublishedSchemaAlter.publish(query, control, recovered))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact accepted target");
+        }
         assertThat(dispatched).hasValue(1);
         query.requireDrained();
     }

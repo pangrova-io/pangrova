@@ -40,7 +40,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
@@ -508,7 +507,11 @@ public final class LanceMetadata implements ConnectorMetadata,
             ConnectorTableMetadata.Column column, Map<String, String> structuralProperties, Object defaultValue) {
         LanceSchemaEvolutionPlan.requireUserColumnName(column.name());
         if (defaultValue != null) throw new UnsupportedOperationException("Lance ADD COLUMN DEFAULT is unsupported");
-        // A prepared candidate is not a published schema revision. Do not discard its result.
+        var selected = requireTable(session, table);
+        if (selected.version() > 0) {
+            publishedAlter(session, selected).add(column, structuralProperties);
+            return;
+        }
         var current = unpublished(session, table);
         var next = LanceSchemaEvolutionPlan.add(current, column, structuralProperties);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
@@ -544,53 +547,29 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override public void dropColumn(ConnectorSession session, ConnectorTableHandle table, String column) {
+        var selected = requireTable(session, table);
+        if (selected.version() > 0) {
+            publishedAlter(session, selected).drop(column);
+            return;
+        }
         var current = unpublished(session, table);
         var next = LanceSchemaEvolutionPlan.drop(current, column);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
     @Override public void renameColumn(ConnectorSession session, ConnectorTableHandle table, String from, String to) {
+        var selected = requireTable(session, table);
+        if (selected.version() > 0) {
+            publishedAlter(session, selected).rename(from, to);
+            return;
+        }
         var current = unpublished(session, table);
         var next = LanceSchemaEvolutionPlan.rename(current, from, to);
         replaceUnpublishedColumns(session, current, next.columns(), next.properties());
     }
 
-    /**
-     * Private typed caller for an already admitted exact published field identity. The SQL ALTER
-     * surface remains gated until official field-ID resolution and end-to-end qualification exist.
-     */
-    SourceSnapshot publishQualifiedSchemaChange(ConnectorSession session, ConnectorTableHandle table,
-            SourceSchemaEvolutionIntent.Change change, byte[] originalAuthorizationScope) {
-        var selected = requireTable(session, table);
-        requireOrdinaryTable(selected);
-        var owner = session.getQueryAuthority().orElseThrow();
-        try (var ignored = owner.enterOperation()) {
-            var catalogStore = store.get();
-            var accepted = catalogStore.loadSnapshot(selected);
-            var control = nativeControl();
-            SourceSchemaEvolutionIntent intent;
-            if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
-                var next = LanceSchemaEvolutionPlan.rename(accepted.table(), rename.sourceName(), rename.targetName());
-                var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control,
-                        accepted.table(), next);
-                intent = LanceSchemaEvolutionPlan.renameIntent(owner.queryId(), accepted, rename, schema);
-            } else if (change instanceof SourceSchemaEvolutionIntent.DropColumn drop) {
-                var next = LanceSchemaEvolutionPlan.drop(accepted.table(), drop.sourceName());
-                var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control,
-                        accepted.table(), next);
-                intent = LanceSchemaEvolutionPlan.dropIntent(owner.queryId(), accepted, drop, schema);
-            } else if (change instanceof SourceSchemaEvolutionIntent.AddNullableColumn addition) {
-                // Only the existing durable proposal can bind an addition's field identity and schema.
-                intent = catalogStore.reopenSchemaEvolutionIntent(owner.queryId(), accepted).orElseThrow(() ->
-                        new IllegalStateException("Published nullable addition requires its original proposal"));
-                if (!addition.equals(intent.change())) {
-                    throw new IllegalArgumentException("Nullable addition differs from its original durable proposal");
-                }
-            } else {
-                throw new IllegalArgumentException("Unsupported exact published schema operation");
-            }
-            return control.publishSchemaEvolution(session, intent, originalAuthorizationScope);
-        }
+    private LancePublishedSchemaAlter publishedAlter(ConnectorSession session, LanceTableHandle table) {
+        return new LancePublishedSchemaAlter(store.get(), nativeControl(), session, table);
     }
 
     /** Resume the already selected immutable row deletion of this same protected execution only. */
@@ -655,35 +634,6 @@ public final class LanceMetadata implements ConnectorMetadata,
                     LanceCatalogStore.state(next), stableFieldId, field, index,
                     specification, budget);
             return nativeControl().publishOfficialIndex(session, intent, originalAuthorizationScope);
-        }
-    }
-
-    /** Private metadata reservation only. Recover a stored proposal before any further Native schema request. */
-    SourceSchemaEvolutionIntent reservePublishedNullableAddition(ConnectorSession session, ConnectorTableHandle table,
-            ConnectorTableMetadata.Column column, OptionalInt proposedFieldId) {
-        var selected = requireTable(session, table);
-        requireOrdinaryTable(selected);
-        var owner = session.getQueryAuthority().orElseThrow();
-        try (var ignored = owner.enterOperation()) {
-            var catalogStore = store.get();
-            var accepted = catalogStore.loadSnapshot(selected);
-            var previous = catalogStore.reopenSchemaEvolutionIntent(owner.queryId(), accepted);
-            if (previous.isPresent()) {
-                return LanceSchemaEvolutionPlan.requireRecoveredNullableAddition(previous.orElseThrow(), accepted,
-                        column, proposedFieldId);
-            }
-            int allocatedFieldId = proposedFieldId.orElseThrow(() ->
-                    new IllegalArgumentException("New nullable proposal requires its nominated persistent field"));
-            var control = nativeControl();
-            var next = LanceSchemaEvolutionPlan.add(accepted.table(), column, Map.of());
-            var baseObservation = control.inputSchema(session,
-                    accepted.table().columns().stream().map(LanceColumn::metadata).toList());
-            var targetObservation = control.inputSchema(session, next.columns().stream().map(LanceColumn::metadata)
-                    .toList());
-            var intent = LanceSchemaEvolutionPlan.nullableAdditionIntent(owner.queryId(), accepted, column,
-                    allocatedFieldId, baseObservation, targetObservation);
-            catalogStore.recordSchemaEvolutionIntent(intent);
-            return intent;
         }
     }
 

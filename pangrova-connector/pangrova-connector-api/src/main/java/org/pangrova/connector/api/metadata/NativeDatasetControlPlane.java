@@ -58,6 +58,18 @@ public interface NativeDatasetControlPlane {
         return schemaFingerprint(session, columns);
     }
 
+    /** Read the exact stored field IDs under the current schema mutation owner. */
+    default NativeDatasetOriginalSchema schemaEvolutionFields(ConnectorSession session,
+            AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
+        throw new UnsupportedOperationException("Published schema discovery is unavailable");
+    }
+
+    /** Publish SQL ALTER with the original read columns and the host's current ALTER authority. */
+    default SourceSnapshot publishSchemaAlter(ConnectorSession session, SourceSchemaEvolutionIntent intent,
+            java.util.Set<String> originalColumns) {
+        throw new UnsupportedOperationException("Published schema alteration is unavailable");
+    }
+
     /** Qualified original retained manifest field identities for generated values only. */
     default java.util.Optional<List<NativeDatasetOriginalField>> generatedValueSourceFields(
             ConnectorSession session, AcceptedSourceSnapshot snapshot, SplitPlanningBudget budget) {
@@ -128,16 +140,6 @@ public interface NativeDatasetControlPlane {
     /** Prepares one immutable SDK manifest at the real PG reservation; UNKNOWN retains it for exact replay. */
     NativeWritePreparation prepareWrite(ConnectorSession session, ConnectorOutputTableHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context, SourcePublicationReservation reservation);
-
-    /**
-     * Private typed catalog mutation route when the host owns the admitted exact field identity,
-     * original deferred operation authority, and verified immutable storage publication path.
-     * A connector must not infer support for public DDL solely from the presence of this method.
-     */
-    default SourceSnapshot publishSchemaEvolution(ConnectorSession session, SourceSchemaEvolutionIntent intent,
-            byte[] originalAuthorizationScope) {
-        throw new UnsupportedOperationException("Published schema mutation is not qualified for this host");
-    }
 
     /** Recover an already persisted protected row deletion; this cannot create a selection or a new intent. */
     default Optional<SourceSnapshot> resumeRowDeletion(ConnectorSession session, SourceSnapshot originalBase,
