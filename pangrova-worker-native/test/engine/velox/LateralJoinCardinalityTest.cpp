@@ -246,6 +246,8 @@ TEST(LateralJoinContinuationTest, DictionaryEncodedInputFieldPreservesValues) {
 class LateralJoinCardinalityTest
     : public ::testing::TestWithParam<LateralJoinCardinalityParam> {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("LateralJoinCardinalityTest");
   }

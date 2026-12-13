@@ -58,6 +58,11 @@ class VeloxMemoryGovernor {
 
   ~VeloxMemoryGovernor();
 
+  // Seal before executor drain. A failed shutdown retains this incarnation
+  // until all external owners release their pools, bytes and callbacks.
+  void sealTaskPools();
+  void shutdown();
+
   // Non-copyable, non-movable.
   VeloxMemoryGovernor(const VeloxMemoryGovernor&) = delete;
   VeloxMemoryGovernor& operator=(const VeloxMemoryGovernor&) = delete;
@@ -121,8 +126,8 @@ class VeloxMemoryGovernor {
   VeloxMemoryGovernorConfig config_;
   pangrova::memory::BlockAllocationListener* listener_;  // Non-owning
   // Points to the process-wide Velox MemoryManager singleton.
-  // Initialized via MemoryManager::initialize() in constructor.
-  // Non-owning — the singleton is managed by Velox's static lifetime.
+  // Non-owning. First use initializes the SDK. Later incarnations can change
+  // allocator capacity and arbitration owner only after an exact drain.
   facebook::velox::memory::MemoryManager* velox_mgr_ = nullptr;
   // P0-BUG-5: Track actual peak memory usage instead of reporting totalMemory.
   mutable std::atomic<int64_t> peak_used_bytes_{0};
@@ -130,6 +135,9 @@ class VeloxMemoryGovernor {
   mutable std::atomic<int64_t> cumulative_spill_bytes_{0};
   // Only roots created by this governor are observed. The SDK owns destruction;
   // leaf pools and exported buffers may retain their root after task completion.
+  bool accepting_pools_{true};
+  size_t pending_pools_{0};
+  bool owns_factory_{false};
   mutable std::mutex task_pools_mutex_;
   mutable std::vector<std::weak_ptr<facebook::velox::memory::MemoryPool>> task_pools_;
   // Non-owning pointer to the global AsyncDataCache for cache stats.

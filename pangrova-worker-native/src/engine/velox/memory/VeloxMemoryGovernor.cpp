@@ -2,6 +2,7 @@
 // Memory governance delegated to Java via Listener chain.
 #include "engine/velox/memory/VeloxMemoryGovernor.h"
 
+#include <folly/ScopeGuard.h>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -19,19 +20,36 @@ namespace pangrova::velox {
 
 namespace {
 
-// Velox MemoryManager singleton initialization — isolated for version compat.
-//
-// Velox only exposes testingSetInstance() to set the process-wide singleton.
-// Despite the "testing" prefix, this is the correct production path — Velox
-// does not provide a separate production setter.
-//
-// UPGRADE GUIDE: When bumping Velox version in cmake/FindVelox.cmake:
-//   1. Search Velox changelog for "testingSetInstance" or "MemoryManager::initialize"
-//   2. If renamed/replaced, update ONLY this function
-//   3. Run: ctest --test-dir build -R PangrovaArbitratorTest
-void initVeloxMemoryManagerSingleton(
-    const facebook::velox::memory::MemoryManager::Options& options) {
-  facebook::velox::memory::MemoryManager::testingSetInstance(options);
+using Manager = facebook::velox::memory::MemoryManager;
+
+void requireIdle(Manager& manager) {
+  const auto pools = manager.numPools();
+  const auto used = manager.getTotalBytes();
+  // This SDK excludes shared leaves from numPools(), but counts its own
+  // spill, cache and trace leaves. Never learn the baseline from a possibly
+  // busy instance: even a single additional empty leaf fences replacement.
+  constexpr size_t kInternalPools = 3;
+  if (pools != kInternalPools || used != 0) {
+    throw std::logic_error("Velox memory is still owned: pools=" + std::to_string(pools) +
+        " bytes=" + std::to_string(used) + " " + manager.toString(true));
+  }
+}
+
+// The pinned SDK offers one-time initialize but no production replacement
+// API. Reinitialization can change both the allocator capacity and the JNI
+// listener. Never replace an instance with outstanding client pools or bytes.
+Manager* installManager(const Manager::Options& options) {
+#if PANGROVA_HAS_VELOX_ASYNC_CACHE
+  if (facebook::velox::cache::AsyncDataCache::getInstance()) {
+    throw std::logic_error("Cannot replace a Velox allocator with an attached cache");
+  }
+#endif
+  if (!Manager::testInstance()) {
+    Manager::initialize(options);
+    return Manager::getInstance();
+  }
+  requireIdle(*Manager::getInstance());
+  return &Manager::testingSetInstance(options);
 }
 
 }  // namespace
@@ -59,8 +77,9 @@ VeloxMemoryGovernor::VeloxMemoryGovernor(
 
   if (listener_) {
     // Production path: PangrovaArbitrator delegates to Java via Listener chain.
-    pangrova::memory::PangrovaArbitrator::registerFactory(listener_);
     options.arbitratorKind = pangrova::memory::PangrovaArbitrator::kKind;
+    pangrova::memory::PangrovaArbitrator::registerFactory(listener_);
+    owns_factory_ = true;
   } else {
     // The embedded runtime has no Java grant listener. Select the Velox arbitrator
     // explicitly so bounded query pools can reclaim and spill under pressure.
@@ -69,19 +88,62 @@ VeloxMemoryGovernor::VeloxMemoryGovernor(
     options.arbitratorKind = "SHARED";
   }
 
-  // Isolated Velox MemoryManager initialization.
-  // See initVeloxMemoryManagerSingleton() for upgrade guide.
-  initVeloxMemoryManagerSingleton(options);
-  velox_mgr_ = facebook::velox::memory::MemoryManager::getInstance();
+  try {
+    velox_mgr_ = installManager(options);
+  } catch (...) {
+    if (owns_factory_) {
+      facebook::velox::memory::MemoryArbitrator::unregisterFactory(options.arbitratorKind);
+    }
+    throw;
+  }
 }
 
 VeloxMemoryGovernor::~VeloxMemoryGovernor() = default;
+
+void VeloxMemoryGovernor::sealTaskPools() {
+  std::lock_guard lock(task_pools_mutex_);
+  accepting_pools_ = false;
+}
+
+void VeloxMemoryGovernor::shutdown() {
+  sealTaskPools();
+  {
+    std::lock_guard lock(task_pools_mutex_);
+    if (pending_pools_ != 0) throw std::logic_error("Velox task pool creation in progress");
+  }
+  if (velox_mgr_) {
+    if (Manager::getInstance() != velox_mgr_) {
+      throw std::logic_error("Velox memory manager ownership changed");
+    }
+    requireIdle(*velox_mgr_);
+    if (listener_) listener_->closeAfterDrain();
+    // Deleting the arbitrator clears its reverse delegate before either the
+    // factory or the JNI owner can disappear.
+    installManager({});
+    velox_mgr_ = nullptr;
+  }
+  if (owns_factory_) {
+    facebook::velox::memory::MemoryArbitrator::unregisterFactory(
+        pangrova::memory::PangrovaArbitrator::kKind);
+    owns_factory_ = false;
+  }
+}
 
 std::shared_ptr<facebook::velox::memory::MemoryPool>
 VeloxMemoryGovernor::createTaskPool(
     const std::string& query_id,
     const std::string& task_id,
     int64_t max_bytes) {
+  {
+    std::lock_guard lock(task_pools_mutex_);
+    if (!accepting_pools_) throw std::logic_error("Velox task pool admission is closed");
+    ++pending_pools_;
+  }
+  // Root construction can arbitrate and re-enter the governor through JNI.
+  auto admission = folly::makeGuard([this] {
+    std::lock_guard lock(task_pools_mutex_);
+    --pending_pools_;
+  });
   auto pool_name = query_id + "." + task_id;
   // Without a root reclaimer Velox refuses to build task/node/exchange
   // reclaimers, so reclaimableBytes() stays nullopt and arbitration-driven
@@ -90,15 +152,14 @@ VeloxMemoryGovernor::createTaskPool(
       pool_name,
       max_bytes,
       facebook::velox::memory::MemoryReclaimer::create());
-  {
-    std::lock_guard lock(task_pools_mutex_);
-    pruneExpiredTaskPoolsLocked();
-    if (task_pools_.size() >=
-        static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-      throw std::overflow_error("Active task pool count exceeds snapshot capacity");
-    }
-    task_pools_.emplace_back(pool);
+  std::lock_guard lock(task_pools_mutex_);
+  if (!accepting_pools_) throw std::logic_error("Velox task pool admission closed during creation");
+  pruneExpiredTaskPoolsLocked();
+  if (task_pools_.size() >=
+      static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    throw std::overflow_error("Active task pool count exceeds snapshot capacity");
   }
+  task_pools_.emplace_back(pool);
   return pool;
 }
 

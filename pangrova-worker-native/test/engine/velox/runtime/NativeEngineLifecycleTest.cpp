@@ -6,13 +6,18 @@
 
 #include "TestMemoryHelper.h"
 #include "engine/velox/runtime/NativeEngineLifecycle.h"
+#include "engine/velox/memory/VeloxMemoryGovernor.h"
 #include "velox/connectors/ConnectorRegistry.h"
 #include "velox/exec/ExchangeSource.h"
 #include "velox/exec/Operator.h"
 #include "velox/expression/FunctionRegistrySnapshot.h"
 #include "engine/velox/connector/PangrovaVeloxConnector.h"
 
+#include <arrow/c/abi.h>
 #include <stdexcept>
+
+#include "velox/vector/FlatVector.h"
+#include "velox/vector/arrow/Bridge.h"
 
 #include <gtest/gtest.h>
 
@@ -113,6 +118,86 @@ TEST_F(NativeEngineLifecycleTest, ShutdownDoesNotEraseAnExternallyReplacedConnec
   ASSERT_FALSE(registry.insert(Connector::kConnectorId, original, true));
   EXPECT_NO_THROW(shutdownVeloxRuntime());
   EXPECT_EQ(registry.find(Connector::kConnectorId), nullptr);
+  initializeVeloxRuntime(makeTestConfig());
+}
+
+TEST_F(NativeEngineLifecycleTest, HeldTaskLeafFencesShutdownAndSurvivesUntilRelease) {
+  initializeVeloxRuntime(makeTestConfig());
+  auto& runtime = NativeEngineLifecycle::instance();
+  auto* governor = runtime.veloxMemoryGovernor();
+  auto* manager = governor->veloxMemoryManager();
+  auto root = governor->createTaskPool("retained", "task", kTestMemoryBytes);
+  auto leaf = root->addLeafChild("external");
+  root.reset();
+  auto* bytes = static_cast<char*>(leaf->allocate(128));
+  bytes[0] = 'x';
+  EXPECT_THROW(shutdownVeloxRuntime(), std::logic_error);
+  EXPECT_FALSE(runtime.isInitialized());
+  EXPECT_EQ(runtime.veloxMemoryGovernor(), nullptr);
+  EXPECT_EQ(facebook::velox::memory::MemoryManager::getInstance(), manager);
+  EXPECT_THROW(governor->createTaskPool("blocked", "task", kTestMemoryBytes), std::logic_error);
+  EXPECT_THROW(initializeVeloxRuntime(makeTestConfig()), std::logic_error);
+  EXPECT_EQ(bytes[0], 'x');
+  leaf->free(bytes, 128);
+  EXPECT_THROW(shutdownVeloxRuntime(), std::logic_error);
+  leaf.reset();
+  EXPECT_NO_THROW(shutdownVeloxRuntime());
+  auto config = makeTestConfig();
+  config.max_memory_bytes *= 2;
+  initializeVeloxRuntime(config);
+  EXPECT_EQ(runtime.veloxMemoryGovernor()->veloxMemoryManager()->capacity(), config.max_memory_bytes);
+}
+
+TEST_F(NativeEngineLifecycleTest, UntrackedLiteralLeafAlsoPreventsReplacementWithZeroAllocatedBytes) {
+  initializeVeloxRuntime(makeTestConfig());
+  auto* manager = facebook::velox::memory::MemoryManager::getInstance();
+  auto literal = manager->addLeafPool("literal-owner");
+  EXPECT_EQ(manager->getTotalBytes(), 0);
+  EXPECT_THROW(initializeVeloxRuntime(makeTestConfig()), std::logic_error);
+  EXPECT_EQ(facebook::velox::memory::MemoryManager::getInstance(), manager);
+  literal.reset();
+  EXPECT_NO_THROW(shutdownVeloxRuntime());
+  initializeVeloxRuntime(makeTestConfig());
+}
+
+TEST_F(NativeEngineLifecycleTest, ReentrantShutdownFencesCallsWithoutInvalidatingBorrowers) {
+  auto& runtime = NativeEngineLifecycle::instance();
+  auto* governor = runtime.veloxMemoryGovernor();
+  ASSERT_NE(governor, nullptr);
+  {
+    NativeEngineLifecycle::RuntimeCall call;
+    EXPECT_THROW(runtime.beginDrain(), std::logic_error);
+    EXPECT_THROW(shutdownVeloxRuntime(), std::logic_error);
+    EXPECT_EQ(runtime.veloxMemoryGovernor(), nullptr);
+    EXPECT_THROW(NativeEngineLifecycle::RuntimeCall{}, std::logic_error);
+    EXPECT_GT(governor->totalMemory(), 0);
+  }
+  EXPECT_NO_THROW(shutdownVeloxRuntime());
+  initializeVeloxRuntime(makeTestConfig());
+}
+
+TEST_F(NativeEngineLifecycleTest, ExportedArrowArrayFencesDrainUntilItsLastRelease) {
+  namespace vx = facebook::velox;
+  initializeVeloxRuntime(makeTestConfig());
+  auto* governor = NativeEngineLifecycle::instance().veloxMemoryGovernor();
+  auto root = governor->createTaskPool("arrow", "export", kTestMemoryBytes);
+  auto leaf = root->addLeafChild("retained-vector");
+  std::weak_ptr<vx::memory::MemoryPool> owner = leaf;
+  auto values = vx::BaseVector::create<vx::FlatVector<int64_t>>(vx::BIGINT(), 2, leaf.get());
+  values->set(0, 17);
+  values->set(1, 43);
+  ArrowArray array{};
+  vx::exportToArrow(values, array, leaf.get());
+  values.reset();
+  leaf.reset();
+  root.reset();
+  EXPECT_THROW(shutdownVeloxRuntime(), std::logic_error);
+  EXPECT_FALSE(owner.expired());
+  EXPECT_EQ(static_cast<const int64_t*>(array.buffers[1])[1], 43);
+  array.release(&array);
+  EXPECT_EQ(array.release, nullptr);
+  EXPECT_TRUE(owner.expired());
+  EXPECT_NO_THROW(shutdownVeloxRuntime());
   initializeVeloxRuntime(makeTestConfig());
 }
 

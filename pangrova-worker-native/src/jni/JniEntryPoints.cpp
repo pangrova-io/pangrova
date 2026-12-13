@@ -446,6 +446,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeShutdownInternal(
     JNIEnv* env, jclass) {
   try {
+    pangrova::jni::NativeEngineLifecycle::instance().beginDrain();
     // Stop FlightResultServer BEFORE Velox shutdown — it depends on
     // Velox OutputBufferManager which is destroyed during Velox shutdown.
     pangrova::jni::shutdownFlightResultServer();
@@ -480,6 +481,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeRequestReclaim(
     return 0;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto* governor = pangrova::jni::globalVeloxMemoryGovernor();
     if (!governor || !governor->veloxMemoryManager()) {
       return 0;
@@ -501,6 +503,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeRegisterFunctions0(
   JNIEnv* env, jclass, jobject callback, jobjectArray descriptors) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!callback || !descriptors) {
       throw std::invalid_argument(
           "Function callback and descriptors must not be null");
@@ -563,6 +566,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutor0(
     return 0;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)));
   } JNI_CATCH_AND_THROW(env)
   return 0;
@@ -580,6 +584,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithTrace0(
     return 0;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
                                            toString(env, traceId));
   } JNI_CATCH_AND_THROW(env)
@@ -596,6 +601,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithTraceCont
     return 0;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
                                            toString(env, traceId), toString(env, spanId));
   } JNI_CATCH_AND_THROW(env)
@@ -612,6 +618,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithMultipart
     return 0;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!callbacks) throw std::invalid_argument("Native multipart task control is absent");
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
                                            toString(env, traceId), toString(env, spanId), callbacks);
@@ -628,6 +635,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCreateTaskExecutorWithOrdinaryF
     return 0;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!callbacks) throw std::invalid_argument("Missing original ordinary task custody callback");
     return pangrova::jni::createTaskExecutor(env, pangrova::jni::parseTaskRequest(toVector(env, taskRequestProto)),
                                            toString(env, traceId), toString(env, spanId), nullptr, callbacks);
@@ -639,6 +647,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTask0(
     JNIEnv* env, jclass, jlong executorHandle) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto executor = lookupExecutor(env, executorHandle);
     if (executor) executor->start();
   } JNI_CATCH_AND_THROW(env)
@@ -648,6 +657,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeCancelTask0(
     JNIEnv* env, jclass, jlong executorHandle) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto executor = lookupExecutor(env, executorHandle);
     if (executor) executor->cancel();
   } JNI_CATCH_AND_THROW(env)
@@ -657,6 +667,7 @@ JNIEXPORT jbyteArray JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeReleaseExecutor0(
     JNIEnv* env, jclass, jlong executorHandle) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     // TaskExecutor's actual shuffle owner seals START and quiesces its borrowed
     // queue before driver/output release. The receipt follows that same exit.
     jbyteArray receipt = nullptr;
@@ -693,6 +704,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeWatchResultDrain0(
     JNIEnv* env, jclass, jlong executorHandle, jobject callback) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto executor = lookupExecutor(env, executorHandle);
     if (!executor) return;
     auto listener = std::make_shared<pangrova::jni::TaskEventUpcall>(env, callback, executorHandle);
@@ -704,6 +716,7 @@ JNIEXPORT jint JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeReadTaskState0(
     JNIEnv* env, jclass, jlong executorHandle, jint waitMillis) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (waitMillis < 0) throw std::invalid_argument("Task state wait must be non-negative");
     const auto executor = lookupExecutor(env, executorHandle);
     if (executor) {
@@ -726,6 +739,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeGetTaskStatus0(
     return nullptr;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto executor = lookupExecutor(env, executorHandle);
     if (!executor) return nullptr;
     // removeTerminated() was previously called here every 16th poll as
@@ -753,6 +767,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeGetTaskStats0(
     return nullptr;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto executor = lookupExecutor(env, executorHandle);
     if (!executor) return nullptr;
     jbyteArray result =
@@ -778,6 +793,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeStartTaskWithReadiness0(
     return;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto executor = lookupExecutor(env, executorHandle);
     if (!executor) return;
     std::string tid = toString(env, traceId);
@@ -815,6 +831,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeCommand0(
     return nullptr;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto data = toVector(env, commandProto);
     auto result = pangrova::jni::dispatchCommandWithHandle(
         data, static_cast<int64_t>(executorHandle));
@@ -833,6 +850,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativePushExchangeChunk0(
     return nullptr;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!metadata || !data) throw std::invalid_argument("Exchange chunk requires metadata and data");
     const jsize length = env->GetArrayLength(data);
     if (length <= 0 ||
@@ -857,6 +875,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeGetMemorySnapshot0(
     return nullptr;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     auto* bridge = pangrova::jni::globalVeloxMemoryGovernor();
     if (!bridge) {
       return nullptr;
@@ -896,6 +915,7 @@ Java_org_pangrova_worker_jni_NativeRuntime_nativeSerializeBatchFromPointers0(
     return nullptr;
   }
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (arrowArrayPtr == 0 || arrowSchemaPtr == 0) {
       pangrova::jni::throwJniCallException(
           env, "nativeSerializeBatchFromPointers: null ArrowArray or ArrowSchema pointer");
@@ -986,6 +1006,7 @@ JNIEXPORT jint JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeGetBatchRowCount0(
     JNIEnv* env, jclass, jlong arrowArrayPtr) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (arrowArrayPtr == 0) {
       pangrova::jni::throwJniCallException(
           env, "nativeGetBatchRowCount: null ArrowArray pointer");
@@ -1001,6 +1022,7 @@ JNIEXPORT jint JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeGetBatchColumnCount0(
     JNIEnv* env, jclass, jlong arrowSchemaPtr) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (arrowSchemaPtr == 0) {
       pangrova::jni::throwJniCallException(
           env, "nativeGetBatchColumnCount: null ArrowSchema pointer");
@@ -1016,6 +1038,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeRegisterWriter0(
     JNIEnv* env, jclass, jobject writer) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!writer) {
       pangrova::jni::throwJniCallException(
           env, "nativeRegisterWriter: writer must not be null");
@@ -1029,6 +1052,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeSetHmacKey0(
     JNIEnv* env, jclass, jbyteArray currentKey, jbyteArray previousKey) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!currentKey) {
       pangrova::jni::throwJniCallException(
           env, "nativeSetHmacKey: currentKey must not be null");
@@ -1058,6 +1082,7 @@ JNIEXPORT void JNICALL
 Java_org_pangrova_worker_jni_NativeRuntime_nativeRegisterEgress0(
     JNIEnv* env, jclass, jobject egress) {
   try {
+    pangrova::jni::NativeEngineLifecycle::RuntimeCall runtimeCall;
     if (!egress) {
       pangrova::jni::throwJniCallException(
           env, "nativeRegisterEgress: egress must not be null");

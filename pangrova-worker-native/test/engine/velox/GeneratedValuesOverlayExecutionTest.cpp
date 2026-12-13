@@ -239,6 +239,8 @@ proto::OperatorBinding overlayBinding(
 
 class GeneratedValuesOverlayExecutionTest : public ::testing::Test {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     pool_ = pangrova::test::testLeafPool("GeneratedValuesOverlayExecutionTest");
   }

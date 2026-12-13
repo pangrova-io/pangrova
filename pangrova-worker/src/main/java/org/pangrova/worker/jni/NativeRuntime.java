@@ -1,8 +1,9 @@
 package org.pangrova.worker.jni;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.worker.function.NativeFunctionCallbacks;
 import org.pangrova.worker.function.NativeFunctionDescriptor;
-
+import org.pangrova.worker.jni.enums.NativeRuntimeState;
 import org.pangrova.worker.memory.AllocationListener;
 
 /**
@@ -11,16 +12,8 @@ import org.pangrova.worker.memory.AllocationListener;
  * Native calls back to Java for memory arbitration ({@link org.pangrova.worker.memory.AllocationListener})
  * and write operations ({@link org.pangrova.worker.write.NativeWriter}).
  *
- * <p>Lifecycle: {@link #initNativeRuntime} and {@link #shutdownNativeRuntime} are
- * synchronized and track an {@code initialized} flag. The C++ side
- * (NativeEngineLifecycle) handles idempotent re-init, so calling
- * {@code nativeInit} multiple times is safe. The Java flag exists to
- * skip redundant JNI round-trips and to guard {@code nativeShutdown}
- * against double-shutdown.</p>
- *
- * <p>Library loading ({@link NativeLibraryLoader#load()}) remains
- * one-shot in the static initializer — only the init/shutdown guard
- * was removed.</p>
+ * <p>Admission closes before Native starts draining. The original allocation
+ * listener stays reachable through a failed drain until shutdown succeeds.</p>
  */
 public final class NativeRuntime {
 
@@ -28,54 +21,94 @@ public final class NativeRuntime {
         NativeLibraryLoader.load();
     }
 
-    private static volatile boolean initialized = false;
-    private static boolean processFinalized;
+    private static volatile NativeRuntimeState state = NativeRuntimeState.STOPPED;
     private static AllocationListener activeAllocationListener;
+    private static byte[] activeConfigDigest;
 
     private NativeRuntime() {}
 
-    // --- Lifecycle (synchronized wrappers) ---
-
-    /**
-     * Initializes the native runtime and tracks initialized state.
-     * Idempotent — skips if already initialized to prevent global
-     * singleton re-registration errors in shared-JVM test environments.
-     */
-    public static synchronized void initNativeRuntime(byte[] configProto, AllocationListener allocationListener) {
-        if (processFinalized) {
-            throw new IllegalStateException("Native process resources have been finalized");
+    /** Publishes a ready runtime only after both Native and its JNI listener have initialized. */
+    public static void initNativeRuntime(byte[] configProto, AllocationListener allocationListener) {
+        java.util.Objects.requireNonNull(allocationListener, "allocationListener");
+        byte[] config = configProto.clone();
+        byte[] digest = Sha256Digests.sha256().digest(config);
+        synchronized (NativeRuntime.class) {
+            if (state == NativeRuntimeState.FINALIZED) {
+                throw new IllegalStateException("Native process resources have been finalized");
+            }
+            if (state == NativeRuntimeState.READY) {
+                if (activeAllocationListener != allocationListener
+                        || !java.util.Arrays.equals(activeConfigDigest, digest)) {
+                    throw new IllegalStateException(
+                            "Drain Native runtime before replacing its configuration or listener");
+                }
+                return;
+            }
+            if (state != NativeRuntimeState.STOPPED) {
+                throw new IllegalStateException("Cannot initialize Native runtime in state " + state);
+            }
+            state = NativeRuntimeState.STARTING;
         }
-        if (initialized) {
-            return;
+        try {
+            nativeInitInternal(config, allocationListener);
+        } catch (RuntimeException | Error failure) {
+            // Initialization can fail after JNI reference creation or after
+            // Velox starts but before the Flight runtime becomes available.
+            synchronized (NativeRuntime.class) {
+                activeAllocationListener = allocationListener;
+                state = NativeRuntimeState.DRAINING;
+            }
+            try {
+                drainNativeRuntime();
+            } catch (RuntimeException | Error cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
         }
-        nativeInitInternal(configProto, allocationListener);
-        activeAllocationListener = allocationListener;
-        initialized = true;
+        synchronized (NativeRuntime.class) {
+            activeAllocationListener = allocationListener;
+            activeConfigDigest = digest;
+            state = NativeRuntimeState.READY;
+        }
     }
 
-    /**
-     * Shuts down the native runtime. Idempotent — calling after
-     * already shut down (or before any init) is a no-op.
-     *
-     * <p>Note: In single-fork test suites ({@code reuseForks=true}), the
-     * native runtime persists for the entire JVM lifetime. Shutdown resets
-     * the Java {@code initialized} flag but C++ global singletons (connector
-     * registry, DWIO factories, filesystem factories) survive. The C++
-     * {@code NativeEngineLifecycle} supports clean re-init after shutdown.</p>
-     */
-    public static synchronized void shutdownNativeRuntime() {
-        if (!initialized) {
-            return;
+    /** Drains without holding the class monitor across callbacks or executor joins. */
+    public static void shutdownNativeRuntime() {
+        synchronized (NativeRuntime.class) {
+            if (state == NativeRuntimeState.STOPPED || state == NativeRuntimeState.FINALIZED) return;
+            if (state != NativeRuntimeState.READY && state != NativeRuntimeState.DRAIN_FAILED) {
+                throw new IllegalStateException("Cannot shut down Native runtime in state " + state);
+            }
+            state = NativeRuntimeState.DRAINING;
         }
-        nativeShutdownInternal();
-        initialized = false;
-        activeAllocationListener = null;
+        drainNativeRuntime();
+    }
+
+    private static void drainNativeRuntime() {
+        boolean drained = false;
+        try {
+            nativeShutdownInternal();
+            drained = true;
+        } finally {
+            synchronized (NativeRuntime.class) {
+                if (drained) {
+                    activeAllocationListener = null;
+                    activeConfigDigest = null;
+                }
+                state = drained ? NativeRuntimeState.STOPPED : NativeRuntimeState.DRAIN_FAILED;
+            }
+        }
     }
 
     /** Finalizes process-owned SDK resources after the runtime has shut down. */
     public static synchronized void finalizeNativeProcess() {
+        if (state == NativeRuntimeState.FINALIZED) return;
+        // Velox owns the ready-state finalization guard and its JNI diagnostic.
+        if (state != NativeRuntimeState.STOPPED && state != NativeRuntimeState.READY) {
+            throw new IllegalStateException("Cannot finalize Native runtime in state " + state);
+        }
         nativeFinalizeProcess();
-        processFinalized = true;
+        state = NativeRuntimeState.FINALIZED;
     }
 
     /** Reference to the actual runtime's allocation owner; never creates another ledger. */
@@ -88,7 +121,7 @@ public final class NativeRuntime {
      * Returns whether the native runtime is currently initialized.
      */
     public static boolean isInitialized() {
-        return initialized;
+        return state == NativeRuntimeState.READY;
     }
 
     /**
@@ -97,7 +130,7 @@ public final class NativeRuntime {
      * dereference on the C++ side when the native runtime manager is not yet set up.
      */
     static void requireInitialized() {
-        if (!initialized) {
+        if (!isInitialized()) {
             throw new IllegalStateException(
                     "Native runtime not initialized. Call NativeRuntime.initNativeRuntime() first.");
         }
@@ -107,8 +140,8 @@ public final class NativeRuntime {
     // Method names MUST match JNI symbols in libpangrova_native.dylib:
     //   Java_org_pangrova_worker_jni_NativeRuntime_nativeInitInternal
     //   Java_org_pangrova_worker_jni_NativeRuntime_nativeShutdownInternal
-    public static native void nativeInitInternal(byte[] configProto, AllocationListener allocationListener);
-    public static native void nativeShutdownInternal();
+    private static native void nativeInitInternal(byte[] configProto, AllocationListener allocationListener);
+    private static native void nativeShutdownInternal();
     private static native void nativeFinalizeProcess();
 
     /**

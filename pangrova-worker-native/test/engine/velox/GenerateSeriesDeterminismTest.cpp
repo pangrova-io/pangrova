@@ -174,6 +174,8 @@ std::vector<int64_t> executeGenerateSeries(
 class GenerateSeriesDeterminismTest
     : public ::testing::TestWithParam<GenerateSeriesParam> {
  protected:
+  static void TearDownTestSuite() { pool_.reset(); }
+
   static void SetUpTestSuite() {
     if (!pool_) {
       pool_ = pangrova::test::testLeafPool("GenerateSeriesDeterminismTest");

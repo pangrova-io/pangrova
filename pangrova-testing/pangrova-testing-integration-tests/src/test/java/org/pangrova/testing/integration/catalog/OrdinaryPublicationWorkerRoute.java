@@ -114,7 +114,16 @@ final class OrdinaryPublicationWorkerRoute {
                     new NoOpMetricsProvider(), "fixture-service", workerTls)) {
                 reporter.installFileTransport(address, workerTls);
                 var memory = new AllocationListener() {
-                    @Override public long reserve(long wanted) { return bytes.addAndGet(wanted); }
+                    private boolean sealed;
+                    @Override public synchronized long reserve(long wanted) {
+                        if (sealed) return 0;
+                        bytes.addAndGet(wanted);
+                        return wanted;
+                    }
+                    @Override public synchronized long sealAndGetOutstandingBytes() {
+                        sealed = true;
+                        return bytes.get();
+                    }
                     @Override public void unreserve(long returned) { bytes.addAndGet(-returned); }
                 };
                 var path = new OrdinaryPublicationControl(original.getOrdinaryTargetWorkerId(),

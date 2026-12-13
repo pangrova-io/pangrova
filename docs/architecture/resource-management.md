@@ -798,6 +798,17 @@ worker:
 
 The Java-layer MemoryArbitrator (§4) and the Native-layer Velox MemoryArbitrator (native-execution.md §5.6) each manage memory independently. This section defines the coordination mechanism between the two layers to avoid resource waste or OOM caused by fragmented memory management.
 
+A Worker owns one Native runtime at a time. Repeating initialization while it is ready requires the
+same allocation listener and identical serialized configuration. To change either, shut down the
+runtime first. Shutdown closes admission before releasing task handles, Flight connections and executors.
+An outstanding JNI call, a retained Arrow array or pool, or an unsettled memory grant prevents the
+runtime from replacing its memory manager. Even an empty application pool can retain an allocator.
+
+If shutdown fails, the Worker retains its original listener and rejects new work and process finalization.
+Release the reported holders and retry shutdown. An unconfirmed external release requires isolating the
+Worker and reconciling its ledger before replacement. Never replay that release against a new listener.
+Process finalization permanently prevents startup in the same JVM.
+
 ### 12.1 Task admission and Native allocation
 
 The Coordinator sets `TaskRequest.resource_grant.native_memory_bytes` for each task attempt.

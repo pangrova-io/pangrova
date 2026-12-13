@@ -21,7 +21,6 @@
 #include "engine/resource/ImmutableArtifactCache.h"
 #include "capabilities/capability/BuiltinFunctionRegistration.h"
 #include "capabilities/capability/FunctionCatalogPublication.h"
-#include "engine/memory/PangrovaArbitrator.h"
 #include "engine/memory/MemoryPressure.h"
 #include "engine/resource/ParsedArtifactCache.h"
 #include "engine/velox/serde/ArrowBatchVectorSerde.h"
@@ -40,7 +39,6 @@
 #include "engine/velox/runtime/TableFunctionRegistry.h"
 #include "engine/memory/PangrovaAllocationListener.h"
 #include "engine/memory/BlockAllocationListener.h"
-#include "engine/memory/PangrovaArbitrator.h"
 #include "udf/NativeUdfRegistry.h"
 #include "engine/variant/VariantPathExpression.h"
 #include "vector/VectorDistanceFunctions.h"
@@ -254,8 +252,8 @@ void NativeEngineLifecycle::finalizeProcess() {
 
 std::shared_ptr<capability::FunctionCatalogStartup>
 NativeEngineLifecycle::functionCatalogStartup() {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (!initialized_.load(std::memory_order_relaxed) || !function_catalog_startup_) {
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized() || !function_catalog_startup_) {
     throw std::logic_error("Function catalogue startup requires the initialized runtime incarnation");
   }
   return function_catalog_startup_;
@@ -267,13 +265,15 @@ bool NativeEngineLifecycle::isInitialized() const {
 
 
 pangrova::velox::VeloxMemoryGovernor* NativeEngineLifecycle::veloxMemoryGovernor() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
   return velox_memory_governor_.get();
 }
 
 facebook::velox::cache::AsyncDataCache*
 NativeEngineLifecycle::asyncDataCache() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
   return async_data_cache_;
 #else
@@ -282,27 +282,32 @@ NativeEngineLifecycle::asyncDataCache() {
 }
 
 pangrova::udf::NativeUdfRegistry* NativeEngineLifecycle::udfRegistry() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
   return udf_registry_.get();
 }
 
 pangrova::velox::TableFunctionRegistry* NativeEngineLifecycle::tableFunctionRegistry() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
   return table_function_registry_.get();
 }
 
 std::shared_ptr<folly::Executor> NativeEngineLifecycle::executor() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
   return executor_;
 }
 
 std::shared_ptr<folly::Executor> NativeEngineLifecycle::ioExecutor() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
   return io_executor_;
 }
 
 std::shared_ptr<folly::Executor> NativeEngineLifecycle::blockingIoExecutor() {
-  std::lock_guard<std::mutex> lock(mutex_);
+  std::lock_guard<std::mutex> lock(access_mutex_);
+  if (!isInitialized()) return nullptr;
   return blocking_io_executor_;
 }
 
@@ -476,6 +481,9 @@ void NativeEngineLifecycle::initAsyncDataCache(
               << " reason=memory_governor_not_initialized" << std::endl;
     return;
   }
+  if (facebook::velox::cache::AsyncDataCache::getInstance()) {
+    throw std::logic_error("Velox cache already belongs to another runtime");
+  }
   auto* allocator = velox_memory_governor_->veloxMemoryManager()->allocator();
 
   if (config.ssd_cache_bytes > 0 && !config.ssd_cache_path.empty()) {
@@ -596,9 +604,44 @@ void NativeEngineLifecycle::initCommon(const NativeRuntimeConfig& config) {
   registerVeloxConnector(config);
 }
 
-void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, ExecutorDrain drain) {
+NativeEngineLifecycle::RuntimeCall::RuntimeCall() {
+  auto& runtime = NativeEngineLifecycle::instance();
+  std::lock_guard guard(runtime.access_mutex_);
+  if (!runtime.isInitialized()) {
+    throw std::logic_error("Native runtime is not accepting JNI calls");
+  }
+  ++runtime.active_calls_;
+}
+
+NativeEngineLifecycle::RuntimeCall::~RuntimeCall() {
+  auto& runtime = NativeEngineLifecycle::instance();
+  std::lock_guard guard(runtime.access_mutex_);
+  --runtime.active_calls_;
+}
+
+void NativeEngineLifecycle::beginDrain() {
+  std::lock_guard lock(mutex_);
+  if (isInitialized() || draining_) fenceCalls();
+}
+
+void NativeEngineLifecycle::fenceCalls() {
   draining_ = true;
-  initialized_.store(false, std::memory_order_release);
+  size_t calls;
+  {
+    std::lock_guard guard(access_mutex_);
+    initialized_.store(false, std::memory_order_release);
+    calls = active_calls_;
+  }
+  if (velox_memory_governor_) velox_memory_governor_->sealTaskPools();
+  // Do not join an upcall while its caller may be requesting shutdown.
+  // Existing calls keep all borrowed objects alive until the owner retries.
+  if (calls != 0) {
+    throw std::logic_error("Native runtime has outstanding JNI calls: " + std::to_string(calls));
+  }
+}
+
+void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, ExecutorDrain drain) {
+  fenceCalls();
   // The stage owner must stop admitting local transfers before its executor
   // handles and the memory bridge that backs them disappear.
   lance::LanceBlobStageOwner::instance().drain();
@@ -635,20 +678,20 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
     connector_.reset();
   }
 
-  if (function_catalog_startup_) {
-    retirement.publications.push_back(function_catalog_startup_->close());
-    function_catalog_startup_.reset();
-  }
-  if (udf_registry_) retirement.registries.push_back(std::move(udf_registry_));
-
   // Handles and executors no longer use the shared Native filesystem. Drop the process-wide Tokio
   // reference before static destruction; any independently open FFI handle
   // retains its own Arc until that handle is closed.
   pangrova_fs_runtime_shutdown();
 
 #if PANGROVA_HAS_VELOX_ASYNC_CACHE
-  async_data_cache_ = nullptr;
-  facebook::velox::cache::AsyncDataCache::setInstance(nullptr);
+  if (async_data_cache_) {
+    if (facebook::velox::cache::AsyncDataCache::getInstance() != async_data_cache_) {
+      throw std::logic_error("Velox cache ownership changed");
+    }
+    velox_memory_governor_->setAsyncDataCache(nullptr);
+    facebook::velox::cache::AsyncDataCache::setInstance(nullptr);
+    async_data_cache_ = nullptr;
+  }
   // Velox's allocator retains a strong reference from registerCache().
   // Dropping our reference alone leaves its page allocations alive until the
   // MemoryManager is destroyed, after the shutdown leak check.
@@ -665,30 +708,17 @@ void NativeEngineLifecycle::shutdownInternal(FunctionRetirement& retirement, Exe
     pangrova::resource::ImmutableArtifactCache::instance().shutdown();
   }
 
-  if (velox_memory_governor_ && velox_memory_governor_->veloxMemoryManager()) {
-    int64_t used = velox_memory_governor_->usedMemory();
-    if (used > 0) {
-      std::cerr << "level=WARN event=memory_leak_detected_on_shutdown"
-                << " used_bytes=" << used
-                << " pool_tree=" << velox_memory_governor_->veloxMemoryManager()->toString(true)
-                << std::endl;
-    }
-  }
-
-  velox_memory_governor_.reset();
-
-  facebook::velox::memory::MemoryManager::testingSetInstance({});
-
-  // Only unregister the PANGROVA arbitrator factory if it was registered.
-  // In test-mode initialization (listener_ == nullptr), VeloxMemoryGovernor
-  // uses Velox's default SharedArbitrator and never registers the PANGROVA
-  // factory. Calling unregisterFactory on an unregistered kind throws.
-  if (block_listener_) {
-    facebook::velox::memory::MemoryArbitrator::unregisterFactory(
-        pangrova::memory::PangrovaArbitrator::kKind);
+  if (velox_memory_governor_) {
+    velox_memory_governor_->shutdown();
+    velox_memory_governor_.reset();
   }
 
   block_listener_.reset();
+  if (function_catalog_startup_) {
+    retirement.publications.push_back(function_catalog_startup_->close());
+    function_catalog_startup_.reset();
+  }
+  if (udf_registry_) retirement.registries.push_back(std::move(udf_registry_));
   table_function_registry_.reset();
 
   draining_ = false;
