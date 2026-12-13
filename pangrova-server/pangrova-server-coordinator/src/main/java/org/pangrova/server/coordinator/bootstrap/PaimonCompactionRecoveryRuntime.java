@@ -17,6 +17,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.Semaphore;
+import java.util.function.Supplier;
 import org.pangrova.server.coordinator.bootstrap.enums.CompactionVisit;
 
 /** Private format decision route within the existing bounded HA task-drain owner. */
@@ -87,6 +88,13 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private CompactionVisit visitOwned(ExecutionAnchor claim, TableMaintenanceRun run) {
         if (run.state() == MaintenanceRunState.SUCCEEDED || run.state() == MaintenanceRunState.SKIPPED) {
             return retire(claim);
+        }
+        // V323 commits the terminal decision and the exact anchor's drain state together.
+        // If retirement was interrupted after that commit, finish the confirmed handoff
+        // without acquiring another table lease. A replacement claim resets the drain state
+        // and the existing durable retirement call then declines, requiring full reproof.
+        if (resumeConfirmedAbandonedRetirement(run, () -> retireConfirmed(claim))) {
+            return CompactionVisit.RETIRED;
         }
         if (retirement.confirmUnstarted(claim)) return retireConfirmed(claim);
         if (unstartedTerminal(run)) return CompactionVisit.RETRY;
@@ -161,6 +169,11 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
     private static boolean abandonedPreparation(TableMaintenanceRun run) {
         return run.state() == MaintenanceRunState.FAILED
                 && "RETIRED_BEFORE_METADATA_SUBMISSION".equals(run.details().get("compaction_recovery"));
+    }
+
+    static boolean resumeConfirmedAbandonedRetirement(TableMaintenanceRun run,
+            Supplier<CompactionVisit> retireConfirmed) {
+        return abandonedPreparation(run) && retireConfirmed.get() == CompactionVisit.RETIRED;
     }
 
     private CompactionVisit retireConfirmed(ExecutionAnchor claim) {
