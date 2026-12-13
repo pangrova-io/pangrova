@@ -8,6 +8,8 @@ import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
+import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.dataset.NativeRealtimeHistoryControl;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
 import org.pangrova.common.crypto.Sha256Digests;
@@ -41,13 +43,15 @@ public final class PangrovaWorkerMain {
             PangrovaConfiguration pangrovaConfig = ServerConfigurationLoader.load(args, CLASSPATH_DEFAULT);
             WorkerBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionConfig(config);
+            var history = VerifiedRealtimeDeployment.workerHistory(args,
+                    VerifiedRoleDeployment.runningArtifact(PangrovaWorkerMain.class));
             var ossRead = OssDatasetReleaseDeployment.load(args);
             var lancePlanner = LancePlanningReleaseDeployment.load(args);
             var lanceFinalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, pangrovaConfig);
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
-                        java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty(),
+                        java.util.Optional.empty(), history, java.util.Optional.empty(),
                         TrustedOfficialIndexWorkerRelease.unavailable(), ossRead.paimonLogical(),
                         java.util.Optional.empty(),
                         new QualifiedLanceCatalogRoles(ossRead.lanceSelected(),

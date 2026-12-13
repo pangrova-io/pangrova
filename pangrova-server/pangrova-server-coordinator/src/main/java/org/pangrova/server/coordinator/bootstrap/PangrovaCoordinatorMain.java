@@ -15,6 +15,8 @@ import org.pangrova.config.constants.CoordinatorOptions;
 import org.pangrova.scheduler.api.resource.SpillBudget;
 import org.pangrova.server.bootstrap.ServerConfigurationLoader;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
+import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.ai.embedding.SynchronousGeneratedWritePolicy;
 import org.pangrova.protocol.catalog.LanceGeneratedSourceQualification;
@@ -44,6 +46,19 @@ public final class PangrovaCoordinatorMain {
 
     private PangrovaCoordinatorMain() {}
 
+    static TrustedCoordinatorRelease loadRelease(String[] args, Path coordinator)
+            throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
+        var datasets = DatasetReleaseDeployment.load(args);
+        var roles = VerifiedRealtimeDeployment.coordinator(args, coordinator);
+        var initialization = java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION));
+        var events = new TrustedRealtimeEventRelease(
+                initialization.filter(role -> role.acceptance().cohorts().contains("S3")),
+                initialization.filter(role -> role.acceptance().cohorts().contains("OSS")),
+                java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_EVENT_PUBLICATION)));
+        return new TrustedCoordinatorRelease(java.util.Optional.empty(), datasets,
+                java.util.Optional.ofNullable(roles.get(TrustedReleaseRole.REALTIME_HISTORY_READ)), events);
+    }
+
     /** Starts the coordinator from its command-line configuration. */
     public static void main(String[] args) {
         try {
@@ -52,9 +67,9 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionInternalAuth(config);
             logSecurityPosture(pangrovaConfig);
-            var datasets = DatasetReleaseDeployment.load(args);
+            var release = loadRelease(args, VerifiedRoleDeployment.runningArtifact(PangrovaCoordinatorMain.class));
             CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, java.util.Optional.empty(),
-                    java.util.Optional.empty(), java.util.Optional.empty(), datasets);
+                    java.util.Optional.empty(), release);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());

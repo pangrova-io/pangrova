@@ -56,6 +56,21 @@ is `BUSINESS_ROWS`. On a deployment qualified for Lance event ingestion, set
 The stream still requires an explicit list of permitted source operations.
 The destination stores each change as an immutable event.
 
+To install independently accepted realtime roles, start the Coordinator
+with `--realtime-trust-key /absolute/key.der --realtime-release /absolute/release.json`.
+The version 1 release manifest binds signed reports to the running Coordinator,
+Worker artifact, Native library and registered inventory. Each role needs its
+own Ed25519 proof and one provider. `REALTIME_EVENT_INITIALIZATION` accepts S3
+or OSS. `REALTIME_EVENT_PUBLICATION` and `REALTIME_HISTORY_READ` require S3.
+Initialization alone never enables ingestion.
+
+For the private retained-history reader, pass both options to its Worker and
+add `--realtime-coordinator-artifact /absolute/coordinator.jar`. The Worker
+requires the history proof and verifies its own running artifact. The
+ordinary ingestion Worker needs no history grant. Omit the realtime options
+to leave these grants disabled. A missing proof file, duplicate role, or
+artifact mismatch stops startup.
+
 When a batch finds incompatible target kinds, the Coordinator records
 `FAILED` on that stream revision before allocating a write. The committed
 offset stays unchanged. Correct the stream settings or the destination

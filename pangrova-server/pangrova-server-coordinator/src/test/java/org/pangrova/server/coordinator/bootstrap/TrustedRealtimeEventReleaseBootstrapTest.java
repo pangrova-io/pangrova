@@ -6,6 +6,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.coordinator.testinfra.ModelAuthorityFixtures;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.bootstrap.VerifiedRealtimeDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.postgresql.ds.PGSimpleDataSource;
 
@@ -21,6 +22,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Actual independent role handoff with fixture evidence; no Worker admission or production event qualification. */
 class TrustedRealtimeEventReleaseBootstrapTest {
@@ -57,6 +59,54 @@ class TrustedRealtimeEventReleaseBootstrapTest {
                 Optional.empty(), Optional.empty(), trusted).isStarted()).isFalse();
     }
 
+    @Test
+    void packagedRolesRequireTheirOwnEvidenceAndRunningArtifacts(@TempDir Path root) throws Exception {
+        var fixture = new EvidenceFixture(root);
+        var empty = PangrovaCoordinatorMain.loadRelease(new String[0], fixture.coordinator);
+        assertThat(empty.realtimeEvents().initializeS3()).isEmpty();
+        assertThat(empty.realtimeEvents().publishS3()).isEmpty();
+        assertThat(empty.retainedHistory()).isEmpty();
+        assertThat(VerifiedRealtimeDeployment.workerHistory(new String[0], fixture.worker)).isEmpty();
+
+        var args = fixture.deployment(Map.of(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION, StorageType.S3,
+                TrustedReleaseRole.REALTIME_EVENT_PUBLICATION, StorageType.S3,
+                TrustedReleaseRole.REALTIME_HISTORY_READ, StorageType.S3));
+        var verified = PangrovaCoordinatorMain.loadRelease(args, fixture.coordinator);
+        var roles = verified.realtimeEvents().resolve(
+                Optional.empty(), verified.datasets(), verified.retainedHistory());
+        assertThat(roles.initializer()).isPresent();
+        assertThat(roles.publisher()).isPresent();
+        assertThat(verified.realtimeEvents().initializeOss()).isEmpty();
+        var workerArgs = fixture.workerArgs(args);
+        var history = VerifiedRealtimeDeployment.workerHistory(workerArgs, fixture.worker).orElseThrow();
+        assertThat(history.acceptance()).isEqualTo(verified.retainedHistory().orElseThrow().acceptance());
+        assertThatThrownBy(() -> VerifiedRealtimeDeployment.workerHistory(args, fixture.worker))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.loadRelease(workerArgs, fixture.coordinator))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.loadRelease(
+                new String[]{args[0], args[1]}, fixture.coordinator))
+                .isInstanceOf(IllegalArgumentException.class);
+        Files.writeString(fixture.nativeArtifact, "replaced native");
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.loadRelease(args, fixture.coordinator))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+    }
+
+    @Test
+    void initializationDoesNotImplyPublicationOrHistory(@TempDir Path root) throws Exception {
+        var fixture = new EvidenceFixture(root);
+        var args = fixture.deployment(Map.of(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION, StorageType.OSS));
+        var release = PangrovaCoordinatorMain.loadRelease(args, fixture.coordinator);
+        assertThat(release.realtimeEvents().initializeOss()).isPresent();
+        assertThat(release.realtimeEvents().initializeS3()).isEmpty();
+        assertThat(release.realtimeEvents().publishS3()).isEmpty();
+        assertThatThrownBy(() -> VerifiedRealtimeDeployment.workerHistory(fixture.workerArgs(args), fixture.worker))
+                .isInstanceOf(IllegalArgumentException.class);
+        var wrong = fixture.deployment(Map.of(TrustedReleaseRole.REALTIME_EVENT_PUBLICATION, StorageType.OSS));
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.loadRelease(wrong, fixture.coordinator))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static final class EvidenceFixture {
         private final Path root;
         private final Path coordinator;
@@ -78,6 +128,31 @@ class TrustedRealtimeEventReleaseBootstrapTest {
             release = new TrustedReleaseEvidence.Release("d".repeat(40), "candidate-fixture", "linux-x86_64",
                     "4", "1");
             keys = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        }
+
+        private String[] workerArgs(String[] args) {
+            return new String[]{args[0], args[1], args[2], args[3],
+                "--realtime-coordinator-artifact", coordinator.toString()};
+        }
+
+        private String[] deployment(Map<TrustedReleaseRole, StorageType> roles) throws Exception {
+            var proofs = new java.util.ArrayList<Map<String, Object>>();
+            for (var entry : roles.entrySet()) {
+                var accepted = verify(entry.getKey(), entry.getValue()).acceptance();
+                var signer = Signature.getInstance("Ed25519");
+                signer.initSign(keys.getPrivate());
+                signer.update(accepted.canonicalPayload());
+                proofs.add(Map.of("acceptance", accepted,
+                        "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
+                        "report", root.resolve(entry.getKey().name() + "-" + entry.getValue().name()).toString()));
+            }
+            Path key = Files.write(root.resolve("test-key.der"), keys.getPublic().getEncoded());
+            Path manifest = root.resolve("test-release.json");
+            org.pangrova.common.json.JsonMapperFactory.shared().writeValue(manifest.toFile(), Map.of(
+                    "version", 1, "release", release, "workerArtifact", worker.toString(),
+                    "nativeLibrary", nativeArtifact.toString(), "registeredWorkerInventory", inventory.toString(),
+                    "proofs", proofs));
+            return new String[]{"--realtime-trust-key", key.toString(), "--realtime-release", manifest.toString()};
         }
 
         private TrustedReleaseEvidence.VerifiedRole verify(TrustedReleaseRole role, StorageType provider)
