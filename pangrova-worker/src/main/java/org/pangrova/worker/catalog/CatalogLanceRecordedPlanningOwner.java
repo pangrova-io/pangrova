@@ -13,6 +13,7 @@ import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.task.TaskManager;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.cert.X509Certificate;
 import java.util.Objects;
 
@@ -70,7 +71,19 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
             original.requireLiveRegistration().run();
             admission.requireOriginal();
         };
-        var planner = catalog.open(original.request(), original.profile(), memory, arbitrator, requireOwned);
+        var planner = catalog.open(original.request(), original.profile(), original.retained(), request -> {
+            if (!request.equals(original.request())) {
+                throw new IllegalArgumentException("Original Lance planning request changed");
+            }
+            try {
+                var reopened = resolver.requireOriginal(caller, command);
+                command.requireOriginal(reopened.request(), reopened.retained(), reopened.profile());
+                command.requireSeal(reopened.seal(), reopened.request().deadlineEpochMs());
+                return requireSamePlanningSource(original, reopened);
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot reopen the original Coordinator planning source", failure);
+            }
+        }, memory, arbitrator, requireOwned);
         try {
             admission.onCancel(planner::cancel);
             requireOwned.run();
@@ -80,5 +93,16 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
             planner.close();
             admission.joined();
         }
+    }
+    static LanceCompactionAuthority.StageSource requireSamePlanningSource(Issued original, Issued reopened) {
+        var expected = original.retained();
+        var observed = reopened.retained();
+        if (!original.request().equals(reopened.request()) || !original.profile().equals(reopened.profile())
+                || !original.seal().equals(reopened.seal()) || !expected.accepted().equals(observed.accepted())
+                || !expected.orderedReceipts().equals(observed.orderedReceipts())
+                || !expected.completeMembershipSha256().equals(observed.completeMembershipSha256())) {
+            throw new IllegalStateException("Coordinator reopened a different original Lance planning source");
+        }
+        return observed;
     }
 }

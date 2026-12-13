@@ -237,7 +237,6 @@ class WorkerCompactionRuntimeBootstrapTest {
                 org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
                 Set.of(org.pangrova.protocol.catalog.LanceRecordedPlanningQualification.COHORT));
         return new LanceRecordedPlanningWorkerRole(new TrustedLanceRecordedPlanningWorkerRelease(verified),
-                (catalog, revision) -> { throw new AssertionError("No authority lookup before startup"); },
                 certificate -> { throw new AssertionError("No peer authentication before startup"); },
                 () -> { throw new AssertionError("No Worker registration before startup"); });
     }

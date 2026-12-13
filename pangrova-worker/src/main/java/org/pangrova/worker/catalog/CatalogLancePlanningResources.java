@@ -2,8 +2,6 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
-import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -17,7 +15,6 @@ import org.pangrova.worker.resource.memory.NodeMemoryPool;
 
 import java.util.List;
 import java.util.Objects;
-import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /** Actual installed original Lance planner host; declaration credentials and Native resources stay in the Worker. */
@@ -25,17 +22,15 @@ import java.util.function.Supplier;
 public final class CatalogLancePlanningResources {
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
-    private final BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> authorities;
 
-    CatalogLancePlanningResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins,
-            BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> authorities) {
+    CatalogLancePlanningResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins) {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.plugins = Objects.requireNonNull(plugins);
-        this.authorities = Objects.requireNonNull(authorities);
     }
 
     /** The existing explicitly trusted host supplies the actual original maintenance owner, not a stage receipt. */
     public Session open(CompactionPlanningRequest request, LanceOrdinaryRewriteGroup.Profile profile,
+            LanceCompactionAuthority.StageSource retained, LanceCompactionCatalogFormat.PlanningAccess recheck,
             NodeMemoryPool node, MemoryArbitrator arbitrator, Runnable requireOwned) {
         requireOwned.run();
         var service = plugins.acquireService(request.catalog().getConnectorProvider(),
@@ -47,21 +42,20 @@ public final class CatalogLancePlanningResources {
             });
             try {
                 var selected = declaration.declaration();
-                var authority = Objects.requireNonNull(authorities.apply(selected.declaration(), request.tenant()));
                 var host = ConnectorServiceLease.captureHostContext();
-                LanceCompactionCatalogFormat.PlanningAccess original = originalRequest -> host.call(() -> {
-                    if (!request.equals(originalRequest)
-                            || !(authority instanceof LanceCompactionAuthority.Provider provider)) {
-                        throw new IllegalArgumentException("Original Lance planning authority is unavailable");
+                LanceCompactionCatalogFormat.PlanningAccess initial = originalRequest -> host.call(() -> {
+                    if (!request.equals(originalRequest)) {
+                        throw new IllegalArgumentException("Original Lance planning request changed");
                     }
                     requireOwned.run();
-                    var head = authority.load(request.key()).orElseThrow();
-                    var snapshot = authority.snapshot(head);
-                    return provider.lanceCompactionAuthority().openPlanningSource(
-                            new LanceCompactionAuthority.PlanningAdmission(request, snapshot));
+                    return retained;
+                });
+                LanceCompactionCatalogFormat.PlanningAccess original = originalRequest -> host.call(() -> {
+                    requireOwned.run();
+                    return recheck.open(originalRequest);
                 });
                 var source = service.call(format ->
-                        format.openPlanningSource(selected.declaration(), request, original));
+                        format.openPlanningSource(selected.declaration(), request, initial));
                 requireOwned.run();
                 var storage = NativeStorageScopeResolver.create(
                         request.catalog(), request.tenant(), selected.resolved());

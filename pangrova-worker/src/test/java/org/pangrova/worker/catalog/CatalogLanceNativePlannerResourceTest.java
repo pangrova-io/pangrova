@@ -23,6 +23,10 @@ import org.pangrova.protocol.v2.Checksum;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.S3ExecutionSettings;
 import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.RootMemoryPool;
 
@@ -131,11 +135,42 @@ class CatalogLanceNativePlannerResourceTest {
         assertThat(attempts).hasValue(2);
     }
 
+    @Test
+    void reopenedCoordinatorPlanningNeedsTheSameExactSourceAndTaskSeal() {
+        var original = sourceFixture();
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,
+                64, 64, 8 * MIB, Float.floatToRawIntBits(0.1F));
+        var worker = new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString());
+        var seal = TaskAdmissionSealRequest.newBuilder().setAttempt(TaskAttemptId.newBuilder()
+                .setQueryOrJobId(original.request().run().runId().toString())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("original"))
+                .setWorkerExecutionIdentity(worker.toProto())).setDeadlineEpochMs(200).build();
+        var issued = new CatalogLanceRecordedPlanningOwner.Issued(
+                original.request(), original.source(), profile, seal, () -> {});
+        var reopened = sourceFixture().source();
+        assertThat(CatalogLanceRecordedPlanningOwner.requireSamePlanningSource(issued,
+                new CatalogLanceRecordedPlanningOwner.Issued(original.request(), reopened, profile, seal, () -> {})))
+                .isSameAs(reopened);
+        var changed = sourceFixture("new-version").source();
+        assertThatThrownBy(() -> CatalogLanceRecordedPlanningOwner.requireSamePlanningSource(issued,
+                new CatalogLanceRecordedPlanningOwner.Issued(original.request(), changed, profile, seal, () -> {})))
+                .hasMessageContaining("different original Lance planning source");
+        var differentSeal = seal.toBuilder().setDeadlineEpochMs(201).build();
+        assertThatThrownBy(() -> CatalogLanceRecordedPlanningOwner.requireSamePlanningSource(issued,
+                new CatalogLanceRecordedPlanningOwner.Issued(
+                        original.request(), reopened, profile, differentSeal, () -> {})))
+                .hasMessageContaining("different original Lance planning source");
+    }
+
     private record Fixture(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource source,
             ObjectStoreExecutionBinding storage) {}
 
     /** Positive metadata-only receipt fixture; never opens or claims a cloud provider or Native SDK. */
     private static Fixture sourceFixture() {
+        return sourceFixture("version");
+    }
+
+    private static Fixture sourceFixture(String dataVersion) {
         String scope = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
                 ENDPOINT, "us-east-1", Map.of(), Map.of("path-style-access", "true")).revisionScopeSha256();
         var deployment = new SourceCatalogDeployment("source", "instance", 1);
@@ -160,7 +195,9 @@ class CatalogLanceNativePlannerResourceTest {
                 HexFormat.of().parseHex(SCHEMA), 256, "V2", MEMBER, 1, scope);
         var route = new CatalogObjectMembership.Scope(scope, ROOT);
         var manifest = receipt(scope, source.manifestRelativePath(), 256, MANIFEST);
-        var data = List.of(receipt(scope, "data/a.lance", 569, "e".repeat(64)));
+        var data = List.of(new CatalogObjectMembership.ExactReceipt(ROOT + "/data/a.lance",
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/data/a.lance",
+                        dataVersion, 569), "e".repeat(64)));
         var seal = CatalogObjectMembership.verifyExact(route, data.stream()
                 .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
                 data.iterator());

@@ -13,11 +13,9 @@ import java.util.function.Consumer;
 /** Trusted deployment inputs for the original, read-only Lance compaction planner. */
 @Internal
 public record LanceRecordedPlanningWorkerRole(TrustedLanceRecordedPlanningWorkerRelease release,
-        WorkerLanceRecordedPlanningDeployment.Authority authority,
         Consumer<X509Certificate> authenticateCoordinator, Runnable requireLiveRegistration) {
     public LanceRecordedPlanningWorkerRole {
         Objects.requireNonNull(release);
-        Objects.requireNonNull(authority);
         Objects.requireNonNull(authenticateCoordinator);
         Objects.requireNonNull(requireLiveRegistration);
     }
@@ -26,6 +24,6 @@ public record LanceRecordedPlanningWorkerRole(TrustedLanceRecordedPlanningWorker
         var original = new LanceRecordedPlanningSourceClient(channel, authenticateCoordinator,
                 requireLiveRegistration);
         release.install(bootstrap, new WorkerLanceRecordedPlanningDeployment(release.qualification(),
-                authority, original, concurrent));
+                original, concurrent));
     }
 }
