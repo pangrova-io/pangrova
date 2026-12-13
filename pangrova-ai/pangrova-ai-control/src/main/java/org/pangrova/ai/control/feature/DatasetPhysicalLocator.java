@@ -183,7 +183,9 @@ public sealed interface DatasetPhysicalLocator {
                 yield split -> new WholeObject(publication.requireReceipt(split));
             }
             case MANIFEST_PARTITION -> {
-                var root = StorageObjectScope.canonical("s3", source.location());
+                var scheme = StorageObjectScope.requireRemoteProvider(source.location()).name()
+                        .toLowerCase(java.util.Locale.ROOT);
+                var root = StorageObjectScope.canonical(scheme, source.location());
                 if (root.getPath().length() <= 1 || source.location().endsWith("/")
                         || !Sha256Digests.isSha256Hex(scopeSha256)) {
                     throw new IllegalArgumentException("Partition locator requires an exact managed source scope");

@@ -121,6 +121,20 @@ class DatasetNativePartitionPlanTest {
         var page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records")).page(-1, 16);
         var from = split(7, snapshot);
         var expiresAt = Instant.now().plusSeconds(15);
+
+        var source = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source(
+                SOURCE, "3", "LANCE", "table", root, HexFormat.of().formatHex(snapshot.schemaSha256()));
+        var hold = new org.pangrova.ai.control.feature.DatasetSourceHold(source,
+                Sha256Digests.sha256Hex(catalog.toByteArray()), "lance-v1:" + MEMBERSHIP + ":"
+                        + HexFormat.of().formatHex(snapshot.manifestSha256()), "original-owner");
+        var occurrence = new org.pangrova.ai.control.feature.DatasetPhysicalSourceVector.Occurrence(
+                0, hold, oss.revisionScopeSha256(), "c".repeat(64));
+        var publication = org.pangrova.ai.control.feature.DatasetPhysicalLocator.forOccurrence("tenant", occurrence);
+        assertThat(publication.require(from)).isEqualTo(
+                org.pangrova.ai.control.feature.DatasetPhysicalLocator.requireHeldPartition(
+                        "tenant", hold, oss.revisionScopeSha256(), from));
+        assertThatThrownBy(() -> publication.require(split(7)))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("selected retained publication");
         assertThatThrownBy(() -> DatasetNativePartitionPlan.hydrate(
                 checkpoint, page, from, route, session(), fixture, expiresAt))
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original provider route");
