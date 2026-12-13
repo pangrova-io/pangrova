@@ -413,9 +413,9 @@ TEST_F(GenerateSeriesDeterminismTest, LateralGeneratorStopsAtInt64Boundaries) {
   constexpr auto min = std::numeric_limits<int64_t>::min();
   TableFunctionRegistry registry;
   registry.registerBuiltins();
-  auto generate = registry.resolve(
+  auto bind = registry.resolve(
       pangrova::capability::generated::pangrova_table_generate_series.id);
-  ASSERT_TRUE(generate);
+  ASSERT_TRUE(bind);
 
   for (const auto& [start, stop, step, expected] :
        std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<int64_t>>>{
@@ -425,8 +425,8 @@ TEST_F(GenerateSeriesDeterminismTest, LateralGeneratorStopsAtInt64Boundaries) {
     std::vector<vector_size_t> row_indices;
     std::optional<int64_t> continuation;
     auto node = buildGenerateSeriesNode(start, stop, step);
-    const auto count = generate(nullptr, 0, node->arguments(), values,
-                                row_indices, 100, pool_.get(), continuation);
+    auto generate = bind(nullptr, node->arguments());
+    const auto count = generate(0, values, row_indices, 100, continuation);
     EXPECT_EQ(values, expected);
     EXPECT_EQ(count, expected.size());
     EXPECT_EQ(row_indices.size(), expected.size());

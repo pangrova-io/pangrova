@@ -2,9 +2,8 @@
 // Licensed under the Apache License, Version 2.0.
 
 // TableFunctionRegistry: Registration point for table-valued functions.
-// Wraps Velox's internal table function registry and provides a mechanism
-// for registering custom table functions at startup.
-//
+// A binder prepares typed argument readers for one input batch. The
+// operator owns the resulting generator across all continuation batches.
 // Built-in functions (GENERATE_SERIES) are registered during
 // NativeEngineLifecycle initialization. Custom functions can be registered
 // via registerFunction() before query execution begins.
@@ -30,38 +29,24 @@
 namespace pangrova::velox {
 
 // Registry for table-valued functions available to the native engine.
-// Holds RowGenerator function objects that can produce output rows
-// given an input row. Provides registration for built-in and custom
-// table functions.
 //
 // @NotThreadSafe — Registration must complete during single-threaded
 // initialization. resolve()/isRegistered() are safe for concurrent
 // read access after initialization completes.
 class TableFunctionRegistry {
  public:
-  // A RowGenerator receives an input batch + row index, and appends
-  // output values to the provided output column vectors.
-  // Returns the number of output rows produced for this input row. A nonempty
-  // continuation holds the next value to emit when the output batch fills.
   using RowGenerator = std::function<int64_t(
-      const facebook::velox::RowVectorPtr& input,
       facebook::velox::vector_size_t row,
-      const std::vector<std::shared_ptr<const facebook::velox::core::ITypedExpr>>& arguments,
       std::vector<int64_t>& outputValues,
       std::vector<facebook::velox::vector_size_t>& inputRowIndices,
       size_t maxOutput,
-      facebook::velox::memory::MemoryPool* pool,
       std::optional<int64_t>& continuation)>;
+  using Binder = std::function<RowGenerator(
+      const facebook::velox::RowVectorPtr& input,
+      const std::vector<facebook::velox::core::TypedExprPtr>& arguments)>;
 
-  // Register a table function with its generator. Throws std::runtime_error
-  // if name is empty or already registered.
-  void registerFunction(const std::string& name, RowGenerator generator);
-
-  // Legacy overload for name-only registration (no generator).
-  void registerFunction(const std::string& name);
-
-  // Resolve a function name to its RowGenerator. Returns nullptr if not found.
-  RowGenerator resolve(const std::string& name) const;
+  void registerFunction(const std::string& name, Binder binder);
+  Binder resolve(const std::string& name) const;
 
   // Check whether a function name is registered.
   bool isRegistered(const std::string& name) const;
@@ -74,7 +59,7 @@ class TableFunctionRegistry {
   size_t count() const;
 
  private:
-  std::unordered_map<std::string, RowGenerator> registry_;
+  std::unordered_map<std::string, Binder> registry_;
 };
 
 }  // namespace pangrova::velox

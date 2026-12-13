@@ -44,15 +44,18 @@ LateralTableFunctionOperator::LateralTableFunctionOperator(
       registry != nullptr && registry->isRegistered(function_name_),
       "LateralTableFunctionOperator: function '{}' is not registered",
       function_name_);
-  row_generator_ = registry->resolve(function_name_);
+  bind_ = registry->resolve(function_name_);
   VELOX_USER_CHECK(
-      row_generator_ != nullptr,
-      "LateralTableFunctionOperator: function '{}' has no RowGenerator",
+      bind_ != nullptr,
+      "LateralTableFunctionOperator: function '{}' has no argument binder",
       function_name_);
 }
 
 void LateralTableFunctionOperator::addInput(
     facebook::velox::RowVectorPtr input) {
+  VELOX_CHECK(!input_ && input);
+  if (input->size() == 0) return;
+  row_generator_ = bind_(input, arguments_);
   input_ = std::move(input);
   current_input_row_ = 0;
   continuation_.reset();
@@ -113,7 +116,7 @@ facebook::velox::RowVectorPtr LateralTableFunctionOperator::getOutput() {
 
   auto input_size = input_->size();
   if (current_input_row_ >= input_size) {
-    input_ = nullptr;
+    releaseInput();
     return nullptr;
   }
 
@@ -127,16 +130,14 @@ facebook::velox::RowVectorPtr LateralTableFunctionOperator::getOutput() {
   while (output_values.size() < max_output &&
          current_input_row_ < input_size) {
     row_generator_(
-        input_, current_input_row_, arguments_,
-        output_values, input_row_indices, max_output,
-        operatorCtx_->pool(), continuation_);
+        current_input_row_, output_values, input_row_indices, max_output, continuation_);
     if (!continuation_) {
       ++current_input_row_;
     }
   }
 
   if (output_values.empty()) {
-    input_ = nullptr;
+    releaseInput();
     return nullptr;
   }
 
@@ -145,6 +146,17 @@ facebook::velox::RowVectorPtr LateralTableFunctionOperator::getOutput() {
   return buildOutputBatch(
       input_, input_column_count_, output_values, input_row_indices,
       output_type, operatorCtx_->pool());
+}
+
+void LateralTableFunctionOperator::releaseInput() {
+  row_generator_ = nullptr;
+  continuation_.reset();
+  input_.reset();
+}
+
+void LateralTableFunctionOperator::close() {
+  releaseInput();
+  Operator::close();
 }
 
 bool LateralTableFunctionOperator::isFinished() {
