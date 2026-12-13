@@ -214,6 +214,10 @@ public interface LanceCompactionAuthority {
     /** Issue or reopen one exact final Worker role, without publishing or replacing any object. */
     FinalizationIssued issueFinalization(FinalizationDispatch request);
 
+    /** Reopens only a previously issued invocation for the authenticated Worker. Never allocates or joins a role. */
+    FinalizationIssued reopenFinalization(FinalizationDispatch request, SourcePrepareInvocation offered,
+            String registeredWorker, WorkerExecutionIdentity live);
+
     /** Records the exact reply from the independently authenticated original Worker, never a timeout. */
     FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
             String registeredWorker, WorkerExecutionIdentity live);

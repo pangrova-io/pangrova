@@ -471,6 +471,16 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public LanceCompactionAuthority.FinalizationIssued reopenFinalization(
+            LanceCompactionAuthority.FinalizationDispatch dispatch, SourcePrepareInvocation offered,
+            String registeredWorker, WorkerExecutionIdentity live) {
+        dispatch.lease().requireLocal(registeredWorker, live);
+        return finalizeInvocation(dispatch, (connection, prepared) ->
+                JdbcLanceFinalizationInvocations.requireIssued(connection, dispatch.reservation(), prepared.owner(),
+                        dispatch.lease(), prepared.endpoint(), prepared.request(), offered));
+    }
+
+    @Override
     public LanceCompactionAuthority.FinalizationIssued joinFinalization(
             LanceCompactionAuthority.FinalizationDispatch dispatch,
             LanceCompactionFinalJoin joined, String registeredWorker,

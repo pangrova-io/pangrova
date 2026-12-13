@@ -386,11 +386,19 @@ class JdbcLanceCompactionReservationIntegrationTest {
         assertThatThrownBy(() -> catalog.issueFinalization(observe)).hasMessageContaining("joined producer");
         var issued = catalog.issueFinalization(produce).invocation();
         assertThat(catalog.issueFinalization(produce).invocation().invocationId()).isEqualTo(issued.invocationId());
+        assertThat(catalog.reopenFinalization(produce, issued, producer.workerId(), producer.identity())
+                .joinedSha256()).isEmpty();
+        assertThatThrownBy(() -> catalog.reopenFinalization(produce, issued, observer.workerId(), observer.identity()))
+                .hasMessageContaining("Worker incarnation");
         var producerReply = finalReply(issued, producer, new LanceCompactionFinalJoin.Frozen(
                 finalObject(metadata.manifest()), finalObject(metadata.transaction())));
         assertThat(catalog.joinFinalization(produce, producerReply, producer.workerId(), producer.identity())
                 .joinedSha256()).isPresent();
+        assertThatThrownBy(() -> catalog.reopenFinalization(produce, issued, producer.workerId(), producer.identity()))
+                .hasMessageContaining("already joined");
         var observedInvocation = catalog.issueFinalization(observe).invocation();
+        assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
+                .joinedSha256()).isEmpty();
         var baseline = admission.source().table();
         var generated = output.data().stream()
                 .map(receipt -> new CatalogObjectMembership.Required(receipt.uri(), receipt.revision().sizeBytes()))
@@ -401,6 +409,8 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 metadata.transaction().sha256(), List.of(), generated);
         var reply = finalReply(observedInvocation, observer, new LanceCompactionFinalJoin.Observation(observed));
         assertThat(catalog.joinFinalization(observe, reply, observer.workerId(), observer.identity())
+                .joinedSha256()).isPresent();
+        assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
                 .joinedSha256()).isPresent();
         var stale = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, reply,
                 observer.workerId(), observer.identity(), baseline);
