@@ -1,0 +1,159 @@
+package org.pangrova.coordinator.metadata;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.filesystem.api.object.FileStat;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
+import org.pangrova.protocol.catalog.enums.CatalogWriteObjectState;
+
+import java.io.ByteArrayInputStream;
+import java.lang.reflect.Proxy;
+import java.nio.channels.SeekableByteChannel;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class LanceCompactionFinalTransferTest {
+    private static final String ROOT = "s3://bucket/warehouse/table.lance";
+    private static final String INTENT = "a".repeat(64);
+    private static final String ACCEPTED = "b".repeat(64);
+    private static final UUID RUN = UUID.fromString("12345678-90ab-4cde-8f01-23456789abcd");
+    private static final Instant TIME = Instant.parse("2026-12-13T06:00:00Z");
+    private static final byte[] BYTES = {11, 12, 13, 14};
+
+    @Test
+    void acknowledgedAndVerifiedReplayNeverOpenCandidateAndChargeEachExactRange() throws Exception {
+        var location = location();
+        var reservation = reservation(location);
+        var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.ACKNOWLEDGED),
+                row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
+                        CatalogWriteObjectState.VERIFIED));
+        var consumed = new AtomicLong();
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows));
+        var result = LanceCompactionFinalTransfer.transfer(publication, provider(location), location, frozen(rows),
+                () -> {}, consumed::addAndGet);
+        assertThat(result.manifest().revision()).isEqualTo(rows.get(0).revision().orElseThrow());
+        assertThat(result.transaction().revision()).isEqualTo(rows.get(1).revision().orElseThrow());
+        assertThat(consumed).hasValue(2L * BYTES.length);
+    }
+
+    @Test
+    void originalBudgetIsSharedAcrossBothVersionedReceipts() {
+        var location = location();
+        var reservation = reservation(location);
+        var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.VERIFIED),
+                row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
+                        CatalogWriteObjectState.VERIFIED));
+        var consumed = new AtomicLong();
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows));
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
+                frozen(rows), () -> {}, length -> {
+                    if (consumed.get() + length > BYTES.length) {
+                        throw new IllegalStateException("Original retained range budget exhausted");
+                    }
+                    consumed.addAndGet(length);
+                })).hasMessageContaining("budget exhausted");
+        assertThat(consumed).hasValue(BYTES.length);
+    }
+
+    @Test
+    void ambiguousManifestBlocksAnyTransactionPutAndAllReads() {
+        var location = location();
+        var reservation = reservation(location);
+        var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.STARTED),
+                row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
+                        CatalogWriteObjectState.RESERVED));
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows));
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
+                frozen(rows), () -> {}, ignored -> { throw new AssertionError("No read should start"); }))
+                .hasMessageContaining("unknown");
+    }
+
+    private static LanceCompactionFinalTransfer.FrozenMetadata frozen(
+            List<MaintenanceStageObjectAuthority.Recorded> rows) {
+        return new LanceCompactionFinalTransfer.FrozenMetadata() {
+            @Override public MaintenanceStageObjectAuthority.Output output(int ordinal) {
+                return rows.get(ordinal).slot().output();
+            }
+            @Override public SeekableByteChannel open(int ordinal) {
+                throw new AssertionError("Known or ambiguous output must not open local candidate bytes");
+            }
+        };
+    }
+
+    private static MaintenanceStageObjectAuthority.Session session(
+            List<MaintenanceStageObjectAuthority.Recorded> rows) {
+        return (MaintenanceStageObjectAuthority.Session) Proxy.newProxyInstance(
+                MaintenanceStageObjectAuthority.Session.class.getClassLoader(),
+                new Class<?>[] {MaintenanceStageObjectAuthority.Session.class}, (proxy, method, args) ->
+                        switch (method.getName()) {
+                            case "requireActive" -> null;
+                            case "reserveAll" -> rows;
+                            case "acknowledged" -> rows.stream().filter(row -> row.slot().equals(args[0]))
+                                    .findFirst().orElseThrow().revision().orElseThrow();
+                            case "confirm" -> new ExactReceipt(((MaintenanceStageObjectAuthority.Slot) args[0])
+                                    .output().uri(), (ExactObjectRevision) args[1], (String) args[2]);
+                            default -> throw new AssertionError("Unexpected reservation operation " + method);
+                        });
+    }
+
+    private static ObjectStoreAccessor provider(ObjectLocation location) {
+        return (ObjectStoreAccessor) Proxy.newProxyInstance(ObjectStoreAccessor.class.getClassLoader(),
+                new Class<?>[] {ObjectStoreAccessor.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "storageType" -> StorageType.S3;
+                    case "supportsExactVersionReads" -> true;
+                    case "statReservedRevision" -> {
+                        var revision = (ExactObjectRevision) args[1];
+                        yield new FileStat(location.requireRevisionPath(StorageType.S3, revision), BYTES.length, TIME,
+                                "etag", "application/octet-stream", revision.versionId(), null, revision.versionId());
+                    }
+                    case "openRevisionRange" -> new ByteArrayInputStream(BYTES,
+                            Math.toIntExact((long) args[2]), Math.toIntExact((long) args[3]));
+                    default -> throw new AssertionError("Unexpected provider operation " + method);
+                });
+    }
+
+    private static MaintenanceStageObjectAuthority.Recorded row(ObjectLocation location, String relative,
+            CatalogWriteObjectState state) {
+        var output = new MaintenanceStageObjectAuthority.Output(ROOT + "/" + relative, BYTES.length,
+                Sha256Digests.sha256Hex(BYTES));
+        var target = location.exactTarget(relative, BYTES.length);
+        var slot = new MaintenanceStageObjectAuthority.Slot(UUID.randomUUID(), INTENT, output, target);
+        return new MaintenanceStageObjectAuthority.Recorded(slot, state,
+                state == CatalogWriteObjectState.ACKNOWLEDGED || state == CatalogWriteObjectState.VERIFIED
+                        ? Optional.of(target.acknowledged("retained-version")) : Optional.empty());
+    }
+
+    private static ObjectLocation location() {
+        return ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.S3, ROOT,
+                "https://s3.example.invalid", "us-east-1", Map.of(), Map.of());
+    }
+
+    private static SourcePublicationReservation reservation(ObjectLocation location) {
+        var state = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("schema", "table")),
+                "table", ROOT, 1, 7, 4, 21, new byte[32], new byte[]{1});
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("catalog", "instance", 1),
+                "tenant", "table", 1, ROOT, 4, "_pangrova/prepared/" + ACCEPTED + ".manifest",
+                new byte[32], new byte[32], 32, "V2", ACCEPTED, 1, location.revisionScopeSha256());
+        return new SourcePublicationReservation(state, RUN.toString(), INTENT,
+                "_pangrova/prepared/" + INTENT + ".manifest", Optional.of(snapshot), location.revisionScopeSha256());
+    }
+}

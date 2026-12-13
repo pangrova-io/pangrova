@@ -133,11 +133,12 @@ public final class ReservedObjectTransfer {
     public static Verified submit(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
             OriginalReservation reservation, InputStream input, String contentType) throws IOException {
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
-        return submitOriginal(accessor, location, relativePath, reservation, input, contentType, intent);
+        return submitOriginal(accessor, location, relativePath, reservation, input, contentType, intent, ignored -> {});
     }
 
     private static Verified submitOriginal(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
-            OriginalReservation reservation, InputStream input, String contentType, Intent intent) throws IOException {
+            OriginalReservation reservation, InputStream input, String contentType, Intent intent,
+            LongConsumer readBytes) throws IOException {
         Objects.requireNonNull(input, "input");
         var target = intent.target();
         if (!intent.equals(preflight(accessor, location, relativePath, target.sizeBytes(), intent.sha256()))) {
@@ -155,7 +156,7 @@ public final class ReservedObjectTransfer {
         if (!original.equals(recorded)) {
             throw new IOException("Host did not retain the original acknowledged revision");
         }
-        return verify(accessor, location, relativePath, reservation, intent, recorded);
+        return verify(accessor, location, relativePath, reservation, intent, recorded, readBytes);
     }
 
     /**
@@ -166,6 +167,14 @@ public final class ReservedObjectTransfer {
      */
     public static Verified submitPrepared(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
             OriginalReservation reservation, SeekableByteChannel source, String contentType) throws IOException {
+        return submitPrepared(accessor, location, relativePath, reservation, source, contentType, ignored -> {});
+    }
+
+    /** Submit one prepared object and charge independent exact readback to the caller's existing physical budget. */
+    public static Verified submitPrepared(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
+            OriginalReservation reservation, SeekableByteChannel source, String contentType, LongConsumer readBytes)
+            throws IOException {
+        Objects.requireNonNull(readBytes, "readback budget");
         Objects.requireNonNull(source, "prepared source");
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
         reservation.requireCurrent();
@@ -180,7 +189,7 @@ public final class ReservedObjectTransfer {
             throw new IOException("Prepared source differs from the original reserved content");
         }
         input.rewind();
-        return submitOriginal(accessor, location, relativePath, reservation, input, contentType, intent);
+        return submitOriginal(accessor, location, relativePath, reservation, input, contentType, intent, readBytes);
     }
 
     /** The provider cannot enlarge a frozen member read, even if it supplies a very large buffer. */
@@ -230,20 +239,28 @@ public final class ReservedObjectTransfer {
     /** Reverify an existing durable ACK after a restart. No write preflight or PUT is performed. */
     public static Verified recoverAcknowledged(ObjectStoreAccessor accessor, ObjectLocation location,
             String relativePath, OriginalReservation reservation) throws IOException {
+        return recoverAcknowledged(accessor, location, relativePath, reservation, ignored -> {});
+    }
+
+    /** Reverify only the same durable ACK, charging each actual range to the original caller's budget. */
+    public static Verified recoverAcknowledged(ObjectStoreAccessor accessor, ObjectLocation location,
+            String relativePath, OriginalReservation reservation, LongConsumer readBytes) throws IOException {
+        Objects.requireNonNull(readBytes, "readback budget");
         var intent = Objects.requireNonNull(reservation.intent(), "reservation intent");
         requireLocalTarget(accessor, location, relativePath, intent.target());
         reservation.requireCurrent();
-        return verify(accessor, location, relativePath, reservation, intent, reservation.acknowledged());
+        return verify(accessor, location, relativePath, reservation, intent, reservation.acknowledged(), readBytes);
     }
 
     private static Verified verify(ObjectStoreAccessor accessor, ObjectLocation location, String relativePath,
-            OriginalReservation reservation, Intent intent, ExactObjectRevision recorded) throws IOException {
+            OriginalReservation reservation, Intent intent, ExactObjectRevision recorded, LongConsumer readBytes)
+            throws IOException {
         requireLocalTarget(accessor, location, relativePath, intent.target());
         requireOriginal(intent.target(), recorded);
         if (!intent.equals(reservation.intent())) {
             throw new IOException("Host changed the original reservation during transfer");
         }
-        var expected = verifyOriginal(accessor, location, relativePath, intent, recorded,
+        var expected = verifyOriginal(accessor, location, relativePath, intent, recorded, readBytes,
                 reservation::requireCurrent);
         reservation.requireCurrent();
         if (!expected.equals(reservation.confirm(recorded, expected.sha256()))) {
