@@ -120,7 +120,12 @@ class SelectedOssPackagedStartupTest {
                 command.addAll(List.of("--dataset-trust-key", keyPath.toString(), "--dataset-release",
                         manifest.toString(), "--dataset-coordinator-artifact", coordinator.toString()));
             }
-            var process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            var processBuilder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
+            if (finalizer) {
+                processBuilder.environment().put("PANGROVA_FIXTURE_STAGE_DIRECTORY", directory.toString());
+                processBuilder.environment().put("PANGROVA_FIXTURE_STAGE_ROOT", ca.root().toString());
+            }
+            var process = processBuilder.start();
             try {
                 assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("Worker verifier should exit").isTrue();
                 assertThat(process.exitValue()).as(Files.readString(log)).isZero();
@@ -174,12 +179,28 @@ class SelectedOssPackagedStartupTest {
             var planner = LancePlanningReleaseDeployment.load(args);
             planner.ifPresent(proof ->
                     System.out.println("VERIFIED_ROLE=" + proof.role().verified().acceptance().role()));
-            var finalizer = LanceFinalizationReleaseDeployment.load(args);
-            finalizer.ifPresent(proof ->
-                    System.out.println("VERIFIED_ROLE=" + proof.role().verified().acceptance().role()));
+            var config = org.pangrova.config.PangrovaConfiguration.fromYaml(stageConfiguration());
+            var finalizer = LanceFinalizationReleaseDeployment.loadConfigured(args, config);
+            finalizer.ifPresent(role -> {
+                if (role.maxConcurrent() != 2) throw new IllegalStateException("Expected the original stage limit");
+                System.out.println("VERIFIED_ROLE=" + role.release().verified().acceptance().role());
+            });
             var roles = OssDatasetReleaseDeployment.load(args);
             roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
             roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
+        }
+
+        private static Map<String, String> stageConfiguration() throws IOException {
+            var configured = System.getenv("PANGROVA_FIXTURE_STAGE_DIRECTORY");
+            if (configured == null) return Map.of();
+            var directory = Path.of(configured);
+            var credential = Files.writeString(directory.resolve("startup-probe-credential"), "probe only");
+            return Map.of("worker.compaction.stage.enabled", "true",
+                    "worker.compaction.stage.control-origin", "https://coordinator.example:8443",
+                    "worker.compaction.stage.root-ca", System.getenv("PANGROVA_FIXTURE_STAGE_ROOT"),
+                    "worker.compaction.stage.peer-credential-file", credential.toString(),
+                    "worker.compaction.stage.directory", directory.toString(),
+                    "worker.compaction.stage.max-concurrent", "2");
         }
     }
 }
