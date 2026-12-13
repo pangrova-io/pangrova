@@ -1133,29 +1133,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
             long stableRowId, String column) {
         var field = stages.retainedBlobField(key, pin, snapshot);
-        if (stableRowId >= field.rows()) throw new IllegalArgumentException("Unknown stable Blob row");
-        // Only CREATE + APPEND inventories qualify. Prefix counts locate a candidate,
-        // then the actual Native reader independently verifies its stable row ID.
         var budget = SplitPlanningBudget.standard();
-        var after = OptionalLong.empty();
-        long remaining = stableRowId;
-        do {
-            var page = scanPartitions(session, snapshot, after, 256, budget);
-            for (var part : page.partitions()) {
-                if (part.physicalRows() <= 0 || part.physicalRows() > field.rows()
-                        || part.visibleRows().orElse(part.physicalRows()) != part.physicalRows()) {
-                    throw new IllegalArgumentException("Blob window requires an append-only partition");
-                }
-                if (remaining < part.physicalRows()) {
-                    var descriptor = blobPartition(snapshot, page, part);
-                    return openRetainedBlobCell(session, key, pin, snapshot, descriptor,
-                            Math.toIntExact(remaining), stableRowId, field.id(), column);
-                }
-                remaining -= part.physicalRows();
-            }
-            after = page.nextAfter();
-        } while (after.isPresent());
-        throw new IllegalArgumentException("Stable Blob row is absent from the accepted manifest");
+        var located = RetainedBlobPartitionLookup.locate(stableRowId, field.rows(), budget,
+                (after, limit) -> scanPartitions(session, snapshot, after, limit, budget));
+        var descriptor = blobPartition(snapshot, located.page(), located.partition());
+        return openRetainedBlobCell(session, key, pin, snapshot, descriptor,
+                located.offset(), stableRowId, field.id(), column);
     }
 
     @Override
