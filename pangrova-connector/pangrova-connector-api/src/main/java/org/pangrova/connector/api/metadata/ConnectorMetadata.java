@@ -490,6 +490,12 @@ public interface ConnectorMetadata
     /** The original SDK MERGE consumes the protected planner's distinct ordered-action batch. */
     default boolean supportsOriginalSdkMerge(ConnectorSession session, ConnectorTableHandle table) { return false; }
 
+    /** Complete selection and publication under the protected SQL write authority. */
+    default StableRowDelete.Completion deleteStableRows(ConnectorSession session, ConnectorTableHandle table,
+            StableRowDelete predicate, org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority) {
+        throw new UnsupportedOperationException("Connector has no original stable-row DELETE");
+    }
+
     /** An exact original SDK DELETE keeps the same publication owner as its matched-row plan. */
     default boolean supportsOriginalSdkDelete(ConnectorSession session, ConnectorTableHandle table) {
         return false;

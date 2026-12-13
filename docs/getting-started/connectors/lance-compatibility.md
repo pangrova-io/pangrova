@@ -73,13 +73,14 @@ full Rust/C++/JNI/package requalification.
 | Arrow `MAP` | Rejected | Rejected | Rejected | Managed CREATE and write allocation reject `MAP`, including nested Maps, before publication; pinned SDK rejects `Map` |
 | Legacy blob-marked `LargeBinary` | Not qualified | Fixture verified | Not qualified | V2.0 file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
 | Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Upstream requires file format 2.2 or later; pinned cohort does not provide it |
-| Stable row IDs | Not qualified | Fixture verified | Fixture verified | Managed publication rejects fragments with `row_id_meta` |
-| Deletion files | Not qualified | Fixture verified | Fixture verified | Managed publication rejects fragments with deletion files |
+| Stable row IDs | Not qualified | Fixture verified | Fixture verified | The ordinary managed SDK writer allocates stable IDs for exact retained snapshots |
+| Deletion files | Not qualified | Fixture verified | Fixture verified | Bounded ordinary S3 DELETE can retain inline vectors or remove complete fragments |
 | SDK scalar/vector indexes | Not qualified | Not qualified | Not qualified | Managed publication rejects manifests with `index_section` |
 | Unknown reader/writer feature flags | Rejected | Rejected | Rejected | SDK open fails before Pangrova can accept the dataset |
 | Table config feature flag | Not qualified | Not qualified | Not qualified | No compatibility claim |
 | External snapshot registration/import | Not implemented | Not implemented | Not implemented | No public entry point |
-| Row `UPDATE`/`DELETE`/`MERGE` | Unsupported | Unsupported | Unsupported | Connector declares no row-level mutation capability |
+| `DELETE` | Unsupported | Conditional | Not qualified | Stable-ID selection on [bounded ordinary S3 tables](lance.md#deleting-rows) |
+| Row `UPDATE`/`MERGE` | Unsupported | Unsupported | Unsupported | No row replacement or merge actions |
 | Column DDL before first publication | Not applicable | Catalog-only V0 | Not applicable | ADD, DROP, RENAME, and exact CHANGE TYPE of an unpublished definition; no physical manifest mutation |
 | Published column DDL | Unsupported | Not qualified | Not qualified | Ordinary managed S3 V2.0 permits exact top-level RENAME, DROP and nullable scalar ADD under the [connector conditions](lance.md) |
 | Views, system tables, maintenance | Unsupported | Unsupported | Unsupported | No general production qualification |
@@ -203,6 +204,17 @@ checks actual persisted fragments, descriptors and rows:
   addition, rename and compaction. The surviving logical IDs and values
   stay stable as physical row addresses change; the exact V1 historical
   schema and rows remain readable.
+
+The ordinary writer also exercises `ordinary_create_row_delete_reopens_survivors_and_unchanged_parent`.
+This check reads each business key from a real two-file snapshot, resolves its
+stable ID independently, then reopens both the parent and the surviving rows.
+The assignment of stable IDs can vary with file order.
+
+Java SDK 0.39.0 cannot open a snapshot carrying the inline deletion reader flag
+(`1 << 19`). Consumers of these versions need an SDK that supports inline
+deletions. The independent Rust SDK 15 check reads the four exact snapshots
+from the SQL deletion test, including preserved row IDs after two deletes
+and the empty result after deleting the remaining row.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,
 region and credential options. An isolated SDK open confirms that omitting the
@@ -725,7 +737,6 @@ writer. They use fixed values and temporary object stores, so no generated binar
 | V2.1 scalar | `v2_1_scalar_dataset_round_trips_through_the_sdk` | Scalar values round-trip through the SDK and managed object validation accepts the manifest shape; no managed V2.1 read/write qualification |
 | Arrow map | `arrow_map_is_rejected_by_the_pinned_sdk_schema_contract` | SDK schema conversion rejects `Map` |
 | Legacy blob-marked V2.0 file | `legacy_blob_marked_v2_file_is_accepted_and_manifest_is_rejected_by_managed_publication` | V2.0 file writer accepts small/null/large binary values; managed manifest validation rejects Blob datasets |
-| Stable row IDs and deletion files | `stable_row_ids_and_deletion_files_are_rejected_by_managed_publication` | SDK can create both features; managed publication rejects them |
 | Unknown feature flags | `unknown_reader_feature_flags_are_rejected_before_dataset_open` | SDK open returns `NotSupported` before dataset access |
 
 The tests live in
@@ -809,7 +820,7 @@ or infer ownership from a path. The following remain explicit gaps:
 - external Lance registration and copy-by-default import;
 - stable business row identity through mutation and compaction;
 - Blob v2 managed copy, authorized range reads, retention, and reclamation;
-- row mutation, published type changes, views, system tables, and maintenance;
+- row updates, merges, unrestricted DELETE predicates, published type changes, views, system tables, and maintenance;
 - V2.1 nested/Blob encoding qualification;
 - external native scalar/vector/full-text index qualification.
 

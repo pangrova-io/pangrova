@@ -12,8 +12,8 @@ authority. The connector never opens its own JDBC connection.
 
 > **Status.** The adapter supports catalog/schema/table creation, snapshot-pinned reads,
 > `INSERT`, `INSERT OVERWRITE`, distributed writes with abort, and time travel to a published
-> version. Published column DDL requires an ordinary managed S3 table with exact revision
-> receipts and two independent Workers. Row-level `UPDATE`/`DELETE`/`MERGE`, views, system tables, and table
+> version. Published column DDL and stable-row DELETE require an ordinary managed S3 table with exact revision
+> receipts and two independent Workers. Row-level `UPDATE`/`MERGE`, views, system tables, and table
 > maintenance are not supported by this adapter. See the
 > [Lance compatibility matrix](lance-compatibility.md) for pinned SDK and file-format boundaries.
 > The ordinary managed writer uses V2.0 file encoding. `MAP` columns, including Maps
@@ -174,12 +174,37 @@ SELECT * FROM lake_iceberg.sales.orders;
 | `INSERT OVERWRITE` | Yes | Replaces table contents with a new version |
 | Distributed write commit | Yes | Reserved through the shared authority, finalized through the Native publication barrier, and idempotent per attempt |
 | Abort | Yes | An uncommitted attempt can be aborted with its exact durable journal context |
-| `UPDATE` / `DELETE` / `MERGE` | No | The adapter declares no row-level delete capability |
+| `DELETE` | Conditional | Published ordinary S3 tables with a bounded exact snapshot and stable IDs |
+| `UPDATE` / `MERGE` | No | Row replacement and merge actions are unsupported |
 | Column DDL before the first write | Yes | ADD, DROP, RENAME and exact CHANGE TYPE |
 | Published column DDL | Conditional | RENAME, DROP and nullable scalar ADD on exact managed S3 snapshots |
 | Views | No | View creation and replacement are unsupported |
 | Maintenance | No | `COMPACT`, `OPTIMIZE`, `VACUUM`, and connector procedures are not declared |
 | System tables | No | `$snapshots`, `$files`, and similar suffixes are not served |
+
+### Deleting rows
+
+For a published ordinary S3 table, use an unqualified BIGINT column and an integer
+literal for equality. For example, the following statement removes all matching
+rows, including duplicate values in different files.
+
+```sql
+DELETE FROM records WHERE score = 20;
+```
+
+Omitting `WHERE` selects every visible row. A selection with no matches keeps
+the current version. The reader resolves stable row IDs from the accepted
+manifest and its exact object revisions. A separate Worker checks the frozen
+transaction and surviving rows before the catalog publishes the new version.
+Earlier snapshots retain their original objects.
+
+This route requires SELECT and DELETE on the same table, without row filters,
+column masks or generated columns. It accepts up to 4,096 physical rows including
+tombstones and 256 data objects within an 8 MiB read grant. It rejects other
+predicates, indexes, overlays, managed Blobs and mutations needing external
+deletion vectors. A rejected operation does not issue a replacement overwrite.
+
+### Changing columns
 
 Version-zero column DDL replaces the exact empty catalog definition before any
 unresolved or accepted write. Type changes preserve the complete typed declaration and

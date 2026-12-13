@@ -21,6 +21,13 @@ import org.pangrova.execution.authority.MaterializationScanScope;
 import java.util.Optional;
 
 import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.Literal;
+import org.pangrova.parser.api.ast.LiteralValue;
+import org.pangrova.parser.api.ast.expression.BinaryExpression;
+import org.pangrova.parser.api.ast.statement.dml.DeleteStatement;
+import org.pangrova.parser.api.enums.BinaryExpressionOperator;
+import org.pangrova.connector.api.metadata.StableRowDelete;
 import org.pangrova.coordinator.metadata.ConnectorWriteBindingFactory;
 import org.pangrova.execution.write.WriteAuthorityAdmission;
 import org.pangrova.query.api.write.WriteAuthorityResolver;
@@ -149,7 +156,7 @@ final class QuerySchedulingEngine {
         effectiveCtx = enricher.enrichWithReranker(
                 plannedQuery::splitSources, effectiveCtx, statement, session.queryId(), session.tenantId());
         return dispatchToWorker(
-                sm, withPolicyContext(session, plannedQuery), plannedQuery, effectiveCtx,
+                sm, withPolicyContext(session, plannedQuery), plannedQuery, effectiveCtx, statement,
                 materialization, originalInput);
     }
 
@@ -166,7 +173,7 @@ final class QuerySchedulingEngine {
     // ── Worker dispatch ──
 
     private CompletionStage<DispatchResult> dispatchToWorker(QueryStateMachine sm,
-            QuerySession session, PlannedQuery plannedQuery, DispatchQueryContext ctx,
+            QuerySession session, PlannedQuery plannedQuery, DispatchQueryContext ctx, Statement statement,
             Optional<MaterializationInsertAdmission.Prepared> materialization,
             Optional<OriginalInputInsertAdmission> originalInput) {
         if (!sm.tryTransition(QueryState.SCHEDULING)) {
@@ -191,6 +198,15 @@ final class QuerySchedulingEngine {
             if (ctx.dmlWriteContext().orElseThrow().realtimeCreate().isPresent()) {
                 throw new IllegalStateException("Realtime empty write requires ordinary relational execution");
             }
+        }
+        var write = ctx.dmlWriteContext().orElseThrow();
+        if (write.deleteMutationMode() == DeleteMutationMode.STABLE_ROWS) {
+            if (!(statement instanceof DeleteStatement delete) || materialization.isPresent()
+                    || originalInput.isPresent() || ctx.rerankerPlan().isPresent() || ctx.vectorSearchNode().isPresent()
+                    || session.internalMaterializationExecution() || session.stageImportWrite().isPresent()) {
+                throw new IllegalArgumentException("Stable DELETE requires an ordinary protected statement");
+            }
+            return CompletableFuture.completedFuture(deleteStableRows(sm, session, plannedQuery, write, delete));
         }
         var admitted = ensureWriteContextRegistered(
                 session, ctx.dmlWriteContext().orElseThrow(), materialization, originalInput);
@@ -317,6 +333,65 @@ final class QuerySchedulingEngine {
                     "Distributed write context registration failed for queryId="
                             + queryId + " table=" + targetTable, e);
         }
+    }
+
+    /** The original Worker joins selection, preparation and observation before returning.
+     * No distributed output allocation or second overwrite commit belongs to this path. */
+    private DispatchResult deleteStableRows(QueryStateMachine sm, QuerySession session, PlannedQuery plan,
+            DmlWriteContext write, DeleteStatement statement) {
+        requireWritePrerequisites(session);
+        var target = write.targetTable();
+        var observation = write.policyObservation().orElseThrow();
+        if (!"DELETE".equals(write.writeMode()) || !write.partitionSpec().isEmpty()
+                || !observation.writePrivileges().equals(java.util.Set.of(org.pangrova.security.api.enums.Privilege.DELETE))
+                || observation.declaration().hasGeneratedColumns() || observation.reads().isEmpty()
+                || observation.reads().stream().anyMatch(read -> !read.table().equals(target)
+                    || read.observedPolicy().rowFilter().isPresent()
+                    || read.observedPolicy().columnMasks().values().stream().anyMatch(Optional::isPresent))) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Stable DELETE requires an untransformed protected read of the same ordinary table");
+        }
+        var predicate = deletePredicate(statement);
+        var catalog = deps.catalogRegistry().getCatalog(target.catalog());
+        var connector = org.pangrova.coordinator.query.session.SessionContextConverter
+                .toConnectorSession(session, target.catalog(), target.schema());
+        var metadata = catalog.getMetadata(connector);
+        var handle = org.pangrova.metadata.resolution.ConnectorTableLookup.requireTableHandle(metadata, connector, target);
+        var selected = plan.splitSources();
+        var capabilities = metadata.getTableCapabilities(connector, handle);
+        if (!capabilities.supportsWrite() || !capabilities.supportsDelete()
+                || handle.plannedDeleteMode() != DeleteMutationMode.STABLE_ROWS || selected.size() != 1
+                || !selected.get(0).relationAuthority().base().equals(target)) {
+            throw new IllegalStateException("Stable DELETE requires the original target scan");
+        }
+        var binding = selected.get(0).readBinding().orElseThrow();
+        if (!binding.handle().equals(handle)) {
+            throw new IllegalStateException("Stable DELETE target changed after protected compilation");
+        }
+        metadata.validateReadBinding(connector, binding);
+        var control = deps.catalogRegistry().tableControl();
+        control.requireManagedForWrite(target.catalog(), target.schema(), target.table(), write.writeMode(),
+                control.enforcing() ? resolveTableIdentity(metadata, connector, handle) : Optional.empty());
+        var receipt = resolveGeneratedWriteAuthority(target, metadata, handle, connector, write.writeMode(),
+                observation, false, session.queryId(), Optional.empty());
+        if (!sm.tryTransition(QueryState.RUNNING)) {
+            throw new IllegalStateException("Stable DELETE lost its admitted execution");
+        }
+        var completed = metadata.deleteStableRows(connector, handle, predicate, receipt);
+        return new DispatchResult(completed.workerHost(), completed.operationId(), null);
+    }
+
+    private static StableRowDelete deletePredicate(DeleteStatement statement) {
+        if (statement.where().isEmpty()) return new StableRowDelete.AllVisible();
+        if (statement.where().orElseThrow() instanceof BinaryExpression binary
+                && binary.operator() == BinaryExpressionOperator.EQUAL
+                && binary.left() instanceof Identifier field && field.parts().size() == 1
+                && binary.right() instanceof Literal literal
+                && literal.value() instanceof LiteralValue.IntegerValue integer) {
+            return new StableRowDelete.BigintEquality(field.parts().get(0), integer.value());
+        }
+        throw new UnsupportedOperationException(
+                "Stable DELETE requires an unqualified BIGINT column equal to an integer literal or no WHERE");
     }
 
     private boolean qualifiedOriginalWrite(QuerySession session, DmlWriteContext context,

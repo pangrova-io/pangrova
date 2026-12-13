@@ -689,10 +689,25 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       (retained ? request.metadata_budget_bytes() > 0 && request.metadata_budget_bytes() <= 8 * 1024 * 1024
                 : request.metadata_budget_bytes() == 0),
       "Retained partition listing requires its original manifest receipt and bounded grant");
-  require(!request.include_original_fields() || (retained && accepted.dataset_uri().starts_with("s3://")
-        && !request.has_original_oss_blob_owner() && request.page_size() == 1
+  require(!(request.include_original_fields() && request.has_delete_selection()),
+      "Schema discovery and stable row selection are separate operations");
+  require((!request.include_original_fields() && !request.has_delete_selection()) ||
+        (retained && accepted.dataset_uri().starts_with("s3://")
+        && !request.has_original_oss_blob_owner() && !request.has_original_oss_selected_owner() && request.page_size() == 1
         && !request.has_cursor() && request.after_partition_id() == 0),
-        "Original field observation requires its retained first S3 manifest page");
+        "Original observation requires its retained first S3 manifest page");
+  if (request.has_delete_selection()) {
+    const auto& selection = request.delete_selection();
+    const auto& receipts = selection.receipts();
+    require((selection.all_visible() || (selection.has_bigint_equality() &&
+                text(selection.bigint_equality().field_name()))) &&
+            canonical(receipts.manifest()) == canonical(request.retained_manifest()) &&
+            receipts.objects_size() <= 256 && receipts.physical_projection_size() == 0 &&
+            receipts.complete_data_objects() == static_cast<uint64_t>(receipts.objects_size()) &&
+            checksum(receipts.complete_membership_sha256()) &&
+            canonical(receipts.selected_membership_sha256()) == canonical(receipts.complete_membership_sha256()),
+        "Row selection requires an explicit predicate and its complete bounded source");
+  }
   if (retained) {
     const auto& receipt = request.retained_manifest();
     require(receipt.relative_path() == accepted.manifest_relative_path() &&
@@ -764,6 +779,16 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     throw std::runtime_error("Dataset partition result violates the bounded manifest contract");
   }
   validateKnownFields(result);
+  require(result.has_selected_rows() == request.has_delete_selection(),
+      "Stable row observation differs from its request");
+  if (result.has_selected_rows()) {
+    const auto& rows = result.selected_rows();
+    const auto& ids = rows.stable_row_ids();
+    require(rows.visible_rows() <= 4096 && static_cast<uint64_t>(ids.size()) <= rows.visible_rows() &&
+            (!request.delete_selection().all_visible() || static_cast<uint64_t>(ids.size()) == rows.visible_rows()) &&
+            std::adjacent_find(ids.begin(), ids.end(), [](auto a, auto b) { return a >= b; }) == ids.end(),
+        "Stable row observation is not an ordered bounded selection");
+  }
   require(request.include_original_fields() ? result.original_fields_size() > 0 &&
             result.original_fields_size() <= 256 : result.original_fields_size() == 0,
         "Original field observation differs from its bounded request");

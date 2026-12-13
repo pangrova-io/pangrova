@@ -1,5 +1,6 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import java.util.List;
@@ -33,6 +34,13 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         requireText(table.schema());
         requireText(table.table());
         LanceFileDeclaration.requireExact(columns, properties);
+    }
+
+    @Override public DeleteMutationMode plannedDeleteMode() {
+        return version > 0 && datasetUri.startsWith("s3://")
+                && !LanceManagedBlobDeclaration.declared(properties)
+                && !LanceRealtimeTableDeclaration.declared(properties)
+                ? DeleteMutationMode.STABLE_ROWS : DeleteMutationMode.COPY_ON_WRITE;
     }
 
     @Override public List<LanceColumn> columns() { return List.copyOf(columns); }

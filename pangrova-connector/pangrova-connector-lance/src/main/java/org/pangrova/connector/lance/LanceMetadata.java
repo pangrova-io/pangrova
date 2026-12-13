@@ -22,6 +22,7 @@ import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.StableRowDelete;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
@@ -572,18 +573,52 @@ public final class LanceMetadata implements ConnectorMetadata,
         return new LancePublishedSchemaAlter(store.get(), nativeControl(), session, table);
     }
 
-    /** Resume the already selected immutable row deletion of this same protected execution only. */
-    Optional<SourceSnapshot> resumeQualifiedRowDeletion(ConnectorSession session, ConnectorTableHandle table,
-            byte[] originalAuthorizationScope) {
+    @Override
+    public StableRowDelete.Completion deleteStableRows(ConnectorSession session, ConnectorTableHandle table,
+            StableRowDelete predicate, org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority) {
         var selected = requireTable(session, table);
-        requireOrdinaryTable(selected);
+        if (selected.plannedDeleteMode() != org.pangrova.connector.api.enums.DeleteMutationMode.STABLE_ROWS) {
+            throw new UnsupportedOperationException("Stable DELETE requires a published ordinary S3 table");
+        }
+        if (predicate instanceof StableRowDelete.BigintEquality eq
+                && selected.columns().stream().noneMatch(c -> c.name().equals(eq.field())
+                    && c.type() == org.pangrova.types.enums.PangrovaType.BIGINT)) {
+            throw new IllegalArgumentException("Stable DELETE requires a declared BIGINT field");
+        }
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
             var accepted = store.get().loadSnapshot(selected);
-            return nativeControl().resumeRowDeletion(session,
-                    new SourceSnapshot(LanceCatalogStore.state(accepted.table()), accepted.reference()),
-                    originalAuthorizationScope);
+            if (!selected.equals(accepted.table()) || accepted.reference().exactRevisionScopeSha256().isEmpty()) {
+                throw new IllegalStateException("DELETE requires the original exact retained table");
+            }
+            var base = new SourceSnapshot(LanceCatalogStore.state(selected), accepted.reference());
+            var completed = nativeControl().deleteStableRows(session, base, predicate, authority,
+                    remaining -> LanceCatalogStore.state(afterDelete(selected, remaining)));
+            var observed = LanceCatalogStore.decode(completed.snapshot().table());
+            var expected = observed.rowCount() == selected.rowCount() ? selected
+                    : afterDelete(selected, observed.rowCount());
+            var reference = completed.snapshot().reference();
+            if (!observed.equals(expected) || !reference.deployment().equals(accepted.reference().deployment())
+                    || !reference.tableId().equals(selected.tableId()) || reference.version() != observed.version()
+                    || reference.generation() != base.table().generation()
+                    || !reference.datasetUri().equals(selected.datasetUri())
+                    || !reference.tenant().equals(selected.tenantId())
+                    || !reference.exactRevisionScopeSha256().equals(accepted.reference().exactRevisionScopeSha256())
+                    || !java.security.MessageDigest.isEqual(reference.schemaSha256(), selected.schemaFence())
+                    || (observed.version() == selected.version()) != reference.equals(accepted.reference())) {
+                throw new IllegalStateException("Stable DELETE did not return its accepted revision");
+            }
+            return completed;
         }
+    }
+
+    private static LanceTableHandle afterDelete(LanceTableHandle selected, long remaining) {
+        if (remaining < 0 || remaining >= selected.rowCount()) {
+            throw new IllegalArgumentException("Stable DELETE must remove a nonempty original selection");
+        }
+        return new LanceTableHandle(selected.catalog(), selected.tenantId(), selected.table(), selected.tableId(),
+                selected.datasetUri(), selected.columns(), selected.properties(), selected.schemaFence(),
+                Math.incrementExact(selected.version()), Math.incrementExact(selected.revision()), remaining);
     }
 
     /** The first private official BTree operation; no public SQL capability is opened by this method. */
@@ -807,14 +842,6 @@ public final class LanceMetadata implements ConnectorMetadata,
                 ? NativeWriteOperation.CREATE : NativeWriteOperation.OVERWRITE, "OVERWRITE");
     }
 
-    @Override public ConnectorOutputTableHandle beginDelete(ConnectorSession session, ConnectorTableHandle table) {
-        var pinned = requireTable(session, table);
-        requireOrdinaryTable(pinned);
-        if (pinned.version() == 0) {
-            throw new UnsupportedOperationException("Lance DELETE requires a published dataset with stable row IDs");
-        }
-        return allocate(pinned, NativeWriteOperation.DELETE, "DELETE");
-    }
     @Override public void dropTable(ConnectorSession session, ConnectorTableHandle table) {
         store.get().drop(requireTable(session, table));
     }

@@ -184,6 +184,61 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
+    @Test
+    void stableDeleteRetainsHistoricalRowsAcrossRepeatedMutations(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceTable(processes, endpoint);
+                processes.command("INSERT INTO " + SOURCE
+                        + " VALUES (101, 10, 1), (205, 20, 2), (303, 20, 3), (409, 40, 4)", FLIGHT);
+                var db = processes.metadataDataSource();
+                long before = acceptedVersion(db);
+                processes.command("DELETE FROM " + SOURCE + " WHERE score = 20", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                requireKeys(processes, "", 101L, 409L);
+                processes.command("DELETE FROM " + SOURCE + " WHERE score = 20", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 1);
+                processes.command("DELETE FROM " + SOURCE + " WHERE id = 101", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 2);
+                requireKeys(processes, "", 409L);
+                processes.command("DELETE FROM " + SOURCE, FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 3);
+                requireKeys(processes, "");
+                requireKeys(processes, " FOR VERSION AS OF " + before, 101L, 205L, 303L, 409L);
+                requireKeys(processes, " FOR VERSION AS OF " + (before + 1), 101L, 409L);
+                try (var s3 = client(endpoint)) {
+                    PublishedLanceSchemaOracle.verifyDeletion(db, CATALOG, before, s3, oracle);
+                }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance DELETE diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    private static void requireKeys(IndependentLocalProcesses processes, String version, Long... expected)
+            throws Exception {
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                var result = sql.executeQuery("SELECT id FROM " + SOURCE + version)) {
+            var keys = new ArrayList<Long>();
+            while (result.next()) keys.add(result.getLong(1));
+            assertThat(keys).containsExactlyInAnyOrder(expected);
+        }
+    }
+
     private static URI versionedBucket(org.testcontainers.containers.GenericContainer<?> objects) {
         objects.start();
         var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));

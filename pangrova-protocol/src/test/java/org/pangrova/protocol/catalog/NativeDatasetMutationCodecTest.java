@@ -65,6 +65,46 @@ class NativeDatasetMutationCodecTest {
             .setOwnerIncarnation("instance-1").setFencingToken(7).build();
 
     @Test
+    void stableSelectionBindsTheWholeSourceAndRejectsUnrequestedOrDuplicateIds() {
+        var original = source();
+        var accepted = original.getAcceptedSnapshot();
+        var snapshot = NativeDatasetMutationCodec.requireSource(original, CATALOG);
+        var selection = org.pangrova.protocol.v2.LanceDeleteSelection.newBuilder()
+                .setReceipts(original.getExactReceipts()).setAllVisible(true).build();
+        var request = org.pangrova.protocol.v2.DatasetScanPartitionsRequest.newBuilder()
+                .setCatalog(CATALOG).setSecurity(SECURITY).setDatasetUri(ROOT).setVersion(accepted.getVersion())
+                .setPhysicalSchemaSha256(accepted.getPhysicalSchemaSha256()).setAcceptedSnapshot(accepted)
+                .setPageSize(1).setMetadataBudgetBytes(4096).setDeleteSelection(selection)
+                .setRetainedManifest(original.getExactReceipts().getManifest()).build();
+        NativeRetainedManifestScan.requireMode(request, snapshot);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(request.toBuilder()
+                .setDeleteSelection(selection.toBuilder().clearPredicate()).build(), snapshot))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(request.toBuilder()
+                .setDeleteSelection(selection.toBuilder().setReceipts(original.getExactReceipts().toBuilder()
+                        .removeObjects(0))).build(), snapshot)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(request.toBuilder()
+                .setIncludeOriginalFields(true).build(), snapshot)).isInstanceOf(IllegalArgumentException.class);
+        var result = org.pangrova.protocol.v2.DatasetScanPartitionsResult.newBuilder()
+                .setVersion(accepted.getVersion()).setManifestSha256(accepted.getManifestSha256())
+                .setPhysicalSchemaSha256(accepted.getPhysicalSchemaSha256()).setAcceptedSnapshot(accepted)
+                .setRetainedManifest(request.getRetainedManifest()).setRetainedMetadataReadBytes(4096);
+        var ids = org.pangrova.protocol.v2.LanceSelectedStableRows.newBuilder().setVisibleRows(2)
+                .addStableRowIds(42).addStableRowIds(-1L);
+        var response = org.pangrova.protocol.v2.RuntimeCommandResponse.newBuilder().setSuccess(true)
+                .setPayload(com.google.protobuf.Any.pack(result.setSelectedRows(ids).build())).build();
+        assertThat(NativeRetainedManifestScan.observation(request, response)
+                .selectedRows().orElseThrow().getStableRowIdsList()).containsExactly(42L, -1L);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireResult(
+                request.toBuilder().clearDeleteSelection().build(), response))
+                .isInstanceOf(IllegalArgumentException.class);
+        var duplicate = response.toBuilder().setPayload(com.google.protobuf.Any.pack(
+                result.setSelectedRows(ids.setStableRowIds(1, 42)).build())).build();
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireResult(request, duplicate))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void boundedRowMutationRetainsOriginalManifestAndSeparateCandidateIdentity() throws Exception {
         var source = source();
         var request = PrepareRowDeleteRequest.newBuilder().setCatalog(CATALOG).setSecurity(SECURITY)

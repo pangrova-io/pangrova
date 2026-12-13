@@ -73,7 +73,7 @@ public record DmlWriteContext(
         if (mergeMutationMode == MergeMutationMode.ORDERED_ACTIONS && !"MERGE".equals(writeMode)) {
             throw new IllegalArgumentException("Ordered-action mutation requires the original MERGE mode");
         }
-        if (deleteMutationMode == DeleteMutationMode.MATCHED_ROWS && !"DELETE".equals(writeMode)) {
+        if (deleteMutationMode.selectsMatches() && !"DELETE".equals(writeMode)) {
             throw new IllegalArgumentException("Matched-row mutation requires the original DELETE mode");
         }
     }

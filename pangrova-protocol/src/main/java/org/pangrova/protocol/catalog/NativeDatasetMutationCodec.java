@@ -47,6 +47,12 @@ public final class NativeDatasetMutationCodec {
     /** Hydrate the complete receipt inventory only when the bounded initial cohort admits it. */
     public static LanceMutationSource bind(AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
             SourceExactClosureAuthority authority, LanceMutationIntent intent) {
+        return bind(snapshot, catalog, completeReceipts(snapshot, authority), intent);
+    }
+
+    /** Read-only predicate selection has no publication intent or invocation permit. */
+    public static LancePartitionReadReceipts completeReceipts(AcceptedSourceSnapshot snapshot,
+            SourceExactClosureAuthority authority) {
         var closure = authority.acceptedExactClosure(snapshot).orElseThrow(() ->
                 new IllegalStateException("Mutation requires its original durable source receipt inventory"));
         if (!closure.publication().equals(SourceRetentionIdentity.from(snapshot))
@@ -60,11 +66,16 @@ public final class NativeDatasetMutationCodec {
             }
             receipts.add(receipt);
         });
-        return bind(snapshot, catalog, closure, receipts, intent);
+        return completeReceipts(snapshot, closure, receipts);
     }
 
     static LanceMutationSource bind(AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
             AcceptedSourceClosure closure, List<ExactReceipt> objects, LanceMutationIntent intent) {
+        return bind(snapshot, catalog, completeReceipts(snapshot, closure, objects), intent);
+    }
+
+    private static LancePartitionReadReceipts completeReceipts(AcceptedSourceSnapshot snapshot,
+            AcceptedSourceClosure closure, List<ExactReceipt> objects) {
         if (!closure.publication().equals(SourceRetentionIdentity.from(snapshot))
                 || objects.size() != closure.dataObjects()
                 || objects.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS) {
@@ -77,6 +88,11 @@ public final class NativeDatasetMutationCodec {
                 .setSelectedMembershipSha256(NativeDatasetReadReceiptCodec.checksum(closure.dataMembershipSha256()));
         objects.forEach(object -> receipts.addObjects(
                 NativeDatasetReadReceiptCodec.encodeObject(snapshot.datasetUri(), object)));
+        return receipts.build();
+    }
+
+    private static LanceMutationSource bind(AcceptedSourceSnapshot snapshot, CatalogExecutionBinding catalog,
+            LancePartitionReadReceipts receipts, LanceMutationIntent intent) {
         var source = LanceMutationSource.newBuilder().setAcceptedSnapshot(SourceSnapshotCodec.encode(snapshot, catalog))
                 .setExactReceipts(receipts).setIntent(intent).setMetadataBudgetBytes(MAX_METADATA_BYTES)
                 .setPhysicalRowBudget(MAX_PHYSICAL_ROWS).setDecodedByteBudget(MAX_DECODED_BYTES).build();

@@ -8,6 +8,7 @@ import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
 import org.pangrova.protocol.v2.DatasetScanPartitionsResult;
+import org.pangrova.protocol.v2.LanceSelectedStableRows;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 
 import java.util.Optional;
@@ -104,10 +105,26 @@ public final class NativeRetainedManifestScan {
             }
             LanceOssSelectedReadQualification.requireOriginalOwner(request.getOriginalOssSelectedOwner());
         }
-        if (request.getIncludeOriginalFields() && (qualifiedOss
+        if ((request.getIncludeOriginalFields() || request.hasDeleteSelection()) && (qualifiedOss
                 || original.exactRevisionScopeSha256().isEmpty() || !original.datasetUri().startsWith("s3://")
                 || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0)) {
-            throw new IllegalArgumentException("Original field observation requires the retained first S3 page");
+            throw new IllegalArgumentException("Original observation requires the retained first S3 page");
+        }
+        if (request.hasDeleteSelection()) {
+            var selection = request.getDeleteSelection();
+            var receipts = selection.getReceipts();
+            var eq = selection.getBigintEquality();
+            if (request.getIncludeOriginalFields() || !selection.getUnknownFields().asMap().isEmpty()
+                    || !(selection.getAllVisible() || (selection.hasBigintEquality()
+                        && eq.getUnknownFields().asMap().isEmpty()
+                        && eq.getFieldName().matches("[A-Za-z][A-Za-z0-9_]{0,1023}")))
+                    || !receipts.getManifest().equals(request.getRetainedManifest())
+                    || receipts.getPhysicalProjectionCount() != 0
+                    || receipts.getObjectsCount() != receipts.getCompleteDataObjects()
+                    || !receipts.getSelectedMembershipSha256().equals(receipts.getCompleteMembershipSha256())) {
+                throw new IllegalArgumentException("Stable row selection requires a complete bound predicate source");
+            }
+            NativeDatasetReadReceiptCodec.decodeSelection(receipts, original, Optional.empty());
         }
         if (original.exactRevisionScopeSha256().isEmpty()) {
             if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0) {
@@ -143,7 +160,8 @@ public final class NativeRetainedManifestScan {
 
     /** Retain the field allocation boundary only alongside its joined exact revision receipt. */
     @org.pangrova.common.api.annotation.Internal
-    public record Observation(long consumedBytes, Optional<NativeDatasetOriginalSchema> schema) {}
+    public record Observation(long consumedBytes, Optional<NativeDatasetOriginalSchema> schema,
+            Optional<LanceSelectedStableRows> selectedRows) {}
 
     /** Join the exact response, validating its requested field roster before returning any read credit. */
     @org.pangrova.common.api.annotation.Internal
@@ -152,6 +170,7 @@ public final class NativeRetainedManifestScan {
             if (!response.getSuccess()) throw new IllegalArgumentException("Manifest discovery did not succeed");
             var result = response.getPayload().unpack(DatasetScanPartitionsResult.class);
             var schema = originalSchema(request, result);
+            var rows = selectedRows(request, result);
             if (request.hasRetainedManifest() != result.hasRetainedManifest() || (request.hasRetainedManifest()
                     && (!request.getRetainedManifest().equals(result.getRetainedManifest())
                     || !request.getAcceptedSnapshot().equals(result.getAcceptedSnapshot())
@@ -164,7 +183,7 @@ public final class NativeRetainedManifestScan {
                 if (result.hasRetainedMetadataReadBytes()) {
                     throw new IllegalArgumentException("Ordinary manifest discovery has no retained byte receipt");
                 }
-                return new Observation(0, schema);
+                return new Observation(0, schema, rows);
             }
             long consumed = result.getRetainedMetadataReadBytes();
             if (!result.hasRetainedMetadataReadBytes()
@@ -172,10 +191,32 @@ public final class NativeRetainedManifestScan {
                     || consumed > request.getMetadataBudgetBytes()) {
                 throw new IllegalArgumentException("Manifest discovery lacks its actual bounded joined read receipt");
             }
-            return new Observation(consumed, schema);
+            return new Observation(consumed, schema, rows);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Native manifest discovery response is malformed", malformed);
         }
+    }
+
+    private static Optional<LanceSelectedStableRows> selectedRows(DatasetScanPartitionsRequest request,
+            DatasetScanPartitionsResult result) {
+        if (request.hasDeleteSelection() != result.hasSelectedRows()) {
+            throw new IllegalArgumentException("Missing or unsolicited stable row selection");
+        }
+        if (!result.hasSelectedRows()) return Optional.empty();
+        var selected = result.getSelectedRows();
+        long count = selected.getVisibleRows();
+        var ids = selected.getStableRowIdsList();
+        if (!request.hasRetainedManifest() || !selected.getUnknownFields().asMap().isEmpty()
+                || count < ids.size() || count > 4096
+                || (request.getDeleteSelection().getAllVisible() && ids.size() != count)) {
+            throw new IllegalArgumentException("Stable row selection differs from its bounded visible population");
+        }
+        for (int i = 1; i < ids.size(); i++) {
+            if (Long.compareUnsigned(ids.get(i - 1), ids.get(i)) >= 0) {
+                throw new IllegalArgumentException("Stable rows must be strictly ordered by unsigned identity");
+            }
+        }
+        return Optional.of(selected);
     }
 
     private static Optional<NativeDatasetOriginalSchema> originalSchema(DatasetScanPartitionsRequest request,

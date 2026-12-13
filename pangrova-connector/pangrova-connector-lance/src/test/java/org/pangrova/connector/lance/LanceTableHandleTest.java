@@ -1,6 +1,7 @@
 package org.pangrova.connector.lance;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.types.enums.PangrovaType;
 
@@ -11,6 +12,22 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceTableHandleTest {
+    @Test
+    void onlyAnOrdinaryPublishedS3TablePlansStableSelection() {
+        var id = LanceColumn.from(new org.pangrova.connector.api.metadata.table.ConnectorTableMetadata.Column(
+                "id", PangrovaType.BIGINT));
+        var name = new SchemaTableName("db", "items");
+        var original = new LanceTableHandle("catalog", "tenant", name, "table-id", "s3://bucket/items",
+                List.of(id), Map.of(), new byte[32], 1, 2, 5);
+        var empty = new LanceTableHandle("catalog", "tenant", name, "table-id", "s3://bucket/items",
+                List.of(id), Map.of(), new byte[32], 0, 1, 0);
+        var local = new LanceTableHandle("catalog", "tenant", name, "table-id", "file:///warehouse/items",
+                List.of(id), Map.of(), new byte[32], 1, 2, 5);
+        assertThat(original.plannedDeleteMode()).isEqualTo(DeleteMutationMode.STABLE_ROWS);
+        assertThat(empty.plannedDeleteMode()).isEqualTo(DeleteMutationMode.COPY_ON_WRITE);
+        assertThat(local.plannedDeleteMode()).isEqualTo(DeleteMutationMode.COPY_ON_WRITE);
+    }
+
     @Test
     void capabilitiesAdvertiseWriteAndDeleteSupport() {
         assertThat(LanceTableHandle.CAPABILITIES.supportsWrite()).isTrue();

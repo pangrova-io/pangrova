@@ -246,6 +246,8 @@ message DatasetScanPartitionsRequest {
   bool include_original_fields = 14;
   // Separately qualified exact retained partition enumeration; never a Blob permit.
   LanceOssSelectedPartitionPlanOwner original_oss_selected_owner = 15;
+  // Bounded read-only selection before a separate durable mutation issuance.
+  LanceDeleteSelection delete_selection = 16;
 }
 
 message DatasetScanPartitionsResult {
@@ -267,6 +269,26 @@ message DatasetScanPartitionsResult {
   // Present only for a non-reusable SDK allocator with an available next ID.
   // This observation is checked again on the same exact base during ADD.
   optional int32 next_field_id = 12;
+  LanceSelectedStableRows selected_rows = 13;
+}
+
+message LanceDeleteSelection {
+  LancePartitionReadReceipts receipts = 1;
+  oneof predicate {
+    bool all_visible = 2;
+    LanceBigintEquality bigint_equality = 3;
+  }
+}
+
+message LanceBigintEquality {
+  string field_name = 1;
+  sint64 value = 2;
+}
+
+// The IDs are logical, unsigned, unique and sorted. No physical offsets are exposed.
+message LanceSelectedStableRows {
+  uint64 visible_rows = 1;
+  repeated uint64 stable_row_ids = 2;
 }
 
 // A format-owned field identity, never a SQL declaration ordinal.

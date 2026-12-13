@@ -30,6 +30,9 @@ import org.pangrova.protocol.v2.LanceBlobSelection;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.StableRowDelete;
+import org.pangrova.protocol.v2.LanceDeleteSelection;
+import org.pangrova.protocol.v2.LanceSelectedStableRows;
 import org.pangrova.protocol.catalog.SourceSchemaMutationAuthority;
 import org.pangrova.protocol.catalog.SourceRowDeletionAuthority;
 import org.pangrova.protocol.catalog.SourceRealtimeEventInitializationAuthority;
@@ -823,7 +826,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var lease = mutationLease(query, query.queryId());
-            var producer = schemaProducer();
+            var producer = mutationProducer();
             var observed = scan(session, snapshot, OptionalLong.empty(), 1, budget, Optional.of(producer));
             currentOriginalReadWorker(producer);
             lease.requireCurrent().run();
@@ -831,7 +834,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
-    private WorkerInfo schemaProducer() {
+    private WorkerInfo mutationProducer() {
         var workers = dependencies.workers().get().stream()
                 .filter(worker -> worker.healthState() == HealthState.ACTIVE
                         && worker.workerExecutionIdentity() != null).toList();
@@ -843,11 +846,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     private record ScanObservation(org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
-            Optional<NativeDatasetOriginalSchema> schema) {}
+            Optional<NativeDatasetOriginalSchema> schema, Optional<LanceSelectedStableRows> rows) {}
 
     private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
             java.util.OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
             Optional<WorkerInfo> originalFieldObserver) {
+        return scan(session, snapshot, afterPartitionId, pageSize, budget, originalFieldObserver, Optional.empty());
+    }
+
+    private ScanObservation scan(ConnectorSession session, AcceptedSourceSnapshot snapshot,
+            OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget,
+            Optional<WorkerInfo> observer, Optional<LanceDeleteSelection> selection) {
         long version = snapshot.version();
         byte[] schemaFingerprint = snapshot.schemaSha256();
         if (!security(session).getTenantId().equals(snapshot.tenant())) {
@@ -865,9 +874,10 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         .setDigest(ByteString.copyFrom(schemaFingerprint)))
                 .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
                 .setPageSize(pageSize).setHasCursor(afterPartitionId.isPresent())
-                .setIncludeOriginalFields(originalFieldObserver.isPresent());
+                .setIncludeOriginalFields(observer.isPresent() && selection.isEmpty());
+        selection.ifPresent(request::setDeleteSelection);
         afterPartitionId.ifPresent(request::setAfterPartitionId);
-        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, originalFieldObserver);
+        return executeScan(snapshot, afterPartitionId, pageSize, budget, binding, request, observer);
     }
 
     private ScanObservation executeScan(
@@ -904,7 +914,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             // physical read credit. Failed or uncertain calls retain their grant.
             if (grant != 0) budget.encodedMetadata().refund(Math.toIntExact(grant - observation.consumedBytes()));
             budget.check(0);
-            return new ScanObservation(page, observation.schema());
+            return new ScanObservation(page, observation.schema(), observation.selectedRows());
         } finally {
             if (!entered && grant != 0) budget.encodedMetadata().refund(grant);
         }
@@ -2324,7 +2334,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     issued.invocation().workerEndpoint(), authorizationScope);
         }
         return authority.issueSchemaMutation(change, schemaEvolutionRequest(session, change, intent),
-                workerEndpoint(schemaProducer()).toString(), authorizationScope);
+                workerEndpoint(mutationProducer()).toString(), authorizationScope);
     }
 
     @Override
@@ -2614,90 +2624,78 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @Override
-    public Optional<SourceSnapshot> resumeRowDeletion(ConnectorSession session, SourceSnapshot originalBase,
-            byte[] originalAuthorizationScope) {
+    public StableRowDelete.Completion deleteStableRows(ConnectorSession session, SourceSnapshot base,
+            StableRowDelete predicate, org.pangrova.connector.api.commit.WriteAuthorizationReceipt receipt,
+            java.util.function.LongFunction<org.pangrova.connector.api.metadata.SourceTableState> target) {
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var principal = security(session);
-            if (!principal.getTenantId().equals(originalBase.table().key().tenant())) {
-                throw new IllegalArgumentException("Row recovery differs from its admitted execution");
+            var table = base.table().key().table();
+            if (!principal.getTenantId().equals(base.table().key().tenant())
+                    || !receipt.declaration().table().equals(new QualifiedTableName(
+                            catalog.name(), table.schema(), table.table()))
+                    || !base.reference().datasetUri().startsWith("s3://")
+                    || base.reference().exactRevisionScopeSha256().isEmpty()) {
+                throw new IllegalArgumentException("Stable DELETE differs from its original admitted table");
             }
             var authority = rowMutationAuthority.orElseThrow();
-            var recovered = authority.reopenRowDeletionIntent(query.queryId(), originalBase,
-                    principal.getPrincipal(), originalAuthorizationScope);
-            if (recovered.isEmpty()) return Optional.empty();
-            var intent = recovered.orElseThrow();
-            var original = authority.reopenRowDeletion(intent).orElseThrow();
-            if (original.firstDispatch() || !principal.equals(original.request().getSecurity())) {
-                throw new IllegalStateException("Row recovery lacks the original durable request");
+            var storage = mutationStorage.orElseThrow();
+            var sources = readReceiptAuthority.orElseThrow();
+            var lease = mutationLease(query, query.queryId());
+            var scope = receipt.authorizationScope();
+            // PostgreSQL validates the original SELECT + DELETE scope before reading any data.
+            var recovered = authority.reopenRowDeletionIntent(query.queryId(), base, principal.getPrincipal(), scope);
+            SourceRowDeletionIntent deletion;
+            SourceRowDeletionAuthority.Issued issued;
+            if (recovered.isPresent()) {
+                deletion = recovered.orElseThrow();
+                issued = authority.reopenRowDeletion(deletion).orElseThrow();
+                if (issued.firstDispatch() || !principal.equals(issued.request().getSecurity())
+                        || issued.joined().isEmpty()) {
+                    throw new IllegalStateException("Original row preparation outcome unknown; no redispatch");
+                }
+            } else {
+                var producer = mutationProducer();
+                var selection = selection(predicate).setReceipts(
+                        NativeDatasetMutationCodec.completeReceipts(base.reference(), sources)).build();
+                lease.requireCurrent().run();
+                var rows = scan(session, base.reference(), OptionalLong.empty(), 1, SplitPlanningBudget.standard(),
+                        Optional.of(producer), Optional.of(selection)).rows().orElseThrow();
+                currentOriginalReadWorker(producer);
+                lease.requireCurrent().run();
+                if (rows.getVisibleRows() != base.table().rows()) {
+                    throw new IllegalStateException("Stable DELETE observed another row population");
+                }
+                var endpoint = workerEndpoint(producer);
+                if (rows.getStableRowIdsCount() == 0) {
+                    return new StableRowDelete.Completion(endpoint.getHost(), query.queryId(), base);
+                }
+                deletion = new SourceRowDeletionIntent(query.queryId(), base,
+                        target.apply(rows.getVisibleRows() - rows.getStableRowIdsCount()), rows.getStableRowIdsList());
+                var request = rowDeleteRequest(session, base.reference(), newMutationIdentity(), deletion.stableRowIds());
+                issued = authority.issueRowDeletion(deletion, request, endpoint.toString(), scope);
             }
-            if (original.joined().isEmpty()) {
-                throw new IllegalStateException("Original row preparation outcome is unknown; no redispatch");
-            }
-            var dispatcher = new RowMutationDispatcher(authority, readReceiptAuthority.orElseThrow(), client);
-            return Optional.of(mutationStorage.orElseThrow().execute(catalog, originalBase.reference(),
-                    (accessor, location) -> dispatcher.complete(intent, original, accessor, location,
-                            () -> mutationLease(query, intent.executionId()), this::independentObservationEndpoint)));
-        } catch (java.io.IOException failure) {
-            throw new NativeDatasetControlRpcException("Row mutation recovery is unconfirmed", failure);
-        }
-    }
-
-    /** Private hosted row publication; no connector or public SQL admission is registered here. */
-    SourceSnapshot publishPrivateRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
-            byte[] originalAuthorizationScope) {
-        var query = session.getQueryAuthority().orElseThrow();
-        try (var ignored = query.enterOperation()) {
-            if (!query.queryId().equals(deletion.executionId())
-                    || !security(session).getTenantId().equals(deletion.base().table().key().tenant())) {
-                throw new IllegalArgumentException("Row mutation differs from its admitted execution");
-            }
-            var authority = rowMutationAuthority.orElseThrow();
-            var original = authority.reopenRowDeletion(deletion);
-            var identity = original.map(issued -> issued.request().getSource().getIntent())
-                    .orElseGet(WorkerNativeDatasetControl::newMutationIdentity);
-            return mutationStorage.orElseThrow().execute(catalog, deletion.base().reference(),
-                    (accessor, location) -> executeRowDeletion(session, deletion, identity,
-                            originalAuthorizationScope, location, accessor));
+            var dispatcher = new RowMutationDispatcher(authority, sources, client);
+            var published = storage.execute(catalog, base.reference(),
+                    (accessor, location) -> dispatcher.complete(deletion, issued, accessor, location,
+                            () -> mutationLease(query, deletion.executionId()), this::independentObservationEndpoint));
+            return new StableRowDelete.Completion(URI.create(issued.invocation().workerEndpoint()).getHost(),
+                    issued.invocation().invocationId(), published);
         } catch (java.io.IOException failure) {
             throw new NativeDatasetControlRpcException("Row mutation publication is unconfirmed", failure);
         }
     }
 
-    SourceRowDeletionAuthority.Issued issueRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
-            LanceMutationIntent intent, byte[] authorizationScope) {
-        var query = session.getQueryAuthority().orElseThrow(() ->
-                new IllegalStateException("Row mutation requires the admitted query owner"));
-        if (query.isClosed() || !query.queryId().equals(deletion.executionId())
-                || !security(session).getTenantId().equals(deletion.base().table().key().tenant())) {
-            throw new IllegalStateException("Row mutation query owner differs from its original execution");
+    private static LanceDeleteSelection.Builder selection(StableRowDelete predicate) {
+        if (predicate instanceof StableRowDelete.AllVisible) {
+            return LanceDeleteSelection.newBuilder().setAllVisible(true);
         }
-        var authority = rowMutationAuthority.orElseThrow();
-        var existing = authority.reopenRowDeletion(deletion);
-        if (existing.isPresent()) {
-            var issued = existing.orElseThrow();
-            if (!issued.request().getSource().getIntent().equals(intent)
-                    || !security(session).equals(issued.request().getSecurity())) {
-                throw new IllegalArgumentException("Row mutation retry differs from original request");
-            }
-            return issued;
+        if (predicate instanceof StableRowDelete.BigintEquality eq) {
+            return LanceDeleteSelection.newBuilder().setBigintEquality(
+                    org.pangrova.protocol.v2.LanceBigintEquality.newBuilder()
+                            .setFieldName(eq.field()).setValue(eq.value()));
         }
-        return authority.issueRowDeletion(deletion,
-                rowDeleteRequest(session, deletion.base().reference(), intent, deletion.stableRowIds()),
-                endpoint().toString(), authorizationScope);
-    }
-
-    SourceSnapshot executeRowDeletion(ConnectorSession session, SourceRowDeletionIntent deletion,
-            LanceMutationIntent identity, byte[] authorizationScope,
-            ObjectLocation location, ObjectStoreAccessor storage) throws java.io.IOException {
-        var query = session.getQueryAuthority().orElseThrow();
-        try (var ignored = query.enterOperation()) {
-            var authority = rowMutationAuthority.orElseThrow();
-            var original = issueRowDeletion(session, deletion, identity, authorizationScope);
-            var dispatcher = new RowMutationDispatcher(authority, readReceiptAuthority.orElseThrow(), client);
-            return dispatcher.complete(deletion, original, storage, location,
-                    () -> mutationLease(query, deletion.executionId()), this::independentObservationEndpoint);
-        }
+        throw new IllegalArgumentException("Stable DELETE requires a protected predicate");
     }
 
     private SourceMutationLease mutationLease(

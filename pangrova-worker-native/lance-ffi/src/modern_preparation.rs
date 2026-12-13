@@ -1913,6 +1913,14 @@ mod tests {
                 dataset_root: root.clone(), bases: HashMap::new(), objects,
             }, 5, BUDGET as u64, BUDGET).await.unwrap();
             session.require_complete_mutation_scope().unwrap();
+            assert_eq!(session.select_delete_rows(None).await.unwrap(), (5, vec![0, 1, 2, 3, 4]));
+            // Winner file order is independent of SQL insertion order.
+            for key in [10, 20, 30, 40, 50] {
+                assert_eq!(session.select_delete_rows(Some(("id", key))).await.unwrap(),
+                    (5, vec![before[&key].0]));
+            }
+            assert_eq!(session.select_delete_rows(Some(("id", 3))).await.unwrap(), (5, vec![]));
+            assert!(session.select_delete_rows(Some(("not_a_column", 10))).await.is_err());
             let intent = format!("{:x}", Sha256::digest(b"delete-three"));
             let frozen = session.prepare_row_delete(&selected, &intent, uuid::Uuid::new_v4(),
                     original.timestamp_nanos + 1).await.unwrap()

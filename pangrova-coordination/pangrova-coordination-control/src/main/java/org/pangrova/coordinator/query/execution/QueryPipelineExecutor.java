@@ -1,6 +1,5 @@
 package org.pangrova.coordinator.query.execution;
 
-import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.security.api.authorization.TableReadPolicySource;
@@ -569,8 +568,7 @@ final class QueryPipelineExecutor {
 
     private static boolean matchedDelete(PlannedQuery plan) {
         return plan.dmlWriteTarget().filter(target -> target.operation()
-                == org.pangrova.planner.enums.PlannedDmlOperation.DELETE).map(target -> target.deleteMutationMode()
-                == DeleteMutationMode.MATCHED_ROWS)
+                == org.pangrova.planner.enums.PlannedDmlOperation.DELETE).map(target -> target.deleteMutationMode().selectsMatches())
                 .orElse(false);
     }
 

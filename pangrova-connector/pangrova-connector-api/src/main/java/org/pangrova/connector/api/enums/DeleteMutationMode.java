@@ -6,5 +6,11 @@ import org.pangrova.common.api.annotation.Experimental;
 @Experimental
 public enum DeleteMutationMode {
     COPY_ON_WRITE,
-    MATCHED_ROWS
+    MATCHED_ROWS,
+    /** The protected predicate is evaluated by the exact snapshot reader before publication. */
+    STABLE_ROWS;
+
+    public boolean selectsMatches() {
+        return this == MATCHED_ROWS || this == STABLE_ROWS;
+    }
 }

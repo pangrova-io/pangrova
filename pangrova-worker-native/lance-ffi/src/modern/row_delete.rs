@@ -20,6 +20,43 @@ pub(super) const MAX_AFFECTED_FRAGMENTS: usize = 256;
 pub(super) const MAX_INLINE_BYTES: usize = 64 * 1024;
 
 impl SnapshotReadSession {
+    /// Evaluate the admitted SQL predicate only against the accepted snapshot.
+    /// The projection preserves ID order across fragments and missing nullable fields.
+    #[cfg(feature = "official-candidate")]
+    pub(crate) async fn select_delete_rows(
+        &self, equality: Option<(&str, i64)>,
+    ) -> Result<(u64, Vec<u64>)> {
+        use arrow_array::{Array, Int64Array};
+        self.require_complete_mutation_scope()?;
+        self.manifest_object.verify().await?;
+        let (scope, live) = crate::row_lineage::StableRowScope::indexed_rows(
+            self.membership.id().to_owned(), &self.manifest, &self.objects,
+            self.row_budget.min(MAX_SELECTED_ROWS as u64), self.metadata_budget,
+        ).await?;
+        let mut ids: Vec<_> = live.into_iter().collect();
+        ids.sort_unstable();
+        if let Some((name, value)) = equality {
+            let field = self.manifest.schema.fields.iter().find(|field| field.name == name)
+                .ok_or_else(|| invalid("Unknown stable row selection field"))?;
+            if field.data_type() != arrow_schema::DataType::Int64 {
+                return Err(invalid("Stable row equality requires a BIGINT field"));
+            }
+            if !ids.is_empty() {
+                let rows = ids.iter().map(|id| scope.resolve(*id)).collect::<Result<Vec<_>>>()?;
+                let batch = crate::schema_projection::read_visible_projection(
+                    &self.manifest, &self.objects, &rows, &[name], self.metadata_budget, self.decoded_budget,
+                ).await?;
+                let values = batch.column(0).as_any().downcast_ref::<Int64Array>()
+                    .filter(|array| array.len() == ids.len())
+                    .ok_or_else(|| invalid("Stable row projection differs from the requested BIGINT field"))?;
+                ids = ids.into_iter().zip(values.iter()).filter_map(|(id, actual)| {
+                    (actual == Some(value)).then_some(id)
+                }).collect();
+            }
+        }
+        Ok((scope.visible_rows(), ids))
+    }
+
     /// The stable IDs are query results from the accepted snapshot, not a
     /// caller-supplied list of fragment IDs or physical offsets. Return
     /// original transaction bytes for the catalog to persist and publish.

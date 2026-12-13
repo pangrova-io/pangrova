@@ -1,7 +1,6 @@
 package org.pangrova.planner.substrait;
 
 import org.pangrova.planner.substrait.enums.OriginalMergeAction;
-import org.pangrova.connector.api.enums.DeleteMutationMode;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import org.pangrova.planner.exception.SubstraitConversionException;
 
@@ -77,7 +76,7 @@ final class DmlOperationConverter {
         if (filterCandidate instanceof LogicalProject project) {
             filterCandidate = project.getInput();
         }
-        if (PlanTable.deleteMutationMode(modify) == DeleteMutationMode.MATCHED_ROWS) {
+        if (PlanTable.deleteMutationMode(modify).selectsMatches()) {
             // Security mutations retain the physical row and apply masks only to expressions/predicates.
             // Do not invert a matched-row DELETE or project only a key; SDK receives full old rows.
             if (!filterCandidate.getRowType().getFieldNames().equals(PlanTable.require(modify).getRowType()

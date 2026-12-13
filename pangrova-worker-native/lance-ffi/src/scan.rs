@@ -71,10 +71,14 @@ pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<
         return Err("Dataset scan differs from its accepted identity, deployment or schema".into());
     }
     let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
-    if request.include_original_fields && (reference.exact_revision_scope_sha256.is_empty()
+    if request.include_original_fields && request.delete_selection.is_some() {
+        return Err("Row selection cannot request a separate schema observation".into());
+    }
+    if (request.include_original_fields || request.delete_selection.is_some())
+        && (reference.exact_revision_scope_sha256.is_empty()
         || !request.dataset_uri.starts_with("s3://") || request.page_size != 1
         || request.has_cursor || request.after_partition_id != 0) {
-        return Err("Original field observation requires the retained first S3 manifest page".into());
+        return Err("Original schema or row selection requires the retained first S3 manifest page".into());
     }
     if !reference.exact_revision_scope_sha256.is_empty() {
         if request.retained_manifest.is_none() || !(1..=8 * 1024 * 1024).contains(&request.metadata_budget_bytes)
@@ -105,20 +109,24 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
     let source = joined_source(storage, reference, request.deadline_epoch_ms, request.metadata_budget_bytes, task.clone())?;
     let result = async {
         let input = manifest_input(&source, reference, receipt).await?;
-        if request.include_original_fields {
+        if let Some(selection) = request.delete_selection.as_ref() {
+            let (page, rows) = select_rows(&source, input, receipt, selection, request.metadata_budget_bytes).await?;
+            Ok((page, Vec::new(), None, Some(rows)))
+        } else if request.include_original_fields {
             SnapshotReadSession::retained_partition_page_with_fields(input, request.metadata_budget_bytes)
-                .await.map_err(|error| error.to_string())
+                .await.map(|(page, fields, next)| (page, fields, next, None))
+                .map_err(|error| error.to_string())
         } else {
             SnapshotReadSession::retained_partition_page(input, request.has_cursor.then_some(request.after_partition_id),
                 request.page_size as usize, request.metadata_budget_bytes).await
-                .map(|page| (page, Vec::new(), None)).map_err(|error| error.to_string())
+                .map(|page| (page, Vec::new(), None, None)).map_err(|error| error.to_string())
         }
     }.await;
     // Never drop a timed-out future around this owner. Join entered provider
     // calls before returning metadata, even on a failed/expired request.
     task.close().await.map_err(|error| error.to_string())?;
     remaining_commit_time(request.deadline_epoch_ms)?;
-    let (page, original_fields, next_field_id) = result?;
+    let (page, original_fields, next_field_id, selected_rows) = result?;
     let consumed = request.metadata_budget_bytes.checked_sub(source.remaining_read_bytes())
         .filter(|bytes| *bytes >= reference.size_bytes)
         .ok_or("Joined retained manifest read did not account for its complete original bytes")?;
@@ -135,12 +143,59 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
         accepted_snapshot: Some(reference.clone()), retained_manifest: Some(receipt.clone()),
         retained_metadata_read_bytes: Some(consumed),
-        next_field_id,
+        next_field_id, selected_rows,
         original_fields: original_fields.into_iter().map(|field|
             crate::canonical::pangrova::protocol::v2::LanceOriginalSourceField {
                 field_id: Some(field.field_id), name: field.name,
             }).collect(),
     }.encode_to_vec())
+}
+
+/// One bounded selection over the complete immutable receipt set. The same joined
+/// owner charges the manifest, data and deletion reads to one provider grant.
+#[cfg(feature = "official-candidate")]
+async fn select_rows(
+    source: &crate::modern_retained_source::RetainedSource<'_>,
+    mut input: crate::modern_read::SnapshotReadInput,
+    manifest: &crate::canonical::pangrova::protocol::v2::LanceReadObjectReceipt,
+    selection: &crate::canonical::pangrova::protocol::v2::LanceDeleteSelection,
+    budget: u64,
+) -> Result<(crate::modern_read::ManifestPartitionPage,
+    crate::canonical::pangrova::protocol::v2::LanceSelectedStableRows), String> {
+    use crate::{
+        canonical::pangrova::protocol::v2::{lance_delete_selection::Predicate, LanceSelectedStableRows},
+        modern_read::{MAX_PARTITION_REQUIREMENTS, MAX_PARTITION_REQUIREMENT_BYTES, SnapshotReadSession},
+        modern_retained_source::digest32,
+    };
+    let predicate = match selection.predicate.as_ref() {
+        Some(Predicate::AllVisible(true)) => None,
+        Some(Predicate::BigintEquality(eq)) if !eq.field_name.is_empty() && eq.field_name.len() <= 1024 =>
+            Some((eq.field_name.as_str(), eq.value)),
+        _ => return Err("Row selection requires an explicit bounded predicate".into()),
+    };
+    let receipts = selection.receipts.as_ref().ok_or("Missing original row selection receipts")?;
+    if receipts.manifest.as_ref() != Some(manifest)
+        || receipts.objects.len() > MAX_PARTITION_REQUIREMENTS
+        || receipts.complete_data_objects != receipts.objects.len() as u64
+        || !receipts.physical_projection.is_empty()
+        || digest32(receipts.selected_membership_sha256.as_ref())? != digest32(receipts.complete_membership_sha256.as_ref())?
+    {
+        return Err("Row selection requires its complete accepted source".into());
+    }
+    let mut paths = MAX_PARTITION_REQUIREMENT_BYTES;
+    for receipt in &receipts.objects {
+        paths = paths.checked_sub(receipt.relative_path.len()).ok_or("Row selection exceeds path budget")?;
+        let object = source.open(receipt).await?;
+        if object.location() == input.manifest.location()
+            || input.objects.insert((None, object.location().clone()), object).is_some()
+        {
+            return Err("Row selection repeats a physical receipt".into());
+        }
+    }
+    let session = SnapshotReadSession::open(input, 4096, budget, 8 << 20).await.map_err(|e| e.to_string())?;
+    let (visible_rows, stable_row_ids) = session.select_delete_rows(predicate).await.map_err(|e| e.to_string())?;
+    let page = session.partition_page(None, 1).map_err(|e| e.to_string())?;
+    Ok((page, LanceSelectedStableRows { visible_rows, stable_row_ids }))
 }
 
 async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Vec<u8>, String> {
@@ -203,7 +258,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         accepted_snapshot: Some(reference.clone()),
         retained_manifest: None,
         retained_metadata_read_bytes: None,
-        original_fields: Vec::new(), next_field_id: None,
+        original_fields: Vec::new(), next_field_id: None, selected_rows: None,
     }
     .encode_to_vec())
 }

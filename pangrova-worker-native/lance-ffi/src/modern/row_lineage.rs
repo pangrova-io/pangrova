@@ -361,6 +361,19 @@ impl StableRowScope {
         row_budget: u64,
         metadata_budget: u64,
     ) -> Result<Self> {
+        Self::indexed_rows(snapshot, manifest, objects, row_budget, metadata_budget)
+            .await.map(|(scope, _)| scope)
+    }
+
+    /// Use the same live population that was checked for duplicates and tombstones
+    /// during index construction. Callers cannot synthesize IDs from physical slots.
+    pub(crate) async fn indexed_rows(
+        snapshot: String,
+        manifest: &Manifest,
+        objects: &AcceptedObjects,
+        row_budget: u64,
+        metadata_budget: u64,
+    ) -> Result<(Self, HashSet<u64>)> {
         objects.require_manifest(manifest)?;
         if snapshot.is_empty()
             || !manifest.uses_stable_row_ids()
@@ -492,13 +505,13 @@ impl StableRowScope {
                 "Live row index count differs from accepted deletion visibility",
             ));
         }
-        Ok(Self {
+        Ok((Self {
             authority: objects.authority.clone(),
             snapshot,
             index: RowIdIndex::new(&indices)?,
             versions,
             visible_rows,
-        })
+        }, live_ids))
     }
 
     pub(crate) fn resolve(&self, stable_id: u64) -> Result<SnapshotRow> {

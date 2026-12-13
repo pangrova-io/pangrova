@@ -141,10 +141,11 @@ public interface NativeDatasetControlPlane {
     NativeWritePreparation prepareWrite(ConnectorSession session, ConnectorOutputTableHandle output,
             List<byte[]> fragments, DistributedWriteCommitContext context, SourcePublicationReservation reservation);
 
-    /** Recover an already persisted protected row deletion; this cannot create a selection or a new intent. */
-    default Optional<SourceSnapshot> resumeRowDeletion(ConnectorSession session, SourceSnapshot originalBase,
-            byte[] originalAuthorizationScope) {
-        return Optional.empty();
+    /** Select once against the held original snapshot. Construct the format target only for a nonempty result. */
+    default StableRowDelete.Completion deleteStableRows(ConnectorSession session, SourceSnapshot base,
+            StableRowDelete predicate, org.pangrova.connector.api.commit.WriteAuthorizationReceipt authority,
+            java.util.function.LongFunction<SourceTableState> targetForRemainingRows) {
+        throw new UnsupportedOperationException("Stable-row DELETE requires the original Native mutation host");
     }
 
     /**

@@ -37,6 +37,40 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
+    static void verifyDeletion(DataSource database, String catalog, long before, S3Client s3, Path parent)
+            throws Exception {
+        assertThat(before).isOne();
+        // Java SDK 0.39 cannot decode Lance 15's inline deletion flag (524288).
+        // Export unchanged SDK inputs for the independent Rust SDK consumer.
+        String destination = System.getenv("PANGROVA_LANCE_DELETE_ORACLE_ROOT");
+        var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
+        for (long version = before; version <= before + 3; version++) {
+            var root = Files.createDirectory(output.resolve(Long.toString(version)));
+            copySnapshot(database, catalog, version, s3, root);
+        }
+        // Independently check the original stable identities through the Java SDK as well.
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, output.resolve("1").toString(),
+                        new ReadOptions.Builder().setVersion(1).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of("id"))
+                        .withRowId(true).batchSize(2).build());
+                var batches = scan.scanBatches()) {
+            var keys = new java.util.HashMap<Long, Long>();
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                var ids = (org.apache.arrow.vector.UInt8Vector) batch.getVector("_rowid");
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    long key = (long) batch.getVector("id").getObject(row);
+                    assertThat(ids.isNull(row)).isFalse();
+                    assertThat(keys.put(key, ids.get(row))).isNull();
+                }
+            }
+            assertThat(keys.keySet()).containsExactlyInAnyOrder(101L, 205L, 303L, 409L);
+            assertThat(keys.values()).doesNotHaveDuplicates();
+        }
+        verifyTransactions(database, catalog, before, s3);
+    }
+
     private static void verifyTransactions(DataSource database, String catalog, long before, S3Client s3)
             throws Exception {
         try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
