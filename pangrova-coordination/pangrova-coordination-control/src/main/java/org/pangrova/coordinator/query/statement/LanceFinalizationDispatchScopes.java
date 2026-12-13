@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
@@ -8,6 +9,8 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.time.Clock;
 import java.util.Objects;
+import java.util.Optional;
+import java.util.function.LongFunction;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Semaphore;
 
@@ -15,12 +18,47 @@ import java.util.concurrent.Semaphore;
 @Internal
 final class LanceFinalizationDispatchScopes {
     record Original(LanceCompactionAuthority authority, FinalizationDispatch dispatch,
-            TaskAdmissionSealRequest seal, Runnable requireCurrent) {
+            TaskAdmissionSealRequest seal, Runnable requireCurrent, ReceiptPages receipts) {
         Original {
             Objects.requireNonNull(authority);
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(seal);
             Objects.requireNonNull(requireCurrent);
+            Objects.requireNonNull(receipts);
+        }
+    }
+
+    /** One forward traversal per dispatch, with only the most recent reply retained for retries. */
+    static final class ReceiptPages {
+        private final LongFunction<Optional<Settlement>> next;
+        private long lastOrdinal = -1;
+        private Optional<Settlement> last = Optional.empty();
+        private boolean failed;
+
+        ReceiptPages(LongFunction<Optional<Settlement>> next) {
+            this.next = Objects.requireNonNull(next);
+        }
+
+        synchronized Optional<Settlement> read(long ordinal, Runnable requireActive) {
+            requireActive.run();
+            if (failed) throw new IllegalStateException("Compaction receipt dispatch cannot be resumed");
+            if (ordinal < 0) throw new IllegalArgumentException("Compaction receipt ordinal must be nonnegative");
+            if (ordinal == lastOrdinal) return last;
+            if (lastOrdinal == Long.MAX_VALUE || ordinal != lastOrdinal + 1
+                    || (lastOrdinal >= 0 && last.isEmpty())) {
+                throw new IllegalArgumentException("Compaction receipts must be read in order");
+            }
+            try {
+                var page = Objects.requireNonNull(next.apply(ordinal));
+                requireActive.run();
+                lastOrdinal = ordinal;
+                last = page;
+                return page;
+            } catch (RuntimeException | Error failure) {
+                failed = true;
+                last = Optional.empty();
+                throw failure;
+            }
         }
     }
 

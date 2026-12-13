@@ -9,6 +9,7 @@ import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -78,6 +79,41 @@ class LanceFinalizationSequenceTest {
     private static final String REQUEST = "e".repeat(64);
     private static final long MIB = 1024 * 1024;
     private static final UUID RUN = new UUID(0, 21);
+
+    @Test
+    void originalDispatchRetainsOnlyOneReceiptPageAndRechecksTheFenceOnRetry() {
+        var fixture = new Fixture(false, false);
+        var emptyPlan = fixture.producer.admission().plan();
+        var page = new CompactionMaintenance.Settlement(
+                new CompactionPlanPage(CompactionPlanPage.Cursor.start(emptyPlan), List.of(), Optional.empty()),
+                List.of());
+        var calls = new ArrayList<Long>();
+        var stream = new LanceFinalizationDispatchScopes.ReceiptPages(ordinal -> {
+            calls.add(ordinal);
+            return ordinal == 0 ? Optional.of(page) : Optional.empty();
+        });
+        Runnable current = () -> {};
+        assertThatThrownBy(() -> stream.read(1, current)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(stream.read(0, current)).contains(page);
+        assertThat(stream.read(0, current)).contains(page);
+        assertThatThrownBy(() -> stream.read(0, () -> { throw new IllegalStateException("superseded"); }))
+                .hasMessage("superseded");
+        assertThat(stream.read(1, current)).isEmpty();
+        assertThat(stream.read(1, current)).isEmpty();
+        assertThatThrownBy(() -> stream.read(0, current)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> stream.read(2, current)).isInstanceOf(IllegalArgumentException.class);
+        assertThat(calls).containsExactly(0L, 1L);
+    }
+
+    @Test
+    void receiptDispatchDoesNotDeliverOrRetryPageAfterLateFenceLoss() {
+        var checks = new AtomicInteger();
+        var stream = new LanceFinalizationDispatchScopes.ReceiptPages(ordinal -> Optional.empty());
+        assertThatThrownBy(() -> stream.read(0, () -> {
+            if (checks.incrementAndGet() == 2) throw new IllegalStateException("expired");
+        })).hasMessage("expired");
+        assertThatThrownBy(() -> stream.read(0, () -> {})).hasMessageContaining("cannot be resumed");
+    }
 
     @Test
     void producerJoinsBeforeObservationAndTheCatalogOwnsTheObserverJoin() throws Exception {

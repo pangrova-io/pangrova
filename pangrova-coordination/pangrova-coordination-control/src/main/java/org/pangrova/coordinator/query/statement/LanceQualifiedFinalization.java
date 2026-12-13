@@ -62,14 +62,17 @@ public final class LanceQualifiedFinalization {
         var opened = originalForWorker(peer, locator);
         var dispatch = opened.scope().dispatch();
         var invocation = opened.invocation().invocation();
-        locator.requireOriginal(dispatch.lease().role(), invocation);
-        if (!dispatch.privateEndpoint().toString().equals(invocation.workerEndpoint())) {
-            throw new IllegalStateException("Original Lance finalization endpoint differs from durable issuance");
-        }
         return org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened.from(locator,
                 dispatch.request().tenant(), dispatch.request().catalog(),
                 new org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.RoleInput(
                         dispatch.lease(), invocation));
+    }
+
+    /** Reads an original settlement page inside its assigned live Worker dispatch. */
+    public Optional<CompactionMaintenance.Settlement> readOriginalSettlement(IssuedCompactionStages.Peer peer,
+            LanceCompactionFinalCommand locator, long ordinal) throws IOException {
+        var original = originalForWorker(peer, locator).scope();
+        return original.receipts().read(ordinal, () -> scopes.requireActive(locator, original));
     }
 
     private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,
@@ -84,20 +87,25 @@ public final class LanceQualifiedFinalization {
         }
         var invocation = original.authority().reopenFinalization(
                 original.dispatch(), locator, peer.id(), peer.identity());
+        locator.requireOriginal(original.dispatch().lease().role(), invocation.invocation());
+        if (!original.dispatch().privateEndpoint().toString().equals(invocation.invocation().workerEndpoint())) {
+            throw new IllegalStateException("Original Lance finalization endpoint differs from durable issuance");
+        }
         scopes.requireActive(locator, original);
         return new ReopenedWorkerScope(original, invocation);
     }
 
     private LanceFinalizationSequence.AuthenticatedReply dispatch(LanceCompactionAuthority authority,
             FinalizationDispatch dispatch, org.pangrova.connector.api.metadata.SourcePrepareInvocation issued,
-            Runnable current) throws IOException {
+            Runnable current, CompactionSettlementReplay.BoundedSource settled) throws IOException {
         current.run();
         var worker = peers.requireOriginalRegistration(dispatch);
         var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
         lifecycle.issue(event);
         var locator = LanceCompactionFinalCommand.from(dispatch.lease().role(), issued);
         var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
-        var original = new LanceFinalizationDispatchScopes.Original(authority, dispatch, seal, current);
+        var receipts = new LanceFinalizationDispatchScopes.ReceiptPages(settled.newCursor()::next);
+        var original = new LanceFinalizationDispatchScopes.Original(authority, dispatch, seal, current, receipts);
         LanceFinalizationSequence.AuthenticatedReply reply;
         try (var scope = scopes.hold(locator, original)) {
             reply = transport.execute(dispatch, issued);
@@ -124,6 +132,9 @@ public final class LanceQualifiedFinalization {
             throw new IllegalArgumentException("Lance finalization must retain the original recorded S3 run");
         }
         return (plan, settled, checkpoint) -> {
+            if (!(settled instanceof CompactionSettlementReplay.BoundedSource receiptSource)) {
+                throw new IllegalArgumentException("Lance finalization requires the original sealed settlement source");
+            }
             Runnable current = () -> {
                 checkpoint.run();
                 requireOwned.run();
@@ -157,7 +168,7 @@ public final class LanceQualifiedFinalization {
                         try (var service = format.get()) {
                             return service.call(active -> active.finalizationReplacement(bound, observed));
                         }
-                    }, (assigned, issued) -> dispatch(authority, assigned, issued, currentPeer));
+                    }, (assigned, issued) -> dispatch(authority, assigned, issued, currentPeer, receiptSource));
             var produce = new FinalizationDispatch(admission, reservation, original, profile, assignment.producer(),
                     assignment.producerEndpoint(), Optional.empty());
             var observe = new FinalizationDispatch(admission, reservation, original, profile, assignment.observer(),
