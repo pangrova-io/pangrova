@@ -148,10 +148,12 @@ public final class PangrovaCoordinatorMain {
                 release.realtimeEvents().resolve(synchronous, datasets, history), generated,
                 release.externalRegistration().resolveRoles(release),
                 externalMetadataRoles(release, originalProofs), release.exactStage(), selectedOss, paimonOss);
-        var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
+        var deployment = CoordinatorCompactionDeployments.prepareLaunch(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                deployment.orElse(null), ordinaryWrites.orElse(null), icebergWrites.orElse(null), roles);
+                deployment.map(CoordinatorCompactionDeploymentFactory.Launch::base).orElse(null),
+                ordinaryWrites.orElse(null), icebergWrites.orElse(null), roles,
+                deployment.flatMap(CoordinatorCompactionDeploymentFactory.Launch::lance).orElse(null));
     }
 
     static CoordinatorQueryReleasePolicies.GeneratedSourceRole generatedSourcePolicy(

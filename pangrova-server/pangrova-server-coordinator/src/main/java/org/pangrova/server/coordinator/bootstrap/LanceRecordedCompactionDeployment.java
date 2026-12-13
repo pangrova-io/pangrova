@@ -140,7 +140,8 @@ public final class LanceRecordedCompactionDeployment {
         return new Startup(evidence, catalogs, inventory, grants, transport, stages);
     }
 
-    static Startup verifiedStartupFromFiles(java.nio.file.Path key, java.nio.file.Path releaseManifest,
+    /** Prepares a named provider from explicit local enrollment and separate signed release evidence. */
+    public static Startup verifiedStartupFromFiles(java.nio.file.Path key, java.nio.file.Path releaseManifest,
             java.nio.file.Path enrollments, List<Catalog> catalogs, ConnectorServiceAccess inventory,
             LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
             throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {

@@ -48,6 +48,31 @@ class CoordinatorCompactionDeploymentsTest {
     }
 
     @Test
+    void namedProviderSelectsTheTypedLaunchPathWithoutOpeningResources() {
+        var base = deployment();
+        var prepares = new AtomicInteger();
+        var provider = new CoordinatorCompactionDeploymentFactory() {
+            @Override public String providerId() { return "lance-fleet"; }
+            @Override public int apiVersion() { return API_VERSION; }
+            @Override public CoordinatorCompactionDeployment prepare(Map<String, String> properties,
+                    IndependentPeerCredentialPolicy credentials) {
+                throw new AssertionError("Cannot discard verified startup by using the old preparation path");
+            }
+            @Override public Launch prepareLaunch(Map<String, String> properties,
+                    IndependentPeerCredentialPolicy credentials) {
+                prepares.incrementAndGet();
+                return new Launch(base, Optional.empty());
+            }
+        };
+        var configuration = PangrovaConfiguration.fromYaml(Map.of(OPTION, "lance-fleet"));
+        var result = CoordinatorCompactionDeployments.prepareLaunch(configuration, CONFIG, List.of(provider))
+                .orElseThrow();
+        assertThat(result.base()).isSameAs(base);
+        assertThat(result.lance()).isEmpty();
+        assertThat(prepares).hasValue(1);
+    }
+
+    @Test
     void mainAndEmbeddedConfigurationCannotFallBackWhenNamedProviderIsMissing() {
         var configuration = PangrovaConfiguration.fromYaml(Map.of(OPTION, "not-installed"));
         assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(configuration, CONFIG))

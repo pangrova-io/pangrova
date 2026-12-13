@@ -18,11 +18,23 @@ final class CoordinatorCompactionDeployments {
 
     static Optional<CoordinatorCompactionDeployment> prepare(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig bootstrap) {
-        return prepare(configuration, bootstrap, ServiceLoader.load(CoordinatorCompactionDeploymentFactory.class,
-                CoordinatorCompactionDeployments.class.getClassLoader()));
+        return prepareLaunch(configuration, bootstrap).map(CoordinatorCompactionDeploymentFactory.Launch::base);
     }
 
     static Optional<CoordinatorCompactionDeployment> prepare(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig bootstrap, Iterable<CoordinatorCompactionDeploymentFactory> factories) {
+        return prepareLaunch(configuration, bootstrap, factories)
+                .map(CoordinatorCompactionDeploymentFactory.Launch::base);
+    }
+
+    static Optional<CoordinatorCompactionDeploymentFactory.Launch> prepareLaunch(PangrovaConfiguration configuration,
+            CoordinatorBootstrapConfig bootstrap) {
+        return prepareLaunch(configuration, bootstrap,
+                ServiceLoader.load(CoordinatorCompactionDeploymentFactory.class,
+                        CoordinatorCompactionDeployments.class.getClassLoader()));
+    }
+
+    static Optional<CoordinatorCompactionDeploymentFactory.Launch> prepareLaunch(PangrovaConfiguration configuration,
             CoordinatorBootstrapConfig bootstrap, Iterable<CoordinatorCompactionDeploymentFactory> factories) {
         String selected = configuration.getString(CoordinatorOptions.COMPACTION_DEPLOYMENT_PROVIDER);
         var properties = properties(configuration);
@@ -50,7 +62,7 @@ final class CoordinatorCompactionDeployments {
         if (provider == null) {
             throw new IllegalArgumentException("Missing configured compaction deployment provider: " + selected);
         }
-        return Optional.of(Objects.requireNonNull(provider.prepare(properties, peerCredential -> {
+        return Optional.of(Objects.requireNonNull(provider.prepareLaunch(properties, peerCredential -> {
             if (peerCredential == null || peerCredential.isBlank()
                     || peerCredential.equals(bootstrap.internalAuthSecret())) {
                 throw new IllegalArgumentException("Compaction peer credential must be independently provisioned");
