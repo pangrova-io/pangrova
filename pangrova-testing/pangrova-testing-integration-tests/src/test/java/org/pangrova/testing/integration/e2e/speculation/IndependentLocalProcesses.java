@@ -11,6 +11,8 @@ import org.pangrova.common.client.query.QueryStatusResponse;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.config.constants.ConnectorOptions;
 import org.pangrova.config.enums.ShuffleMode;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.protocol.rest.worker.WorkerRegistrationRequest;
 import org.pangrova.protocol.rest.worker.WorkerControlResponse;
 import org.pangrova.testing.integration.e2e.SharedTestContainers;
@@ -128,6 +130,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     static IndependentLocalProcesses remoteShuffle() throws Exception {
         return new IndependentLocalProcesses(
                 org.pangrova.worker.function.NativeFunctionConfig.DEFAULT, false, ShuffleMode.REMOTE);
+    }
+
+    static IndependentLocalProcesses indexedRemoteShuffle() throws Exception {
+        return new IndependentLocalProcesses(
+                org.pangrova.worker.function.NativeFunctionConfig.DEFAULT, false, ShuffleMode.REMOTE, null, true);
     }
 
     static IndependentLocalProcesses pairedRemoteShuffle() throws Exception {
@@ -344,7 +351,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     Path enableMaterializedDatasetQualification() throws IOException {
         configureLocalMaterializedArtifactRoot();
         return enableCoordinatorQualification(
-                org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
+                MaterializedDatasetQualificationMain.class,
                 "pangrova.test.materialized-qualification", "materialized-qualification");
     }
 
@@ -356,7 +363,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         artifactRoot = ossArtifactRoot;
         ossQualificationCa = ca.toRealPath();
         return enableCoordinatorQualification(
-                org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
+                MaterializedDatasetQualificationMain.class,
                 "pangrova.test.materialized-qualification", "materialized-qualification");
     }
 
@@ -478,22 +485,25 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startMaintenanceOnly();
     }
 
-    Path startMixedMaterializationProbe(Map<String, String> snapshots) throws Exception {
+    Path startMixedMaterializationProbe(Map<String, String> snapshots,
+            MaterializedDatasetQualificationMain.Probe mode) throws Exception {
         var initial = acceptedWorkers.get(workerId(1)).request();
         byte[] inventory = CapabilityInventoryCodec.decode(initial.capabilityInventory()).toByteArray();
         stopWorkers();
         stopCoordinator();
         coordinator = null;
+        coordinatorQualification = null;
         artifactRoot = "s3://fixture-bucket/warehouse/dataset-artifacts";
         Path directory = enableCoordinatorQualification(
-                org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
-                "pangrova.test.materialized-qualification", "mixed-materialized");
+                MaterializedDatasetQualificationMain.class,
+                "pangrova.test.materialized-qualification", "mixed-materialized-"
+                        + mode.name().toLowerCase(java.util.Locale.ROOT));
         Files.write(directory.resolve("registered-worker.pb"), inventory);
-        org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.write(
-                directory.resolve("preflight.json"), Map.of("roles", artifacts.manifestSha256(),
-                        "native", artifacts.nativeSha256(), "snapshots", snapshots,
-                        "worker", initial.workerId(), "inventory", LocalRuntimeArtifacts.hash(
-                                directory.resolve("registered-worker.pb"))));
+        MaterializedDatasetQualificationMain.write(directory.resolve("preflight.json"),
+                new MaterializedDatasetQualificationMain.Preflight(
+                        LocalRuntimeArtifacts.hash(artifacts.roleArtifact("coordinator")), artifacts.manifestSha256(),
+                        artifacts.nativeSha256(), initial.workerId(), LocalRuntimeArtifacts.hash(
+                                directory.resolve("registered-worker.pb")), snapshots, mode));
         startQueryControlPlane();
         startSecondWorker();
         for (var worker : acceptedWorkers.values()) {
@@ -505,6 +515,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     void requireCoordinatorAlive() {
         requireAlive(coordinator);
+    }
+
+    void restartWithMaterializedAcceptance(String source, Map<TrustedReleaseRole, Path> reports) throws Exception {
+        var registration = acceptedWorkers.get(workerId(2)).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        datasetReleaseArguments = PhysicalVectorAcceptance.signedArguments(workspace, artifacts, source,
+                "ICEBERG:LANCE:PAIMON", reports, inventory);
+        coordinatorQualification = null;
+        restartQueryCoordinator();
+        startSecondWorker();
     }
 
     void restartWithPhysicalVectorAcceptance(String source, String cohort, String manifest, String plan,
@@ -838,12 +858,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "Dataset Python manifest=" + manifest + " plan=" + plan + " members=[0-9]+ rows=" + rows + " torch=.+");
     }
 
-    private void verifyInstalledClient(Path python, String program, String evidence) throws Exception {
+    void verifyInstalledMaterializedClient(Path python, String manifest, List<Long> rows) throws Exception {
+        verifyInstalledClient(python, "physical_dataset.py", "Materialized Python manifest=" + manifest
+                + " rows=" + rows.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(",")),
+                "materialized");
+    }
+
+    private void verifyInstalledClient(Path python, String program, String evidence, String... arguments) throws Exception {
         var script = TestProjectPaths.findProjectRoot().resolve("pangrova-client/pangrova-client-python/acceptance")
                 .resolve(program).toRealPath();
         Path log = privateFile("python-" + program, ".log");
         var builder = new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString())
                 .redirectErrorStream(true).redirectOutput(log.toFile());
+        builder.command().addAll(List.of(arguments));
         var env = builder.environment();
         env.keySet().removeIf(name -> name.startsWith("AWS_") || name.startsWith("OSS_")
                 || name.startsWith("PANGROVA_"));

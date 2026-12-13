@@ -33,6 +33,12 @@ final class PhysicalVectorAcceptance {
         var report = Files.write(root.resolve("private-replay.json"), mapper.writeValueAsBytes(Map.of(
                 "manifest", manifest, "plan", plan, "rows", verified, "cohort", cohort,
                 "roles", artifacts.manifestSha256())));
+        return signedArguments(root, artifacts, source, cohort, Map.of(role, report), inventory);
+    }
+
+    static List<String> signedArguments(Path root, LocalRuntimeArtifacts artifacts, String source, String cohort,
+            Map<TrustedReleaseRole, Path> reports, byte[] inventory) throws Exception {
+        var mapper = JsonMapperFactory.shared();
         var keypair = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var key = Files.write(root.resolve("fixture.der"), keypair.getPublic().getEncoded());
         var observed = Files.write(root.resolve("worker-inventory.pb"), inventory);
@@ -43,20 +49,24 @@ final class PhysicalVectorAcceptance {
                 Sha256Digests.sha256Hex(inventory));
         var release = new TrustedReleaseEvidence.Release(source, "local-test-only",
                 LocalRuntimeArtifacts.classifier(), Long.toString(ProcessHandle.current().pid()), "1");
-        var accepted = new TrustedReleaseEvidence.Acceptance(role, release, hashes, "private-replay",
-                LocalRuntimeArtifacts.hash(report), Set.of(cohort));
-        var signer = Signature.getInstance("Ed25519");
-        signer.initSign(keypair.getPrivate());
-        signer.update(accepted.canonicalPayload());
-        var proof = Map.of("acceptance", accepted, "signature", Base64.getEncoder().encodeToString(signer.sign()),
-                "report", report.toString());
+        var proofs = new ArrayList<Map<String, Object>>();
+        for (var item : reports.entrySet()) {
+            var report = item.getValue();
+            var accepted = new TrustedReleaseEvidence.Acceptance(item.getKey(), release, hashes, "private-replay",
+                    LocalRuntimeArtifacts.hash(report), Set.of(cohort));
+            var signer = Signature.getInstance("Ed25519");
+            signer.initSign(keypair.getPrivate());
+            signer.update(accepted.canonicalPayload());
+            proofs.add(Map.of("acceptance", accepted, "signature", Base64.getEncoder().encodeToString(signer.sign()),
+                    "report", report.toString()));
+            org.slf4j.LoggerFactory.getLogger(PhysicalVectorAcceptance.class)
+                    .info("Private Dataset role={} cohort={} report={} inventory={}", item.getKey(), cohort,
+                            accepted.acceptanceSha256(), hashes.inventorySha256());
+        }
         var deployment = Files.write(root.resolve("dataset-release.json"), mapper.writeValueAsBytes(Map.of(
                 "version", 1, "release", release, "workerArtifact", worker.toString(),
                 "nativeLibrary", nativeLibrary.toString(), "registeredWorkerInventory", observed.toString(),
-                "proofs", List.of(proof))));
-        org.slf4j.LoggerFactory.getLogger(PhysicalVectorAcceptance.class)
-                .info("Private Dataset cohort={} report={} manifest={} plan={} inventory={}", cohort,
-                        accepted.acceptanceSha256(), manifest, plan, hashes.inventorySha256());
+                "proofs", proofs)));
         return List.of("--dataset-trust-key", key.toString(), "--dataset-release", deployment.toString());
     }
 

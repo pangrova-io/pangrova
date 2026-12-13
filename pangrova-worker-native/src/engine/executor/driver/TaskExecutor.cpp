@@ -50,9 +50,10 @@ void attachOriginalSelectedLanceReads(TaskExecutorConfig& config) {
         : official ? ranked.accepted_snapshot() : history ? events.stage().accepted_base()
         : partition.accepted_snapshot();
     const bool read = config.task_type == TASK_KIND_READ && config.operator_bindings.empty();
+    // Durable claims start at attempt zero. Authority comes from the owner and both fences.
     const bool retainedCompute = config.task_type == TASK_KIND_SHUFFLE_WRITE &&
         config.operator_bindings.empty() && !config.is_result_task && config.shuffle_execution.has_value() &&
-        config.num_shuffle_partitions > 0 && config.control_epoch != 0 && config.attempt_id != 0 &&
+        config.num_shuffle_partitions > 0 && config.control_epoch != 0 &&
         config.fencing_token != 0;
     bool exportPartition = false;
     if (config.task_type == TASK_KIND_BACKGROUND_EXPORT && config.operator_bindings.size() == 1) {

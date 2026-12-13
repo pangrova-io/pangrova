@@ -2,17 +2,27 @@ package org.pangrova.testing.integration.e2e.speculation;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.pangrova.client.http.DatasetClient;
+import org.pangrova.common.client.dataset.DatasetRangeRequest;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.dataset.DatasetVersionStatus;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.client.session.RetryPolicy;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
 import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskReport;
 import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
+import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.Probe;
 import org.pangrova.testing.integration.catalog.IcebergJdbcPublicationIntegrationTest;
 import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -73,14 +83,20 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     @Test
     void threeFormatMaterializationRetainsTheOriginalSelections() throws Exception {
-        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), true);
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Probe.TERMINAL);
+    }
+
+    @Test
+    @ResourceLock("pangrova-shuffle-acceptance-aws-properties")
+    void threeFormatGroupedMaterializationUsesRetainedShuffleProducers() throws Exception {
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), Probe.COMPUTE);
     }
 
     private void qualify(Map<String, String> wholeCatalogs) throws Exception {
-        qualify(wholeCatalogs, false);
+        qualify(wholeCatalogs, null);
     }
 
-    private void qualify(Map<String, String> wholeCatalogs, boolean materialized) throws Exception {
+    private void qualify(Map<String, String> wholeCatalogs, Probe mode) throws Exception {
         var expected = new ArrayList<>(LANCE_ROWS);
         wholeCatalogs.forEach((name, format) -> expected.add(7L));
         var firstTarget = new AtomicReference<URI>();
@@ -90,7 +106,8 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 .withCommand("server", "/data");
              var firstWorker = new ProcessWorkerHttpRelay(firstTarget::get);
              var secondWorker = new ProcessWorkerHttpRelay(secondTarget::get);
-             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+             var processes = mode == Probe.COMPUTE ? IndependentLocalProcesses.indexedRemoteShuffle()
+                     : IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
             var relays = List.of(firstWorker, secondWorker);
             objects.start();
             var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
@@ -104,7 +121,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             try {
                 wholeCatalogs.keySet().forEach(name -> processes.allowCatalog(name, "db"));
                 processes.allowCatalog("lance_physical", "default");
-                if (!materialized) processes.enablePhysicalDatasetQualification();
+                if (mode == null) processes.enablePhysicalDatasetQualification();
                 var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
                 processes.reports().mapWorkerHttpPorts(worker -> {
                     if (!observeReads.get()) return worker.httpPort();
@@ -125,11 +142,16 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 }
                 snapshots.put(PARTITION_SOURCE, Long.toString(publishLanceSource(processes, db, endpoint)));
                 observeReads.set(true);
-                processes.restartWorker("local-worker-1");
-                if (materialized) {
-                    verifyMaterialization(processes, snapshots, expected, relays);
+                if (mode != null) {
+                    var oracle = mode == Probe.COMPUTE ? expected.stream().distinct().toList() : expected;
+                    var replay = verifyMaterialization(processes, snapshots, oracle, relays, mode);
+                    if (mode == Probe.COMPUTE) {
+                        var terminal = verifyMaterialization(processes, snapshots, expected, relays, Probe.TERMINAL);
+                        verifyPublicExport(processes, snapshots, expected, terminal, replay);
+                    }
                     return;
                 }
+                processes.restartWorker("local-worker-1");
                 publishDataset(processes, snapshots);
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 String manifest = assertMetadata(api, snapshots);
@@ -182,9 +204,9 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void verifyMaterialization(IndependentLocalProcesses processes, Map<String, String> snapshots,
-            List<Long> expected, List<ProcessWorkerHttpRelay> relays) throws Exception {
-        var directory = processes.startMixedMaterializationProbe(snapshots);
+    private static Path verifyMaterialization(IndependentLocalProcesses processes, Map<String, String> snapshots,
+            List<Long> expected, List<ProcessWorkerHttpRelay> relays, Probe mode) throws Exception {
+        var directory = processes.startMixedMaterializationProbe(snapshots, mode);
         MaterializedDatasetQualificationMain.write(directory.resolve("mixed.json"),
                 new MaterializedDatasetQualificationMain.MixedInput(processes.authenticatedFixtureActor(),
                         ProcessSecurityAuthority.TENANT, snapshots));
@@ -202,7 +224,8 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         assertThat(range.manifest()).isEqualTo(full.manifest());
         assertThat(range.rows()).containsExactlyElementsOf(full.rows().subList(1, expected.size() - 1));
         String execution = new GenerationJobKey(ProcessSecurityAuthority.TENANT, publication.job()).executionId();
-        var reports = completedAttempts(processes.metadataDataSource(), publication.job(), execution);
+        var digests = new java.util.TreeMap<String, String>();
+        var reports = completedAttempts(processes.metadataDataSource(), publication.job(), execution, digests);
         var observed = new java.util.TreeMap<String, String>();
         for (var relay : relays) {
             for (var transfer : relay.transfers()) {
@@ -213,6 +236,8 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 assertThat(reports.remove(submitted.getTaskId())).isEqualTo(submitted);
                 assertThat(transfer.response().get().statusCode()).isEqualTo(200);
                 for (var split : task.getSplitsList()) {
+                    assertThat(task.getTaskKind()).isEqualTo(mode == Probe.COMPUTE
+                            ? TaskKind.TASK_KIND_SHUFFLE_WRITE : TaskKind.TASK_KIND_BACKGROUND_EXPORT);
                     assertThat(snapshots).containsEntry(split.getSourceId(), split.getSourceSnapshot());
                     if (PARTITION_SOURCE.equals(split.getSourceId())) {
                         assertThat(split.getFileDetail().getScanPartition().hasExactReadReceipts()).isTrue();
@@ -229,10 +254,86 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         }
         assertThat(observed).isEqualTo(snapshots);
         assertThat(reports).isEmpty();
+        var replay = directory.resolve("export.json");
+        MaterializedDatasetQualificationMain.write(replay, Map.of("mode", mode, "publication", publication,
+                "sources", observed, "reports", digests, "full", full.rows(), "range", range.rows(),
+                "inventory", LocalRuntimeArtifacts.hash(directory.resolve("registered-worker.pb"))));
+        return replay;
+    }
+
+    private static void verifyPublicExport(IndependentLocalProcesses processes, Map<String, String> snapshots,
+            List<Long> expected, Path terminal, Path compute) throws Exception {
+        String source = System.getProperty("pangrova.e2e.dataset.test-source");
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (source == null) {
+            if (python != null) throw new IllegalArgumentException("Installed client requires signed role fixture");
+            return;
+        }
+        // This disposable test authority binds both observed ordered replays to the same role set.
+        // Only the ordinary launcher and public clients below can establish a public acceptance result.
+        Path ranges = terminal.resolveSibling("ordered-ranges.json");
+        var mapper = JsonMapperFactory.shared();
+        MaterializedDatasetQualificationMain.write(ranges, Map.of("terminal", mapper.readTree(terminal.toFile()),
+                "compute", mapper.readTree(compute.toFile()), "projection", List.of("id"), "start", 1));
+        processes.restartWithMaterializedAcceptance(source, Map.of(
+                TrustedReleaseRole.DATASET_TERMINAL_EXPORT, terminal,
+                TrustedReleaseRole.DATASET_COMPUTE_EXPORT, compute,
+                TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED, ranges));
+        String name = "lake.db.mixed_materialized";
+        var sources = List.of(WHOLE_SOURCE, ARCHIVE, PARTITION_SOURCE);
+        String sql = sources.stream().map(table -> "SELECT id FROM " + table)
+                .collect(java.util.stream.Collectors.joining(" UNION ALL "));
+        String definition = mapper.writeValueAsString(Map.of("source_snapshots", snapshots,
+                "source_query", sql, "schema", Map.of("id", "BIGINT"), "lineage", sources,
+                "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
+                "read_strategy", "MATERIALIZED"));
+        processes.query("CREATE TRAINING DATASET " + name + " VERSION 1 AS '"
+                + definition.replace("'", "''") + "'", FLIGHT);
+        processes.query("ALTER TRAINING DATASET " + name + " PUBLISH VERSION 1", FLIGHT);
+        var id = new DatasetVersionId("lake", "db", "mixed_materialized", 1);
+        DatasetVersionStatus status;
+        List<Long> rows;
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var datasets = client.trainingDatasets();
+            org.awaitility.Awaitility.await("public mixed export").atMost(Duration.ofSeconds(120))
+                    .until(() -> datasets.versionStatus(id).state() == DatasetVersionState.PUBLISHED);
+            status = datasets.versionStatus(id);
+            assertThat(status.rowCount()).isEqualTo((long) expected.size());
+            assertThat(status.sourceVersions()).hasSize(snapshots.size()).allSatisfy(sourceVersion ->
+                    assertThat(snapshots).containsEntry(sourceVersion.sourceId(), sourceVersion.snapshot()));
+            rows = orderedRange(datasets, status, 0, expected.size());
+            assertThat(rows).containsExactlyInAnyOrderElementsOf(expected);
+        }
+        processes.restartQueryCoordinator();
+        try (var client = processes.coordinatorClientBuilder().retryPolicy(RetryPolicy.NONE).build()) {
+            var datasets = client.trainingDatasets();
+            assertThat(datasets.versionStatus(id)).isEqualTo(status);
+            assertThat(orderedRange(datasets, status, 1, rows.size() - 1))
+                    .containsExactlyElementsOf(rows.subList(1, rows.size() - 1));
+        }
+        if (python != null) processes.verifyInstalledMaterializedClient(Path.of(python), status.manifestSha256(), rows);
+        org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
+                .info("Public mixed export job={} generation={} manifest={} sources={} rows={}", status.jobId(),
+                        status.generation(), status.manifestSha256(), status.sourceVersions(), rows);
+        assertThat(processes.reports().forwardingFailures()).isEmpty();
+    }
+
+    private static List<Long> orderedRange(DatasetClient datasets, DatasetVersionStatus status,
+            int start, int stop) throws Exception {
+        var values = new ArrayList<Long>();
+        var request = new DatasetRangeRequest(status, start, stop, List.of("id"));
+        try (var cursor = datasets.openLogicalRange(request, Duration.ofSeconds(90))) {
+            while (cursor.next()) {
+                assertThat(cursor.ordinal()).isEqualTo(start + values.size());
+                values.add((Long) cursor.value(0));
+            }
+        }
+        assertThat(values).hasSize(stop - start);
+        return values;
     }
 
     private static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
-            DataSource db, String job, String execution) throws Exception {
+            DataSource db, String job, String execution, Map<String, String> digests) throws Exception {
         var attempts = new HashMap<String, org.pangrova.protocol.v2.TaskAttemptId>();
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT report_bytes, report_sha256, stage_id, partition_id, attempt_id, state
@@ -255,6 +356,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                     assertThat(attempt.getAttemptId()).isZero();
                     assertThat(attempt.getFencingToken()).isPositive();
                     assertThat(attempts.put(attempt.getTaskId(), attempt)).isNull();
+                    digests.put(attempt.getTaskId(), rows.getString("report_sha256"));
                 }
             }
         }

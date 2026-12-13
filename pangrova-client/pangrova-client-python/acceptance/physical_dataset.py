@@ -1,4 +1,4 @@
-"""Exercise the public snapshot API, consumer restart and PyTorch against installed roles."""
+"""Exercise public snapshot and materialized reads against installed roles."""
 
 from contextlib import closing
 from importlib.metadata import version
@@ -13,7 +13,8 @@ import unittest
 import pyarrow as pa
 
 from pangrova import Client
-from pangrova.dataset_client import get_snapshot_dataset_manifest
+from pangrova.dataset import DatasetRangeRequest, MaterializedDatasetManifest
+from pangrova.dataset_client import get_dataset_manifest, get_snapshot_dataset_manifest, iter_dataset_range
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "examples/python"))
 from physical_dataset_dispatch import PhysicalDatasetDispatch
@@ -113,8 +114,44 @@ class PublicSnapshot(unittest.TestCase):
                   "generation=1 ranks=2->3 stale_commit=rejected")
 
 
+class PublicMaterialization(unittest.TestCase):
+    def test_reopen_and_resume(self):
+        def discover():
+            with connect() as client:
+                return get_dataset_manifest(client, "lake", "db", "mixed_materialized", 1)
+
+        def read(manifest, start, stop):
+            request = DatasetRangeRequest(manifest, start, stop, ("id",))
+            values = []
+            cursor = start
+            with iter_dataset_range(connect, request, timeout=90) as batches:
+                for begin, end, batch in batches:
+                    self.assertEqual(begin, cursor)
+                    self.assertEqual(batch.num_rows, end - begin)
+                    self.assertEqual(batch.schema.names, ["id"])
+                    self.assertEqual(batch.column(0).type, pa.int64())
+                    values.extend(batch.column(0).to_pylist())
+                    cursor = end
+            self.assertEqual(cursor, stop)
+            return values
+
+        first = discover()
+        self.assertIsInstance(first, MaterializedDatasetManifest)
+        self.assertEqual(len(first.source_versions), 3)
+        self.assertEqual(first.row_count, 7)
+        prefix = read(first, 0, 2)
+        reopened = discover()
+        self.assertEqual(first, reopened)
+        observed = prefix + read(reopened, 2, 7)
+        self.assertEqual(sorted(observed), [7] + EXPECTED)
+        self.assertEqual(read(reopened, 1, 6), observed[1:6])
+        print("Materialized Python manifest=" + first.manifest_sha256 + " rows=" + ",".join(map(str, observed)))
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 7 and sys.argv[1] == "consume":
         consume(sys.argv[2], int(sys.argv[3]), sys.argv[4], int(sys.argv[5]), int(sys.argv[6]))
+    elif len(sys.argv) == 2 and sys.argv[1] == "materialized":
+        unittest.main(argv=[__file__, "PublicMaterialization"])
     else:
-        unittest.main()
+        unittest.main(defaultTest="PublicSnapshot")

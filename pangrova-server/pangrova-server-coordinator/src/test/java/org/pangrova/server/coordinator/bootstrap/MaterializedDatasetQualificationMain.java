@@ -66,6 +66,11 @@ public final class MaterializedDatasetQualificationMain {
 
     public record Publication(String manifest, long rows) {}
 
+    public enum Probe { TERMINAL, COMPUTE }
+
+    public record Preflight(String coordinator, String roles, String nativeLibrary, String worker, String inventory,
+            Map<String, String> snapshots, Probe probe) {}
+
     public record MixedInput(UserIdentity actor, String tenant, Map<String, String> snapshots) {}
     public record MixedPublication(String manifest, long rows, String job, String generation) {}
 
@@ -78,14 +83,16 @@ public final class MaterializedDatasetQualificationMain {
         PangrovaCoordinatorMain.validateProductionInternalAuth(config);
         Path directory = Path.of(System.getProperty("pangrova.test.materialized-qualification")).toRealPath();
         Path inventory = directory.resolve("registered-worker.pb");
-        var bootstrap = Files.isRegularFile(inventory)
+        var probe = Files.isRegularFile(inventory) ? JsonMapperFactory.shared().readValue(
+                directory.resolve("preflight.json").toFile(), Preflight.class) : null;
+        var bootstrap = probe != null
                 ? isolatedExportProbe(config, Path.of(properties.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
-                        inventory)
+                        inventory, probe)
                 : PangrovaCoordinatorMain.configuredBootstrap(properties, config);
         Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
         try {
             bootstrap.start();
-            if (Files.isRegularFile(inventory)) qualifyMixed(bootstrap, directory);
+            if (probe != null) qualifyMixed(bootstrap, directory, probe);
             else qualify(bootstrap, directory);
             bootstrap.awaitShutdown();
         } finally {
@@ -98,7 +105,7 @@ public final class MaterializedDatasetQualificationMain {
      * There is no signed acceptance here. Neither public materialization nor physical serving is installed.
      */
     private static CoordinatorBootstrap isolatedExportProbe(CoordinatorBootstrapConfig config, Path state,
-            Path registration) throws Exception {
+            Path registration, Preflight probe) throws Exception {
         var artifact = VerifiedDatasetDeployment.runningArtifact(PangrovaCoordinatorMain.class);
         String coordinator = Sha256Digests.sha256Hex(Files.readAllBytes(artifact));
         byte[] inventory = Files.readAllBytes(registration);
@@ -107,34 +114,45 @@ public final class MaterializedDatasetQualificationMain {
             throw new IllegalStateException("Missing registered Worker inventory");
         }
         String digest = Sha256Digests.sha256Hex(inventory);
+        if (!digest.equals(probe.inventory()) || !coordinator.equals(probe.coordinator())
+                || probe.worker().isBlank() || !Sha256Digests.isSha256Hex(probe.nativeLibrary())
+                || !Sha256Digests.isSha256Hex(probe.roles())) {
+            throw new IllegalStateException("Mixed probe differs from its observed deployment");
+        }
         String preflight = Sha256Digests.sha256Hex(Files.readAllBytes(registration.resolveSibling("preflight.json")));
         var candidate = new DatasetPhysicalServingPolicy.Qualification(coordinator, preflight, digest,
                 Set.of(Set.of(ConnectorFormat.ICEBERG, ConnectorFormat.PAIMON, ConnectorFormat.LANCE)));
-        var privateOnly = DatasetPhysicalServingPolicy.unavailable()
-                .withQualifiedTerminalExport(coordinator, candidate)
-                .withQualifiedComputeExport(coordinator, candidate);
+        var base = DatasetPhysicalServingPolicy.unavailable();
+        var privateOnly = switch (probe.probe()) {
+            case TERMINAL -> base.withQualifiedTerminalExport(coordinator, candidate);
+            case COMPUTE -> base.withQualifiedComputeExport(coordinator, candidate);
+        };
         return new CoordinatorBootstrap(config, state, null, null, null,
                 new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.of(privateOnly)));
     }
 
-    private static void qualifyMixed(CoordinatorBootstrap bootstrap, Path directory) throws Exception {
+    private static void qualifyMixed(CoordinatorBootstrap bootstrap, Path directory, Preflight probe)
+            throws Exception {
         Path request = directory.resolve("mixed.json");
         waitFor(() -> Files.isRegularFile(request), "registered candidate workers");
         var input = JsonMapperFactory.shared().readValue(request.toFile(), MixedInput.class);
         var sources = List.of("lake.db.docs", "ice_archive.db.docs", "lance_physical.default.records");
-        if (!input.snapshots().keySet().equals(Set.copyOf(sources))) {
+        if (!input.snapshots().keySet().equals(Set.copyOf(sources)) || !probe.snapshots().equals(input.snapshots())) {
             throw new IllegalStateException("Expected all three independently retained sources");
         }
         var caller = new QuerySession(UUID.randomUUID().toString(), Map.of("catalog", "lake", "schema", "db"),
                 input.actor(), input.tenant(), Optional.empty(), new OtelExecutionTraceContextFactory().capture());
         var services = bootstrap.datasetQualificationServices();
-        var name = Identifier.of("lake", "db", DATASET);
+        String dataset = DATASET + "_" + probe.probe().name().toLowerCase(java.util.Locale.ROOT);
+        var name = Identifier.of("lake", "db", dataset);
         var key = TrainingDatasetStatementService.key(name, 1, caller);
         var query = bootstrap.getQueryManager();
+        String union = sources.stream().map(source -> "SELECT id FROM " + source)
+                .collect(java.util.stream.Collectors.joining(" UNION ALL "));
+        boolean compute = probe.probe() == Probe.COMPUTE;
+        String sql = compute ? "SELECT id FROM (" + union + ") AS combined GROUP BY id" : union;
         String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
-                "source_snapshots", input.snapshots(),
-                "source_query", sources.stream().map(source -> "SELECT id FROM " + source)
-                        .collect(java.util.stream.Collectors.joining(" UNION ALL ")),
+                "source_snapshots", input.snapshots(), "source_query", sql,
                 "schema", Map.of("id", "BIGINT"), "lineage", sources,
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
                 "read_strategy", "MATERIALIZED"));
@@ -144,12 +162,12 @@ public final class MaterializedDatasetQualificationMain {
         var export = published.export().orElseThrow();
         long rows = published.published().orElseThrow().rowCount();
         String manifest = published.readManifestSha256().orElseThrow();
-        if (rows != 7 || services.statements().lifecycle().sourceHolds(key).size() != 3) {
+        if (rows != (compute ? 6 : 7) || services.statements().lifecycle().sourceHolds(key).size() != 3) {
             throw new IllegalStateException("Mixed export lost retained members or rows");
         }
         write(directory.resolve("published.json"), new MixedPublication(manifest, rows, export.jobId(), export.generation()));
-        read(services, caller, directory, "lake", "db", manifest, 0, rows, "full");
-        read(services, caller, directory, "lake", "db", manifest, 1, rows - 1, "range");
+        read(services, caller, directory, "lake", "db", dataset, manifest, 0, rows, "full");
+        read(services, caller, directory, "lake", "db", dataset, manifest, 1, rows - 1, "range");
         Files.createFile(directory.resolve("complete"));
     }
 
@@ -182,9 +200,9 @@ public final class MaterializedDatasetQualificationMain {
             write(directory.resolve("published.json"), new Publication(manifest, rows));
             waitFor(() -> Files.isRegularFile(directory.resolve("publication.observed")), "exact provider observation");
         }
-        read(services, caller, directory, input.destination(), SCHEMA, manifest, 0, rows, "full");
-        read(services, caller, directory, input.destination(), SCHEMA, manifest, 1, 3, "range");
-        read(services, caller, directory, input.destination(), SCHEMA, manifest, 0, rows, "close");
+        read(services, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 0, rows, "full");
+        read(services, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 1, 3, "range");
+        read(services, caller, directory, input.destination(), SCHEMA, DATASET, manifest, 0, rows, "close");
         if (services.statements().lifecycle().sourceHolds(key).size() != 2
                 || services.statements().lifecycle().sourceHolds(key).stream()
                         .anyMatch(member -> member.state()
@@ -231,9 +249,10 @@ public final class MaterializedDatasetQualificationMain {
     }
 
     private static void read(QueryBootstrap.DatasetQualificationServices services, QuerySession caller,
-            Path directory, String destination, String schema, String manifest, long start, long stop, String kind)
+            Path directory, String destination, String schema, String dataset, String manifest,
+            long start, long stop, String kind)
             throws Exception {
-        var range = new TrainingDatasetReadService.Range(destination, schema, DATASET, 1, manifest, "all", 0,
+        var range = new TrainingDatasetReadService.Range(destination, schema, dataset, 1, manifest, "all", 0,
                 TrainingDatasetLifecycleStore.ORDER_VERSION, start, stop, List.of("id"));
         var page = services.reads().nextMaterializedQualificationPage(range, caller);
         if (page.pageStop() != stop) throw new IllegalStateException("Expected one bounded fixture page");
