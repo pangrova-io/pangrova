@@ -77,9 +77,9 @@ class LanceCompactionFinalTransferTest {
                         LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
                 var consumed = new AtomicLong();
                 int requestsBeforeReplay = wire.requests().size();
-                var result = LanceCompactionFinalTransfer.recover(slots,
-                        S3ObjectStoreAccessor.forScopedClient(client, location.profile()), location, () -> {},
-                        prospective(consumed::addAndGet)).orElseThrow();
+                var result = LanceCompactionFinalTransfer.transfer(slots,
+                        S3ObjectStoreAccessor.forScopedClient(client, location.profile()), location, frozen(rows),
+                        () -> {}, prospective(consumed::addAndGet));
                 assertThat(result.manifest().revision()).isEqualTo(manifest.revision().orElseThrow());
                 assertThat(result.transaction().revision()).isEqualTo(transaction.revision().orElseThrow());
                 assertThat(consumed).hasValue(2L * BYTES.length);
@@ -120,8 +120,8 @@ class LanceCompactionFinalTransferTest {
         var consumed = new AtomicLong();
         var slots = new LanceCompactionFinalTransfer.OriginalSlots(
                 LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
-        var result = LanceCompactionFinalTransfer.recover(slots, provider(location), location,
-                () -> {}, prospective(consumed::addAndGet)).orElseThrow();
+        var result = LanceCompactionFinalTransfer.transfer(slots, provider(location), location,
+                frozen(rows), () -> {}, prospective(consumed::addAndGet));
         assertThat(result.manifest().revision()).isEqualTo(rows.get(0).revision().orElseThrow());
         assertThat(result.transaction().revision()).isEqualTo(rows.get(1).revision().orElseThrow());
         assertThat(consumed).hasValue(2L * BYTES.length);
@@ -148,7 +148,7 @@ class LanceCompactionFinalTransferTest {
     }
 
     @Test
-    void mixedRosterStillRequiresTheOriginalCandidateWithoutIssuingAnyRead() throws Exception {
+    void mixedRosterRequiresTheOriginalCandidateBeforePreparingAnyRead() {
         var location = location();
         var reservation = reservation(location);
         var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.RESERVED),
@@ -156,8 +156,36 @@ class LanceCompactionFinalTransferTest {
                         CatalogWriteObjectState.ACKNOWLEDGED));
         var slots = new LanceCompactionFinalTransfer.OriginalSlots(
                 LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
-        assertThat(LanceCompactionFinalTransfer.recover(slots, provider(location), location, () -> {},
-                prospective(ignored -> { throw new AssertionError("Partial roster cannot be recovered"); }))).isEmpty();
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(slots, provider(location), location,
+                frozen(rows), () -> {},
+                prospective(ignored -> { throw new AssertionError("Partial roster cannot be recovered"); })))
+                .isInstanceOf(AssertionError.class).hasMessage("Replay cannot reserve output slots");
+    }
+
+    @Test
+    void changedFrozenManifestDoesNotReadEitherOriginalVersion() {
+        var location = location();
+        var reservation = reservation(location);
+        var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.ACKNOWLEDGED),
+                row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
+                        CatalogWriteObjectState.VERIFIED));
+        var slots = new LanceCompactionFinalTransfer.OriginalSlots(
+                LanceCompactionAuthority.FinalIdentity.from(reservation, TIME), session(rows), () -> rows);
+        var changed = new LanceCompactionFinalTransfer.FrozenMetadata() {
+            @Override public MaintenanceStageObjectAuthority.Output output(int ordinal) {
+                var original = rows.get(ordinal).slot().output();
+                return ordinal == 0
+                        ? new MaintenanceStageObjectAuthority.Output(original.uri(), original.bytes(), ACCEPTED)
+                        : original;
+            }
+            @Override public SeekableByteChannel open(int ordinal) {
+                throw new AssertionError("A changed descriptor may not open a frozen body");
+            }
+        };
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(slots, provider(location), location,
+                changed, () -> {}, prospective(ignored -> {
+                    throw new AssertionError("Neither original version should be read");
+                }))).isInstanceOf(IllegalStateException.class).hasMessageContaining("was not retained");
     }
 
     @Test
@@ -189,11 +217,11 @@ class LanceCompactionFinalTransferTest {
             @Override public void finish(long bytes) { events.add("finish:" + bytes); }
             @Override public void abort() { events.add("abort"); }
         };
-        LanceCompactionFinalTransfer.recover(slots, provider(location), location, () -> {}, accounting);
+        LanceCompactionFinalTransfer.transfer(slots, provider(location), location, frozen(rows), () -> {}, accounting);
         assertThat(events).containsExactly("begin:4", "finish:4", "begin:4", "finish:4");
         events.clear();
-        assertThatThrownBy(() -> LanceCompactionFinalTransfer.recover(
-                slots, provider(location, new byte[]{0, 0, 0, 0}), location, () -> {}, accounting))
+        assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(
+                slots, provider(location, new byte[]{0, 0, 0, 0}), location, frozen(rows), () -> {}, accounting))
                 .isInstanceOf(IOException.class).hasMessageContaining("original expected content");
         assertThat(events).containsExactly("begin:4", "abort");
     }

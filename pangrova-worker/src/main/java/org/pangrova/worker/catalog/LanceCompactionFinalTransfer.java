@@ -15,7 +15,6 @@ import java.net.URI;
 import java.nio.channels.SeekableByteChannel;
 import java.util.List;
 import java.util.Objects;
-import java.util.Optional;
 import java.util.function.LongConsumer;
 import java.util.function.Supplier;
 
@@ -70,9 +69,9 @@ public final class LanceCompactionFinalTransfer {
     static Uploaded transfer(OriginalSlots publication,
             ObjectStoreAccessor accessor, ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint,
             ReadAccounting accounting) throws IOException {
-        var recovered = recover(publication, accessor, location, checkpoint, accounting);
-        if (recovered.isPresent()) return recovered.orElseThrow();
+        Objects.requireNonNull(accounting, "original cumulative readback budget");
         var original = publication.identity();
+        requireRoute(location, original, accessor);
         var manifest = metadata.output(MANIFEST);
         var transaction = metadata.output(TRANSACTION);
         requireOutput(original.manifestUri(), manifest);
@@ -80,10 +79,23 @@ public final class LanceCompactionFinalTransfer {
         checkpoint.run();
         var session = publication.objects();
         session.requireActive();
-        var rows = session.reserveAll(List.of(transaction, manifest));
-        if (rows.size() != 2) throw new IllegalStateException("Incomplete original final metadata slots");
-        var txn = requireSlot(rows, location, original.root(), transaction);
-        var man = requireSlot(rows, location, original.root(), manifest);
+        var existing = publication.reopenOriginalOutputs();
+        MaintenanceStageObjectAuthority.Recorded txn = null;
+        MaintenanceStageObjectAuthority.Recorded man = null;
+        if (!existing.isEmpty()) {
+            if (existing.size() != 2) throw new IllegalStateException("Incomplete original final metadata slots");
+            // Compare both frozen descriptors before reopening either version. The catalog checks them again at join.
+            txn = requireSlot(existing, location, original.root(), transaction);
+            man = requireSlot(existing, location, original.root(), manifest);
+            requireRetryable(txn);
+            requireRetryable(man);
+        }
+        if (txn == null || man == null || txn.revision().isEmpty() || man.revision().isEmpty()) {
+            var rows = session.reserveAll(List.of(transaction, manifest));
+            if (rows.size() != 2) throw new IllegalStateException("Incomplete original final metadata slots");
+            txn = requireSlot(rows, location, original.root(), transaction);
+            man = requireSlot(rows, location, original.root(), manifest);
+        }
         // Refuse before preparing either slot if the other original PUT has unknown outcome.
         requireRetryable(txn);
         requireRetryable(man);
@@ -98,33 +110,6 @@ public final class LanceCompactionFinalTransfer {
         return new Uploaded(manifestReceipt, transactionReceipt);
     }
 
-    /**
-     * Reopen a fully acknowledged pair without constructing or reading a private SDK candidate.
-     * A missing or RESERVED member still needs its original, reproducible candidate bytes.
-     */
-    static Optional<Uploaded> recover(OriginalSlots publication,
-            ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, ReadAccounting accounting)
-            throws IOException {
-        Objects.requireNonNull(accounting, "original cumulative readback budget");
-        var original = publication.identity();
-        requireRoute(location, original, accessor);
-        checkpoint.run();
-        var rows = publication.reopenOriginalOutputs();
-        if (rows.isEmpty()) return Optional.empty();
-        if (rows.size() != 2) throw new IllegalStateException("Incomplete original final metadata slots");
-        var txn = recorded(rows, original.transactionUri(), location, original.root());
-        var man = recorded(rows, original.manifestUri(), location, original.root());
-        requireRetryable(txn);
-        requireRetryable(man);
-        if (txn.revision().isEmpty() || man.revision().isEmpty()) return Optional.empty();
-        var session = publication.objects();
-        var transaction = recoverOne(session, txn, original.root(), accessor, location, checkpoint, accounting);
-        var manifest = recoverOne(session, man, original.root(), accessor, location, checkpoint, accounting);
-        session.requireActive();
-        checkpoint.run();
-        return Optional.of(new Uploaded(manifest, transaction));
-    }
-
     private static void requireRoute(ObjectLocation location, LanceCompactionAuthority.FinalIdentity original,
             ObjectStoreAccessor accessor) {
         var root = URI.create(original.root());
@@ -135,24 +120,6 @@ public final class LanceCompactionFinalTransfer {
                 || !accessor.supportsExactVersionReads() || accessor.storageType() != location.profile().type()) {
             throw new IllegalArgumentException("Final COMPACT storage differs from its original route");
         }
-    }
-
-    private static MaintenanceStageObjectAuthority.Recorded recorded(
-            List<MaintenanceStageObjectAuthority.Recorded> rows, String uri, ObjectLocation location, String root) {
-        var output = rows.stream().map(row -> row.slot().output()).filter(member -> member.uri().equals(uri))
-                .findFirst().orElseThrow(() -> new IllegalStateException("Original final metadata slot is missing"));
-        requireOutput(uri, output);
-        return requireSlot(rows, location, root, output);
-    }
-
-    private static ExactReceipt recoverOne(MaintenanceStageObjectAuthority.Session session,
-            MaintenanceStageObjectAuthority.Recorded row, String root, ObjectStoreAccessor accessor,
-            ObjectLocation location, Runnable checkpoint, ReadAccounting accounting) throws IOException {
-        var slot = row.slot();
-        var verified = verifyRange(slot.output().bytes(), accounting,
-                reserve -> ReservedObjectTransfer.recoverAcknowledged(accessor, location, relative(root, slot.output()),
-                        new OriginalSlot(session, slot, checkpoint), reserve));
-        return new ExactReceipt(slot.output().uri(), verified.revision(), verified.sha256());
     }
 
     private static void requireOutput(String uri, MaintenanceStageObjectAuthority.Output output) {
