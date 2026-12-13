@@ -205,6 +205,10 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
         officialIndexRoles = enrolled;
     }
 
+    boolean officialIndexPublicationInstalled() {
+        return currentOfficialIndexQualification().isPresent();
+    }
+
     private synchronized Optional<WorkerNativeDatasetControl.OfficialIndexWorkerQualification>
             currentOfficialIndexQualification() {
         if (closed || officialIndexRoles.stream().noneMatch(role -> role.qualification().role()

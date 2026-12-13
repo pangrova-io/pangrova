@@ -114,6 +114,14 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         return bootstrap.retainedRealtimeHistory();
     }
 
+    /** Invokes a format's private official publication using the authenticated original source. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.concurrent.CompletionStage<org.pangrova.connector.api.metadata.SourceSnapshot>
+            publishOfficialIndex(org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor.Request request,
+                    org.pangrova.query.api.session.QuerySession caller) {
+        return bootstrap.publishOfficialIndex(request, caller);
+    }
+
     /** Existing trusted embedding path, independent of public Dataset capabilities. */
     @org.pangrova.common.api.annotation.Internal
     public Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedPartitionEnrollment>

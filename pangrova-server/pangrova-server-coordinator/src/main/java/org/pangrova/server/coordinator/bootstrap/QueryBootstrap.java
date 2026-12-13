@@ -1,5 +1,12 @@
 package org.pangrova.server.coordinator.bootstrap;
 
+import org.pangrova.common.enums.ResultDisposition;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
+import org.pangrova.query.api.enums.QueryState;
+import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.query.lifecycle.QueryDispatchOutcome;
+
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 
 import org.pangrova.coordinator.query.statement.PaimonWorkerStageOperations;
@@ -1067,6 +1074,35 @@ final class QueryBootstrap {
     java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedHistoryAccess>
             retainedRealtimeHistory() {
         return trainingDatasetReads == null ? java.util.Optional.empty() : trainingDatasetReads.retainedHistoryAccess();
+    }
+
+    java.util.concurrent.CompletionStage<SourceSnapshot> publishOfficialIndex(
+            OfficialIndexPublicationExecutor.Request request,
+            QuerySession caller) {
+        var publication = new OfficialIndexPublicationExecutor(
+                metadataBootstrap.catalogRegistry(), accessControl);
+        String queryId = java.util.UUID.randomUUID().toString();
+        var result = new java.util.concurrent.atomic.AtomicReference<SourceSnapshot>();
+        return queryManager.submitAdmittedWrite(queryId, "PUBLISH ORIGINAL OFFICIAL INDEX", caller,
+                (state, session) -> {
+                    if (!state.hasJournalOwnership() || state.journalGrant() == null
+                            || !queryId.equals(state.journalGrant().executionId())
+                            || !state.tryTransition(QueryState.PLANNING)) {
+                        throw new IllegalStateException("Official index publication lacks its original query grant");
+                    }
+                    result.set(publication.publish(session, request));
+                    state.markNoResult();
+                    state.toFinisher().run();
+                    return java.util.concurrent.CompletableFuture.completedFuture(
+                            QueryDispatchOutcome.none());
+                }).thenApply(status -> {
+                    if (!queryId.equals(status.queryId())
+                            || status.state() != QueryState.FINISHED
+                            || status.resultDisposition() != ResultDisposition.NONE) {
+                        throw new IllegalStateException("Original official index query did not finish");
+                    }
+                    return java.util.Objects.requireNonNull(result.get(), "Missing original index publication");
+                });
     }
 
     java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedPartitionEnrollment>
