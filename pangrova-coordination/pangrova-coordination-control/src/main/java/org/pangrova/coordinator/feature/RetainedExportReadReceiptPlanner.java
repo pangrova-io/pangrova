@@ -4,7 +4,6 @@ import org.pangrova.ai.control.feature.DatasetPhysicalLocator;
 import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Version;
-import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.session.ConnectorSession;
@@ -14,7 +13,6 @@ import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPo
 import org.pangrova.coordinator.query.execution.dispatch.dag.control.DurableSourceReadPreparation.ReadCandidate;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
-import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLimits;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -72,7 +70,7 @@ final class RetainedExportReadReceiptPlanner {
             var limits = new ReadPlanningLimits(candidate.deadline(), grant);
             var actual = source.port().planReadSplit(source.session(), split, candidate.projection(), limits);
             requireCurrent(candidate.deadline());
-            requireReceiptScope(source, actual);
+            DatasetSelectedSourceEvidence.requirePartitionReceipts(actual, source.route());
             source.deployment().verifyCurrent();
             selected.add(actual);
         }
@@ -113,15 +111,9 @@ final class RetainedExportReadReceiptPlanner {
     private static void requireOriginalPartition(Version version, DatasetSourceHold hold, DataSplit split,
             SourceContext source) {
         DatasetSelectedSourceEvidence.requirePartitionPublication(split, source.publication());
+        DatasetSelectedSourceEvidence.requirePartitionRoute(split, source.route());
         DatasetPhysicalLocator.requireHeldPartition(version.definition().key().id().tenantId(), hold,
                 source.route().revisionScopeSha256(), split);
-    }
-
-    private static void requireReceiptScope(SourceContext source, DataSplit actual) {
-        var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(
-                actual.getFileDetail().getScanPartition());
-        source.route().requireRevisionPath(StorageType.S3, selection.manifest().revision());
-        selection.objects().forEach(receipt -> source.route().requireRevisionPath(StorageType.S3, receipt.revision()));
     }
 
     private static void requireCurrent(long deadline) {

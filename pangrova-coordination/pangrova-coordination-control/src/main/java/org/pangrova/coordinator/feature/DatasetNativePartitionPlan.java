@@ -208,14 +208,10 @@ final class DatasetNativePartitionPlan {
         var limits = new ReadPlanningLimits(Math.min(expiresAt.toEpochMilli(), standard.deadlineEpochMs()),
                 standard.metadataBytes());
         try {
+            DatasetSelectedSourceEvidence.requirePartitionRoute(split, route);
             var projection = NativeDatasetReadPlanCodec.physicalProjection(SubstraitPlanCodec.parse(page));
             var planned = receipts.planReadSplit(session, split, projection, limits);
-            var partition = planned.getFileDetail().getScanPartition();
-            var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
-            route.requireRevisionPath(StorageType.S3, selection.manifest().revision());
-            for (var receipt : selection.objects()) {
-                route.requireRevisionPath(StorageType.S3, receipt.revision());
-            }
+            var selection = DatasetSelectedSourceEvidence.requirePartitionReceipts(planned, route);
             return new PreparedPage(checkpoint, page, planned, selectedObjectBytes(selection),
                     Math.addExact(1, selection.objects().size()));
         } catch (InvalidProtocolBufferException failure) {

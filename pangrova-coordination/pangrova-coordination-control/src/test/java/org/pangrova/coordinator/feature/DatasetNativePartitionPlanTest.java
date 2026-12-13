@@ -108,6 +108,33 @@ class DatasetNativePartitionPlanTest {
     }
 
     @Test
+    void originalOssPartitionReceiptKeepsItsOwnProviderAndImmutableVersion() {
+        String root = "oss://bucket/warehouse/table";
+        var oss = ObjectLocation.forRoot(AcceptedSourceSnapshot.REVISION_PROFILE, StorageType.OSS, root,
+                "https://oss-cn-hangzhou.aliyuncs.com", "cn-hangzhou", Map.of(), Map.of());
+        var snapshot = new AcceptedSourceSnapshot(accepted.deployment(), accepted.tenant(), accepted.tableId(),
+                accepted.generation(), root, accepted.version(), MANIFEST, accepted.manifestSha256(),
+                accepted.schemaSha256(), accepted.manifestSize(), "V2", MEMBERSHIP, accepted.acceptedOriginRevision(),
+                oss.revisionScopeSha256());
+        var fixture = new ReceiptFixture(oss, snapshot);
+        var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), -1);
+        var page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records")).page(-1, 16);
+        var from = split(7, snapshot);
+        var expiresAt = Instant.now().plusSeconds(15);
+        assertThatThrownBy(() -> DatasetNativePartitionPlan.hydrate(
+                checkpoint, page, from, route, session(), fixture, expiresAt))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original provider route");
+        assertThat(fixture.observedLimits).isNull();
+
+        var prepared = DatasetNativePartitionPlan.hydrate(checkpoint, page, from, oss, session(), fixture, expiresAt);
+        var selected = DatasetSelectedSourceEvidence.requirePartitionReceipts(prepared.split(), oss);
+        assertThat(selected.manifest().revision().provider()).isEqualTo(StorageType.OSS);
+        assertThat(selected.manifest().revision().versionId()).isEqualTo("manifest-v1");
+        assertThat(selected.objects()).containsExactly(fixture.first, fixture.second);
+        assertThat(prepared.exactObjectBytes()).isEqualTo(17);
+    }
+
+    @Test
     void finalPageProjectionHydratesTwoCarriersAndBudgetsOnlyOriginalSelectedRevisions() {
         var checkpoint = new DatasetPhysicalSplitPlan.Checkpoint("a".repeat(64), "b".repeat(64), 1);
         byte[] page = new PhysicalLocatorPagePlan(protectedPlan(), List.of("lake", "db", "records"))
@@ -368,13 +395,17 @@ class DatasetNativePartitionPlanTest {
     }
 
     private DataSplit split(long id) {
-        var reference = SourceSnapshotCodec.encode(accepted, catalog);
+        return split(id, accepted);
+    }
+
+    private DataSplit split(long id, AcceptedSourceSnapshot snapshot) {
+        var reference = SourceSnapshotCodec.encode(snapshot, catalog);
         var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_LANCE)
                 .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(reference).setPartitionId(id)
                         .setPhysicalRows(32).setManifestSha256(reference.getManifestSha256())
                         .setPhysicalSchemaSha256(reference.getPhysicalSchemaSha256())).build();
         return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput(
-                "lance", SOURCE, "3", "table:3:" + id, ROOT, 0, 0, Map.of(), detail))
+                "lance", SOURCE, "3", "table:3:" + id, snapshot.datasetUri(), 0, 0, Map.of(), detail))
                 .toBuilder().setCatalog(catalog).build();
     }
 
@@ -419,11 +450,11 @@ class DatasetNativePartitionPlanTest {
         ReceiptFixture(ObjectLocation route, AcceptedSourceSnapshot accepted, List<String> expectedProjection) {
             this.expectedProjection = List.copyOf(expectedProjection);
             identity = SourceRetentionIdentity.from(accepted);
-            scope = new CatalogObjectMembership.Scope(route.revisionScopeSha256(), ROOT);
-            var manifest = receipt(route, MANIFEST, "manifest-v1", "manifest");
-            first = receipt(route, "data/a.lance", "object-v1", "part");
-            second = receipt(route, "data/b.lance", "object-v2", "other");
-            var unused = receipt(route, "data/c.lance", "object-v3", "not-selected");
+            scope = new CatalogObjectMembership.Scope(route.revisionScopeSha256(), accepted.datasetUri());
+            var manifest = receipt(route, accepted.datasetUri(), MANIFEST, "manifest-v1", "manifest");
+            first = receipt(route, accepted.datasetUri(), "data/a.lance", "object-v1", "part");
+            second = receipt(route, accepted.datasetUri(), "data/b.lance", "object-v2", "other");
+            var unused = receipt(route, accepted.datasetUri(), "data/c.lance", "object-v3", "not-selected");
             var complete = CatalogObjectMembership.retained(scope,
                     List.of(first, second, unused).stream().map(item -> item.toMembershipReceipt(scope)).iterator());
             closure = new AcceptedSourceClosure(identity, manifest, 3, complete.digest(scope));
@@ -451,8 +482,9 @@ class DatasetNativePartitionPlanTest {
                     closure, List.of(first, second), selected.digest(scope)));
         }
 
-        private static ExactReceipt receipt(ObjectLocation route, String relative, String version, String contents) {
-            return new ExactReceipt(ROOT + "/" + relative,
+        private static ExactReceipt receipt(ObjectLocation route, String root, String relative,
+                String version, String contents) {
+            return new ExactReceipt(root + "/" + relative,
                     route.exactRevision(relative, version, contents.getBytes(StandardCharsets.UTF_8).length),
                     Sha256Digests.sha256Hex(contents));
         }

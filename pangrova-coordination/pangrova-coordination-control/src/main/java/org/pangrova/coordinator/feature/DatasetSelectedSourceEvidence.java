@@ -8,7 +8,10 @@ import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
+import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec.SelectedReadReceipts;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DataSplit;
@@ -48,6 +51,32 @@ public final class DatasetSelectedSourceEvidence {
                 || !accepted.equals(detail.getScanPartition().getAcceptedSnapshot())) {
             throw new IllegalStateException("Retained partition differs from its exact catalog publication");
         }
+    }
+
+    /** Match the independently resolved provider, bucket, root and revision scope before asking the SDK. */
+    static void requirePartitionRoute(DataSplit split, ObjectLocation route) {
+        var publication = split.getFileDetail().getScanPartition().getAcceptedSnapshot();
+        var provider = route.profile().type().name().toLowerCase(Locale.ROOT);
+        String root = provider + "://" + route.profile().bucket() + "/" + route.baseKey();
+        if (!split.hasCatalog() || !publication.getCatalog().equals(split.getCatalog())
+                || !root.equals(publication.getDatasetUri()) || !root.equals(split.getOpaqueLocation())
+                || !java.security.MessageDigest.isEqual(publication.getExactRevisionScopeSha256().toByteArray(),
+                        java.util.HexFormat.of().parseHex(route.revisionScopeSha256()))) {
+            throw new IllegalArgumentException("Retained partition differs from its original provider route");
+        }
+    }
+
+    /** Reuse the route owner, rather than guessing a provider from a receipt or requiring S3 downstream. */
+    static SelectedReadReceipts requirePartitionReceipts(DataSplit split, ObjectLocation route) {
+        requirePartitionRoute(split, route);
+        var selection = NativeDatasetReadReceiptCodec.decodeOriginalSelection(
+                split.getFileDetail().getScanPartition());
+        var provider = route.profile().type();
+        route.requireRevisionPath(provider, selection.manifest().revision());
+        for (var receipt : selection.objects()) {
+            route.requireRevisionPath(provider, receipt.revision());
+        }
+        return selection;
     }
 
     /**
