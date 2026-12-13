@@ -140,6 +140,9 @@ final class PaimonPreparedCompactionCommit implements SnapshotCommit {
         }
         active.run();
         owner.retain(proposal, members);
+        // Retention can outlive this attempt. Leave the same durable proposal for recovery
+        // instead of crossing the publication boundary after the original caller stopped.
+        active.run();
         result = requirePublished(plan, proposal, owner.publish(proposal));
         if (result.memberCount() != members.size()) {
             throw new IllegalStateException(

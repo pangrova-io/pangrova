@@ -297,6 +297,24 @@ class PaimonFixedPrimaryKeyCompactionTest {
                 PaimonPreparedCompactionCommit.requireProposal(plan, parent.uuid(), owner.proposal);
                 verifyRetainedMerge(local, candidate, head, budget, route, callback.result(), owner);
             }
+
+            var stopped = new CapturedPreparation(root, candidate);
+            try (var callback = PaimonPreparedCompactionCommit.fixedPrimaryKey(plan, parent.uuid(), parent,
+                    exact, List.of(settled), stopped,
+                    snapshot -> fixedInput(local, snapshot, head, budget, route).io(),
+                    () -> {
+                        if (stopped.restore().isPresent()) {
+                            throw new IllegalStateException("Original attempt stopped after retaining its proposal");
+                        }
+                    })) {
+                assertThatThrownBy(() -> callback.commit(parent.uuid(), candidate, head.branch(), List.of()))
+                        .isInstanceOf(IllegalStateException.class)
+                        .hasMessageContaining("after retaining its proposal");
+                assertThat(stopped.restore()).isPresent();
+                assertThat(stopped.published).isFalse();
+                assertThat(stopped.retained).isNotEmpty();
+                PaimonPreparedCompactionCommit.requireProposal(plan, parent.uuid(), stopped.proposal);
+            }
         }
     }
 
@@ -391,6 +409,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
         private final Snapshot candidate;
         private PaimonCatalogProposal proposal;
         private List<CatalogObjectMembership.Receipt> retained;
+        private boolean published;
 
         private CapturedPreparation(PaimonRetainedPublication.Root root, Snapshot candidate) {
             this.root = root;
@@ -407,6 +426,7 @@ class PaimonFixedPrimaryKeyCompactionTest {
 
         @Override public PaimonRetainedPublication publish(PaimonCatalogProposal value) {
             assertThat(value).isEqualTo(proposal);
+            published = true;
             return new PaimonRetainedPublication(root, UUID.randomUUID(), candidate.id(), candidate.commitUser(),
                     value.requestDigest(), value.membershipDigest(), retained.size());
         }
