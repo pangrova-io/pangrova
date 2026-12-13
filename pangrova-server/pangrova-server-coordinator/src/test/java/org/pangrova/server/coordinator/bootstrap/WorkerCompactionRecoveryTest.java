@@ -52,6 +52,11 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
     }
 
     @Test
+    void replacementCannotConsumeAnEarlierSuccessorsConfirmedDrain() throws Exception {
+        verifySuccessorClosure(MigratedPostgres.create(), true);
+    }
+
+    @Test
     void preservesSettledNoRewriteCandidateForItsFormatDecision() throws Exception {
         verifySettledNoRewriteStillPending(MigratedPostgres.create());
     }
@@ -121,6 +126,10 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
     }
 
     static void verifySuccessorClosure(DataSource db) {
+        verifySuccessorClosure(db, false);
+    }
+
+    static void verifySuccessorClosure(DataSource db, boolean replaceBeforeRetirement) {
         var previous = begin(db, UUID.randomUUID());
         var page = issuePage(db, previous, false).page();
         var anchors = new JdbcExecutionAnchorStore(db);
@@ -140,7 +149,22 @@ class WorkerCompactionRecoveryTest extends ContainerTestBase {
         assertThat(retirement.confirmUnstarted(successor)).isTrue();
         assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
         assertThat(anchors.isQueryRetired(successor.executionId())).isFalse();
-        assertThat(anchors.releaseDrainedQuery(successor, false)).isTrue();
+        var retiringGrant = successor;
+        if (replaceBeforeRetirement) {
+            // The format decision committed, but its owner did not retire the anchor.
+            assertThat(anchors.yield(successor)).isTrue();
+            retiringGrant = new JdbcExecutionAnchorStore(db)
+                    .claimExpired("replacement", UUID.randomUUID().toString(), LEASE, 256).stream()
+                    .filter(claim -> claim.executionId().equals(successor.executionId())).findFirst().orElseThrow();
+            assertThat(retiringGrant.fencingToken()).isGreaterThan(successor.fencingToken());
+            assertThat(anchors.releaseDrainedQuery(successor, false)).isFalse();
+            assertThat(retirement.confirmUnstarted(successor)).isFalse();
+            assertThat(anchors.releaseDrainedQuery(retiringGrant, false)).isFalse();
+            assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
+            assertThat(retirement.confirmUnstarted(retiringGrant)).isTrue();
+            assertThat(history.requireRun(previous.run().runId())).isEqualTo(terminal);
+        }
+        assertThat(anchors.releaseDrainedQuery(retiringGrant, false)).isTrue();
         assertThat(anchors.isQueryRetired(successor.executionId())).isTrue();
         assertThat(new JdbcCompactionPageAuthority(db).load(page.cursor()).orElseThrow().settled()).isEmpty();
         var replacement = begin(db, previous.run().tableId());
