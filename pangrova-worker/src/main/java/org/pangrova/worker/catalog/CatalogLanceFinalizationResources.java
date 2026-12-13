@@ -115,7 +115,7 @@ final class CatalogLanceFinalizationResources {
                         lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER
                                 ? LanceFinalizationSession.Role.OBSERVER : LanceFinalizationSession.Role.PRODUCER);
                 return new Scope(LanceFinalizationSession.open(run, requireOwned, node, arbitrator),
-                        service, declaration, original, requireDurable);
+                        service, declaration, original, requireOwned, requireDurable);
             } catch (RuntimeException | Error failure) {
                 suppress(failure, declaration::close);
                 throw failure;
@@ -178,12 +178,15 @@ final class CatalogLanceFinalizationResources {
         private final CatalogLancePlanningResources.Lifetime lifetime;
         private final Original original;
         private final Runnable requireOwned;
+        private final Runnable requireDurable;
 
         private Scope(LanceFinalizationSession nativeScope, ConnectorServiceLease<?> service,
-                WorkerCatalogRegistry.DeclarationLease declaration, Original original, Runnable requireOwned) {
+                WorkerCatalogRegistry.DeclarationLease declaration, Original original, Runnable requireOwned,
+                Runnable requireDurable) {
             this.nativeScope = nativeScope;
             this.original = original;
             this.requireOwned = requireOwned;
+            this.requireDurable = requireDurable;
             this.lifetime = new CatalogLancePlanningResources.Lifetime(
                     nativeScope::cancel, nativeScope::close, service::close, declaration::close);
         }
@@ -211,13 +214,16 @@ final class CatalogLanceFinalizationResources {
             return lifetime.run(() -> {
                 nativeScope.begin();
                 try {
+                    // Every settlement read reopens journal authority at its Coordinator endpoint.
+                    // Retain the local before/after fence without querying the same remote seal twice per group.
                     stages.visit(requireOwned, stage -> nativeScope.reopen(stage.attempt(), stage.receipt()));
                 } catch (IOException failure) {
                     throw new UncheckedIOException(failure);
                 }
+                requireDurable.run();
                 var outcome = action.apply(nativeScope);
                 var reads = nativeScope.join();
-                requireOwned.run();
+                requireDurable.run();
                 return new LanceCompactionFinalJoin(original.invocation().invocationId(),
                         HexFormat.of().formatHex(original.invocation().requestSha256()), original.lease().target(),
                         new LanceCompactionFinalJoin.PhysicalReads(reads.requested(), reads.returned(),
