@@ -31,7 +31,7 @@ public record WorkerLanceRecordedPlanningDeployment(LanceRecordedPlanningQualifi
         }
         qualification.requireInventory(CapabilityInventoryCodec.decode(refs.nativeCapabilityInventory()));
         var owner = catalogs.lanceRecordedPlanningOwner(authority, refs.nodeMemoryPool(), refs.memoryArbitrator(),
-                refs.taskManager().currentAdmissionOwner(), original);
+                refs.taskManager(), original);
         return new LanceRecordedPlanningResource(owner, maxConcurrent);
     }
 }

@@ -74,7 +74,11 @@ class TaskAdmissionRegistryTest {
         assertThatThrownBy(() -> registry.reserveSourcePreparation(seal))
                 .hasMessageContaining("different execution owner kind");
         admitted.admitted();
+        var cancelled = new java.util.concurrent.atomic.AtomicInteger();
+        registry.bindRecordedPlanningCancellation(seal, cancelled::incrementAndGet);
         assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.cancelRecordedPlanning(seal)).isTrue();
+        assertThat(cancelled.get()).isEqualTo(1);
         assertThat(registry.inFlightTaskCount()).isEqualTo(1);
         assertThatThrownBy(() -> registry.recordedLancePlanningJoined(
                 seal, CanonicalTaskAdmissionSeals.closedWithoutOwner(seal)))
@@ -86,6 +90,8 @@ class TaskAdmissionRegistryTest {
         registry.recordedLancePlanningJoined(seal, released);
         registry.recordedLancePlanningJoined(seal, released);
         assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(released);
+        assertThat(registry.cancelRecordedPlanning(seal)).isTrue();
+        assertThat(cancelled.get()).isEqualTo(1);
         assertThat(registry.inFlightTaskCount()).isZero();
     }
 

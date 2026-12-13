@@ -10,7 +10,7 @@ import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.http.endpoint.LanceRecordedPlanningResource;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
-import org.pangrova.worker.task.admission.WorkerAdmissionFences;
+import org.pangrova.worker.task.TaskManager;
 
 import java.io.IOException;
 import java.security.cert.X509Certificate;
@@ -46,15 +46,15 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
     private final CatalogLancePlanningResources catalog;
     private final NodeMemoryPool memory;
     private final MemoryArbitrator arbitrator;
-    private final WorkerAdmissionFences.CurrentOwner current;
+    private final TaskManager tasks;
     private final OriginalResolver resolver;
 
     CatalogLanceRecordedPlanningOwner(CatalogLancePlanningResources catalog, NodeMemoryPool memory,
-            MemoryArbitrator arbitrator, WorkerAdmissionFences.CurrentOwner current, OriginalResolver resolver) {
+            MemoryArbitrator arbitrator, TaskManager tasks, OriginalResolver resolver) {
         this.catalog = Objects.requireNonNull(catalog);
         this.memory = Objects.requireNonNull(memory);
         this.arbitrator = Objects.requireNonNull(arbitrator);
-        this.current = Objects.requireNonNull(current);
+        this.tasks = Objects.requireNonNull(tasks);
         this.resolver = Objects.requireNonNull(resolver);
     }
 
@@ -64,17 +64,21 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
         var original = resolver.requireOriginal(caller, command);
         command.requireOriginal(original.request(), original.retained(), original.profile());
         command.requireSeal(original.seal(), original.request().deadlineEpochMs());
+        original.requireLiveRegistration().run();
+        var admission = tasks.admitRecordedLancePlanning(original.seal());
         Runnable requireOwned = () -> {
             original.requireLiveRegistration().run();
-            var task = original.seal().getAttempt();
-            if (!current.workerExecutionIdentity().toProto().equals(task.getWorkerExecutionIdentity())) {
-                throw new IllegalStateException("Recorded Lance planner is assigned to another Worker incarnation");
-            }
-            current.verifyCurrentOwner(task);
+            admission.requireOriginal();
         };
-        requireOwned.run();
-        try (var planner = catalog.open(original.request(), original.profile(), memory, arbitrator, requireOwned)) {
+        var planner = catalog.open(original.request(), original.profile(), memory, arbitrator, requireOwned);
+        try {
+            admission.onCancel(planner::cancel);
+            requireOwned.run();
             return planner.prepareObservation(requireOwned);
+        } finally {
+            // A failed physical close deliberately leaves the exact admission outstanding.
+            planner.close();
+            admission.joined();
         }
     }
 }

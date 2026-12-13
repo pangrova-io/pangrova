@@ -416,6 +416,30 @@ public class TaskManager implements AutoCloseable {
         admissionFences.verifyExecution(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
     }
 
+    /** Admits only a private planner whose exact journal issuance was already independently established. */
+    @org.pangrova.common.api.annotation.Internal
+    public RecordedLancePlanningAdmission admitRecordedLancePlanning(
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest authority) {
+        org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
+        var attempt = authority.getAttempt();
+        verifyWorkerExecutionIdentity(attempt);
+        verifyControlEpochForAdmission(attempt.getControlEpoch());
+        verifyAdmissionDeadline(authority.getDeadlineEpochMs());
+        verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
+        var reservation = taskAdmissions.reserveRecordedLancePlanning(authority);
+        if (!reservation.first()) {
+            throw new TaskAdmissionException(TaskAdmissionReason.IDENTITY_CONFLICT,
+                    "Original recorded Lance planning is already owned");
+        }
+        try {
+            reservation.admitted();
+        } catch (RuntimeException | Error failure) {
+            reservation.rejectedBeforeOwnership(failure);
+            throw failure;
+        }
+        return new RecordedLancePlanningAdmission(this, authority, reservation);
+    }
+
     /** Applies the same execution-owner fence to metadata publication commands. */
     public void verifyExecutionOwnerForControl(
             String executionId, org.pangrova.protocol.v2.ExecutionOwnerIdentity identity) {

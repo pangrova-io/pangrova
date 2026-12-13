@@ -72,6 +72,34 @@ final class TaskAdmissionRegistry {
                 TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING);
     }
 
+    void bindRecordedPlanningCancellation(TaskAdmissionSealRequest seal, Runnable cancel) {
+        boolean alreadySealed;
+        synchronized (entries) {
+            var entry = entries.get(seal.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING
+                    || !entry.handedOff || entry.drainReceipt != null || entry.recordedPlanningCancellation != null) {
+                throw new IllegalStateException("No active original recorded planning owner");
+            }
+            requireSealMatch(entry, seal);
+            alreadySealed = entry.sealed;
+            if (!alreadySealed) entry.recordedPlanningCancellation = cancel;
+        }
+        if (alreadySealed) cancel.run();
+    }
+
+    boolean cancelRecordedPlanning(TaskAdmissionSealRequest seal) {
+        Runnable cancel;
+        synchronized (entries) {
+            var entry = entries.get(seal.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING) return false;
+            requireSealMatch(entry, seal);
+            if (!entry.sealed) throw new IllegalStateException("Original recorded planner has not been sealed");
+            cancel = entry.recordedPlanningCancellation;
+        }
+        if (cancel != null) cancel.run();
+        return true;
+    }
+
     /** Retains exit only after the synchronous private planner has actually joined and closed its Native owner. */
     void recordedLancePlanningJoined(TaskAdmissionSealRequest authority, TaskReport receipt) {
         TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(receipt);
@@ -94,6 +122,7 @@ final class TaskAdmissionRegistry {
             }
             entry.sealed = true;
             closeOwnership(entry);
+            entry.recordedPlanningCancellation = null;
             entry.drainReceipt = compact;
             entry.drainRecordedNanos = nanoTime.getAsLong();
         }
@@ -549,6 +578,7 @@ final class TaskAdmissionRegistry {
         private boolean sealed;
         private boolean noOwnerExited;
         private boolean handedOff;
+        private Runnable recordedPlanningCancellation;
         private TaskReport drainReceipt;
         private long drainRecordedNanos;
         private PreparationTerminal preparationTerminal;
