@@ -45,6 +45,8 @@ public final class WorkerHttpServer {
 
     private final Server server;
     private final ServerConnector copyTaskTlsConnector;
+    private final ResourceConfig endpointConfig;
+    private boolean originalLanceFinalizationInstalled;
     private final TaskResource taskResource;
     private final org.pangrova.worker.dataset.NativeDatasetControlService datasetControl;
     private final org.pangrova.worker.copy.CopyStageLeases copyStageLeases;
@@ -184,6 +186,7 @@ public final class WorkerHttpServer {
                         : new org.pangrova.worker.http.endpoint.CopyStageResource(
                                 taskManager, copyStageLeases),
                 fileSpaceResource, recluster);
+        this.endpointConfig = resourceConfig;
         ServletContainer servletContainer = new ServletContainer(resourceConfig);
         ServletContextHandler handler = new ServletContextHandler();
         handler.setContextPath("/");
@@ -221,6 +224,17 @@ public final class WorkerHttpServer {
             this.copyTaskTlsConnector.setPort(config.copyTaskTls().port());
             server.addConnector(copyTaskTlsConnector);
         }
+    }
+
+    /** Binds explicitly qualified maintenance to the existing client-authenticated listener before serving. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installOriginalLanceFinalization(
+            org.pangrova.worker.http.endpoint.LanceFinalizationResource endpoint) {
+        if (!server.isStopped() || copyTaskTlsConnector == null || originalLanceFinalizationInstalled) {
+            throw new IllegalStateException("Lance finalization requires an unstarted private Worker listener");
+        }
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        originalLanceFinalizationInstalled = true;
     }
 
     /** Starts the worker HTTP server and its connectors. */

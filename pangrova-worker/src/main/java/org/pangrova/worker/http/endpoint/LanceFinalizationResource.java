@@ -1,0 +1,78 @@
+package org.pangrova.worker.http.endpoint;
+
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import jakarta.ws.rs.Consumes;
+import jakarta.ws.rs.POST;
+import jakarta.ws.rs.Path;
+import jakarta.ws.rs.Produces;
+import jakarta.ws.rs.core.Context;
+import jakarta.ws.rs.core.MediaType;
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.cert.X509Certificate;
+import java.util.Objects;
+import java.util.concurrent.Semaphore;
+
+/** Optional private endpoint. The installed maintenance owner authenticates and resolves the original issuance. */
+@Internal
+@Path(LanceCompactionFinalCommand.PATH)
+@Consumes(MediaType.APPLICATION_JSON)
+@Produces(MediaType.APPLICATION_JSON)
+public final class LanceFinalizationResource {
+    private static final int TOO_MANY_REQUESTS = 429;
+    private static final String TLS_CERTIFICATES = "jakarta.servlet.request.X509Certificate";
+
+    /** Must check the original Coordinator's trust binding and return only a genuinely joined role. */
+    @FunctionalInterface
+    public interface Owner {
+        LanceCompactionFinalJoin execute(X509Certificate caller, LanceCompactionFinalCommand command)
+                throws IOException;
+    }
+
+    private final Owner owner;
+    private final Semaphore admission;
+
+    public LanceFinalizationResource(Owner owner, int maxConcurrent) {
+        this.owner = Objects.requireNonNull(owner);
+        if (maxConcurrent <= 0) throw new IllegalArgumentException("Expected a bounded Lance maintenance host");
+        this.admission = new Semaphore(maxConcurrent);
+    }
+
+    /** Receives a bounded locator only on the installed mutual-TLS lane. */
+    @POST
+    public void execute(@Context HttpServletRequest request, @Context HttpServletResponse response, InputStream body)
+            throws IOException {
+        if (!request.isSecure()
+                || !(request.getAttribute(TLS_CERTIFICATES) instanceof X509Certificate[] clients)
+                || clients.length == 0 || clients[0] == null) {
+            response.sendError(HttpServletResponse.SC_FORBIDDEN);
+            return;
+        }
+        if (!admission.tryAcquire()) {
+            response.sendError(TOO_MANY_REQUESTS);
+            return;
+        }
+        try {
+            var command = LanceCompactionFinalCommand.decode(body);
+            var joined = owner.execute(clients[0], command);
+            if (joined.outcome().role() != command.role()
+                    || !joined.invocationId().equals(command.invocationId())
+                    || !joined.requestSha256().equals(command.requestSha256())) {
+                throw new IllegalStateException("The joined result differs from its original issued Lance role");
+            }
+            var reply = LanceCompactionFinalReply.encode(joined);
+            response.setContentType(MediaType.APPLICATION_JSON);
+            response.setContentLength(reply.size());
+            reply.writeTo(response.getOutputStream());
+            response.flushBuffer();
+        } finally {
+            admission.release();
+        }
+    }
+}

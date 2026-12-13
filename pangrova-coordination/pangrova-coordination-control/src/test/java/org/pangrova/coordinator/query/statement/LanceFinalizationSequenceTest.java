@@ -35,6 +35,9 @@ import org.pangrova.protocol.v2.SecurityContext;
 import java.lang.reflect.InvocationHandler;
 import java.lang.reflect.Proxy;
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.time.Clock;
+import java.time.ZoneOffset;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HexFormat;
@@ -76,6 +79,21 @@ class LanceFinalizationSequenceTest {
         var f = new Fixture(false, true);
         assertThatThrownBy(f::run).hasMessageContaining("Worker incarnation");
         assertThat(f.events).containsExactly("issue:PRODUCER", "send:PRODUCER");
+    }
+
+    @Test
+    void privateTransportRejectsTheWrongIssuedEndpointBeforeContactingAnyWorker() {
+        var f = new Fixture(false, false);
+        var transport = new LanceFinalizationPrivateClient(HttpClient.newHttpClient(), "test-auth",
+                (session, dispatch) -> { throw new AssertionError("No contact expected"); },
+                Clock.fixed(Instant.EPOCH, ZoneOffset.UTC));
+        var incorrectEndpoint = invocation(Role.PRODUCER);
+        assertThatThrownBy(() -> transport.execute(f.producer, incorrectEndpoint))
+                .hasMessageContaining("exact originally issued endpoint");
+        assertThatThrownBy(() -> new LanceFinalizationPrivateClient(
+                HttpClient.newBuilder().followRedirects(HttpClient.Redirect.ALWAYS).build(), "test-auth",
+                (session, dispatch) -> { throw new AssertionError("No contact expected"); }, Clock.systemUTC()))
+                .hasMessageContaining("nonredirecting");
     }
 
     private static final class Fixture {

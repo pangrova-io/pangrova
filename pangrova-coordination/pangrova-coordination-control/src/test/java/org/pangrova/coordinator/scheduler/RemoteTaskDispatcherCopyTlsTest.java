@@ -11,6 +11,13 @@ import org.pangrova.coordinator.transport.ShuffleTlsConfig;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.transport.http.tls.PemMutualTls;
 import org.pangrova.observability.noop.NoOpTracingProvider;
 import org.pangrova.protocol.rest.copy.CopySourceReadHttp;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
@@ -20,13 +27,21 @@ import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.testing.testkit.TestExchangeTransport;
 import org.pangrova.worker.http.WorkerHttpServer;
+import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
 import org.pangrova.worker.task.TaskManager;
 
+import java.io.ByteArrayOutputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -73,6 +88,52 @@ class RemoteTaskDispatcherCopyTlsTest {
         assertThatThrownBy(() -> dispatcher.dispatchAsync(copyTask(), target)
                 .get(5, TimeUnit.SECONDS))
                 .rootCause().hasMessageContaining("configured Native input runtime");
+    }
+
+    @Test
+    void originalLanceFinalizationIsAvailableOnlyOnTheExistingMutualTlsListener() throws Exception {
+        var certs = certificates();
+        worker = new WorkerHttpServer(new WorkerHttpServer.WorkerHttpConfig(
+                0, "localhost", 0, "test-secret", "grpc",
+                new WorkerHttpServer.CopyTaskTls(certs.serverCert(), certs.serverKey(), certs.ca())),
+                manager, TestExchangeTransport.INSTANCE);
+        // Synthetic semantic output: this test proves real transport and mounting, not SDK execution.
+        var intent = "1".repeat(64);
+        var digest = "2".repeat(64);
+        var invocation = new SourcePrepareInvocation(new UUID(1, 1).toString(), intent, "a".repeat(32),
+                LanceCompactionFinalCommand.pageIndex(Role.PRODUCER),
+                LanceCompactionFinalCommand.afterPath(Role.PRODUCER), "test", HexFormat.of().parseHex(digest));
+        var expected = new LanceCompactionFinalJoin(invocation.invocationId(), digest,
+                new LanceCompactionFinalWorkerLease.Target("worker-1", manager.workerExecutionIdentity()),
+                new LanceCompactionFinalJoin.PhysicalReads(8, 8, 1, 0, 0),
+                new LanceCompactionFinalJoin.Frozen(
+                        new LanceCompactionFinalJoin.Metadata("s3://bucket/table/manifest", 4, intent),
+                        new LanceCompactionFinalJoin.Metadata("s3://bucket/table/txn", 4, digest)));
+        worker.installOriginalLanceFinalization(new LanceFinalizationResource((peer, locator) -> {
+            assertThat(peer.getSubjectX500Principal().getName()).isEqualTo("CN=client");
+            locator.requireOriginal(Role.PRODUCER, invocation);
+            return expected;
+        }, 1));
+        worker.start();
+        var content = new ByteArrayOutputStream();
+        LanceCompactionFinalCommand.from(Role.PRODUCER, invocation).encode().writeTo(content);
+        var request = HttpRequest.newBuilder(URI.create("https://localhost:" + worker.getCopyTaskTlsPort()
+                        + LanceCompactionFinalCommand.PATH)).timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(content.toByteArray())).build();
+        var client = HttpClient.newBuilder().sslContext(PemMutualTls.context(certs.clientCert(),
+                certs.clientKey(), certs.ca())).build();
+        var secure = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        assertThat(secure.statusCode()).isEqualTo(200);
+        try (var body = secure.body()) {
+            assertThat(LanceCompactionFinalReply.decode(body, Role.PRODUCER)).isEqualTo(expected);
+        }
+        var plainRequest = HttpRequest.newBuilder(URI.create("http://localhost:" + worker.getPort()
+                        + LanceCompactionFinalCommand.PATH)).timeout(Duration.ofSeconds(10))
+                .header("Content-Type", "application/json").header("X-Internal-Auth", "test-secret")
+                .POST(HttpRequest.BodyPublishers.ofByteArray(content.toByteArray())).build();
+        assertThat(HttpClient.newHttpClient().send(plainRequest, HttpResponse.BodyHandlers.discarding()).statusCode())
+                .isEqualTo(403);
     }
 
     @Test
