@@ -20,6 +20,8 @@ import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationSourceExchange;
+import org.pangrova.protocol.catalog.LanceOriginalSourceInventory;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -109,6 +111,18 @@ public final class LanceQualifiedFinalization {
                 original.dispatch().lease().role(), call);
         scopes.requireActive(call.locator(), original);
         return result;
+    }
+
+    /** Reopens the original immutable source only for its live, independently registered finalization role. */
+    public LanceFinalizationSourceExchange.Opened readOriginalSource(IssuedCompactionStages.Peer peer,
+            LanceCompactionFinalCommand locator) throws IOException {
+        var live = originalForWorker(peer, locator).scope();
+        var dispatch = live.dispatch();
+        var retained = live.authority().openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(
+                dispatch.request(), dispatch.admission().source()));
+        var answer = LanceOriginalSourceInventory.from(retained);
+        scopes.requireActive(locator, live);
+        return new LanceFinalizationSourceExchange.Opened(locator, answer);
     }
 
     private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,

@@ -11,6 +11,8 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationTaskExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationSourceExchange;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.StageSource;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
@@ -57,6 +59,14 @@ public final class LanceFinalizationTaskClient {
     public static LanceFinalizationPlanContext.Expected readOriginalContext(
             CompactionStageChannel channel, LanceCompactionFinalCommand locator) throws IOException {
         return openOriginalContext(channel, locator).reopen(locator);
+    }
+
+    /** Reads the existing immutable source roster without granting the Worker any database access. */
+    public static StageSource readOriginalSource(CompactionStageChannel channel,
+            LanceCompactionFinalCommand locator, LanceFinalizationPlanContext.Expected expected) throws IOException {
+        return channel.exchange(LanceFinalizationSourceExchange.PATH, locator,
+                LanceFinalizationSourceExchange.Opened.class,
+                LanceFinalizationSourceExchange.MAX_FRAME_BYTES).reopen(locator, expected);
     }
 
     private static LanceFinalizationCatalogExchange.Resolved openOriginalContext(

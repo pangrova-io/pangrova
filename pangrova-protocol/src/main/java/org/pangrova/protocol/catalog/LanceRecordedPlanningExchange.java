@@ -4,11 +4,8 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
-import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
-import org.pangrova.protocol.source.SourceSnapshotCodec;
-import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
 import org.pangrova.protocol.v2.SecurityContext;
@@ -69,24 +66,12 @@ public final class LanceRecordedPlanningExchange {
         public Original reopen(LanceRecordedPlanningCommand locator) throws IOException {
             var binding = CatalogExecutionBinding.parseFrom(catalog);
             var policy = SecurityContext.parseFrom(security);
-            var source = AcceptedSourceSnapshotRef.parseFrom(accepted);
             var task = TaskAdmissionSealRequest.parseFrom(seal);
             requireCanonical(catalog, binding.toByteArray());
             requireCanonical(security, policy.toByteArray());
-            requireCanonical(accepted, source.toByteArray());
             requireCanonical(seal, task.toByteArray());
             var request = new CompactionPlanningRequest(run, key, table, budget, binding, policy, deadline);
-            var snapshot = SourceSnapshotCodec.decode(source, binding);
-            var exact = new ArrayList<CatalogObjectMembership.ExactReceipt>(receipts.size());
-            for (var bytes : receipts) {
-                var receipt = LanceReadObjectReceipt.parseFrom(bytes);
-                requireCanonical(bytes, receipt.toByteArray());
-                exact.add(NativeDatasetReadReceiptCodec.decodeObject(snapshot.datasetUri(), receipt));
-            }
-            var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), exact.get(0),
-                    exact.size() - 1, membershipSha256);
-            var retained = LanceCompactionAuthority.StageSource.complete(snapshot, request, closure,
-                    exact.subList(1, exact.size()));
+            var retained = new LanceOriginalSourceInventory(accepted, receipts, membershipSha256).reopen(request);
             locator.requireOriginal(request, retained, profile);
             locator.requireSeal(task, deadline);
             return new Original(request, profile, retained, task);

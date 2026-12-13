@@ -257,6 +257,25 @@ class LanceOrdinaryPlanResultTest {
     }
 
     @Test
+    void sharedOriginalSourceInventoryPreservesExactVersionsAndRefusesChangedMembership() throws IOException {
+        var original = sourceFixture();
+        var inventory = LanceOriginalSourceInventory.from(original.source());
+        var response = CompactionStageFrames.encode(inventory, LanceFinalizationSourceExchange.MAX_FRAME_BYTES)
+                .read(LanceOriginalSourceInventory.class);
+        var reopened = response.reopen(original.request());
+        assertThat(reopened.accepted()).isEqualTo(original.source().accepted());
+        assertThat(reopened.orderedReceipts()).isEqualTo(original.source().orderedReceipts());
+        var members = response.receipts();
+        var incomplete = new LanceOriginalSourceInventory(response.accepted(),
+                members.subList(0, members.size() - 1), response.membershipSha256());
+        assertThatThrownBy(() -> incomplete.reopen(original.request()))
+                .hasMessageContaining("complete original seal");
+        var corrupted = new LanceOriginalSourceInventory(response.accepted(), members, "0".repeat(64));
+        assertThatThrownBy(() -> corrupted.reopen(original.request()))
+                .hasMessageContaining("complete original seal");
+    }
+
+    @Test
     void planningJournalSealBindsTheExactWorkerAndOnlyTheOriginalReadCommand() throws IOException {
         var original = sourceFixture();
         var command = LanceRecordedPlanningCommand.from(original.request(), original.source(), profile());
