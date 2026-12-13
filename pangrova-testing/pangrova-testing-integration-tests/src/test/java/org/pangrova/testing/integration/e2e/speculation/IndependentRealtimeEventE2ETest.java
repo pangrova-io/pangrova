@@ -23,6 +23,8 @@ import software.amazon.awssdk.services.s3.model.BucketVersioningStatus;
 import java.io.ByteArrayInputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.sql.SQLException;
@@ -57,7 +59,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             """;
 
     @Test
-    void publishesTheAdmittedKafkaRecordBeforeAcknowledgingItsOffset() throws Exception {
+    void publishesTheAdmittedKafkaRecordBeforeAcknowledgingItsOffset(
+            @org.junit.jupiter.api.io.TempDir Path directory) throws Exception {
         try (var kafka = new KafkaContainer(DockerImageName.parse("confluentinc/cp-kafka:7.6.0"));
                 var objects = MinioContainer.create().withExposedPorts(9000)
                         .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
@@ -102,7 +105,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     var unpinned = processes.executeSql("SELECT event_id FROM " + TABLE, GRPC_TLS);
                     assertThat(unpinned.exitCode()).isNotZero();
                     assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
-                    verifyFrozenHistory(processes, s3, original, wal, broker);
+                    verifyFrozenHistory(processes, s3, original, wal, broker, directory);
                     sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 2);
                     await("over-budget event fences its revision without a third commit")
                             .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyQuotaFence(processes));
@@ -135,7 +138,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
     }
 
     private static void verifyFrozenHistory(IndependentLocalProcesses processes, S3Client s3, Receipt original,
-            OriginalWal wal, String broker) throws Exception {
+            OriginalWal wal, String broker, Path directory) throws Exception {
         var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
         var path = "/v1/training-datasets/events_catalog/default/orders_frozen/versions/1/retained-history";
         var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
@@ -156,6 +159,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(source.originalCommitExecutionId()).isEqualTo(original.execution());
             assertThat(source.baseSnapshotId()).isEqualTo(2);
             assertThat(source.catalog() + "." + source.schema() + "." + source.table()).isEqualTo(TABLE);
+            var discovered = processes.cliReceipt(List.of("--dataset-action", "history-source",
+                    "--dataset-stream", "orders_stream"), false);
+            assertThat(discovered.path("originalCommitExecutionId").asText()).isEqualTo(original.execution());
             var version = datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout);
             assertThat(version.columns()).containsExactly("event_id", "source_record_sha256");
             assertThat(datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout))
@@ -182,6 +188,19 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             sendRecord(broker, RECORD.replace("original event", "later event"), 1);
             await("the same stream commits the next batch without changing the original training version")
                     .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifySuccessor(processes, original));
+            try (var connection = processes.openJdbc()) {
+                var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).trainingDatasets();
+                var reopened = jdbc.enrollRetainedHistory(id, original.execution(), definition, timeout);
+                assertThat(reopened).isEqualTo(version);
+                var copy = new java.io.ByteArrayOutputStream();
+                var read = jdbc.exportHistoryStageArrowIpc(reopened, java.util.Optional.empty(),
+                        java.nio.channels.Channels.newChannel(copy), timeout);
+                assertThat(read).isEqualTo(candidate);
+                assertThat(jdbc.nextHistoryStage(reopened, read.checkpoint(), timeout)).isEmpty();
+                verifyFrozenRows(copy.toByteArray(), wal.eventId());
+            }
+            verifyHistoryCli(processes, directory, mapper.writeValueAsBytes(body), version.manifestSha256(),
+                    candidate.checkpoint(), wal.eventId());
             var latest = datasets.retainedHistorySource("orders_stream");
             assertThat(latest.originalCommitExecutionId()).isEqualTo(verifySuccessor(processes, original));
             var replay = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
@@ -258,6 +277,32 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 return page;
             }
         }
+    }
+
+    private static void verifyHistoryCli(IndependentLocalProcesses processes, Path directory, byte[] request,
+            String manifest, org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint completed, String eventId)
+            throws Exception {
+        var file = Files.write(directory.resolve("enrollment.json"), request);
+        var options = new java.util.ArrayList<>(List.of("--dataset-catalog", "events_catalog", "--dataset-schema",
+                "default", "--dataset-name", "orders_frozen", "--dataset-version", "1",
+                "--dataset-history-request", file.toString(), "--dataset-action", "history-enroll"));
+        var publication = processes.cliReceipt(options, false);
+        assertThat(publication.path("manifestSha256").asText()).isEqualTo(manifest);
+        options.set(options.size() - 1, "history-export");
+        var output = directory.resolve("frozen.arrow");
+        var start = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
+                completed.planSha256(), completed.memberId(), -1, false);
+        options.addAll(List.of("--dataset-output", output.toString(), "--dataset-checkpoint", start.token()));
+        var receipt = processes.cliReceipt(options, true);
+        var bytes = Files.readAllBytes(output);
+        assertThat(receipt.path("manifestSha256").asText()).isEqualTo(manifest);
+        assertThat(receipt.path("completedCheckpoint").asText()).isEqualTo(completed.token());
+        assertThat(receipt.path("complete").asBoolean()).isTrue();
+        assertThat(receipt.path("observedRows").asLong()).isOne();
+        assertThat(receipt.path("bytes").asLong()).isEqualTo(bytes.length);
+        assertThat(receipt.path("sha256").asText())
+                .isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes));
+        verifyFrozenRows(bytes, eventId);
     }
 
     private static void verifyFrozenRows(byte[] ipc, String eventId) throws Exception {

@@ -73,6 +73,9 @@ verification to connect a client.
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
 | `--query-diagnostics-action <history/profile>` | — | Observe one exact query without recovering its receipt |
 | `--query-profile-source <current/history>` | — | Required for profile only; select actual current Coordinator or durable history |
+| `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
+| `--dataset-action history-enroll` / `--dataset-history-request <path>` | — | Enroll or reopen one exact retained Dataset version |
+| `--dataset-action history-export` / `--dataset-checkpoint <token>` | — | Export one complete retained stage. Supply the same request file and a new `--dataset-output`. Omit the checkpoint for the first stage. |
 | `--dataset-action status` | — | Observe one exact logical Dataset version without opening a read |
 | `--dataset-catalog <name>` / `--dataset-schema <name>` / `--dataset-name <name>` | — | Explicit Dataset identity; all three required |
 | `--dataset-version <integer>` | — | Exact positive signed 64-bit version; no implicit latest selection |
@@ -183,6 +186,35 @@ manifest/schema digests, projection, optional ordinal range, observed row
 count, file byte length and SHA-256. This receipt is local file integrity,
 not server read authority, a stable snapshot row count or an application
 checkpoint. The operation never combines with other standalone actions or SQL.
+
+### Read a frozen event history
+
+Use [retained event history](../../sql-reference/streaming.md) when the
+stream may advance during training. Select the original commit explicitly.
+Save a JSON request file containing exactly `originalCommitExecutionId`
+and `definition`. Use the commit returned by `history-source` and the
+Dataset definition for that source. The CLI reads a single JSON object
+up to 16 MiB. Duplicate keys and trailing documents are rejected.
+
+```bash
+bin/pangrova-cli.sh --dataset-action history-source --dataset-stream orders_stream
+
+version=(--dataset-catalog events_catalog --dataset-schema default \
+  --dataset-name orders_frozen --dataset-version 1 \
+  --dataset-history-request frozen.json)
+bin/pangrova-cli.sh --dataset-action history-enroll "${version[@]}"
+bin/pangrova-cli.sh --dataset-action history-export "${version[@]}" \
+  --dataset-output first.arrow
+```
+
+Include the usual connection and Flight TLS options for your deployment.
+Export reopens the original version, streams one stage and checks the next
+stage before publishing the Arrow file. Verify `bytes` and `sha256` and
+save the receipt with that file. If `complete` is false, supply the returned
+`nextCheckpoint` as `--dataset-checkpoint` with the same request file and
+a fresh output path. The `completedCheckpoint` records the stage just
+exported. It cannot start a new export. If the receipt is lost, use the
+same input checkpoint with another new output path.
 
 ### Detached query job lifecycle
 

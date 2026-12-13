@@ -759,6 +759,11 @@ not a published job, and the response never authorizes reading media bytes.
 
 ## Java SDK streaming FILE reads
 
+Close each FILE scope after use. Closing its owning REST client seals new
+admissions and closes remaining FILE scopes, including active range readers
+and seekable channels. If cleanup fails, retain the owner and retry close
+after pending operations have exited.
+
 The Java client reads named Stage and Volume objects through the existing
 Coordinator authorization and the signed Worker FILE data plane. Configure the
 reachable Worker HTTPS origins explicitly. Worker trust is independent of REST

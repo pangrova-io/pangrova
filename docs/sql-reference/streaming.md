@@ -213,6 +213,9 @@ Flight ticket, check terminal query success and close the lease with
 `DELETE /v1/training-datasets/reads/{readId}`. A completed token retains
 the same plan and member, with position −1 and the exhausted bit set.
 The Java and Python clients handle the ticket, terminal status and lease close.
+JDBC exposes the same reader through `PangrovaConnection.trainingDatasets()`.
+The [CLI history commands](../getting-started/clients/cli.md#read-a-frozen-event-history)
+export a complete stage and report the next start in the same receipt.
 
 For Python, install the Arrow extra. Use an authenticated `Client` with the
 Worker Flight credentials. The following example accepts a Dataset definition

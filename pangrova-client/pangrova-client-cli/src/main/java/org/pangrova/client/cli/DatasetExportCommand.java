@@ -25,7 +25,7 @@ record DatasetExportCommand(DatasetVersionId id, Path output, Long start, Long s
     private static final String STOP = "--dataset-stop";
     private static final String COLUMNS = "--dataset-columns";
     static final Set<String> OPTIONS = Set.of(OUTPUT, START, STOP, COLUMNS);
-    private static final Set<String> READ_OPTIONS = Set.of("--query-timeout", "--result-tls-root-ca",
+    static final Set<String> READ_OPTIONS = Set.of("--query-timeout", "--result-tls-root-ca",
             "--result-tls-certificate-chain", "--result-tls-private-key");
 
     DatasetExportCommand {

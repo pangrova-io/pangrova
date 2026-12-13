@@ -189,14 +189,14 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                 config.requestTimeout(), this::addRequestHeaders, this::serializeBody));
     }
 
-    /** Creates an independently scoped streaming FILE facade; close it before this REST owner. */
+    /** Opens a streaming FILE scope. Close it after use. Closing this REST owner also closes remaining scopes. */
     public FileClient files(FileTransportConfig fileConfig) {
         Objects.requireNonNull(fileConfig, "FILE Worker transport configuration");
         if ((config.useTls() && fileConfig.allowPlainHttp())
                 || httpOwner.client().followRedirects() != HttpClient.Redirect.NEVER) {
             throw new IllegalArgumentException("FILE transport must preserve explicit TLS and redirect policy");
         }
-        return new FileClient(fileConfig, new FileCoordinatorTransport(routing, executor, config.requestTimeout(),
+        return httpOwner.openFiles(fileConfig, new FileCoordinatorTransport(routing, executor, config.requestTimeout(),
                 this::addRequestHeaders, fileConfig));
     }
 

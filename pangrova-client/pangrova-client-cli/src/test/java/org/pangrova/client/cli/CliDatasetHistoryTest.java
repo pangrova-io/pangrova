@@ -1,0 +1,70 @@
+package org.pangrova.client.cli;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class CliDatasetHistoryTest {
+    @TempDir Path directory;
+
+    @Test
+    void sourceAndEnrollmentAreExplicitAndNeverFollowTheStreamOnExport() throws Exception {
+        var source = PangrovaCli.parseArgs(new String[]{"--dataset-action", "history-source", "--dataset-stream", "s"});
+        assertThat(source.execution).isEqualTo(new PangrovaCli.HistoryRun(new DatasetHistoryCommand.Source("s")));
+        var request = Files.writeString(directory.resolve("request.json"),
+                "{\"originalCommitExecutionId\":\"frozen\",\"definition\":{\"lineage\":[\"lake.orders\"]}}");
+        var start = new DatasetPhysicalCheckpoint("2".repeat(64), "3".repeat(64), -1, false);
+        var args = parse(request, "--dataset-output", "rows.arrow", "--dataset-checkpoint", start.token());
+        var command = (DatasetHistoryCommand.Export) ((PangrovaCli.HistoryRun) args.execution).command();
+        assertThat(command.enrollment().execution()).isEqualTo("frozen");
+        assertThat(command.start()).contains(start);
+        assertThatThrownBy(() -> parse(request, "--dataset-output", "x", "--dataset-stream", "head"))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> parse(request, "--dataset-output", "x", "--dataset-stop", "4"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsPartialAndCompletedCheckpointsBeforeOpeningOutput() throws Exception {
+        var request = Files.writeString(directory.resolve("request.json"),
+                "{\"originalCommitExecutionId\":\"frozen\",\"definition\":{}}");
+        for (var position : List.of(new DatasetPhysicalCheckpoint("1".repeat(64), "2".repeat(64), 0, false),
+                new DatasetPhysicalCheckpoint("1".repeat(64), "2".repeat(64), -1, true))) {
+            assertThatThrownBy(() -> parse(request, "--dataset-output", "out", "--dataset-checkpoint", position.token()))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("whole history stage");
+        }
+        assertThatThrownBy(() -> parse(request)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void rejectsAmbiguousOrOversizedRequestsWithoutEchoingTheDefinition() throws Exception {
+        var request = directory.resolve("request.json");
+        String prefix = "{\"originalCommitExecutionId\":\"private-value\",\"definition\":{}";
+        for (var invalid : List.of(prefix + ",\"definition\":{}}", prefix + "} {}", prefix + ",\"selector\":1}")) {
+            Files.writeString(request, invalid);
+            assertThatThrownBy(() -> parse(request, "--dataset-output", "out"))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageNotContaining("private-value");
+        }
+        try (var sparse = new java.io.RandomAccessFile(request.toFile(), "rw")) {
+            sparse.setLength(DatasetHistoryCommand.MAX_REQUEST_BYTES + 1);
+        }
+        assertThatThrownBy(() -> parse(request, "--dataset-output", "out"))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    private static PangrovaCli.CliArgs parse(Path request, String... extra) {
+        var args = new ArrayList<>(List.of("--dataset-action", "history-export", "--dataset-catalog", "lake",
+                "--dataset-schema", "raw", "--dataset-name", "frozen", "--dataset-version", "1",
+                "--dataset-history-request", request.toString()));
+        args.addAll(List.of(extra));
+        return PangrovaCli.parseArgs(args.toArray(String[]::new));
+    }
+}

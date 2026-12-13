@@ -1,5 +1,9 @@
 package org.pangrova.client.jdbc;
 
+import org.pangrova.client.http.DatasetClient;
+import org.pangrova.client.http.FileClient;
+import org.pangrova.client.http.FileTransportConfig;
+import org.pangrova.client.http.StageImportClient;
 import org.pangrova.client.http.PangrovaRestClient;
 import org.pangrova.common.client.query.SqlSessionOpenRequest;
 import org.pangrova.common.client.query.SqlSessionRevisionResponse;
@@ -81,6 +85,24 @@ public final class PangrovaConnection implements Connection {
             long version, long rowId) throws SQLException {
         checkOpen();
         return PangrovaMediaRef.resolve(this, catalog, schema, table, column, version, rowId);
+    }
+
+    /** Borrow the Dataset API, including native Arrow streams, under this connection's credentials. */
+    public DatasetClient trainingDatasets() throws SQLException {
+        checkOpen();
+        return restClient.trainingDatasets();
+    }
+
+    /** Borrow the Stage import API under this connection's credentials. */
+    public StageImportClient stageImports() throws SQLException {
+        checkOpen();
+        return restClient.stageImports();
+    }
+
+    /** Open a FILE scope using explicit Worker origins. Closing the connection retires remaining scopes. */
+    public synchronized FileClient files(FileTransportConfig config) throws SQLException {
+        checkOpen();
+        return restClient.files(config);
     }
 
     /** Discover the current Coordinator's build and supported REST API range. */

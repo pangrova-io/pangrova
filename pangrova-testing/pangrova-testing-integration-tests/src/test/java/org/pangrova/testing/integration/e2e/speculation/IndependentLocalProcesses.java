@@ -438,7 +438,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
         stageStorage = storage;
     }
 
-    Path runStageStoragePilot(UUID stageId, UUID destinationId) throws Exception {
+    org.pangrova.client.http.FileTransportConfig fileTransportConfig() {
+        var origins = stageWorkers().stream().map(worker -> URI.create(worker.endpoint()))
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+        return new org.pangrova.client.http.FileTransportConfig(origins,
+                Duration.ofSeconds(30), 65536, null, true);
+    }
+
+    private List<IndependentStagePilot.Worker> stageWorkers() {
         if (stageStorage == null || acceptedWorkers.size() < 2) {
             throw new IllegalStateException("Stage pilot requires its real storage and two registered Workers");
         }
@@ -451,6 +458,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
             registrations.add(new IndependentStagePilot.Worker(worker.workerId(),
                     "http://" + worker.httpHost() + ":" + worker.httpPort(), pid(worker.workerId())));
         }
+        return List.copyOf(registrations);
+    }
+
+    Path runStageStoragePilot(UUID stageId, UUID destinationId) throws Exception {
+        var registrations = stageWorkers();
         return IndependentStagePilot.run(new IndependentStagePilot.Deployment(
                 "http://127.0.0.1:" + coordinatorPort, coordinatorPid(), registrations,
                 artifacts.manifestSha256(), tls.root(), clientIdentity.certificateChain(),
@@ -992,14 +1004,25 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     JsonNode cliServerInfo() throws Exception {
+        return cliReceipt(List.of("--server-action", "info"), false);
+    }
+
+    JsonNode cliReceipt(List<String> options, boolean flight) throws Exception {
         var command = cliCommand();
-        command.addAll(List.of("--server-action", "info"));
-        var log = privateFile("server-info", ".log");
-        var output = privateFile("server-info", ".json");
-        if (runCli(command, "server-info", output, log, output) != 0) {
-            throw new IllegalStateException("CLI server discovery failed: " + tail(log));
+        command.addAll(options);
+        if (flight) addResultTls(command);
+        var log = privateFile("receipt", ".log");
+        var output = privateFile("receipt", ".json");
+        if (runCli(command, UUID.randomUUID().toString(), output, log, output) != 0) {
+            throw new IllegalStateException("CLI receipt command failed: " + tail(log));
         }
         return JsonMapperFactory.shared().readTree(Files.readString(output));
+    }
+
+    private void addResultTls(List<String> command) {
+        command.addAll(List.of("--result-tls-root-ca", tls.root().toString(),
+                    "--result-tls-certificate-chain", clientIdentity.certificateChain().toString(),
+                    "--result-tls-private-key", clientIdentity.privateKey().toString()));
     }
 
     void verifyInstalledServerInfo(Path python, String version) throws Exception {
@@ -1068,9 +1091,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         command.addAll(List.of("--query-timeout", queryTimeout.toSeconds() + "s"));
         properties.forEach((key, value) -> command.addAll(List.of("--session-property", key + "=" + value)));
         if (expectedProtocol == ResultProtocol.GRPC_TLS) {
-            command.addAll(List.of("--result-tls-root-ca", tls.root().toString(),
-                    "--result-tls-certificate-chain", clientIdentity.certificateChain().toString(),
-                    "--result-tls-private-key", clientIdentity.privateKey().toString()));
+            addResultTls(command);
         } else if (expectedProtocol != ResultProtocol.GRPC) {
             throw new IllegalArgumentException("Unsupported expected result protocol: " + expectedProtocol);
         }

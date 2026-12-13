@@ -77,6 +77,33 @@ Use `connection.unwrap(PangrovaConnection.class).serverInfo()` to check
 the current and minimum REST API versions. This call and the database
 product methods require an open connection and a reachable Coordinator.
 
+### Dataset, Stage and FILE access
+
+Use the driver extension on an open JDBC connection to access the same
+[Java SDK operations](./rest-api.md#versioned-dataset-reads) with the
+connection's Coordinator identity. These methods use explicit object IDs
+and paths. SQL session defaults do not select a Dataset version or a Stage.
+
+```java
+var nativeConnection = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+var datasets = nativeConnection.trainingDatasets();
+var status = datasets.versionStatus(datasetId);
+var imports = nativeConnection.stageImports();
+var progress = imports.status(importId);
+try (var files = nativeConnection.files(workerConfig)) {
+    var current = files.stat(location);
+}
+```
+
+Supply a [FILE transport configuration](./rest-api.md#java-sdk-streaming-file-reads)
+with the approved Worker origins. The Worker receives a scoped grant.
+Keep the connection open through the end of every operation, including
+release of each Dataset read. Close FILE readers and scopes after use.
+Closing the connection also closes remaining FILE scopes and prevents new
+requests on borrowed clients. The returned clients use the Java SDK's
+exceptions and streaming interfaces. JDBC methods for opening these clients
+report a closed connection as `SQLException`.
+
 ### Seeking inside a published Blob
 
 Use the driver extension on an open JDBC connection. Specify the catalog,

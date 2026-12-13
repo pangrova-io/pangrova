@@ -1,0 +1,109 @@
+package org.pangrova.client.cli;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.client.http.DatasetClient;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+
+import java.io.IOException;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+/** A caller selects the original commit explicitly. Export never follows the current stream head. */
+sealed interface DatasetHistoryCommand {
+    String ACTION = "--dataset-action";
+    String STREAM = "--dataset-stream";
+    String REQUEST = "--dataset-history-request";
+    String CHECKPOINT = "--dataset-checkpoint";
+    String OUTPUT = "--dataset-output";
+    Set<String> OPTIONS = Set.of(STREAM, REQUEST, CHECKPOINT);
+    int MAX_REQUEST_BYTES = 16 * 1024 * 1024;
+
+    Object execute(DatasetClient client, Duration timeout) throws IOException;
+
+    record Source(String stream) implements DatasetHistoryCommand {
+        @Override public DatasetClient.HistorySource execute(DatasetClient client, Duration timeout) {
+            return client.retainedHistorySource(stream);
+        }
+    }
+
+    record Enrollment(DatasetVersionId id, String execution, Map<String, JsonNode> definition)
+            implements DatasetHistoryCommand {
+        @Override public DatasetClient.RetainedHistory execute(DatasetClient client, Duration timeout) {
+            return client.enrollRetainedHistory(id, execution, definition, timeout);
+        }
+    }
+
+    record Receipt(DatasetVersionId id, String manifestSha256, String completedCheckpoint,
+            boolean complete, String nextCheckpoint, long observedRows, long bytes, String sha256) {}
+
+    record Export(Enrollment enrollment, Path output, Optional<DatasetPhysicalCheckpoint> start)
+            implements DatasetHistoryCommand {
+        @Override public Receipt execute(DatasetClient client, Duration timeout) throws IOException {
+            try (var file = new ArrowResultFile(output)) {
+                var history = enrollment.execute(client, timeout);
+                var candidate = client.exportHistoryStageArrowIpc(history, start, file, timeout);
+                var next = client.nextHistoryStage(history, candidate.checkpoint(), timeout);
+                var integrity = file.seal();
+                var receipt = new Receipt(history.id(), history.manifestSha256(), candidate.checkpoint().token(),
+                        next.isEmpty(), next.map(DatasetPhysicalCheckpoint::token).orElse(null),
+                        candidate.rowCount(), integrity.bytes(), integrity.sha256());
+                file.publish();
+                return receipt;
+            }
+        }
+    }
+
+    static DatasetHistoryCommand parse(Map<String, String> params) {
+        String action = params.getOrDefault(ACTION, "");
+        boolean source = action.equals("history-source");
+        boolean export = action.equals("history-export");
+        if (!source && !export && !action.equals("history-enroll")) {
+            if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
+                throw new IllegalArgumentException("History options require a Dataset history action");
+            }
+            return null;
+        }
+        var allowed = new java.util.HashSet<>(PangrovaCli.CONNECTION_OPTIONS);
+        if (source) {
+            allowed.addAll(Set.of(ACTION, STREAM));
+        } else {
+            allowed.addAll(DatasetMetadataCommand.OPTIONS);
+            allowed.addAll(Set.of(REQUEST, "--query-timeout"));
+        }
+        if (export) {
+            allowed.addAll(Set.of(CHECKPOINT, OUTPUT));
+            allowed.addAll(DatasetExportCommand.READ_OPTIONS);
+        }
+        for (String key : params.keySet()) {
+            if (!allowed.contains(key)) throw new IllegalArgumentException("History action does not accept " + key);
+        }
+        if (source) return new Source(required(params, STREAM));
+        var id = DatasetMetadataCommand.parseId(params);
+        var request = BoundedRequestInput.parse(Path.of(required(params, REQUEST)), MAX_REQUEST_BYTES,
+                JsonNode.class, "Dataset history");
+        var commit = request.path("originalCommitExecutionId");
+        var body = request.path("definition");
+        if (request.size() != 2 || !commit.isTextual() || commit.textValue().isBlank() || !body.isObject()) {
+            throw new IllegalArgumentException("Expected originalCommitExecutionId and a Dataset definition");
+        }
+        var definition = new java.util.LinkedHashMap<String, JsonNode>();
+        body.properties().forEach(field -> definition.put(field.getKey(), field.getValue()));
+        var enrollment = new Enrollment(id, commit.textValue(), java.util.Collections.unmodifiableMap(definition));
+        if (!export) return enrollment;
+        var start = Optional.ofNullable(params.get(CHECKPOINT)).map(DatasetPhysicalCheckpoint::fromToken);
+        if (start.isPresent() && (start.get().exhausted() || start.get().confirmedPosition() != -1)) {
+            throw new IllegalArgumentException("Expected the start of a whole history stage");
+        }
+        return new Export(enrollment, Path.of(required(params, OUTPUT)), start);
+    }
+
+    private static String required(Map<String, String> params, String key) {
+        String value = params.get(key);
+        if (value == null || value.isBlank()) throw new IllegalArgumentException("Missing history option " + key);
+        return value;
+    }
+}
