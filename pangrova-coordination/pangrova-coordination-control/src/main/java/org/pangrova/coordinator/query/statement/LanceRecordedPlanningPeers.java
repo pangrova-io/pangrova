@@ -46,6 +46,12 @@ public final class LanceRecordedPlanningPeers {
         this.registered = Map.copyOf(map);
     }
 
+    /** Exact enrolled identity and resources; eligibility alone does not authorize a planning task. */
+    public boolean qualifies(WorkerInfo candidate) {
+        var exact = registered.get(candidate.workerId());
+        return exact != null && sameWorker(exact.worker(), candidate);
+    }
+
     /** Builds a target only for the existing admitted Worker, never another member of the compatible cohort. */
     public LanceRecordedPlanningClient.OriginalPlanner requireOriginal(WorkerInfo admitted) {
         var exact = registered.get(admitted.workerId());
