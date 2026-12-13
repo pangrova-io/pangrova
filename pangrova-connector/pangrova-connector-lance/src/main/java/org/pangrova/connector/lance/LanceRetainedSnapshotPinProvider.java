@@ -64,7 +64,6 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
         var budget = SplitPlanningBudget.standard();
         var page = cursor.page(OptionalLong.empty(), 1, budget);
         verifyPage(accepted, page);
-        LanceSnapshotResolver.requireFirstPage(accepted.table().rows(), page);
         budget.check(0);
     }
 
@@ -134,6 +133,7 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
                 || !MessageDigest.isEqual(page.manifestSha256(), accepted.reference().manifestSha256())) {
             throw new IllegalStateException("Retained Lance manifest differs from accepted publication");
         }
+        LanceSnapshotResolver.requireFirstPage(accepted.table().rows(), page);
     }
 
     // This is not index support. Index operations require their own incarnation-aware authority.

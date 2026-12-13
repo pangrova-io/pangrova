@@ -31,7 +31,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceDeclaredPartitionRetentionTest {
     @Test
-    void retriesTheOriginalHoldAndProvesAnEmptyPositiveVersionWithoutOrdinaryScan() {
+    void retriesTheOriginalHoldAndChecksRowEvidenceOnRetentionReopen() {
         var key = new SourceTableKey("tenant", new SchemaTableName("data", "table"));
         var owner = SnapshotPinOwner.forTrainingDataset("1".repeat(64));
         String root = "oss://bucket/warehouse";
@@ -44,13 +44,20 @@ class LanceDeclaredPartitionRetentionTest {
         var snapshot = new SourceSnapshot(new SourceTableState(key, "table-uuid", uri, 1, 1, 1, 0,
                 new byte[32], new byte[]{1}), accepted);
         var expected = new TableIdentity("LANCE", "table-uuid", uri, publication.schemaSha256());
+        var nonempty = new SourceSnapshot(new SourceTableState(key, "table-uuid", uri, 1, 1, 1, 2,
+                new byte[32], new byte[]{1}), accepted);
+        var current = new java.util.concurrent.atomic.AtomicReference<>(snapshot);
         var pins = new AtomicInteger();
         var catalog = ManagedSourceCatalog.class.cast(Proxy.newProxyInstance(ManagedSourceCatalog.class.getClassLoader(),
                 new Class<?>[] {ManagedSourceCatalog.class}, (proxy, method, args) -> {
+                    if ("validateRetainedSnapshot".equals(method.getName())) {
+                        assertThat(args).containsExactly(key, 1L, expected, owner);
+                        return current.get();
+                    }
                     assertThat(method.getName()).isEqualTo("pinRetainedSnapshot");
                     assertThat(args).containsExactly(key, publication, owner);
                     pins.incrementAndGet();
-                    return snapshot;
+                    return current.get();
                 }));
         var ready = new AtomicBoolean();
         var cursorReads = new AtomicInteger();
@@ -92,5 +99,11 @@ class LanceDeclaredPartitionRetentionTest {
         provider.pinDeclaredPartition("lake", "data", "table", owner, expected, publication);
         assertThat(pins).hasValue(2);
         assertThat(cursorReads).hasValue(1);
+
+        provider.validateRetainedSnapshot("lake", "data", "table", "1", owner, expected);
+        current.set(nonempty);
+        assertThatThrownBy(() -> provider.validateRetainedSnapshot("lake", "data", "table", "1", owner, expected))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("accepted physical rows");
+        assertThat(cursorReads).hasValue(3);
     }
 }
