@@ -4,6 +4,7 @@ import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationTaskExchange;
+import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
@@ -54,5 +55,17 @@ final class LanceFinalizationTaskEndpoint {
         return new CompactionStageControlTransport.Endpoint<>(LanceFinalizationSettlementExchange.PATH,
                 LanceFinalizationSettlementExchange.Call.class, (peer, call) -> CompactionStageFrames.encode(
                         receipts.reopen(peer, call), LanceFinalizationSettlementExchange.MAX_FRAME_BYTES));
+    }
+    @FunctionalInterface
+    interface OriginalObjects {
+        Object execute(IssuedCompactionStages.Peer peer, LanceFinalizationObjectExchange.Call call) throws IOException;
+    }
+
+    static CompactionStageControlTransport.Endpoint<LanceFinalizationObjectExchange.Call> bindObjects(
+            OriginalObjects objects) {
+        Objects.requireNonNull(objects);
+        return new CompactionStageControlTransport.Endpoint<>(LanceFinalizationObjectExchange.PATH,
+                LanceFinalizationObjectExchange.Call.class, (peer, call) -> CompactionStageFrames.encode(
+                        objects.execute(peer, call), LanceFinalizationObjectExchange.MAX_REPLY_BYTES));
     }
 }

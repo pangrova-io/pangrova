@@ -26,6 +26,9 @@ import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
+import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
+import org.pangrova.protocol.catalog.LanceCompactionStageExchange.Operation;
+import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationIssued;
@@ -82,6 +85,41 @@ class LanceFinalizationSequenceTest {
     private static final String REQUEST = "e".repeat(64);
     private static final long MIB = 1024 * 1024;
     private static final UUID RUN = new UUID(0, 21);
+
+    @Test
+    void originalFinalMetadataObjectsAllowOnlyTheProducerToReserveTheExactPair() throws Exception {
+        var fixture = new Fixture(false, false);
+        var dispatch = fixture.producer;
+        var operations = new ArrayList<String>();
+        var objects = port(MaintenanceStageObjectAuthority.Session.class, (ignored, method, args) -> {
+            operations.add(method.getName());
+            return switch (method.getName()) {
+                case "requireActive" -> null;
+                case "reserveAll" -> List.of();
+                default -> throw new AssertionError(method);
+            };
+        });
+        var publication = new LanceCompactionAuthority.FinalPublication(
+                dispatch.reservation(), Instant.ofEpochSecond(123), objects, List::of);
+        var original = publication.identity();
+        var m = new MaintenanceStageObjectAuthority.Output(original.manifestUri(), 10, BASE);
+        var t = new MaintenanceStageObjectAuthority.Output(original.transactionUri(), 11, REQUEST);
+        var observer = LanceCompactionFinalCommand.from(Role.OBSERVER, invocation(Role.OBSERVER));
+        var producer = LanceCompactionFinalCommand.from(Role.PRODUCER, invocation(Role.PRODUCER));
+        var wire = CompactionStageFrames.value(List.of(m, t));
+        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(publication, Role.OBSERVER,
+                new LanceFinalizationObjectExchange.Call(observer, Operation.RESERVE, wire)))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(operations).isEmpty();
+        assertThatThrownBy(() -> LanceFinalizationOriginalObjects.execute(publication, Role.PRODUCER,
+                new LanceFinalizationObjectExchange.Call(producer, Operation.RESERVE,
+                        CompactionStageFrames.value(List.of(m, m)))))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(operations).containsExactly("requireActive");
+        LanceFinalizationOriginalObjects.execute(publication, Role.PRODUCER,
+                new LanceFinalizationObjectExchange.Call(producer, Operation.RESERVE, wire));
+        assertThat(operations).containsExactly("requireActive", "requireActive", "reserveAll");
+    }
 
     @Test
     void originalContextRestoresTheExactRoleOnlyAgainstTheSameLocalCatalogSnapshot() throws Exception {

@@ -19,6 +19,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
+import org.pangrova.protocol.catalog.LanceFinalizationObjectExchange;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -68,7 +69,7 @@ public final class LanceQualifiedFinalization {
         var catalog = LanceFinalizationCatalogExchange.Opened.from(locator,
                 dispatch.request().tenant(), dispatch.request().catalog(),
                 new LanceFinalizationCatalogExchange.RoleInput(dispatch.lease(), invocation));
-        var plan = LanceFinalizationPlanContext.from(dispatch, opened.scope().identity());
+        var plan = LanceFinalizationPlanContext.from(dispatch, opened.scope().publication().identity());
         scopes.requireActive(locator, opened.scope());
         return new LanceFinalizationCatalogExchange.Resolved(catalog, plan);
     }
@@ -100,6 +101,16 @@ public final class LanceQualifiedFinalization {
         return new LanceFinalizationSettlementExchange.Reply(call, groups.size(), stage);
     }
 
+    /** Retains mutation on the exact original publication session, limited to its assigned producer. */
+    public Object originalFinalObjects(IssuedCompactionStages.Peer peer, LanceFinalizationObjectExchange.Call call)
+            throws IOException {
+        var original = originalForWorker(peer, call.locator()).scope();
+        var result = LanceFinalizationOriginalObjects.execute(original.publication(),
+                original.dispatch().lease().role(), call);
+        scopes.requireActive(call.locator(), original);
+        return result;
+    }
+
     private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,
             LanceCompactionAuthority.FinalizationIssued invocation) {}
 
@@ -123,7 +134,7 @@ public final class LanceQualifiedFinalization {
     private LanceFinalizationSequence.AuthenticatedReply dispatch(LanceCompactionAuthority authority,
             FinalizationDispatch dispatch, org.pangrova.connector.api.metadata.SourcePrepareInvocation issued,
             Runnable current, CompactionSettlementReplay.BoundedSource settled,
-            LanceCompactionAuthority.FinalIdentity identity) throws IOException {
+            LanceCompactionAuthority.FinalPublication publication) throws IOException {
         current.run();
         var worker = peers.requireOriginalRegistration(dispatch);
         var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
@@ -132,7 +143,7 @@ public final class LanceQualifiedFinalization {
         var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
         var receipts = new LanceFinalizationDispatchScopes.ReceiptPages(settled.newCursor()::next);
         var original = new LanceFinalizationDispatchScopes.Original(authority, dispatch, seal, current, receipts,
-                identity);
+                publication);
         LanceFinalizationSequence.AuthenticatedReply reply;
         try (var scope = scopes.hold(locator, original)) {
             reply = transport.execute(dispatch, issued);
@@ -171,7 +182,6 @@ public final class LanceQualifiedFinalization {
             var counts = originalCounts(authority, admission, settled, current);
             var publication = authority.openPublicationObjects(admission, settled);
             var reservation = publication.reservation();
-            var finalIdentity = publication.identity();
             var assignment = originalAssignment(authority, admission, reservation, original, grants, current);
             var pair = new LanceFinalizationWorkers.Pair(
                     new LanceFinalizationWorkers.Target(assignment.producer().target(),
@@ -197,7 +207,7 @@ public final class LanceQualifiedFinalization {
                             return service.call(active -> active.finalizationReplacement(bound, observed));
                         }
                     }, (assigned, issued) -> dispatch(authority, assigned, issued, currentPeer, receiptSource,
-                            finalIdentity));
+                            publication));
             var produce = new FinalizationDispatch(admission, reservation, original, profile, assignment.producer(),
                     assignment.producerEndpoint(), Optional.empty());
             var observe = new FinalizationDispatch(admission, reservation, original, profile, assignment.observer(),

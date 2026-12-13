@@ -5,7 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionMaintenance.Settlement;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalPublication;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.time.Clock;
@@ -19,14 +19,15 @@ import java.util.concurrent.Semaphore;
 @Internal
 final class LanceFinalizationDispatchScopes {
     record Original(LanceCompactionAuthority authority, FinalizationDispatch dispatch,
-            TaskAdmissionSealRequest seal, Runnable requireCurrent, ReceiptPages receipts, FinalIdentity identity) {
+            TaskAdmissionSealRequest seal, Runnable requireCurrent, ReceiptPages receipts,
+            FinalPublication publication) {
         Original {
             Objects.requireNonNull(authority);
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(seal);
             Objects.requireNonNull(requireCurrent);
             Objects.requireNonNull(receipts);
-            Objects.requireNonNull(identity);
+            Objects.requireNonNull(publication);
         }
     }
 
