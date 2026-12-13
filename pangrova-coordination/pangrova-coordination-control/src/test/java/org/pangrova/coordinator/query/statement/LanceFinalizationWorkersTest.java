@@ -95,6 +95,32 @@ class LanceFinalizationWorkersTest {
         assertThatThrownBy(original.requireCurrent()::run).hasMessageContaining("not the active Worker");
     }
 
+    @Test
+    void recordedPlanningJournalKeepsOneOriginalEventAcrossSameOwnerRetries() {
+        var planner = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
+        var run = UUID.randomUUID();
+        var locator = new org.pangrova.protocol.catalog.LanceRecordedPlanningCommand(1, run, "a".repeat(64));
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(run.toString(), "coordinator",
+                "original", 7, Instant.ofEpochMilli(1), Instant.ofEpochMilli(1_000));
+        var identity = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                .setOwnerId(anchor.ownerId()).setOwnerIncarnation(anchor.ownerIncarnation())
+                .setFencingToken(anchor.fencingToken()).build();
+        var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder()
+                .setQueryOrJobId(anchor.executionId()).setTaskId(locator.taskId()).setPlanEpoch(1).setFencingToken(1)
+                .setControlEpoch(1).setExecutionOwner(identity)
+                .setWorkerExecutionIdentity(planner.workerExecutionIdentity().toProto()).build();
+        var first = LanceRecordedPlanningIssuance.freeze(locator, anchor, planner, attempt, 500);
+        var retry = LanceRecordedPlanningIssuance.freeze(locator, anchor, planner, attempt, 500);
+        assertThat(retry).isEqualTo(first);
+        assertThat(first.event().workerId()).isEqualTo(planner.workerId());
+        locator.requireSeal(first.seal(), 500);
+        var restarted = worker("planner", "worker-a", PRIVATE_PORT, 1, 2);
+        assertThatThrownBy(() -> LanceRecordedPlanningIssuance.freeze(locator, anchor, restarted, attempt, 500))
+                .hasMessageContaining("exact admitted execution and Worker");
+        assertThatThrownBy(() -> LanceRecordedPlanningIssuance.freeze(locator, anchor, planner, attempt, 1_001))
+                .hasMessageContaining("exact admitted execution and Worker");
+    }
+
     private static WorkerInfo worker(String id, String host, int port, long domain, long process) {
         return new WorkerInfo(id, host, 8080, 0, 0, HealthState.ACTIVE, MemoryPressure.NONE,
                 0.1, 0, 4096, Instant.EPOCH, 0.9, null, 2, null, List.of(), null,
