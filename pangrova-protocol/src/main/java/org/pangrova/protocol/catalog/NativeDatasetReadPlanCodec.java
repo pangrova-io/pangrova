@@ -61,7 +61,7 @@ public final class NativeDatasetReadPlanCodec {
                 || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Invalid bounded retained partition planning request");
         }
-        if (qualifiedOss != request.hasOriginalOssBlobOwner()
+        if (request.hasOriginalOssSelectedOwner() || qualifiedOss != request.hasOriginalOssBlobOwner()
                 || (qualifiedOss && !request.hasBlobFieldId())) {
             throw new IllegalArgumentException("Original OSS metadata read requires its exact Blob read owner");
         }

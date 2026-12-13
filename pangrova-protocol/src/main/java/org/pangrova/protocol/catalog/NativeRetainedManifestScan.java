@@ -16,22 +16,31 @@ import java.util.List;
 public final class NativeRetainedManifestScan {
     public static final long MAX_METADATA_BYTES = 8L * 1024 * 1024;
 
+    private enum Mode { ORDINARY, OSS_BLOB, OSS_SELECTED }
+
     private NativeRetainedManifestScan() {}
 
     /** The original accepted catalog closure supplies the manifest revision independently of any physical partition. */
     public static void attach(DatasetScanPartitionsRequest.Builder request, AcceptedSourceSnapshot original,
             AcceptedSourceClosure closure, long metadataBudgetBytes) {
-        attach(request, original, closure, metadataBudgetBytes, false);
+        attach(request, original, closure, metadataBudgetBytes, Mode.ORDINARY);
     }
 
     @org.pangrova.common.api.annotation.Internal
     public static void attachQualifiedOssBlob(DatasetScanPartitionsRequest.Builder request,
             AcceptedSourceSnapshot original, AcceptedSourceClosure closure, long metadataBudgetBytes) {
-        attach(request, original, closure, metadataBudgetBytes, true);
+        attach(request, original, closure, metadataBudgetBytes, Mode.OSS_BLOB);
+    }
+
+    /** Scope-bound directory-free enumeration for the original non-Blob Dataset read. */
+    @org.pangrova.common.api.annotation.Internal
+    public static void attachQualifiedOssSelected(DatasetScanPartitionsRequest.Builder request,
+            AcceptedSourceSnapshot original, AcceptedSourceClosure closure, long metadataBudgetBytes) {
+        attach(request, original, closure, metadataBudgetBytes, Mode.OSS_SELECTED);
     }
 
     private static void attach(DatasetScanPartitionsRequest.Builder request, AcceptedSourceSnapshot original,
-            AcceptedSourceClosure closure, long metadataBudgetBytes, boolean qualifiedOss) {
+            AcceptedSourceClosure closure, long metadataBudgetBytes, Mode mode) {
         if (request.hasRetainedManifest() || request.getMetadataBudgetBytes() != 0
                 || original.exactRevisionScopeSha256().isEmpty()
                 || !SourceRetentionIdentity.from(original).equals(closure.publication())
@@ -40,28 +49,37 @@ public final class NativeRetainedManifestScan {
         }
         var receipt = NativeDatasetReadReceiptCodec.encodeObject(original.datasetUri(), closure.manifest());
         request.setRetainedManifest(receipt).setMetadataBudgetBytes(metadataBudgetBytes);
-        requireMode(request.build(), original, qualifiedOss);
+        requireMode(request.build(), original, mode);
     }
 
     /** Exact-scope requests never silently enter the ordinary, unversioned storage route. */
     public static void requireMode(DatasetScanPartitionsRequest request, AcceptedSourceSnapshot original) {
-        requireMode(request, original, false);
+        requireMode(request, original, Mode.ORDINARY);
     }
 
     @org.pangrova.common.api.annotation.Internal
     public static AcceptedSourceSnapshot requireQualifiedOssBlobMode(DatasetScanPartitionsRequest request) {
         var original = SourceSnapshotCodec.decode(request.getAcceptedSnapshot(), request.getCatalog());
-        requireMode(request, original, true);
+        requireMode(request, original, Mode.OSS_BLOB);
+        return original;
+    }
+
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssSelectedMode(DatasetScanPartitionsRequest request) {
+        var original = SourceSnapshotCodec.decode(request.getAcceptedSnapshot(), request.getCatalog());
+        requireMode(request, original, Mode.OSS_SELECTED);
         return original;
     }
 
     private static void requireMode(DatasetScanPartitionsRequest request, AcceptedSourceSnapshot original,
-            boolean qualifiedOss) {
-        if (qualifiedOss != request.hasOriginalOssBlobOwner()
+            Mode mode) {
+        boolean qualifiedOss = mode != Mode.ORDINARY;
+        if ((mode == Mode.OSS_BLOB) != request.hasOriginalOssBlobOwner()
+                || (mode == Mode.OSS_SELECTED) != request.hasOriginalOssSelectedOwner()
                 || (qualifiedOss && !request.getUnknownFields().asMap().isEmpty())) {
             throw new IllegalArgumentException("Original OSS scan requires its private registered read owner");
         }
-        if (qualifiedOss) {
+        if (mode == Mode.OSS_BLOB) {
             var owner = request.getOriginalOssBlobOwner();
             if (original.exactRevisionScopeSha256().isEmpty() || request.getPageSize() != 1
                     || request.getDeadlineEpochMs() <= 0 || request.getAfterPartitionId() < 0
@@ -74,6 +92,23 @@ public final class NativeRetainedManifestScan {
                 throw new IllegalArgumentException("Original OSS held-media scan requires one bounded owned page");
             }
             NativeLanceBlobCodec.requireOssTarget(owner.getTarget());
+        }
+        if (mode == Mode.OSS_SELECTED) {
+            var owner = request.getOriginalOssSelectedOwner();
+            var execution = owner.getExecutionOwner();
+            if (original.exactRevisionScopeSha256().isEmpty() || request.getDeadlineEpochMs() <= 0
+                    || request.getPageSize() < 1 || request.getPageSize() > 256
+                    || request.getAfterPartitionId() < 0
+                    || request.getAfterPartitionId() >= NativeDatasetReadReceiptPort.PARTITION_ID_LIMIT
+                    || (!request.getHasCursor() && request.getAfterPartitionId() != 0)
+                    || !owner.getUnknownFields().asMap().isEmpty() || owner.getExecutionId().isBlank()
+                    || owner.getControlEpoch() <= 0 || owner.getWorkerId().isBlank() || !owner.hasWorker()
+                    || !owner.hasExecutionOwner() || !execution.getUnknownFields().asMap().isEmpty()
+                    || execution.getOwnerId().isBlank() || execution.getOwnerIncarnation().isBlank()
+                    || execution.getFencingToken() <= 0) {
+                throw new IllegalArgumentException("Original OSS partition scan requires one bounded owned page");
+            }
+            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(owner.getWorker());
         }
         if (request.getIncludeOriginalFields() && (qualifiedOss
                 || original.exactRevisionScopeSha256().isEmpty() || !original.datasetUri().startsWith("s3://")

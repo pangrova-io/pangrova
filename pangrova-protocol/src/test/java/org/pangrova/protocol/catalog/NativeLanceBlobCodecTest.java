@@ -263,6 +263,50 @@ class NativeLanceBlobCodecTest {
     }
 
     @Test
+    void independentOssPartitionMetadataUsesItsOriginalReadOwner() throws Exception {
+        String route = Sha256Digests.sha256Hex("fixture-oss-route");
+        String root = "oss://bucket/db/table";
+        String intent = Sha256Digests.sha256Hex("fixture-oss-intent");
+        String manifestPath = "_pangrova/prepared/" + intent + ".manifest";
+        var scope = new CatalogObjectMembership.Scope(route, root);
+        var manifest = receipt(scope, manifestPath, "manifest-v1", "manifest", StorageType.OSS);
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 2),
+                "tenant", "table", 1, root, 3, manifestPath, HexFormat.of().parseHex(manifest.sha256()),
+                sha("physical").getDigest().toByteArray(), manifest.revision().sizeBytes(), "V2", intent, 2, route);
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake").setConnectorProvider("lance")
+                .setCatalogIncarnationId("incarnation").setCatalogRevision(2)
+                .setConfigurationFingerprint(sha("catalog")).build();
+        var closure = new AcceptedSourceClosure(SourceRetentionIdentity.from(snapshot), manifest, 0,
+                CatalogObjectMembership.verifyExact(scope, List.<CatalogObjectMembership.Required>of().iterator(),
+                        List.<CatalogObjectMembership.ExactReceipt>of().iterator()).digest(scope));
+        var accepted = SourceSnapshotCodec.encode(snapshot, catalog);
+        var owner = org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner.newBuilder()
+                .setExecutionId("query").setControlEpoch(1).setWorkerId("worker")
+                .setWorker(org.pangrova.protocol.v2.WorkerExecutionIdentity.newBuilder()
+                        .setAdmissionDomainId("00000000-0000-0000-0000-000000000001")
+                        .setIncarnationId("00000000-0000-0000-0000-000000000002"))
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("incarnation").setFencingToken(1)).build();
+        var request = DatasetScanPartitionsRequest.newBuilder().setCatalog(catalog).setAcceptedSnapshot(accepted)
+                .setDatasetUri(root).setVersion(snapshot.version())
+                .setPhysicalSchemaSha256(accepted.getPhysicalSchemaSha256())
+                .setSecurity(SecurityContext.newBuilder().setTenantId("tenant").setPrincipal("reader"))
+                .setOriginalOssSelectedOwner(owner).setPageSize(64).setHasCursor(true)
+                .setAfterPartitionId(7).setDeadlineEpochMs(1000);
+        NativeRetainedManifestScan.attachQualifiedOssSelected(request, snapshot, closure, 4096);
+        var scan = DatasetScanPartitionsRequest.parseFrom(request.build().toByteArray());
+        assertThat(SourceRetentionIdentity.from(NativeRetainedManifestScan.requireQualifiedOssSelectedMode(scan)))
+                .isEqualTo(SourceRetentionIdentity.from(snapshot));
+        assertThat(scan.getRetainedManifest().getRevision().getVersionId()).isEqualTo("manifest-v1");
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireMode(scan, snapshot))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireQualifiedOssBlobMode(scan))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeRetainedManifestScan.requireQualifiedOssSelectedMode(
+                scan.toBuilder().setPageSize(257).build())).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void originalOssBlobSelectionReopensSameReceiptAndJoinedRange() throws Exception {
         String route = Sha256Digests.sha256Hex("fixture-oss-route");
         String root = "oss://bucket/db/table";

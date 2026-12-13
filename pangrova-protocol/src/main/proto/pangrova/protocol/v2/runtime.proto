@@ -244,6 +244,8 @@ message DatasetScanPartitionsRequest {
   LanceOssBlobManifestOwner original_oss_blob_owner = 13;
   // Private generated-value provenance: only the first exact S3 retained page.
   bool include_original_fields = 14;
+  // Separately qualified exact retained partition enumeration; never a Blob permit.
+  LanceOssSelectedPartitionPlanOwner original_oss_selected_owner = 15;
 }
 
 message DatasetScanPartitionsResult {
@@ -285,6 +287,18 @@ message DatasetPlanPartitionReadRequest {
   optional int32 blob_field_id = 7;
   // Only the explicitly enrolled original OSS Blob read owner uses this.
   LanceOssBlobManifestOwner original_oss_blob_owner = 8;
+  // Exact original Worker and query bound to this non-Blob partition selection.
+  LanceOssSelectedPartitionPlanOwner original_oss_selected_owner = 9;
+}
+
+// An exact retained partition metadata request borrows the original active
+// Dataset read owner and separately qualified Worker; it grants no read itself.
+message LanceOssSelectedPartitionPlanOwner {
+  string execution_id = 1;
+  ExecutionOwnerIdentity execution_owner = 2;
+  uint64 control_epoch = 3;
+  string worker_id = 4;
+  WorkerExecutionIdentity worker = 5;
 }
 
 // The original current execution authority is reused, not a new grant.
