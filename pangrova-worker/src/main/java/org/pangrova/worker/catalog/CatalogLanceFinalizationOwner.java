@@ -165,7 +165,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         var dispatch = issued.dispatch();
         locator.requireOriginal(dispatch.lease().role(), issued.invocation());
         locator.requireSeal(issued.seal(), dispatch.lease());
-        var original = new CatalogLanceFinalizationResources.Original(dispatch, issued.identity(),
+        var original = CatalogLanceFinalizationResources.Original.from(dispatch, issued.identity(),
                 issued.invocation(), issued.seal().getAttempt());
         issued.requireLiveRegistration().run();
         if (dispatch.lease().role() == Role.OBSERVER) {
