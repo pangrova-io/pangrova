@@ -1,0 +1,91 @@
+package org.pangrova.coordinator.query.statement;
+
+import org.pangrova.connector.api.compaction.CompactionMaintenance;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
+import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
+import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+
+import java.io.IOException;
+import java.net.URI;
+import java.util.Objects;
+
+/** Drives only the original two durable roles; the catalog owns the only publication transaction. */
+final class LanceFinalizationSequence {
+    interface PrivateDispatch {
+        AuthenticatedReply execute(FinalizationDispatch role, SourcePrepareInvocation issued) throws IOException;
+    }
+
+    /** The dispatcher obtains the peer from the private connection, never from the reply body. */
+    record AuthenticatedReply(String peerId, WorkerExecutionIdentity peer, LanceCompactionFinalJoin joined) {
+        AuthenticatedReply {
+            Objects.requireNonNull(peerId);
+            Objects.requireNonNull(peer);
+            Objects.requireNonNull(joined);
+        }
+    }
+
+    private final LanceCompactionAuthority authority;
+    private final LanceCompactionCatalogFormat format;
+    private final PrivateDispatch dispatch;
+
+    LanceFinalizationSequence(LanceCompactionAuthority authority, LanceCompactionCatalogFormat format,
+            PrivateDispatch dispatch) {
+        this.authority = Objects.requireNonNull(authority);
+        this.format = Objects.requireNonNull(format);
+        this.dispatch = Objects.requireNonNull(dispatch);
+    }
+
+    SourceSnapshot execute(LanceFinalizationWorkers.Pair workers, FinalizationDispatch producer,
+            FinalizationDispatch observer, CompactionMaintenance.SettlementSource settlements,
+            Runnable requireCurrent) throws IOException {
+        requireTarget(workers.producer(), producer, Role.PRODUCER);
+        requireTarget(workers.observer(), observer, Role.OBSERVER);
+        if (!observer.originalProducer().orElseThrow().equals(producer.lease())
+                || !producer.reservation().equals(observer.reservation())
+                || !producer.request().equals(observer.request()) || !producer.profile().equals(observer.profile())) {
+            throw new IllegalArgumentException("Lance finalization roles differ from the original run");
+        }
+        requireCurrent.run();
+        var issuedProducer = authority.issueFinalization(producer);
+        if (issuedProducer.joinedSha256().isEmpty()) {
+            join(producer, issuedProducer.invocation(), requireCurrent);
+        }
+        requireCurrent.run();
+        var issuedObserver = authority.issueFinalization(observer);
+        // An exact replay still needs the observer's original semantic proof, not just the stored digest.
+        var proof = join(observer, issuedObserver.invocation(), requireCurrent);
+        var observed = (LanceCompactionFinalJoin.Observation) proof.joined().outcome();
+        var replacement = format.finalizationReplacement(observer.admission(), observed.observed());
+        requireCurrent.run();
+        return authority.adoptFinalization(new LanceCompactionAuthority.FinalizationAdoption(observer, settlements,
+                proof.joined(), proof.peerId(), proof.peer(), replacement));
+    }
+
+    private AuthenticatedReply join(FinalizationDispatch role, SourcePrepareInvocation issued,
+            Runnable requireCurrent) throws IOException {
+        var reply = dispatch.execute(role, issued);
+        role.lease().requireLocal(reply.peerId(), reply.peer());
+        requireCurrent.run();
+        if (authority.joinFinalization(role, reply.joined(), reply.peerId(), reply.peer()).joinedSha256().isEmpty()) {
+            throw new IllegalStateException("Lance finalization reply did not join the original invocation");
+        }
+        return reply;
+    }
+
+    private static void requireTarget(LanceFinalizationWorkers.Target original, FinalizationDispatch proposed,
+            Role role) {
+        URI exact = proposed.privateEndpoint();
+        URI registered = original.origin();
+        if (proposed.lease().role() != role || !proposed.lease().target().equals(original.worker())
+                || !registered.getScheme().equals(exact.getScheme())
+                || !registered.getHost().equals(exact.getHost())
+                || registered.getPort() != exact.getPort()) {
+            throw new IllegalArgumentException("Lance finalization endpoint differs from the registered Worker");
+        }
+    }
+}
