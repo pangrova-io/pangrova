@@ -3339,6 +3339,16 @@ file {
     field { name: "qualified_lance_oss_blob_write" number: 10 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssBlobWrite" json_name: "qualifiedLanceOssBlobWrite" }
     field { name: "qualified_lance_realtime_history_read" number: 11 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceRealtimeHistoryRead" json_name: "qualifiedLanceRealtimeHistoryRead" }
     field { name: "qualified_paimon_oss_logical_read" number: 12 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedPaimonOssLogicalRead" json_name: "qualifiedPaimonOssLogicalRead" }
+    field { name: "qualified_lance_oss_selected_read" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.QualifiedLanceOssSelectedRead" json_name: "qualifiedLanceOssSelectedRead" }
+  }
+  message_type {
+    name: "QualifiedLanceOssSelectedRead"
+    field { name: "task_sha256" number: 1 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "taskSha256" }
+    field { name: "metadata_request_sha256" number: 2 label: LABEL_OPTIONAL type: TYPE_BYTES oneof_index: 0 json_name: "metadataRequestSha256" }
+    field { name: "scope_sha256" number: 3 label: LABEL_OPTIONAL type: TYPE_BYTES json_name: "scopeSha256" }
+    field { name: "server_side_encryption" number: 4 label: LABEL_OPTIONAL type: TYPE_ENUM type_name: ".pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption" json_name: "serverSideEncryption" }
+    field { name: "kms_key_id" number: 5 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "kmsKeyId" }
+    oneof_decl { name: "original_admission" }
   }
   message_type {
     name: "QualifiedPaimonOssLogicalRead"
@@ -5065,6 +5075,7 @@ file {
     field { name: "metadata_budget_bytes" number: 12 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
     field { name: "original_oss_blob_owner" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobManifestOwner" json_name: "originalOssBlobOwner" }
     field { name: "include_original_fields" number: 14 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeOriginalFields" }
+    field { name: "original_oss_selected_owner" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner" json_name: "originalOssSelectedOwner" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"
@@ -5097,7 +5108,16 @@ file {
     field { name: "metadata_budget_bytes" number: 6 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "metadataBudgetBytes" }
     field { name: "blob_field_id" number: 7 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 0 json_name: "blobFieldId" proto3_optional: true }
     field { name: "original_oss_blob_owner" number: 8 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobManifestOwner" json_name: "originalOssBlobOwner" }
+    field { name: "original_oss_selected_owner" number: 9 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner" json_name: "originalOssSelectedOwner" }
     oneof_decl { name: "_blob_field_id" }
+  }
+  message_type {
+    name: "LanceOssSelectedPartitionPlanOwner"
+    field { name: "execution_id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "executionId" }
+    field { name: "execution_owner" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.ExecutionOwnerIdentity" json_name: "executionOwner" }
+    field { name: "control_epoch" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "controlEpoch" }
+    field { name: "worker_id" number: 4 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "workerId" }
+    field { name: "worker" number: 5 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.WorkerExecutionIdentity" json_name: "worker" }
   }
   message_type {
     name: "LanceOssBlobManifestOwner"
