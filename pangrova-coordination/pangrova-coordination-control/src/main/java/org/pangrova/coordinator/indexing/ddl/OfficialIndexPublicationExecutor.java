@@ -2,13 +2,18 @@ package org.pangrova.coordinator.indexing.ddl;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata;
+import org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
+import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.metadata.catalog.registry.CatalogRegistry;
 import org.pangrova.query.api.session.QuerySession;
@@ -34,16 +39,12 @@ public final class OfficialIndexPublicationExecutor {
         this.access = Objects.requireNonNull(access);
     }
 
-    /** Typed, already selected original source; no object receipts, authorization bytes, or worker grants. */
-    public record Request(QualifiedTableName table, SourceCatalogDeployment deployment, TableIdentity identity,
-            long snapshot, int fieldId, String field, String index,
-            SourceOfficialIndexIntent.Specification specification, SourceOfficialIndexIntent.Budget budget) {
-        public Request {
+    private record ExactTarget(QualifiedTableName table, SourceCatalogDeployment deployment, TableIdentity identity,
+            long snapshot, int fieldId, String field, String index) {
+        private ExactTarget {
             Objects.requireNonNull(table);
             Objects.requireNonNull(deployment);
             Objects.requireNonNull(identity);
-            Objects.requireNonNull(specification);
-            Objects.requireNonNull(budget);
             if (!table.catalog().equals(deployment.catalog()) || !identity.hasFormatUuid()
                     || !Sha256Digests.isSha256Hex(identity.schemaFingerprint())
                     || snapshot <= 0 || fieldId < 0 || !name(field) || !name(index)) {
@@ -56,8 +57,63 @@ public final class OfficialIndexPublicationExecutor {
         }
     }
 
+    /** Typed, already selected original source; no object receipts, authorization bytes, or worker grants. */
+    public record Request(QualifiedTableName table, SourceCatalogDeployment deployment, TableIdentity identity,
+            long snapshot, int fieldId, String field, String index,
+            SourceOfficialIndexIntent.Specification specification, SourceOfficialIndexIntent.Budget budget) {
+        public Request {
+            new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
+            Objects.requireNonNull(specification);
+            Objects.requireNonNull(budget);
+        }
+
+        private ExactTarget target() {
+            return new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
+        }
+    }
+
+    /** Scalar B-tree publication uses the same source authorization but its own format and budget contract. */
+    public record ScalarRequest(QualifiedTableName table, SourceCatalogDeployment deployment, TableIdentity identity,
+            long snapshot, int fieldId, String field, String index, SourceScalarIndexIntent.Budget budget) {
+        public ScalarRequest {
+            new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
+            Objects.requireNonNull(budget);
+        }
+
+        private ExactTarget target() {
+            return new ExactTarget(table, deployment, identity, snapshot, fieldId, field, index);
+        }
+    }
+
+    @FunctionalInterface
+    private interface FormatPublication {
+        SourceSnapshot publish(ConnectorMetadata metadata, ConnectorSession session,
+                ConnectorTableHandle selected, byte[] authority);
+    }
+
     /** Resolves the pinned catalog handle and captures the same raw source authorization used at publication. */
     public SourceSnapshot publish(QuerySession session, Request request) {
+        return publish(session, request.target(), (metadata, connector, selected, scope) -> {
+            if (!(metadata instanceof OfficialIndexPublicationMetadata publication)) {
+                throw new IllegalStateException("Original official index catalog publication is unavailable");
+            }
+            return publication.publishQualifiedOfficialIndex(connector, selected, request.fieldId(),
+                    request.field(), request.index(), request.specification(), request.budget(), scope);
+        });
+    }
+
+    /** Admits only the scalar-specific format SPI under the original protected source and query. */
+    public SourceSnapshot publishScalar(QuerySession session, ScalarRequest request) {
+        return publish(session, request.target(), (metadata, connector, selected, scope) -> {
+            if (!(metadata instanceof ScalarIndexPublicationMetadata publication)) {
+                throw new IllegalStateException("Original scalar index catalog publication is unavailable");
+            }
+            return publication.publishQualifiedScalarIndex(connector, selected, request.fieldId(),
+                    request.field(), request.index(), request.budget(), scope);
+        });
+    }
+
+    private SourceSnapshot publish(QuerySession session, ExactTarget request, FormatPublication publication) {
         var actor = Objects.requireNonNull(session.userIdentity(), "Official index requires its authenticated actor");
         var owner = session.queryAuthority().orElseThrow();
         var table = request.table();
@@ -71,8 +127,7 @@ public final class OfficialIndexPublicationExecutor {
             var descriptor = queryCatalog.handle().getDescriptor();
             var actual = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                     descriptor.revision());
-            if (!actual.equals(request.deployment())
-                    || !(queryCatalog.metadata() instanceof OfficialIndexPublicationMetadata publication)) {
+            if (!actual.equals(request.deployment())) {
                 throw new IllegalStateException("Original official index catalog publication is unavailable");
             }
             var base = queryCatalog.metadata().getTableHandle(connectorSession,
@@ -81,14 +136,21 @@ public final class OfficialIndexPublicationExecutor {
                 throw new IllegalStateException("Official index table identity changed during selection");
             }
             var selected = base.withTimeTravelSnapshot(Long.toString(request.snapshot()));
-            var accepted = publication.publishQualifiedOfficialIndex(connectorSession, selected, request.fieldId(),
-                    request.field(), request.index(), request.specification(), request.budget(), scope);
+            var accepted = publication.publish(queryCatalog.metadata(), connectorSession, selected, scope);
             return requirePublished(request, session.tenantId(), accepted);
         }
     }
 
     /** The returned accepted version must belong to the admitted table, not merely be a successful RPC. */
     static SourceSnapshot requirePublished(Request request, String tenant, SourceSnapshot accepted) {
+        return requirePublished(request.target(), tenant, accepted);
+    }
+
+    static SourceSnapshot requirePublished(ScalarRequest request, String tenant, SourceSnapshot accepted) {
+        return requirePublished(request.target(), tenant, accepted);
+    }
+
+    private static SourceSnapshot requirePublished(ExactTarget request, String tenant, SourceSnapshot accepted) {
         var state = Objects.requireNonNull(accepted, "Missing original accepted index publication").table();
         var proof = accepted.reference();
         long successor = Math.addExact(request.snapshot(), 1);
@@ -112,6 +174,14 @@ public final class OfficialIndexPublicationExecutor {
     }
 
     static byte[] authorize(AccessControl access, UserIdentity actor, Request request) {
+        return authorize(access, actor, request.target());
+    }
+
+    static byte[] authorize(AccessControl access, UserIdentity actor, ScalarRequest request) {
+        return authorize(access, actor, request.target());
+    }
+
+    private static byte[] authorize(AccessControl access, UserIdentity actor, ExactTarget request) {
         var table = request.table();
         var columns = Set.of(request.field());
         access.checkCanAlterTable(actor, table.catalog(), table.schema(), table.table());

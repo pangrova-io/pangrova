@@ -985,6 +985,23 @@ public final class CoordinatorBootstrap {
         return query.publishOfficialIndex(request, caller);
     }
 
+    /** Trusted in-process B-tree submission, available only with the separately installed original pair. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.concurrent.CompletionStage<org.pangrova.connector.api.metadata.SourceSnapshot>
+            publishScalarIndex(
+                    org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor.ScalarRequest request,
+                    org.pangrova.query.api.session.QuerySession caller) {
+        if (!isStarted() || query == null || nativeDatasetControl == null
+                || !nativeDatasetControl.scalarIndexPublicationInstalled()) {
+            throw new IllegalStateException("Independent scalar index publication is unavailable");
+        }
+        if (!config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalStateException("Scalar index publication requires authenticated tenancy and mTLS");
+        }
+        config.requireAuthenticatedTenancy();
+        return query.publishScalarIndex(request, caller);
+    }
+
     static WorkerNativeDatasetControl.OriginalOssBlobReader verifiedOriginalOssBlobReader(
             TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
         var acceptance = verified.acceptance();

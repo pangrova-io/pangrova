@@ -81,6 +81,23 @@ class OfficialIndexPublicationExecutorTest {
                 .isInstanceOf(IllegalStateException.class);
     }
 
+    @Test
+    void scalarPublicationUsesTheOriginalRawColumnAndExactSuccessorUnderItsSeparateBudget() {
+        var scalar = new OfficialIndexPublicationExecutor.ScalarRequest(TABLE, request().deployment(), IDENTITY,
+                10L, 5, "body", "btree_body",
+                new org.pangrova.connector.api.metadata.SourceScalarIndexIntent.Budget(8, 16, 1, 4, 28));
+        var scope = OfficialIndexPublicationExecutor.authorize(access(new ArrayList<>(), false, false), USER, scalar);
+        assertThat(DeferredAuthorizationScopeCodec.decode(scope))
+                .isEqualTo(DeferredAuthorizationScope.raw(TABLE, Set.of("body"), TABLE));
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.authorize(
+                access(new ArrayList<>(), false, true), USER, scalar)).isInstanceOf(AccessDeniedException.class);
+        var accepted = snapshot("tenant", 11, "a".repeat(64), "b".repeat(64));
+        assertThat(OfficialIndexPublicationExecutor.requirePublished(scalar, "tenant", accepted)).isSameAs(accepted);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requirePublished(scalar, "tenant",
+                snapshot("tenant", 12, "a".repeat(64), "b".repeat(64))))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
     private static SourceSnapshot snapshot(String tenant, long version, String schema, String scope) {
         var schemaBytes = HexFormat.of().parseHex(schema);
         var key = new SourceTableKey(tenant, new SchemaTableName(TABLE.schema(), TABLE.table()));

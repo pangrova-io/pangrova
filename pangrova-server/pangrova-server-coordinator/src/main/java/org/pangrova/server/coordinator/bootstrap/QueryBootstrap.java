@@ -1089,16 +1089,30 @@ final class QueryBootstrap {
             QuerySession caller) {
         var publication = new OfficialIndexPublicationExecutor(
                 metadataBootstrap.catalogRegistry(), accessControl);
+        return submitOfficialIndexPublication("PUBLISH ORIGINAL OFFICIAL INDEX", caller,
+                session -> publication.publish(session, request));
+    }
+
+    java.util.concurrent.CompletionStage<SourceSnapshot> publishScalarIndex(
+            OfficialIndexPublicationExecutor.ScalarRequest request, QuerySession caller) {
+        var publication = new OfficialIndexPublicationExecutor(
+                metadataBootstrap.catalogRegistry(), accessControl);
+        return submitOfficialIndexPublication("PUBLISH ORIGINAL SCALAR INDEX", caller,
+                session -> publication.publishScalar(session, request));
+    }
+
+    private java.util.concurrent.CompletionStage<SourceSnapshot> submitOfficialIndexPublication(
+            String label, QuerySession caller, java.util.function.Function<QuerySession, SourceSnapshot> publication) {
         String queryId = java.util.UUID.randomUUID().toString();
         var result = new java.util.concurrent.atomic.AtomicReference<SourceSnapshot>();
-        return queryManager.submitAdmittedWrite(queryId, "PUBLISH ORIGINAL OFFICIAL INDEX", caller,
+        return queryManager.submitAdmittedWrite(queryId, label, caller,
                 (state, session) -> {
                     if (!state.hasJournalOwnership() || state.journalGrant() == null
                             || !queryId.equals(state.journalGrant().executionId())
                             || !state.tryTransition(QueryState.PLANNING)) {
                         throw new IllegalStateException("Official index publication lacks its original query grant");
                     }
-                    result.set(publication.publish(session, request));
+                    result.set(publication.apply(session));
                     state.markNoResult();
                     state.toFinisher().run();
                     return java.util.concurrent.CompletableFuture.completedFuture(
