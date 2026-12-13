@@ -85,7 +85,7 @@ class LanceCompactionFinalPublicationTest {
                             case "verifiedOutputs" -> available;
                             default -> throw new AssertionError("Must only reopen verified outputs: " + method);
                         });
-        return new LanceCompactionAuthority.FinalPublication(reservation(), timestamp, session);
+        return new LanceCompactionAuthority.FinalPublication(reservation(), timestamp, session, List::of);
     }
 
     private static SourcePublicationReservation reservation() {

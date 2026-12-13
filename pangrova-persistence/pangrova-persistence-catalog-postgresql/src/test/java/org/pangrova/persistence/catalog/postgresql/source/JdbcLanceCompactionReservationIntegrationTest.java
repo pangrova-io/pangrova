@@ -300,6 +300,8 @@ class JdbcLanceCompactionReservationIntegrationTest {
         assertThat(replay.startedAt()).isEqualTo(publication.startedAt());
         assertThat(replay.identity()).isEqualTo(publication.identity());
         assertThat(replay.reservation().fingerprint()).isEqualTo(reservation.fingerprint());
+        assertThat(replay.reopenOriginalOutputs()).hasSize(2).allSatisfy(row ->
+                assertThat(row.state().name()).isEqualTo("VERIFIED"));
         assertThat(replay.objects().reserveAll(outputs)).allSatisfy(row ->
                 assertThat(row.state().name()).isEqualTo("VERIFIED"));
         assertThat(replay.objects().verifiedOutputs()).containsExactlyElementsOf(exact);

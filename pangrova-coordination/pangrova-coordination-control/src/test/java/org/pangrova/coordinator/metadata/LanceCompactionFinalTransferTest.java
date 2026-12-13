@@ -47,9 +47,9 @@ class LanceCompactionFinalTransferTest {
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.VERIFIED));
         var consumed = new AtomicLong();
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows));
-        var result = LanceCompactionFinalTransfer.transfer(publication, provider(location), location, frozen(rows),
-                () -> {}, consumed::addAndGet);
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
+        var result = LanceCompactionFinalTransfer.recover(publication, provider(location), location,
+                () -> {}, consumed::addAndGet).orElseThrow();
         assertThat(result.manifest().revision()).isEqualTo(rows.get(0).revision().orElseThrow());
         assertThat(result.transaction().revision()).isEqualTo(rows.get(1).revision().orElseThrow());
         assertThat(consumed).hasValue(2L * BYTES.length);
@@ -63,7 +63,7 @@ class LanceCompactionFinalTransferTest {
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.VERIFIED));
         var consumed = new AtomicLong();
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows));
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
         assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
                 frozen(rows), () -> {}, length -> {
                     if (consumed.get() + length > BYTES.length) {
@@ -75,13 +75,25 @@ class LanceCompactionFinalTransferTest {
     }
 
     @Test
+    void mixedRosterStillRequiresTheOriginalCandidateWithoutIssuingAnyRead() throws Exception {
+        var location = location();
+        var reservation = reservation(location);
+        var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.RESERVED),
+                row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
+                        CatalogWriteObjectState.ACKNOWLEDGED));
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
+        assertThat(LanceCompactionFinalTransfer.recover(publication, provider(location), location, () -> {},
+                ignored -> { throw new AssertionError("A partial roster cannot be recovered as final"); })).isEmpty();
+    }
+
+    @Test
     void ambiguousManifestBlocksAnyTransactionPutAndAllReads() {
         var location = location();
         var reservation = reservation(location);
         var rows = List.of(row(location, reservation.manifestRelativePath(), CatalogWriteObjectState.STARTED),
                 row(location, LanceCompactionAuthority.transactionRelativePath(reservation),
                         CatalogWriteObjectState.RESERVED));
-        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows));
+        var publication = new LanceCompactionAuthority.FinalPublication(reservation, TIME, session(rows), () -> rows);
         assertThatThrownBy(() -> LanceCompactionFinalTransfer.transfer(publication, provider(location), location,
                 frozen(rows), () -> {}, ignored -> { throw new AssertionError("No read should start"); }))
                 .hasMessageContaining("unknown");
@@ -106,7 +118,7 @@ class LanceCompactionFinalTransferTest {
                 new Class<?>[] {MaintenanceStageObjectAuthority.Session.class}, (proxy, method, args) ->
                         switch (method.getName()) {
                             case "requireActive" -> null;
-                            case "reserveAll" -> rows;
+                            case "reserveAll" -> throw new AssertionError("Replay cannot reserve output slots");
                             case "acknowledged" -> rows.stream().filter(row -> row.slot().equals(args[0]))
                                     .findFirst().orElseThrow().revision().orElseThrow();
                             case "confirm" -> new ExactReceipt(((MaintenanceStageObjectAuthority.Slot) args[0])

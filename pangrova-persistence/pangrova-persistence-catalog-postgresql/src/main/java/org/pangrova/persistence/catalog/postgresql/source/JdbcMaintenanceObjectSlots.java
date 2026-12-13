@@ -142,6 +142,18 @@ final class JdbcMaintenanceObjectSlots implements MaintenanceStageObjectAuthorit
         });
     }
 
+    /** The original final owner may reopen its bounded recorded roster without enrolling or reserving anything. */
+    List<Recorded> reopenOriginalFinalOutputs() {
+        if (owner.exactUris().isEmpty()) {
+            throw new IllegalStateException("Only the original final publication may reopen its output roster");
+        }
+        return transactions.run(c -> {
+            var original = readAll(c);
+            if (!original.isEmpty()) requireInventory(original.stream().map(row -> row.slot().output()).toList());
+            return original;
+        });
+    }
+
     private List<Output> requireInventory(List<Output> outputs) {
         outputs = List.copyOf(outputs);
         if (outputs.isEmpty() || outputs.size() > owner.fileLimit()) {

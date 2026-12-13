@@ -23,6 +23,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.function.Supplier;
 
 /** Private single-version Lance publication reservation under the original settled maintenance run.
  * This port grants neither Worker dispatch nor public COMPACT eligibility. */
@@ -170,9 +171,11 @@ public interface LanceCompactionAuthority {
 
     /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */
     record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
-            MaintenanceStageObjectAuthority.Session objects) {
+            MaintenanceStageObjectAuthority.Session objects,
+            Supplier<List<MaintenanceStageObjectAuthority.Recorded>> originalInventory) {
         public FinalPublication {
             Objects.requireNonNull(objects);
+            Objects.requireNonNull(originalInventory);
             FinalIdentity.from(reservation, startedAt);
         }
 
@@ -181,6 +184,14 @@ public interface LanceCompactionAuthority {
 
         /** The exact original persisted time and transaction are used for preparation, observation and retry. */
         public FinalIdentity identity() { return FinalIdentity.from(reservation, startedAt); }
+
+        /** Read-only replay: no new durable rows or provider requests are issued here. */
+        public List<MaintenanceStageObjectAuthority.Recorded> reopenOriginalOutputs() {
+            objects.requireActive();
+            var recorded = List.copyOf(originalInventory.get());
+            objects.requireActive();
+            return recorded;
+        }
 
         /** Match observed metadata to the same physical receipt slots before attempting original catalog CAS. */
         public FinalMetadataReceipts verifyMetadata(CatalogObjectMembership.ExactReceipt observedManifest,

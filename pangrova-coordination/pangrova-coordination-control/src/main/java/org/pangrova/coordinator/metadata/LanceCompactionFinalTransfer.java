@@ -15,6 +15,7 @@ import java.net.URI;
 import java.nio.channels.SeekableByteChannel;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.LongConsumer;
 
 /** The original COMPACT owner transfers two frozen SDK objects without granting catalog publication. */
@@ -42,16 +43,9 @@ public final class LanceCompactionFinalTransfer {
     public static Uploaded transfer(LanceCompactionAuthority.FinalPublication publication,
             ObjectStoreAccessor accessor, ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint,
             LongConsumer reserveRead) throws IOException {
-        Objects.requireNonNull(reserveRead, "original cumulative readback budget");
+        var recovered = recover(publication, accessor, location, checkpoint, reserveRead);
+        if (recovered.isPresent()) return recovered.orElseThrow();
         var original = publication.identity();
-        var root = URI.create(original.root());
-        if (!original.scopeSha256().equals(location.revisionScopeSha256())
-                || !location.profile().matchesScheme(root.getScheme())
-                || !location.profile().bucket().equals(root.getRawAuthority())
-                || !("/" + location.baseKey()).equals(root.getRawPath())
-                || !accessor.supportsExactVersionReads() || accessor.storageType() != location.profile().type()) {
-            throw new IllegalArgumentException("Final COMPACT storage differs from its original route");
-        }
         var manifest = metadata.output(MANIFEST);
         var transaction = metadata.output(TRANSACTION);
         requireOutput(original.manifestUri(), manifest);
@@ -75,6 +69,62 @@ public final class LanceCompactionFinalTransfer {
         session.requireActive();
         checkpoint.run();
         return new Uploaded(manifestReceipt, transactionReceipt);
+    }
+
+    /**
+     * Reopen a fully acknowledged pair without constructing or reading a private SDK candidate.
+     * A missing or RESERVED member still needs its original, reproducible candidate bytes.
+     */
+    public static Optional<Uploaded> recover(LanceCompactionAuthority.FinalPublication publication,
+            ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, LongConsumer reserveRead)
+            throws IOException {
+        Objects.requireNonNull(reserveRead, "original cumulative readback budget");
+        var original = publication.identity();
+        requireRoute(location, original, accessor);
+        checkpoint.run();
+        var rows = publication.reopenOriginalOutputs();
+        if (rows.isEmpty()) return Optional.empty();
+        if (rows.size() != 2) throw new IllegalStateException("Incomplete original final metadata slots");
+        var txn = recorded(rows, original.transactionUri(), location, original.root());
+        var man = recorded(rows, original.manifestUri(), location, original.root());
+        requireRetryable(txn);
+        requireRetryable(man);
+        if (txn.revision().isEmpty() || man.revision().isEmpty()) return Optional.empty();
+        var session = publication.objects();
+        var transaction = recoverOne(session, txn, original.root(), accessor, location, checkpoint, reserveRead);
+        var manifest = recoverOne(session, man, original.root(), accessor, location, checkpoint, reserveRead);
+        session.requireActive();
+        checkpoint.run();
+        return Optional.of(new Uploaded(manifest, transaction));
+    }
+
+    private static void requireRoute(ObjectLocation location, LanceCompactionAuthority.FinalIdentity original,
+            ObjectStoreAccessor accessor) {
+        var root = URI.create(original.root());
+        if (!original.scopeSha256().equals(location.revisionScopeSha256())
+                || !location.profile().matchesScheme(root.getScheme())
+                || !location.profile().bucket().equals(root.getRawAuthority())
+                || !("/" + location.baseKey()).equals(root.getRawPath())
+                || !accessor.supportsExactVersionReads() || accessor.storageType() != location.profile().type()) {
+            throw new IllegalArgumentException("Final COMPACT storage differs from its original route");
+        }
+    }
+
+    private static MaintenanceStageObjectAuthority.Recorded recorded(
+            List<MaintenanceStageObjectAuthority.Recorded> rows, String uri, ObjectLocation location, String root) {
+        var output = rows.stream().map(row -> row.slot().output()).filter(member -> member.uri().equals(uri))
+                .findFirst().orElseThrow(() -> new IllegalStateException("Original final metadata slot is missing"));
+        requireOutput(uri, output);
+        return requireSlot(rows, location, root, output);
+    }
+
+    private static ExactReceipt recoverOne(MaintenanceStageObjectAuthority.Session session,
+            MaintenanceStageObjectAuthority.Recorded row, String root, ObjectStoreAccessor accessor,
+            ObjectLocation location, Runnable checkpoint, LongConsumer reserveRead) throws IOException {
+        var slot = row.slot();
+        var verified = ReservedObjectTransfer.recoverAcknowledged(accessor, location, relative(root, slot.output()),
+                new OriginalSlot(session, slot, checkpoint), reserveRead);
+        return new ExactReceipt(slot.output().uri(), verified.revision(), verified.sha256());
     }
 
     private static void requireOutput(String uri, MaintenanceStageObjectAuthority.Output output) {

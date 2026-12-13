@@ -460,7 +460,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     }
                 });
         objects.requireActive();
-        return new LanceCompactionAuthority.FinalPublication(reservation, startedAt, objects);
+        return new LanceCompactionAuthority.FinalPublication(reservation, startedAt, objects,
+                objects::reopenOriginalFinalOutputs);
     }
 
     private void requireFinalCompactionReservation(Connection connection, SourcePublicationReservation reservation,
