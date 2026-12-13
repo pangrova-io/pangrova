@@ -96,6 +96,8 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
+import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
@@ -296,24 +298,42 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             LanceCompactionAuthority.PlanningAdmission admission) {
         Objects.requireNonNull(admission);
         var request = admission.request();
-        var key = request.key();
         var expected = currentOwner.apply(request.run().runId().toString());
+        return transaction(c -> originalPlanningSource(c, admission, expected));
+    }
+
+    @Override
+    public LanceCompactionAuthority.AssignedPlanningSource openAssignedPlanningSource(
+            LanceCompactionAuthority.PlanningAdmission admission, LanceRecordedPlanningCommand locator,
+            LanceOrdinaryRewriteGroup.Profile profile, String registeredWorkerId,
+            WorkerExecutionIdentity registeredWorker) {
+        var request = admission.request();
+        var owner = currentOwner.apply(request.run().runId().toString());
         return transaction(c -> {
-            requireExecutionOwner(c, expected);
-            guard.requireCatalog(c, key.tenant());
-            var declaration = guard.currentDeclaration(c);
-            if (!deployment.equals(admission.source().reference().deployment())
-                    || !"lance".equals(declaration.provider())
-                    || !request.matchesDeployment(declaration)) {
-                throw new IllegalStateException("Original Lance planning catalog differs");
-            }
-            JdbcCatalogMaintenanceFence.requirePlanningCurrent(c, deployment, request, expected);
-            var original = requireOriginalCompactionHead(c, admission.source());
-            originalCompactionScope(c, original);
-            var inventory = completeCompactionInventory(c, original.reference());
-            return LanceCompactionAuthority.StageSource.complete(original.reference(), request,
-                    inventory.closure(), inventory.data());
+            var source = originalPlanningSource(c, admission, owner);
+            locator.requireOriginal(request, source, profile);
+            var seal = JdbcLancePlanningIssuance.requireOriginal(c, locator, owner, registeredWorkerId,
+                    registeredWorker, request.deadlineEpochMs());
+            return new LanceCompactionAuthority.AssignedPlanningSource(source, seal);
         });
+    }
+
+    private LanceCompactionAuthority.StageSource originalPlanningSource(Connection connection,
+            LanceCompactionAuthority.PlanningAdmission admission, ExecutionAnchor expected) throws SQLException {
+        var request = admission.request();
+        requireExecutionOwner(connection, expected);
+        guard.requireCatalog(connection, request.key().tenant());
+        var declaration = guard.currentDeclaration(connection);
+        if (!deployment.equals(admission.source().reference().deployment())
+                || !"lance".equals(declaration.provider()) || !request.matchesDeployment(declaration)) {
+            throw new IllegalStateException("Original Lance planning catalog differs");
+        }
+        JdbcCatalogMaintenanceFence.requirePlanningCurrent(connection, deployment, request, expected);
+        var original = requireOriginalCompactionHead(connection, admission.source());
+        originalCompactionScope(connection, original);
+        var inventory = completeCompactionInventory(connection, original.reference());
+        return LanceCompactionAuthority.StageSource.complete(original.reference(), request,
+                inventory.closure(), inventory.data());
     }
 
     @Override

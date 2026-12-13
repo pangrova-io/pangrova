@@ -19,6 +19,7 @@ import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.LanceReadObjectReceipt;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.net.URI;
 import java.time.Instant;
@@ -61,6 +62,21 @@ public interface LanceCompactionAuthority {
 
     /** Bounded complete metadata-only original source before V249. No stage, mutation or read grant is allocated. */
     StageSource openPlanningSource(PlanningAdmission admission);
+
+    /** The coordinator resolves this only for the independently authenticated original registered Worker. */
+    default AssignedPlanningSource openAssignedPlanningSource(PlanningAdmission admission,
+            LanceRecordedPlanningCommand locator, LanceOrdinaryRewriteGroup.Profile profile,
+            String registeredWorkerId, WorkerExecutionIdentity registeredWorker) {
+        throw new UnsupportedOperationException("Original recorded Lance planning issuance is unavailable");
+    }
+
+    /** Read-only projection of the original source and exact previously committed journal entry. */
+    record AssignedPlanningSource(StageSource source, TaskAdmissionSealRequest seal) {
+        public AssignedPlanningSource {
+            Objects.requireNonNull(source);
+            Objects.requireNonNull(seal);
+        }
+    }
 
     /** Original accepted complete source plus the same Worker physical output session. No public qualification. */
     Stage openStage(Admission admission, CompactionStageRequest request);

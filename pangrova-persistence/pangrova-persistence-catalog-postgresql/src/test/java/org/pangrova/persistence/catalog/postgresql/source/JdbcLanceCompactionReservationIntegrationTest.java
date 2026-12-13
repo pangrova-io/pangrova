@@ -12,6 +12,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
@@ -171,6 +172,7 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var retained = catalog.openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(request, base));
         var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
                 1024, 1024, 4, 64, BYTE_BUDGET, 0);
+        verifyPlanningJournal(source, catalog, request, base, retained, profile, owner);
         var prepared = result.prepare(request, retained, profile);
         var empty = prepared.pages().get(0);
         var input = new LanceCompactionAuthority.NoRewrite(new LanceCompactionAuthority.Admission(
@@ -195,6 +197,38 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 assertThat(row.getLong(3)).isZero();
             }
         }
+    }
+
+    private static void verifyPlanningJournal(DataSource source, JdbcManagedSourceCatalog catalog,
+            CompactionPlanningRequest request, SourceSnapshot base, LanceCompactionAuthority.StageSource retained,
+            LanceOrdinaryRewriteGroup.Profile profile, ExecutionAnchor owner) throws Exception {
+        var admission = new LanceCompactionAuthority.PlanningAdmission(request, base);
+        var command = org.pangrova.protocol.catalog.LanceRecordedPlanningCommand.from(request, retained, profile);
+        var worker = finalWorker("planning-worker");
+        assertThatThrownBy(() -> catalog.openAssignedPlanningSource(admission, command, profile,
+                worker.workerId(), worker.identity())).hasMessageContaining("No journal issuance");
+        var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId(owner.executionId())
+                .setTaskId(command.taskId()).setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                        .setOwnerId(owner.ownerId()).setOwnerIncarnation(owner.ownerIncarnation())
+                        .setFencingToken(owner.fencingToken()))
+                .setWorkerExecutionIdentity(worker.identity().toProto()).build();
+        var seal = command.seal(attempt, request.deadlineEpochMs());
+        var event = new TaskStateEvent(JournalEventContext.create(owner.acquiredAt().toEpochMilli(), owner.ownerId()),
+                owner.executionId(), command.taskId(), worker.workerId(), "SCHEDULED", 0, 0,
+                new TaskIssuance("worker", 8443, owner.ownerIncarnation(), owner.fencingToken(), seal.toByteArray()));
+        try (var connection = source.getConnection()) {
+            connection.setAutoCommit(false);
+            JdbcTaskIssuanceTransaction.append(connection, event);
+            connection.commit();
+        }
+        var original = catalog.openAssignedPlanningSource(admission, command, profile, worker.workerId(),
+                worker.identity());
+        assertThat(original.seal()).isEqualTo(seal);
+        assertThat(original.source().orderedReceipts()).isEqualTo(retained.orderedReceipts());
+        var restarted = finalWorker(worker.workerId());
+        assertThatThrownBy(() -> catalog.openAssignedPlanningSource(admission, command, profile,
+                restarted.workerId(), restarted.identity())).hasMessageContaining("exact registered owner");
     }
 
     @Test
