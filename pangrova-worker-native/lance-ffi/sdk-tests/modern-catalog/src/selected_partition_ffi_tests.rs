@@ -598,6 +598,55 @@ fn actual_host_official_index_c_abi_returns_original_ranked_values() {
     }
 }
 
+#[cfg(not(feature = "native-owner-fixtures"))]
+pub(crate) fn actual_host_oss_selected_partition_reads_original_sdk_values() {
+    const OSS_ROOT: &str = "oss://bucket/warehouse/table.lance";
+    let (bytes, data, _) = actual_fixture();
+    let mut partition = ScanPartitionDetail::decode(bytes.as_slice()).unwrap();
+    let source = partition.accepted_snapshot.as_mut().unwrap();
+    source.dataset_uri = OSS_ROOT.into();
+    let receipts = partition.exact_read_receipts.as_mut().unwrap();
+    // Change only outer provider metadata. The immutable manifest, data carrier,
+    // deletion vector and survivor oracle remain the actual official SDK bytes.
+    for object in receipts.manifest.iter_mut().chain(&mut receipts.objects) {
+        object.revision.as_mut().unwrap().provider = Provider::Oss as i32;
+    }
+    let digest = Checksum {
+        algorithm: Algorithm::Sha256 as i32,
+        digest: membership_digest(OSS_ROOT, &SCOPE, &receipts.objects).unwrap().to_vec(),
+    };
+    receipts.selected_membership_sha256 = Some(digest.clone());
+    receipts.complete_membership_sha256 = Some(digest);
+    let bytes = partition.encode_to_vec();
+
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+    let task = lance_ffi_selected_read_task_open(now + 60_000, 1_048_576, METADATA_BUDGET,
+        MAX_DECODED_BYTES as u64);
+    assert!(!task.is_null());
+    let closed = Arc::new(AtomicUsize::new(0));
+    let mut owners = callbacks(&data, &closed);
+    let wrong_provider = unsafe { lance_ffi_selected_partition_open(task, bytes.as_ptr(),
+        bytes.len(), owners.as_mut_ptr(), owners.len()) };
+    assert!(wrong_provider.is_null());
+    assert!(owners.iter().all(|slot| !slot.owner.is_null()));
+
+    let cursor = unsafe { lance_ffi_selected_oss_partition_open(task, bytes.as_ptr(),
+        bytes.len(), owners.as_mut_ptr(), owners.len()) };
+    assert!(!cursor.is_null(), "Official selected OSS partition must open");
+    assert!(owners.iter().all(|slot| slot.owner.is_null() && slot.close.is_none()));
+    for (value, position) in [(i64::MIN, 0_i64), (i64::MAX, 2_i64)] {
+        let batch = output(cursor).unwrap();
+        assert_eq!(batch.num_rows(), 1);
+        let id = batch.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        let row = batch.column(1).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!((id.value(0), row.value(0)), (value, position));
+    }
+    assert!(output(cursor).is_none());
+    unsafe { lance_ffi_selected_partition_close(cursor); }
+    assert_eq!(unsafe { lance_ffi_selected_read_task_close(task) }, 0);
+    assert_eq!(closed.load(Ordering::Relaxed), data.len());
+}
+
 pub(crate) fn actual_host_selected_partition_reads_original_values_and_retains_arrow_after_close() {
     let (partition, data, original_schema) = actual_fixture();
     if let Some(directory) = std::env::var_os("PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT") {
