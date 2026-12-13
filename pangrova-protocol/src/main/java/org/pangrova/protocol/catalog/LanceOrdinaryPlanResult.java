@@ -91,6 +91,52 @@ public record LanceOrdinaryPlanResult(String planSha256, List<GroupFact> groups)
         return paginate(plan, work);
     }
 
+    /** Freeze the observed Native result with its exact recorded request and retained source. */
+    public Prepared prepare(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource original,
+            LanceOrdinaryRewriteGroup.Profile profile) {
+        return new Prepared(request, original, admission(request), pages(request, original, profile), groups.isEmpty());
+    }
+
+    /**
+     * In-process plan evidence, not a durable terminal receipt. Requires the original catalog to be
+     * reopened by the serving Worker after the Native planner joins. No storage permission travels here.
+     */
+    public static final class Prepared {
+        private final CompactionPlanningRequest request;
+        private final LanceCompactionAuthority.StageSource original;
+        private final CompactionPlan plan;
+        private final List<CompactionPlanPage> pages;
+        private final boolean noGroups;
+
+        private Prepared(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource original,
+                CompactionPlan plan, List<CompactionPlanPage> pages, boolean noGroups) {
+            this.request = request;
+            this.original = original;
+            this.plan = plan;
+            this.pages = pages;
+            this.noGroups = noGroups;
+        }
+
+        public CompactionPlan plan() { return plan; }
+        public List<CompactionPlanPage> pages() { return pages; }
+
+        /** Only the source originally consumed by this run may survive the post-Native recheck. */
+        public void requireOriginal(CompactionPlanningRequest current, LanceCompactionAuthority.StageSource observed) {
+            if (!request.equals(current) || !original.accepted().equals(observed.accepted())
+                    || !original.orderedReceipts().equals(observed.orderedReceipts())
+                    || !original.completeMembershipSha256().equals(observed.completeMembershipSha256())) {
+                throw new IllegalStateException("Original planning source changed during actual SDK planning");
+            }
+        }
+
+        /** An empty transport page alone is insufficient: the accepted SDK plan must have computed zero groups. */
+        public void requireNoRewrite(CompactionPlan expected, CompactionPlanPage empty) {
+            if (!noGroups || !plan.equals(expected) || pages.size() != 1 || !pages.get(0).equals(empty)) {
+                throw new IllegalArgumentException("Empty compaction differs from its original Native plan");
+            }
+        }
+    }
+
     private static List<CompactionPlanPage> paginate(CompactionPlan plan, List<CompactionPlan.Group> groups) {
         var output = new ArrayList<CompactionPlanPage>();
         var cursor = CompactionPlanPage.Cursor.start(plan);

@@ -9,6 +9,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
+import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
@@ -64,7 +65,7 @@ public final class CatalogLancePlanningResources {
                 var storage = NativeStorageScopeResolver.create(
                         request.catalog(), request.tenant(), selected.resolved());
                 var planner = CatalogLanceNativePlanner.open(request, source, profile, storage, node, arbitrator);
-                return new Session(request, declaration, service, original, source, planner);
+                return new Session(request, declaration, service, original, planner);
             } catch (RuntimeException | Error failure) {
                 declaration.close();
                 throw failure;
@@ -81,42 +82,41 @@ public final class CatalogLancePlanningResources {
         private final WorkerCatalogRegistry.DeclarationLease declaration;
         private final ConnectorServiceLease<LanceCompactionCatalogFormat> service;
         private final LanceCompactionCatalogFormat.PlanningAccess access;
-        private final LanceCompactionAuthority.StageSource original;
         private final CatalogLanceNativePlanner planner;
         private final Lifetime lifetime;
 
         private Session(CompactionPlanningRequest request, WorkerCatalogRegistry.DeclarationLease declaration,
                 ConnectorServiceLease<LanceCompactionCatalogFormat> service,
                 LanceCompactionCatalogFormat.PlanningAccess access,
-                LanceCompactionAuthority.StageSource original, CatalogLanceNativePlanner planner) {
+                CatalogLanceNativePlanner planner) {
             this.request = request;
             this.declaration = declaration;
             this.service = service;
             this.access = access;
-            this.original = original;
             this.planner = planner;
             lifetime = new Lifetime(planner::cancel, planner::close, service::close, declaration::close);
         }
 
         /** Actual SDK plan pages, independently rechecked against the original current catalog before return. */
         public List<CompactionPlanPage> plan(Runnable requireOwned) {
-            return lifetime.run(() -> planOriginal(requireOwned));
+            return prepare(requireOwned).pages();
         }
 
-        private List<CompactionPlanPage> planOriginal(Runnable requireOwned) {
+        /** Retain the original plan evidence needed to distinguish no eligible work from a missing result. */
+        public LanceOrdinaryPlanResult.Prepared prepare(Runnable requireOwned) {
+            return lifetime.run(() -> prepareOriginal(requireOwned));
+        }
+
+        private LanceOrdinaryPlanResult.Prepared prepareOriginal(Runnable requireOwned) {
             requireOwned.run();
-            var pages = planner.plan(requireOwned);
+            var prepared = planner.prepare(requireOwned);
             planner.close();
             requireOwned.run();
             var observed = service.call(format -> format.openPlanningSource(declaration.declaration().declaration(),
                     request, access));
-            if (!original.accepted().equals(observed.accepted())
-                    || !original.orderedReceipts().equals(observed.orderedReceipts())
-                    || !original.completeMembershipSha256().equals(observed.completeMembershipSha256())) {
-                throw new IllegalStateException("Original planning source changed during actual SDK planning");
-            }
+            prepared.requireOriginal(request, observed);
             requireOwned.run();
-            return pages;
+            return prepared;
         }
 
         /** Cancel only the owned original metadata read, not any stage or publication. */

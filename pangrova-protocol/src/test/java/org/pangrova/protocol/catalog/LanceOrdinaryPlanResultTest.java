@@ -5,6 +5,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
@@ -19,6 +20,7 @@ import org.pangrova.protocol.v2.SecurityContext;
 
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -72,6 +74,31 @@ class LanceOrdinaryPlanResultTest {
         assertThat(pages.get(0).groups()).isEmpty();
         assertThat(pages.get(0).next()).isEmpty();
         assertThat(pages.get(0).cursor().plan().fingerprint()).isEqualTo(PLAN);
+    }
+
+    @Test
+    void emptyOutcomeCannotBeBorrowedFromAnotherPlanOrFromAnExistingRewrite() {
+        var original = sourceFixture();
+        var empty = new LanceOrdinaryPlanResult(PLAN, List.<LanceOrdinaryPlanResult.GroupFact>of())
+                .prepare(original.request(), original.source(), profile());
+        empty.requireOriginal(original.request(), original.source());
+        empty.requireNoRewrite(empty.plan(), empty.pages().get(0));
+
+        var anotherRun = sourceFixture();
+        assertThatThrownBy(() -> empty.requireOriginal(anotherRun.request(), original.source()))
+                .hasMessageContaining("Original planning source changed");
+        var different = new LanceOrdinaryPlanResult("4".repeat(64), List.<LanceOrdinaryPlanResult.GroupFact>of())
+                .prepare(original.request(), original.source(), profile());
+        assertThatThrownBy(() -> empty.requireNoRewrite(different.plan(), different.pages().get(0)))
+                .hasMessageContaining("original Native plan");
+
+        var actual = new LanceOrdinaryPlanResult(PLAN, List.of(new LanceOrdinaryPlanResult.GroupFact(
+                0, "5".repeat(64), "6".repeat(64), 1, 569, 1)))
+                .prepare(original.request(), original.source(), profile());
+        var noWorkPage = new CompactionPlanPage(CompactionPlanPage.Cursor.start(actual.plan()),
+                List.of(), Optional.empty());
+        assertThatThrownBy(() -> actual.requireNoRewrite(actual.plan(), noWorkPage))
+                .hasMessageContaining("original Native plan");
     }
 
     @Test

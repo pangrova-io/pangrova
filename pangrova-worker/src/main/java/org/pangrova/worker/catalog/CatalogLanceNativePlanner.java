@@ -1,7 +1,6 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
-import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
@@ -11,7 +10,6 @@ import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
 
 import java.util.HexFormat;
-import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -102,14 +100,14 @@ public final class CatalogLanceNativePlanner implements AutoCloseable {
     }
 
     /** Execute the actual official SDK planner and freeze its typed original V300 page sequence. */
-    public List<CompactionPlanPage> plan(Runnable requireOwned) {
+    LanceOrdinaryPlanResult.Prepared prepare(Runnable requireOwned) {
         checkpoint(requireOwned);
         long originalHandle = openNative();
         try {
             checkpoint(requireOwned);
             LanceOrdinaryPlanResult actual = Objects.requireNonNull(nativePlan0(originalHandle));
             checkpoint(requireOwned);
-            return actual.pages(request, original, profile);
+            return actual.prepare(request, original, profile);
         } finally {
             ownership.lock();
             try {
