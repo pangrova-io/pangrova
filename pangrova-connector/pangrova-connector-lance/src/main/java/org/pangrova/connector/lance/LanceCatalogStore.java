@@ -286,7 +286,7 @@ final class LanceCatalogStore {
             throw new IllegalArgumentException("Cannot encode source table", failure);
         }
     }
-    private static LanceTableHandle decode(SourceTableState state) {
+    static LanceTableHandle decode(SourceTableState state) {
         try {
             var table = LanceOutputHandleCodec.MAPPER.readValue(state.payload(), LanceTableHandle.class);
             if (!table.tenantId().equals(state.key().tenant()) || !table.table().equals(state.key().table())

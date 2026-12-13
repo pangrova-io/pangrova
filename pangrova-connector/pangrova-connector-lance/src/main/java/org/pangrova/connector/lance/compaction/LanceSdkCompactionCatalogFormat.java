@@ -3,11 +3,14 @@ package org.pangrova.connector.lance.compaction;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.lance.LanceCompactionTableState;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.NativeLanceRewriteLease;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
@@ -34,6 +37,11 @@ public final class LanceSdkCompactionCatalogFormat implements LanceCompactionCat
             throw new IllegalArgumentException("Original ordinary Lance metadata planning is unavailable");
         }
         return Objects.requireNonNull(original.open(request));
+    }
+
+    @Override public SourceTableState finalizationReplacement(LanceCompactionAuthority.Admission admission,
+            LanceCompactionVerifiedClosure.Observed observed) {
+        return LanceCompactionTableState.replacement(admission, observed);
     }
 
     @Override public boolean supportsWorkerCompaction(SourceCatalogDeclaration declaration, TaskRequest request,
