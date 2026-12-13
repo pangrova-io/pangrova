@@ -15,6 +15,13 @@ DOCKERFILE = ROOT / "deploy/docker/Dockerfile.native-build"
 ATOMIC_PATCH = "pangrova-worker-native/patches/velox-darwin-atomic-link.patch"
 
 
+def copy_source_exists(root: Path, source: str) -> bool:
+    path = root / source
+    if any(marker in path.name for marker in "*?["):
+        return any(candidate.exists() for candidate in path.parent.glob(path.name))
+    return path.exists()
+
+
 class DockerNativeBootstrapTest(unittest.TestCase):
     def setUp(self):
         # Treat multi-line RUN instructions as one and ignore comments.
@@ -27,7 +34,17 @@ class DockerNativeBootstrapTest(unittest.TestCase):
         for copy in copies:
             for source in copy[:-1]:
                 with self.subTest(source=source):
-                    self.assertTrue((ROOT / source).exists(), f"missing Docker build input: {source}")
+                    self.assertTrue(copy_source_exists(ROOT, source), f"missing Docker build input: {source}")
+
+    def test_copy_source_patterns_require_an_existing_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertFalse(copy_source_exists(root, "velox-runtime-*.patch"))
+            (root / "velox-runtime-owned.patch").touch()
+            self.assertTrue(copy_source_exists(root, "velox-runtime-*.patch"))
+            self.assertTrue(copy_source_exists(root, "velox-runtime-owned.patch"))
+            self.assertFalse(copy_source_exists(root, "missing.patch"))
+            self.assertFalse(copy_source_exists(root, "velox-runtime-*.json"))
 
     def test_ripgrep_is_installed_before_native_prerequisite_check(self):
         first_bootstrap = next(i for i, line in enumerate(self.instructions)
