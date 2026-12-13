@@ -1,9 +1,13 @@
 package org.pangrova.client.jdbc;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.transport.client.schema.ColumnDescriptor;
 
 import java.sql.SQLException;
 import java.sql.SQLDataException;
+import java.sql.Types;
+import java.util.List;
+import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -20,6 +24,23 @@ class PangrovaMediaRefTest {
         assertThat(page.checkedBytes(3, MANIFEST)).containsExactly((byte) 255, (byte) 0);
         assertThatThrownBy(() -> page.checkedBytes(4, MANIFEST)).isInstanceOf(SQLDataException.class);
         assertThatThrownBy(() -> page.checkedBytes(3, "00".repeat(32))).isInstanceOf(SQLDataException.class);
+    }
+
+    @Test
+    void validatesTheTypedColumnContractBeforeReadingRows() throws SQLException {
+        var absent = column("IS_NULL", Types.BOOLEAN, "BOOLEAN");
+        var size = column("size_bytes", Types.BIGINT, "BIGINT");
+        var payload = column("data_base64", Types.VARCHAR, "VARCHAR");
+        var manifest = column("manifest_sha256", Types.VARCHAR, "VARCHAR");
+        PangrovaMediaRef.requireWindowColumns(new PangrovaResultSetMetaData(List.of(absent, size, payload, manifest)));
+        var wrong = column("data_base64", Types.INTEGER, "INTEGER");
+        assertThatThrownBy(() -> PangrovaMediaRef.requireWindowColumns(
+                new PangrovaResultSetMetaData(List.of(absent, size, wrong, manifest))))
+                .isInstanceOf(SQLDataException.class).hasMessageContaining("data_base64");
+    }
+
+    private static ColumnDescriptor column(String name, int type, String typeName) {
+        return new ColumnDescriptor(name, type, typeName, 0, 0, true, Optional.empty(), Optional.empty());
     }
 
     @Test

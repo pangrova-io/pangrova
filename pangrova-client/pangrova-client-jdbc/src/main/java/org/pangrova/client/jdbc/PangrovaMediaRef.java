@@ -6,8 +6,10 @@ import java.nio.ReadOnlyBufferException;
 import java.nio.channels.ClosedChannelException;
 import java.nio.channels.NonWritableChannelException;
 import java.nio.channels.SeekableByteChannel;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.sql.SQLDataException;
+import java.sql.Types;
 import java.util.Base64;
 import java.util.List;
 import java.util.Optional;
@@ -16,6 +18,8 @@ import java.util.Optional;
 public final class PangrovaMediaRef {
     private static final int WINDOW = 65536;
     private static final List<String> COLUMNS = List.of("is_null", "size_bytes", "data_base64", "manifest_sha256");
+    private static final List<Integer> COLUMN_TYPES =
+            List.of(Types.BOOLEAN, Types.BIGINT, Types.VARCHAR, Types.VARCHAR);
     private final Cell cell;
     private final long size;
     private final String manifest;
@@ -69,20 +73,25 @@ public final class PangrovaMediaRef {
                 request.setLong(5, offset);
                 request.setInt(6, length);
                 try (var result = request.executeQuery()) {
-                    var schema = result.getMetaData();
-                    if (schema.getColumnCount() != COLUMNS.size() || !result.next()) {
-                        throw new SQLDataException("Missing Blob window");
-                    }
-                    for (int i = 0; i < COLUMNS.size(); i++) {
-                        if (!COLUMNS.get(i).equalsIgnoreCase(schema.getColumnLabel(i + 1))) {
-                            throw new SQLDataException("Invalid Blob window columns");
-                        }
-                    }
+                    requireWindowColumns(result.getMetaData());
+                    if (!result.next()) throw new SQLDataException("Missing Blob window");
                     var page = decode(result.getObject(1), result.getObject(2), result.getString(3),
                             result.getString(4), offset, length);
                     if (result.next()) throw new SQLDataException("Multiple Blob windows");
                     return page;
                 }
+            }
+        }
+    }
+
+    /** Validate the published result types before JDBC accessors perform any scalar coercion. */
+    static void requireWindowColumns(ResultSetMetaData schema) throws SQLException {
+        if (schema.getColumnCount() != COLUMNS.size()) throw new SQLDataException("Invalid Blob window columns");
+        for (int i = 0; i < COLUMNS.size(); i++) {
+            int column = i + 1;
+            if (!COLUMNS.get(i).equalsIgnoreCase(schema.getColumnLabel(column))
+                    || schema.getColumnType(column) != COLUMN_TYPES.get(i)) {
+                throw new SQLDataException("Invalid Blob window column " + COLUMNS.get(i));
             }
         }
     }
