@@ -21,6 +21,7 @@ import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.protocol.substrait.IndependentUnionInputs;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.coordinator.feature.enums.RetainedDescriptorUse;
 
@@ -40,7 +41,8 @@ final class DatasetVectorPhysicalManifest {
     private record WholeObjectRoute(DatasetPhysicalSplitPlan.Context context,
             ExactSourceReadContract.PhysicalLocatorPublication publication) {}
 
-    private record Route(CatalogDescriptor catalog, ObjectLocation location, Optional<WholeObjectRoute> wholeObject) {}
+    private record Route(CatalogDescriptor catalog, ObjectLocation location, Optional<WholeObjectRoute> wholeObject,
+            Optional<AcceptedSourceSnapshotRef> partitionPublication) {}
 
     static Stored prepare(TrainingDatasetStatementService.SnapshotRead read, CatalogRegistry catalogs,
             TrainingDatasetSourceRetention retention, TrainingDatasetLifecycleStore lifecycle, Clock clock,
@@ -71,6 +73,7 @@ final class DatasetVectorPhysicalManifest {
                 var scan = relation.sources().stream().filter(value -> value.qualifiedName().equals(source.id()))
                         .findFirst().orElseThrow();
                 Optional<WholeObjectRoute> wholeObject = Optional.empty();
+                Optional<AcceptedSourceSnapshotRef> partitionPublication = Optional.empty();
                 if (ExactSourceReadContract.locatorKind(source.format()) == ExactSourceLocatorKind.MANIFEST_PARTITION) {
                     var session = SessionContextConverter.toConnectorSession(
                             read.session(), scan.catalogName(), scan.schemaName());
@@ -79,6 +82,8 @@ final class DatasetVectorPhysicalManifest {
                     DatasetPhysicalLocator.requireAcceptedPublication(version.definition().key().id().tenantId(),
                             source, hold.readIdentity(), location.revisionScopeSha256(),
                             SourceSnapshotCodec.publication(accepted));
+                    partitionPublication = Optional.of(
+                            SourceSnapshotCodec.encode(accepted, CatalogExecutionBindingFactory.from(descriptor)));
                 } else {
                     retention.requirePhysicalPublicationScope(version, member, location);
                     var context = new DatasetPhysicalSplitPlan.Context(
@@ -91,7 +96,7 @@ final class DatasetVectorPhysicalManifest {
                     wholeObject = Optional.of(new WholeObjectRoute(context,
                             DatasetPhysicalSplitPlan.requireRoute(context, location)));
                 }
-                routes.put(source.id(), new Route(descriptor, location, wholeObject));
+                routes.put(source.id(), new Route(descriptor, location, wholeObject, partitionPublication));
                 scopes.put(source.id(), location.revisionScopeSha256());
             }
             var vector = DatasetPhysicalSourceVector.from(version, logical, read.members(), scopes,
@@ -174,11 +179,13 @@ final class DatasetVectorPhysicalManifest {
             DatasetPhysicalManifest.MemberVerifier verifier, Map<String, Route> routes,
             DatasetPhysicalManifest.Member member) {
         var verified = verifier.verify(member);
+        var split = verified.descriptor();
+        var route = routes.get(split.getSourceId());
         if (verified.locator() instanceof DatasetPhysicalLocator.WholeObject) {
-            var split = verified.descriptor();
-            var route = routes.get(split.getSourceId());
             var whole = route.wholeObject().orElseThrow();
             DatasetPhysicalSplitPlan.requireQualified(whole.context(), route.location(), whole.publication(), split);
+        } else {
+            DatasetSelectedSourceEvidence.requirePartitionPublication(split, route.partitionPublication().orElseThrow());
         }
         return new DatasetStoredManifest.Decoded<>(verified, verified.locator().retainedBytes(member.split()));
     }

@@ -10,6 +10,7 @@ import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
 import org.pangrova.planner.analysis.SplitSourceDescriptor;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DataSplit;
 
 /** Format-independent identity checks shared by retained metadata qualification and its selected split coverage. */
@@ -38,6 +39,15 @@ public final class DatasetSelectedSourceEvidence {
         ProtectedSourceSchemaVerifier.verifySelectedMember(
                 new QualifiedTableName(scan.catalogName(), scan.schemaName(), scan.tableName()), selected,
                 compiledSchema);
+    }
+
+    /** Binds partition descriptors to the complete independently reopened catalog publication. */
+    static void requirePartitionPublication(DataSplit split, AcceptedSourceSnapshotRef accepted) {
+        var detail = split.getFileDetail();
+        if (!detail.hasScanPartition() || !detail.getScanPartition().hasAcceptedSnapshot()
+                || !accepted.equals(detail.getScanPartition().getAcceptedSnapshot())) {
+            throw new IllegalStateException("Retained partition differs from its exact catalog publication");
+        }
     }
 
     /**

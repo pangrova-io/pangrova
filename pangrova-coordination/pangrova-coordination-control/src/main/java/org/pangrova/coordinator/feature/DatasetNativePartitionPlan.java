@@ -22,6 +22,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ReadPlanningLi
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
+import org.pangrova.protocol.v2.AcceptedSourceSnapshotRef;
 import org.pangrova.protocol.v2.DataSplit;
 
 import java.time.Clock;
@@ -70,6 +71,7 @@ final class DatasetNativePartitionPlan {
                     scan.readBinding().orElseThrow(), session);
             DatasetPhysicalLocator.requireAcceptedPublication(read.version(), route.revisionScopeSha256(),
                     SourceSnapshotCodec.publication(accepted));
+            var publication = SourceSnapshotCodec.encode(accepted, CatalogExecutionBindingFactory.from(descriptor));
             var manifest = DatasetStoredManifest.open(context.manifestSha256(), context.storageScopeSha256(),
                     lifecycle.physicalManifests(), read.version().definition().key(), read.intent(), clock,
                     expectedPlanSha256, visitor ->
@@ -77,8 +79,11 @@ final class DatasetNativePartitionPlan {
                                     read.session(), read.relation(), registry, retention, read.validateOwner(),
                                     DatasetPhysicalSplitPlan.durableEnrollmentBudget(),
                                     RetainedDescriptorUse.PHYSICAL_LOCATOR,
-                                    split -> visitor.accept(verifier.enroll(split))),
-                    member -> decode(verifier, member));
+                                    split -> {
+                                        DatasetSelectedSourceEvidence.requirePartitionPublication(split, publication);
+                                        visitor.accept(verifier.enroll(split));
+                                    }),
+                    member -> decode(verifier, member, publication));
             return new Stored(read, context, route, manifest, descriptor);
         });
     }
@@ -95,12 +100,14 @@ final class DatasetNativePartitionPlan {
     private record Partition(DatasetPhysicalLocator.ManifestPartition locator, DataSplit split) {}
 
     private static DatasetStoredManifest.Decoded<Partition> decode(DatasetPhysicalManifest.MemberVerifier verifier,
-            DatasetPhysicalManifest.Member member) {
+            DatasetPhysicalManifest.Member member, AcceptedSourceSnapshotRef publication) {
         var verified = verifier.verify(member);
         if (!(verified.locator() instanceof DatasetPhysicalLocator.ManifestPartition partition)) {
             throw new IllegalStateException("Stored member is not an accepted manifest partition");
         }
-        return new DatasetStoredManifest.Decoded<>(new Partition(partition, verified.descriptor()),
+        var split = verified.descriptor();
+        DatasetSelectedSourceEvidence.requirePartitionPublication(split, publication);
+        return new DatasetStoredManifest.Decoded<>(new Partition(partition, split),
                 partition.retainedBytes(member.split()));
     }
 

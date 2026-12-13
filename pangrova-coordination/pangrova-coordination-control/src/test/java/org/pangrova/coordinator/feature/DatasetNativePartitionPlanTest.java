@@ -80,6 +80,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class DatasetNativePartitionPlanTest {
     private static final String ROOT = "s3://bucket/warehouse/table";
@@ -95,6 +96,16 @@ class DatasetNativePartitionPlanTest {
             new SourceCatalogDeployment("lake", "instance", 1), "tenant", "table", 1, ROOT, 3, MANIFEST,
             HexFormat.of().parseHex(Sha256Digests.sha256Hex("manifest")), new byte[32],
             8, "V2", MEMBERSHIP, 1, route.revisionScopeSha256());
+
+    @Test
+    void retainedPartitionKeepsTheEntireIndependentlyReopenedPublication() {
+        var original = SourceSnapshotCodec.encode(accepted, catalog);
+        var split = split(7);
+        DatasetSelectedSourceEvidence.requirePartitionPublication(split, original);
+        var anotherObservation = original.toBuilder().setSizeBytes(original.getSizeBytes() + 1).build();
+        assertThatThrownBy(() -> DatasetSelectedSourceEvidence.requirePartitionPublication(split, anotherObservation))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("exact catalog publication");
+    }
 
     @Test
     void finalPageProjectionHydratesTwoCarriersAndBudgetsOnlyOriginalSelectedRevisions() {

@@ -112,10 +112,7 @@ final class RetainedExportReadReceiptPlanner {
 
     private static void requireOriginalPartition(Version version, DatasetSourceHold hold, DataSplit split,
             SourceContext source) {
-        var partition = split.getFileDetail().getScanPartition();
-        if (!source.publication().equals(partition.getAcceptedSnapshot())) {
-            throw new IllegalStateException("Retained export split differs from the exact selected manifest");
-        }
+        DatasetSelectedSourceEvidence.requirePartitionPublication(split, source.publication());
         DatasetPhysicalLocator.requireHeldPartition(version.definition().key().id().tenantId(), hold,
                 source.route().revisionScopeSha256(), split);
     }
