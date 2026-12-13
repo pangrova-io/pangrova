@@ -126,6 +126,9 @@ final class PaimonRetainedCompactionStageProbe {
             prepareOriginalPrefix(db, planner, plan, coordinatorOpens);
             while (true) {
                 var page = issuePreparedPage(db, planner, plan, cursor, coordinatorOpens);
+                if (worker != null && staged.size() == 1) {
+                    verifyOutstandingPageReplay(db, planner, staged.get(0).settlement(), page);
+                }
                 staged.add(stagePage(db, stageAuthority, recorded, planner, page, stores, drafts, worker, issuer));
                 assertThat(authority.published(recorded)).isEmpty();
                 if (page.next().isEmpty()) break;
@@ -213,6 +216,31 @@ final class PaimonRetainedCompactionStageProbe {
         assertThat(coordinatorOpens).hasValue(beforePlanning + (sealed ? 0 : 1));
         assertThat(pages.planPreparation(plan).orElseThrow().sealed()).isTrue();
         return pages.load(cursor).orElseThrow().issued().page();
+    }
+
+    private static void verifyOutstandingPageReplay(DataSource db, CompactionMaintenance planner,
+            CompactionMaintenance.Settlement first, CompactionPlanPage outstanding) {
+        var reopened = new JdbcCompactionPageAuthority(db);
+        var original = reopened.load(outstanding.cursor()).orElseThrow();
+        assertThat(original.settled()).isEmpty();
+        var observed = new ArrayList<CompactionPageAuthority.State>();
+        var requested = new ArrayList<CompactionPageAuthority.Issued>();
+        var replacement = CompactionPageExecution.withDeferredStages(planner, reopened, (issued, checkpoint) -> {
+            checkpoint.run();
+            requested.add(issued);
+            return Optional.empty();
+        });
+        var progress = replacement.advanceAvailableBatch(first.page().cursor(), 3, Duration.ofSeconds(30),
+                () -> {}, observed::add);
+
+        assertThat(progress.completedPages()).isEqualTo(1);
+        assertThat(progress.pending()).isTrue();
+        assertThat(progress.next()).contains(outstanding.cursor());
+        assertThat(observed).containsExactly(reopened.load(first.page().cursor()).orElseThrow());
+        assertThat(observed.get(0).settled()).contains(first.receipts());
+        assertThat(requested).containsExactly(original.issued());
+        assertThat(reopened.load(outstanding.cursor())).contains(original);
+        outstanding.next().ifPresent(next -> assertThat(reopened.load(next)).isEmpty());
     }
 
     private static void prepareOriginalPrefix(DataSource db, CompactionMaintenance planner, CompactionPlan plan,
