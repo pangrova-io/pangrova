@@ -41,7 +41,7 @@ import org.apache.calcite.rel.logical.LogicalCorrelate;
 import org.apache.calcite.rel.logical.LogicalFilter;
 import org.apache.calcite.rel.logical.LogicalJoin;
 import org.apache.calcite.rel.logical.LogicalProject;
-import org.apache.calcite.rel.logical.LogicalTableFunctionScan;
+import org.pangrova.planner.extension.GenerateSeriesRelDetail;
 import org.apache.calcite.rel.logical.LogicalTableScan;
 import org.apache.calcite.rex.RexCall;
 import org.apache.calcite.rex.RexLiteral;
@@ -218,13 +218,17 @@ final class PlanFragmenter {
             return build();
         }
 
+        private static boolean isLateralSeries(LogicalCorrelate correlate) {
+            return GenerateSeriesRelDetail.invocation(correlate.getRight()).isPresent();
+        }
+
         private static boolean containsCorrelatedExecution(RelNode node) {
             if (node instanceof LogicalCorrelate correlate) {
                 RelNode right = correlate.getRight();
                 boolean nativeUnnest = right instanceof Uncollect
                         || right instanceof LogicalProject project
                                 && project.getInput() instanceof Uncollect;
-                if (!correlate.getRequiredColumns().isEmpty() && !nativeUnnest) {
+                if (!correlate.getRequiredColumns().isEmpty() && !nativeUnnest && !isLateralSeries(correlate)) {
                     return true;
                 }
                 while (right instanceof LogicalProject project) {
@@ -645,11 +649,7 @@ final class PlanFragmenter {
                 return false;
             }
             if (node.getInputs().isEmpty()) {
-                return node instanceof Values
-                        || node instanceof LogicalTableFunctionScan scan
-                                && scan.getCall() instanceof RexCall call
-                                && call.getOperator().getName().equalsIgnoreCase("GENERATE_SERIES")
-                                && scan.getInputs().isEmpty();
+                return node instanceof Values || GenerateSeriesRelDetail.invocation(node).isPresent();
             }
             return node.getInputs().stream()
                     .allMatch(FragmentContext::hasOnlyLocalSourceLeaves);
@@ -657,6 +657,10 @@ final class PlanFragmenter {
 
         /** A local source in a mixed stage also runs once, while exchange inputs are separate stages. */
         private static boolean containsDirectLocalSourceLeaf(RelNode node) {
+            // Correlated series is a unary operator. Only its input owns splits.
+            if (node instanceof LogicalCorrelate correlate && isLateralSeries(correlate)) {
+                return containsDirectLocalSourceLeaf(correlate.getLeft());
+            }
             if (exchangeBoundary(node) != null) {
                 return false;
             }

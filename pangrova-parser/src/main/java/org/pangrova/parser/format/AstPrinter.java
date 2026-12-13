@@ -590,10 +590,12 @@ public final class AstPrinter {
                 sb.append(" WITH ORDINALITY");
             }
         } else if (function.functionType() == TableFunctionType.GENERATE_SERIES) {
+            if (ref.lateral()) sb.append("LATERAL TABLE(");
             sb.append("GENERATE_SERIES(").append(printExpr(function.argument()));
             function.endArgument().ifPresent(end -> sb.append(", ").append(printExpr(end)));
             function.stepArgument().ifPresent(step -> sb.append(", ").append(printExpr(step)));
             sb.append(')');
+            if (ref.lateral()) sb.append(')');
         } else {
             if (ref.lateral()) {
                 sb.append("LATERAL ");

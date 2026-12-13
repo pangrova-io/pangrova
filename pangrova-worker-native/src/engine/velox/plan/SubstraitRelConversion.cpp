@@ -174,12 +174,6 @@ VeloxPlanConverter::convertExtensionSingleRel(
   pangrova::protocol::v2::RelationDetailEnvelope envelope;
   const bool has_typed_detail =
       ext_rel.has_detail() && ext_rel.detail().UnpackTo(&envelope);
-  if (has_typed_detail && envelope.has_table_function() &&
-      envelope.table_function().invocation().capability().capability_id() ==
-          pangrova::capability::generated::pangrova_table_generate_series.id) {
-    throw std::runtime_error(
-        "GENERATE_SERIES lateral input is not a declared SQL capability");
-  }
   const std::vector<split::SplitConfig>* effective_splits = &splits;
   bool has_retrieval_override = false;
   if (has_typed_detail && envelope.has_retrieval_source()) {
@@ -260,6 +254,9 @@ VeloxPlanConverter::convertExtensionSingleRel(
     if (envelope.has_table_function()) {
       const auto& capability_id =
           envelope.table_function().invocation().capability().capability_id();
+      if (capability_id == pangrova::capability::generated::pangrova_table_generate_series.id) {
+        return convertTableFunctionDetail(envelope.table_function(), input);
+      }
       if (capability_id ==
           pangrova::capability::generated::pangrova_table_unnest.id) {
         return convertUnnest(envelope.table_function(), input);

@@ -25,6 +25,42 @@ class GenerateSeriesNativePlanTest {
     private final SubstraitConverter converter = new SubstraitConverter();
 
     @Test
+    void correlatedSeriesReferencesInputFieldsAndPreservesThePrefix() throws Exception {
+        String sql = "SELECT r.lo, r.hi, s.n FROM (VALUES (1,3), (4,2), (8,9)) AS r(lo,hi) "
+                + "CROSS JOIN LATERAL TABLE(GENERATE_SERIES(r.lo, r.hi, 1)) AS s(n)";
+        var result = planner.plan(sql);
+        var plan = converter.convert(result.plan(), result.preOptimizationColumnNames());
+        assertThat(new SubstraitPlanValidator(NativeCapabilityRegistry.defaults())
+                .validate(plan).status()).isEqualTo(ValidationStatus.FULLY_NATIVE);
+        var wire = io.substrait.proto.Plan.parseFrom(new SubstraitPlanSerializer().serialize(plan));
+        Rel relation = wire.getRelations(0).getRoot().getInput();
+        while (relation.hasProject()) relation = relation.getProject().getInput();
+        assertThat(relation.hasExtensionSingle()).as(wire.toString()).isTrue();
+        var detail = relation.getExtensionSingle().getDetail()
+                .unpack(RelationDetailEnvelope.class).getTableFunction();
+        assertThat(detail.getInvocation().getCapability()).isEqualTo(BuiltInCapabilityCatalog.generateSeriesPlanRef());
+        assertThat(detail.getOutputSchema().getStruct().getTypesCount()).isEqualTo(3);
+        for (int i = 0; i < 2; i++) {
+            var ref = detail.getInvocation().getArguments(i).getExpression().getSelection();
+            assertThat(ref.hasRootReference()).isTrue();
+            assertThat(ref.getDirectReference().getStructField().getField()).isEqualTo(i);
+        }
+        assertThat(detail.getInvocation().getArguments(2).getExpression().getLiteral().getI64()).isOne();
+        var printed = planner.plan(new AstPrinter().print(new AntlrSqlParser().parse(sql)));
+        assertThat(new SubstraitPlanSerializer().serialize(
+                converter.convert(printed.plan(), printed.preOptimizationColumnNames()))).isEqualTo(wire.toByteArray());
+    }
+
+    @Test
+    void correlatedSeriesRefusesZeroStepAndNonFieldExpressionsBeforeDispatch() {
+        String prefix = "SELECT s.n FROM (VALUES (1,3)) AS r(lo,hi) CROSS JOIN LATERAL TABLE(GENERATE_SERIES(";
+        assertThatThrownBy(() -> converter.convert(planner.plan(prefix + "r.lo,r.hi,0)) AS s(n)").plan()))
+                .hasMessageContaining("step must not be zero");
+        assertThatThrownBy(() -> converter.convert(planner.plan(prefix + "r.lo+1,r.hi)) AS s(n)").plan()))
+                .hasMessageContaining("direct lateral input fields");
+    }
+
+    @Test
     void directThreeArgumentSeriesUsesNativeTableFunctionRelation() throws Exception {
         var result = planner.plan("SELECT n FROM GENERATE_SERIES(10, 1, -3) AS s(n)");
         assertThat(containsTableFunction(result.plan())).isTrue();

@@ -76,8 +76,12 @@ public record TableRef(
 
     /** Creates a LATERAL TABLE(EXPLODE/POSEXPLODE) reference. */
     public static TableRef lateralTableFunction(TableFunctionRef funcRef) {
+        return tableFunction(funcRef, true);
+    }
+
+    public static TableRef tableFunction(TableFunctionRef funcRef, boolean lateral) {
         return new TableRef(new Identifier(List.of("__lateral_func__")), Optional.empty(),
-                funcRef.alias(), Optional.empty(), true, Optional.of(funcRef), Optional.empty(),
+                funcRef.alias(), Optional.empty(), lateral, Optional.of(funcRef), Optional.empty(),
                 Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
     }
 
@@ -119,7 +123,7 @@ public record TableRef(
         return valuesTable.isPresent();
     }
 
-    /** Returns true if this is a LATERAL TABLE function reference. */
+    /** Returns true if this is a table function reference. */
     public boolean isTableFunction() {
         return tableFunctionRef.isPresent();
     }

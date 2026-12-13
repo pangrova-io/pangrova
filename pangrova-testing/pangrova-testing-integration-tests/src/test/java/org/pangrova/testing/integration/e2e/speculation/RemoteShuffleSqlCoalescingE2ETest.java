@@ -46,6 +46,42 @@ class RemoteShuffleSqlCoalescingE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void lateralSeriesOverStoredRangesRetainsPerRowBoundsAcrossWorkers() throws Exception {
+        try (var processes = IndependentLocalProcesses.remoteShuffle()) {
+            try {
+                processes.startCoordinatorAndFirstWorker();
+                processes.createSourceCatalog();
+                String table = "spec_catalog.default.series_ranges";
+                processes.command("CREATE TABLE " + table + " (grp BIGINT, lo BIGINT, hi BIGINT, inc BIGINT)",
+                        ResultProtocol.GRPC_TLS);
+                for (String row : List.of("(1,1,3,1)", "(2,4,2,1)", "(3,8,9,1)", "(4,12,9,-2)")) {
+                    processes.command("INSERT INTO " + table + " VALUES " + row, ResultProtocol.GRPC_TLS);
+                }
+                processes.startSecondWorker();
+                var result = processes.query("SELECT r.grp, SUM(s.n) AS total FROM " + table + " AS r "
+                        + "CROSS JOIN LATERAL TABLE(GENERATE_SERIES(r.lo,r.hi,r.inc)) AS s(n) "
+                        + "GROUP BY r.grp ORDER BY r.grp", ResultProtocol.GRPC_TLS);
+                assertThat(resultRows(result.output())).containsExactly(
+                        List.of("1", "6"), List.of("3", "17"), List.of("4", "22"));
+                Awaitility.await("lateral series releases both producers").atMost(Duration.ofSeconds(30))
+                        .untilAsserted(() -> {
+                            assertThat(releasedWorkers(processes, result.queryId()))
+                                    .contains("local-worker-1", "local-worker-2");
+                            assertThat(processes.status(result.queryId()).drained()).isTrue();
+                            assertThat(processes.remoteShuffleObjectsReleased()).isTrue();
+                            assertThat(processes.activeTenantReservations()).isZero();
+                        });
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                LOG.info("event=lateral_series_verified queryId={} result={}", result.queryId(), resultRows(result.output()));
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "Lateral series diagnostics at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void fullHashJoinCoalescesBothInputsWithoutLosingDuplicatesOrUnmatchedRows() throws Exception {
         try (var processes = IndependentLocalProcesses.remoteShuffle()) {
             try {

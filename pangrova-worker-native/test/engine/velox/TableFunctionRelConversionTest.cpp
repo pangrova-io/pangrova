@@ -3,7 +3,7 @@
 //
 // Property 12: TableFunctionRel Plan Conversion
 //
-// TEST_P over the declared 2/3-argument source and rejected lateral forms.
+// TEST_P over the declared 2/3-argument source and lateral forms.
 // Verifies:
 //   - canonical extension relations create a TableFunctionNode with matching
 //     function name, arguments, and output schema.
@@ -247,20 +247,46 @@ TEST_P(TableFunctionRelConversionTest, StandaloneTableFunctionNodeCreated) {
 }
 
 // ===========================================================================
-// Property 12.2: Undeclared Lateral GENERATE_SERIES Is Rejected
-//
-// The SQL planner only emits a zero-input source. ExtensionSingleRel must not
-// silently turn a field-dependent invocation into a production capability.
-// ===========================================================================
-
-TEST_P(TableFunctionRelConversionTest, LateralSeriesIsRejected) {
+// A correlated series is one unary operator; no second source driver.
+TEST_P(TableFunctionRelConversionTest, LateralSeriesUsesItsOnlyInput) {
   const auto& param = GetParam();
   const auto bytes = buildTableFunctionWithInputPlan(
       param.function_name, param.argument_count, param.output_schema_width, 2);
   const auto converter_registry =
       facebook::velox::exec::FunctionRegistrySnapshot::capture();
   VeloxPlanConverter converter(converter_registry);
-  EXPECT_THROW(converter.convert(bytes, {}), std::runtime_error);
+  auto result = std::dynamic_pointer_cast<const TableFunctionNode>(converter.convert(bytes, {}));
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->sources().size(), 1);
+  EXPECT_FALSE(result->requiresSingleThread());
+  EXPECT_EQ(result->outputType()->size(), 3);
+  EXPECT_EQ(result->arguments().size(), param.argument_count);
+}
+
+TEST(TableFunctionOutputContractTest, RejectsUndeclaredLateralSeriesAndMalformedInputReferences) {
+  for (int mutation = 0; mutation < 5; ++mutation) {
+    const auto bytes = buildTableFunctionWithInputPlan(kSeries.id, 2, 1, 2);
+    substrait::Plan plan;
+    ASSERT_TRUE(plan.ParseFromArray(bytes.data(), bytes.size()));
+    auto* extension = plan.mutable_relations(0)->mutable_root()->mutable_input()->mutable_extension_single();
+    pangrova::protocol::v2::RelationDetailEnvelope envelope;
+    ASSERT_TRUE(extension->detail().UnpackTo(&envelope));
+    auto* detail = envelope.mutable_table_function();
+    auto* invocation = detail->mutable_invocation();
+    auto* field = invocation->mutable_arguments(0)->mutable_expression()->mutable_selection()
+        ->mutable_direct_reference()->mutable_struct_field();
+    switch (mutation) {
+      case 0: invocation->mutable_capability()->set_semantic_version("1.0.0"); break;
+      case 1: field->set_field(2); break;
+      case 2: field->mutable_child()->mutable_struct_field()->set_field(0); break;
+      case 3: detail->mutable_output_schema()->mutable_struct_()->mutable_types(0)->mutable_string(); break;
+      case 4: invocation->mutable_arguments(0)->mutable_expression()->mutable_literal()->mutable_null(); break;
+    }
+    extension->mutable_detail()->PackFrom(envelope);
+    const auto mutated = pangrova::test::canonicalTestPlan(plan).SerializeAsString();
+    VeloxPlanConverter converter(facebook::velox::exec::FunctionRegistrySnapshot::capture());
+    EXPECT_THROW(converter.convert({mutated.begin(), mutated.end()}, {}), std::runtime_error) << mutation;
+  }
 }
 
 TEST(TableFunctionOutputContractTest, RejectsUndeclaredIdentityAndMalformedSeriesShape) {

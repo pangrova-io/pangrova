@@ -296,7 +296,7 @@ public final class AstToSqlNodeConverter {
     private SqlNode convertLateralTableFunction(TableRef ref) {
         var funcRef = ref.tableFunctionRef().orElseThrow();
         if (funcRef.functionType() == TableFunctionType.GENERATE_SERIES) {
-            return convertGenerateSeries(funcRef);
+            return convertGenerateSeries(funcRef, ref.lateral());
         }
         SqlNode argument = convertExpression(funcRef.argument());
         SqlNode unnest;
@@ -347,7 +347,7 @@ public final class AstToSqlNodeConverter {
         return aliasTableFunction(SqlStdOperatorTable.LATERAL.createCall(POS, projection), funcRef, List.of());
     }
 
-    private SqlNode convertGenerateSeries(TableFunctionRef funcRef) {
+    private SqlNode convertGenerateSeries(TableFunctionRef funcRef, boolean lateral) {
         List<SqlNode> arguments = new ArrayList<>();
         arguments.add(convertExpression(funcRef.argument()));
         arguments.add(convertExpression(funcRef.endArgument().orElseThrow(
@@ -358,7 +358,7 @@ public final class AstToSqlNodeConverter {
                 .createCall(POS, arguments.toArray(SqlNode[]::new));
         SqlNode table = SqlStdOperatorTable.COLLECTION_TABLE.createCall(POS, invocation);
         List<SqlNode> alias = new ArrayList<>();
-        alias.add(table);
+        alias.add(lateral ? SqlStdOperatorTable.LATERAL.createCall(POS, table) : table);
         alias.add(new SqlIdentifier(funcRef.alias().orElse("generate_series"), POS));
         funcRef.columnAliases().stream().map(name -> new SqlIdentifier(name, POS))
                 .forEach(alias::add);

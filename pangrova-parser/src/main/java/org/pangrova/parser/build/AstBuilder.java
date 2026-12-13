@@ -922,7 +922,7 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
             }
         }
         var funcRef = buildTableFunctionRef(ctx.tableFunctionCall(), alias, columnAliases);
-        return TableRef.lateralTableFunction(funcRef);
+        return TableRef.tableFunction(funcRef, funcRef.functionType() != TableFunctionType.GENERATE_SERIES);
     }
     @Override
     public TableRef visitDirectGenerateSeriesRef(PangrovaSqlParser.DirectGenerateSeriesRefContext ctx) {
@@ -930,11 +930,11 @@ public class AstBuilder extends PangrovaSqlBaseVisitor<Object> {
                 ? Optional.empty() : Optional.of(extractIdentifierText(ctx.alias));
         List<String> columnAliases = ctx.columnNameList() == null ? List.of()
                 : ctx.columnNameList().identifier().stream().map(this::extractIdentifierText).toList();
-        return TableRef.lateralTableFunction(new TableFunctionRef(
+        return TableRef.tableFunction(new TableFunctionRef(
                 TableFunctionType.GENERATE_SERIES,
                 (Expression) visit(ctx.rangeStart), Optional.of((Expression) visit(ctx.rangeEnd)),
                 ctx.rangeStep == null ? Optional.empty() : Optional.of((Expression) visit(ctx.rangeStep)),
-                alias, columnAliases));
+                alias, columnAliases), false);
     }
     private TableFunctionRef buildTableFunctionRef(PangrovaSqlParser.TableFunctionCallContext funcCall,
                                                    Optional<String> alias, List<String> columnAliases) {

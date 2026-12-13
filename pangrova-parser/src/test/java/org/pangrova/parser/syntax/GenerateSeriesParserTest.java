@@ -31,6 +31,7 @@ class GenerateSeriesParserTest {
         assertRoundTrip("SELECT n FROM GENERATE_SERIES(10, 1, -3) AS s(n)");
         assertRoundTrip("SELECT n FROM TABLE(GENERATE_SERIES(2, 8, 2)) AS s(n)");
         assertRoundTrip("SELECT * FROM GENERATE_SERIES(1, 10)");
+        assertRoundTrip("SELECT n FROM ranges AS r CROSS JOIN LATERAL TABLE(GENERATE_SERIES(r.lo, r.hi)) AS s(n)");
     }
 
     @Test
