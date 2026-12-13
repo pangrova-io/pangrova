@@ -68,8 +68,7 @@ final class PaimonCompactionRecoveryRuntime implements RecoveredTaskDrainPoll.Co
             String tenant = run.details().get("maintenance_tenant");
             if (tenant == null || tenant.isBlank()) return false;
             // A pre-page original has no physical work and uses existing ordinary HA retirement.
-            return history.findWorkerCompactionStatus(run.tableId(), tenant, Optional.of(run.runId()))
-                    .flatMap(status -> status.observation().flatMap(observed -> observed.latestPage())).isPresent();
+            return history.hasWorkerCompactionPage(run.tableId(), tenant, run.runId());
         });
     }
 

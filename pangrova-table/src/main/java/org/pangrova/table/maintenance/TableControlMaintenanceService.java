@@ -269,6 +269,12 @@ public final class TableControlMaintenanceService {
         return store.findWorkerCompactionStatus(tableId, tenant, runId);
     }
 
+    /** Read only the durable page evidence needed to route a running recovery claim. */
+    public boolean hasWorkerCompactionPage(UUID tableId, String tenant, UUID runId) {
+        if (tenant == null || tenant.isBlank()) throw new IllegalArgumentException("Compaction tenant is required");
+        return store.hasWorkerCompactionPage(tableId, tenant, runId);
+    }
+
     public Optional<TableMaintenanceRun> findLatestRun(UUID tableId, MaintenanceOperation operation) {
         return store.findLatestRun(tableId, operation);
     }
