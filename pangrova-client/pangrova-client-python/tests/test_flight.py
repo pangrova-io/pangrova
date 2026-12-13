@@ -103,6 +103,20 @@ def streaming_status(fixture, server, failed=False):
 
 
 class FlightTest(unittest.TestCase):
+    def test_retained_exhausted_stream_releases_rpc_and_preserves_arrow_batches(self):
+        with result_server() as server, Client("http://127.0.0.1:1", allow_insecure=True) as client:
+            endpoint = ResultEndpoint("127.0.0.1", server.port, "opaque-ticket", "grpc")
+            stream = client.open_result(endpoint, timeout=5.0)
+            batches = list(stream)
+            self.assertTrue(stream.eof)
+            self.assertIsNone(stream._reader)
+            self.assertIsNone(stream._client)
+            self.assertIsNone(stream._on_close)
+            self.assertEqual(client._streams, set())
+            stream.close()
+            self.assertEqual(list(stream), [])
+        self.assertEqual(pa.Table.from_batches(batches, schema=stream.schema).column(0).to_pylist(), [1, 2, 3])
+
     def test_close_during_pending_flight_admission_cannot_resurrect_reader(self):
         server = DelayedAdmissionFlightFixture()
         client = Client("http://127.0.0.1:1", allow_insecure=True)
@@ -152,6 +166,8 @@ class FlightTest(unittest.TestCase):
                     pending.result(timeout=2)
                 self.assertTrue(server.cancelled.wait(2))
             self.assertFalse(stream.eof)
+            self.assertIsNone(stream._reader)
+            self.assertIsNone(stream._client)
             self.assertEqual(client._streams, set())
             with self.assertRaises(PangrovaError):
                 next(stream)

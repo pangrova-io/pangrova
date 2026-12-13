@@ -189,7 +189,9 @@ horizon, including application pauses between batches, and `timeout` (seconds)
 for blocking Coordinator HTTP socket operations. A socket timeout is not a
 guaranteed process-wide wall-clock deadline for a slow response. The REST response size is limited by
 `max_response_bytes` (16 MiB by default). The SDK retains no global pool of
-Flight readers. Each stream has one consuming iterator. Closing the owning
+Flight readers. Each stream has one consuming iterator. EOF or explicit close
+releases the stream’s references to the Flight reader and client. The schema
+and batches already returned remain usable. Closing the owning
 Client can cancel an active blocked Flight read from another thread; a
 concurrently opening reader is never delivered by a Client that already
 closed. PyArrow 20 returns the reader only after DoGet receives the schema.
