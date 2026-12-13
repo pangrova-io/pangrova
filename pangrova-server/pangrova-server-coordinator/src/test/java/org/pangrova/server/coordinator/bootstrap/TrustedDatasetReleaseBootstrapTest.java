@@ -40,8 +40,10 @@ class TrustedDatasetReleaseBootstrapTest {
         assertThat(TrustedDatasetRelease.unavailable().policy(Optional.empty())).isEmpty();
         var config = CoordinatorBootstrapConfig.withDefaults("trusted-dataset-fixture", 0);
         var configuration = PangrovaConfiguration.fromYaml(Map.of());
-        assertThat(PangrovaCoordinatorMain.configuredBootstrap(configuration, config, Optional.empty(),
-                Optional.empty(), Optional.empty(), roles).isStarted()).isFalse();
+        var bootstrap = PangrovaCoordinatorMain.configuredBootstrap(configuration, config, Optional.empty(),
+                Optional.empty(), Optional.empty(), roles);
+        assertThat(bootstrap.isStarted()).isFalse();
+        assertThat(bootstrap.retainedSelectedOssDataset()).isEmpty();
     }
 
     @Test

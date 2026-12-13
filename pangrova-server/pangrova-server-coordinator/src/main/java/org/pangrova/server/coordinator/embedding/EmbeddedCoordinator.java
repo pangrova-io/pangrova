@@ -114,6 +114,13 @@ public final class EmbeddedCoordinator implements AutoCloseable {
         return bootstrap.retainedRealtimeHistory();
     }
 
+    /** Existing trusted embedding path, independent of public Dataset capabilities. */
+    @org.pangrova.common.api.annotation.Internal
+    public Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedPartitionEnrollment>
+            retainedSelectedOssDataset() {
+        return bootstrap.retainedSelectedOssDataset();
+    }
+
     /**
      * Trusted host explicitly installs an independently accepted retained OSS reader after
      * the exact Worker has registered. The original registration owner rechecks the process.

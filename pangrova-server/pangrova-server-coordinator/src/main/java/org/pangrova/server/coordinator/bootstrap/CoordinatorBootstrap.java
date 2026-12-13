@@ -1007,6 +1007,13 @@ public final class CoordinatorBootstrap {
             retainedRealtimeHistory() {
         return !isStarted() || query == null ? java.util.Optional.empty() : query.retainedRealtimeHistory();
     }
+    /** Explicit private enrollment access from the existing signed selected-OSS role. */
+    @org.pangrova.common.api.annotation.Internal
+    public java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedPartitionEnrollment>
+            retainedSelectedOssDataset() {
+        return !isStarted() || query == null ? java.util.Optional.empty() : query.retainedSelectedOssDataset();
+    }
+
     TransportServerLifecycle getCoordinatorTransportServer() {
         return query != null ? query.coordinatorTransportServer() : null;
     }

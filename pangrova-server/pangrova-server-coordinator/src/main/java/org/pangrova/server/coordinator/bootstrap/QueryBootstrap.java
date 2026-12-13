@@ -1069,6 +1069,14 @@ final class QueryBootstrap {
         return trainingDatasetReads == null ? java.util.Optional.empty() : trainingDatasetReads.retainedHistoryAccess();
     }
 
+    java.util.Optional<org.pangrova.coordinator.feature.TrainingDatasetReadService.RetainedPartitionEnrollment>
+            retainedSelectedOssDataset() {
+        if (trainingDatasetReads == null || releasePolicies.selectedOssPartition().isEmpty()) {
+            return java.util.Optional.empty();
+        }
+        return java.util.Optional.of(trainingDatasetReads.retainedPartitionEnrollment());
+    }
+
     record DatasetQualificationServices(
             org.pangrova.coordinator.feature.TrainingDatasetStatementService statements,
             org.pangrova.coordinator.feature.TrainingDatasetReadService reads) { }

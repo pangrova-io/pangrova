@@ -79,6 +79,7 @@ public final class TrainingDatasetReadService {
     private final TrainingDatasetStatementService statements;
     private final TrainingDatasetLifecycleStore lifecycle;
     private final ReadSubmitter submitRead;
+    private final MetadataSubmitter submitMetadataWrite;
     private final Consumer<String> cancelRead;
     private final SnapshotDispatcher dispatchSnapshot;
     private final Function<CatalogDescriptor, Optional<NativeDatasetReadReceiptPort>> nativeReadReceipts;
@@ -105,6 +106,12 @@ public final class TrainingDatasetReadService {
     private interface ReadSubmitter {
         CompletionStage<QuerySubmissionResult> submit(String readId, String label, QuerySession session,
                 QueryExecutionPort.AdmittedRead read);
+    }
+
+    @FunctionalInterface
+    private interface MetadataSubmitter {
+        CompletionStage<QuerySubmissionResult> submit(String queryId, String label, QuerySession session,
+                QueryExecutionPort.AdmittedOperation operation);
     }
 
     @FunctionalInterface
@@ -210,6 +217,8 @@ public final class TrainingDatasetReadService {
         // mutable query, execution or task managers. Method handles capture the
         // exact owner instances; cancellation is intent, never drain proof.
         submitRead = queryOwner::submitAdmittedRead;
+        submitMetadataWrite = (id, label, session, operation) ->
+                queryOwner.submitAdmittedWrite(id, label, session, operation::dispatch);
         cancelRead = queryOwner::cancelQuery;
         dispatchSnapshot = executionOwner::dispatchAsync;
         nativeReadReceipts = executionOwner::nativeReadReceipts;
@@ -287,6 +296,35 @@ public final class TrainingDatasetReadService {
 
         public void close(String readId, QuerySession caller) {
             TrainingDatasetReadService.this.close(caller.tenantId(), readId, caller.userIdentity().principal());
+        }
+    }
+
+    /** Trusted embedding only; the format must still verify the exact installed role for every source. */
+    @Internal
+    public RetainedPartitionEnrollment retainedPartitionEnrollment() {
+        return new RetainedPartitionEnrollment();
+    }
+
+    /** Does not supply a general physical read route or combine enrollment and publication. */
+    @Internal
+    public final class RetainedPartitionEnrollment {
+        private RetainedPartitionEnrollment() {}
+
+        /** Persists the precise source declaration without publishing or taking a snapshot hold. */
+        public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(
+                org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement statement, QuerySession caller) {
+            Objects.requireNonNull(statement);
+            return runDatasetMetadataQuery(caller, "DATASET RETAINED PARTITION ENROLL", submitMetadataWrite,
+                    session -> statements.createDeclaredPartitionCandidate(statement, session));
+        }
+
+        /** Publishes the already enrolled definition under its original hold and query owner. */
+        public CompletionStage<TrainingDatasetLifecycleStore.Version> publish(Key key, QuerySession caller) {
+            if (!key.id().tenantId().equals(caller.tenantId())) {
+                throw new IllegalArgumentException("Invalid retained partition publication identity");
+            }
+            return runDatasetMetadataQuery(caller, "DATASET RETAINED PARTITION PUBLISH", submitMetadataWrite,
+                    session -> statements.publishDeclaredPartitionCandidate(key, session));
         }
     }
 
@@ -647,16 +685,23 @@ public final class TrainingDatasetReadService {
     private <T> CompletionStage<T> discoverRetainedMetadata(Key key, String manifestSha256, QuerySession caller,
             String label, Function<QuerySession, T> discover) {
         requireSnapshotIdentity(key, manifestSha256, caller);
+        return runDatasetMetadataQuery(caller, label,
+                (id, operationLabel, session, operation) ->
+                        submitRead.submit(id, operationLabel, session, operation::dispatch), discover);
+    }
+
+    private <T> CompletionStage<T> runDatasetMetadataQuery(QuerySession caller, String label,
+            MetadataSubmitter submitter, Function<QuerySession, T> action) {
         String queryId = UUID.randomUUID().toString();
-        var discovered = new AtomicReference<T>();
-        return submitRead.submit(queryId, label, caller.withQueryId(queryId), (state, session) -> {
+        var resultValue = new AtomicReference<T>();
+        return submitter.submit(queryId, label, caller.withQueryId(queryId), (state, session) -> {
             try (var operation = enterReadOperation.apply(session.queryId())) {
                 if (!state.hasJournalOwnership() || state.journalGrant() == null
                         || !state.journalGrant().executionId().equals(session.queryId())) {
-                    throw new IllegalStateException("Physical Dataset discovery requires an admitted query owner");
+                    throw new IllegalStateException("Dataset metadata operation requires an admitted query owner");
                 }
                 if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-                discovered.set(Objects.requireNonNull(discover.apply(session)));
+                resultValue.set(Objects.requireNonNull(action.apply(session)));
                 state.markNoResult();
                 state.toFinisher().run();
                 return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
@@ -664,9 +709,9 @@ public final class TrainingDatasetReadService {
         }).thenApply(result -> {
             if (!queryId.equals(result.queryId()) || result.state() != QueryState.FINISHED
                     || result.resultDisposition() != ResultDisposition.NONE) {
-                throw new IllegalStateException("Physical Dataset metadata query did not finish");
+                throw new IllegalStateException("Dataset metadata query did not finish");
             }
-            return Objects.requireNonNull(discovered.get(), "Missing physical Dataset member discovery");
+            return Objects.requireNonNull(resultValue.get(), "Missing Dataset metadata operation result");
         }).whenComplete((result, failure) -> {
             if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(queryId));
         });

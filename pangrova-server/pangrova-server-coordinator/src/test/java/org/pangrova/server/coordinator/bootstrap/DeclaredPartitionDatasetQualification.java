@@ -10,7 +10,6 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.identity.UserIdentity;
-import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -22,7 +21,6 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-import static org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.admitted;
 import static org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.write;
 
 /** Internal fixture over a running Coordinator with genuine independently verified role artifacts. */
@@ -47,15 +45,14 @@ public final class DeclaredPartitionDatasetQualification {
         return value != null && value.matches("[a-z][a-z0-9_]{0,63}");
     }
 
-    public static void exercise(CoordinatorBootstrap coordinator, TrustedReleaseEvidence.VerifiedRole verified,
-            Input input, Path root) throws Exception {
-        coordinator.installVerifiedOriginalOssSelectedRead(verified);
+    public static void exercise(CoordinatorBootstrap coordinator, Input input, Path root) throws Exception {
+        var enrollment = coordinator.retainedSelectedOssDataset().orElseThrow(
+                () -> new IllegalStateException("Expected the original selected read role at trusted startup"));
         var trace = new OtelExecutionTraceContextFactory().capture();
         var caller = new QuerySession(UUID.randomUUID().toString(),
                 Map.of("catalog", input.catalog(), "schema", input.schema()), input.actor(), input.tenant(),
                 Optional.empty(), trace);
         var services = coordinator.datasetQualificationServices();
-        var queries = coordinator.getQueryManager();
         var name = Identifier.of(input.catalog(), input.schema(), DATASET);
         var key = TrainingDatasetStatementService.key(name, 1, caller);
         var source = input.catalog() + "." + input.schema() + "." + input.table();
@@ -66,18 +63,18 @@ public final class DeclaredPartitionDatasetQualification {
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
                 "read_strategy", "SNAPSHOT"));
         var statement = new CreateTrainingDatasetStatement(name, 1, false, definition);
-        var created = admitted(queries, caller,
-                session -> services.statements().createDeclaredPartitionCandidate(statement, session));
+        var created = enrollment.enroll(statement, caller)
+                .toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         if (created.state() != TrainingDatasetState.DEFINED || created.pinState() != TrainingDatasetPinState.ABSENT) {
             throw new IllegalStateException("Declared partition enrollment must precede pinning and publication");
         }
-        var published = admitted(queries, caller, session ->
-                services.statements().publishDeclaredPartitionCandidate(key, session));
+        var published = enrollment.publish(key, caller)
+                .toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         if (published.state() != TrainingDatasetState.PUBLISHED || published.pinState() != TrainingDatasetPinState.PINNED) {
             throw new IllegalStateException("Declared partition did not publish under its original owner");
         }
-        var replay = admitted(queries, caller, session ->
-                services.statements().publishDeclaredPartitionCandidate(key, session));
+        var replay = enrollment.publish(key, caller)
+                .toCompletableFuture().get(TIMEOUT.toSeconds(), TimeUnit.SECONDS);
         var manifest = published.readManifestSha256().orElseThrow();
         if (!replay.readManifestSha256().filter(manifest::equals).isPresent()) {
             throw new IllegalStateException("Retry changed the original immutable publication");
