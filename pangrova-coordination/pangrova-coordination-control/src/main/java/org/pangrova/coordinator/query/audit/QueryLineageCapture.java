@@ -162,6 +162,12 @@ public final class QueryLineageCapture implements SourceSnapshotObserver {
     }
 
     /** Returns and removes captured column names for a query. */
+    /** Retains the explicit result schema of a trusted query that does not recompile its output. */
+    public void captureDeclaredColumnNames(String queryId, List<String> names) {
+        if (names.isEmpty()) throw new IllegalArgumentException("Declared result requires output names");
+        columnNamesMap.put(queryId, List.copyOf(names));
+    }
+
     public List<String> removeColumnNames(String queryId) {
         return columnNamesMap.remove(queryId);
     }

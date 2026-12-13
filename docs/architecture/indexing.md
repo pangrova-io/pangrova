@@ -114,8 +114,10 @@ qualified build and observation workers. The trusted embedded Coordinator uses
 the existing query journal and requires unfiltered SELECT on the original
 column and ALTER on the original table before invoking the plugin. The
 private ranked-plan compiler can add a score to a single, untransformed
-projection of that exact snapshot. It does not issue a read pin, dispatch a
-Worker or register a public SQL capability.
+projection of that exact snapshot. The private execution path uses one live
+output stage and enumerates the original whole-source splits before binding a
+qualified Worker. The existing read owner must supply the retained snapshot
+pin; the stage does not register a public SQL capability.
 
 The Coordinator is a control plane. It resolves metadata, chooses a canonical
 Native capability, pins a source snapshot, creates durable work pages and

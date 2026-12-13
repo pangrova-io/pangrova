@@ -637,6 +637,10 @@ public final class DAGDispatchEngine implements StageCompletionCallback, AutoClo
                 probeFilter == null && buildFilter == null, compiled.retrievalTopKHints().isEmpty());
         var official = nativeReadPlanner.planOfficial(state.session(), boundPlan, splits, state.workerSelector(),
                 wholeRoot);
+        if (plan.stagePlan() instanceof org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.LiveStage
+                && official.isEmpty()) {
+            throw new IllegalStateException("Private ranked stage requires its original qualified Worker dispatch");
+        }
         var scalar = wholeRoot && official.isEmpty()
                 ? nativeReadPlanner.tryScalar(state.session(), boundPlan, splits, state.workerSelector())
                 : Optional.<NativePartitionReadPlanner.ScalarPlan>empty();

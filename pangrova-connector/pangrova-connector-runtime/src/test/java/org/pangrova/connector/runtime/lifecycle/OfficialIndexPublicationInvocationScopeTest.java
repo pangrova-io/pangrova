@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
+import org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata;
+import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.plugin.Connector;
 
@@ -50,6 +52,39 @@ class OfficialIndexPublicationInvocationScopeTest {
     }
 
     @Test
+    void scalarPublicationRemainsASeparateScopedCapability() throws Exception {
+        var host = Thread.currentThread().getContextClassLoader();
+        var selected = new ConnectorTableHandle() {};
+        var budget = new SourceScalarIndexIntent.Budget(8, 16, 1, 4, 28);
+        var authorization = new byte[32];
+        var calls = new AtomicInteger();
+        var denied = new UnsupportedOperationException("test independent scalar qualification is absent");
+        try (var plugin = new URLClassLoader(new URL[0], host)) {
+            var delegate = (ConnectorMetadata) Proxy.newProxyInstance(plugin,
+                    new Class<?>[] {ConnectorMetadata.class, ScalarIndexPublicationMetadata.class},
+                    (object, method, args) -> {
+                        assertThat(method.getName()).isEqualTo("publishQualifiedScalarIndex");
+                        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
+                        assertThat(args).containsExactly(null, selected, 7, "amount", "amount_index",
+                                budget, authorization);
+                        calls.incrementAndGet();
+                        throw denied;
+                    });
+            var scoped = new ConnectorInvocationScope(plugin, () -> {}).connector(connector(plugin, delegate));
+            assertThat(scoped.getMetadata(null)).isNotInstanceOf(OfficialIndexPublicationMetadata.class);
+            var publisher = (ScalarIndexPublicationMetadata) scoped.getMetadata(null);
+            assertThatThrownBy(() -> publisher.publishQualifiedScalarIndex(
+                    null, selected, 7, "amount", "amount_index", budget, authorization)).isSameAs(denied);
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+            scoped.shutdown();
+            assertThatThrownBy(() -> publisher.publishQualifiedScalarIndex(
+                    null, selected, 7, "amount", "amount_index", budget, authorization))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("shutting down or closed");
+            assertThat(calls).hasValue(1);
+        }
+    }
+
+    @Test
     void ordinaryMetadataIsNotAnOfficialIndexPublisher() throws Exception {
         var host = Thread.currentThread().getContextClassLoader();
         try (var plugin = new URLClassLoader(new URL[0], host)) {
@@ -57,7 +92,8 @@ class OfficialIndexPublicationInvocationScopeTest {
                 throw new AssertionError("Ordinary metadata does not offer official publication");
             });
             var scoped = new ConnectorInvocationScope(plugin, () -> {}).connector(connector(plugin, delegate));
-            assertThat(scoped.getMetadata(null)).isNotInstanceOf(OfficialIndexPublicationMetadata.class);
+            assertThat(scoped.getMetadata(null)).isNotInstanceOf(OfficialIndexPublicationMetadata.class)
+                    .isNotInstanceOf(ScalarIndexPublicationMetadata.class);
             scoped.shutdown();
         }
     }

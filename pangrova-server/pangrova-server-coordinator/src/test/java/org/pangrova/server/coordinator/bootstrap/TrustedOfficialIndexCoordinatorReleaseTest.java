@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Positive exact role mapping on the original registered Worker snapshots, using test evidence only. */
 class TrustedOfficialIndexCoordinatorReleaseTest {
@@ -50,6 +51,29 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
             assertThat(enrollment.qualifies(enrollment.worker(), qualification.profiles().iterator().next(),
                     qualification.role())).isTrue();
         }
+    }
+
+    @Test
+    void scalarReleaseRequiresIndependentRegisteredRolesForTheSameExactCohort(@TempDir Path root)
+            throws Exception {
+        var producer = TestWorkerInfoBuilder.active("scalar-build", "worker-a", 8080, 9090);
+        var observer = TestWorkerInfoBuilder.active("scalar-observe", "worker-b", 8081, 9091);
+        var cohort = Set.of("LANCE15:S3:STABLE_ID:BTREE");
+        var build = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
+                signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD, cohort));
+        var observe = new TrustedScalarIndexCoordinatorRelease.WorkerRole(observer,
+                signed(root, observer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, cohort));
+        var release = new TrustedScalarIndexCoordinatorRelease(build, observe);
+        assertThat(release.producer().worker()).isSameAs(producer);
+        assertThat(release.observer().worker()).isSameAs(observer);
+        var sameProcess = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
+                signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, cohort));
+        assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease(build, sameProcess))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("two independent Workers");
+        var vector = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
+                signed(root, producer, TrustedReleaseRole.OFFICIAL_INDEX_BUILD, Set.of(VECTOR)));
+        assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease(vector, observe))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact S3 B-tree");
     }
 
     private static TrustedReleaseEvidence.VerifiedRole signed(Path root, WorkerInfo worker,

@@ -11,8 +11,21 @@ import io.substrait.proto.Type;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
 import org.pangrova.planner.analysis.AuthorizedRelation;
+import org.pangrova.planner.analysis.CompiledStagePlan;
+import org.pangrova.planner.analysis.PlanFragment;
+import org.pangrova.planner.analysis.SplitSourceDescriptor;
+import org.pangrova.planner.analysis.SqlCompiler;
+import org.pangrova.planner.analysis.StagePlanAccess;
+import org.pangrova.planner.api.fragment.SerializedPlanFragment;
+import org.pangrova.planner.api.fragment.StageCoordinates;
+import org.pangrova.planner.api.result.ResultColumnModel;
+import org.pangrova.planner.enums.StagePlanMode;
 import org.pangrova.protocol.catalog.NativeOfficialIndexReadCodec;
+import org.pangrova.protocol.execution.BoundExecutionPlan;
+import org.pangrova.protocol.v2.ResultColumnLogicalType;
+import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.protocol.substrait.SubstraitPlanCodec;
 import org.pangrova.protocol.substrait.SubstraitRelationLayout;
 import org.pangrova.protocol.v2.LanceOfficialIndexReadIntent;
@@ -21,6 +34,7 @@ import org.pangrova.security.api.exception.AuthorizationDeniedException;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 
 /** Adds ranked semantics to a protected exact read, never to caller-supplied execution bytes. */
@@ -71,6 +85,102 @@ public final class OfficialRankedReadPlan {
             throw new IllegalArgumentException("Malformed protected official ranked source", invalid);
         }
         return bindDirect(original, intent);
+    }
+
+    /** Carries one protected plan under the current live read owner, never as a durable replay stage. */
+    public static LiveStage stage(QuerySession session, AuthorizedRelation relation, AcceptedSourceSnapshot accepted,
+            LanceOfficialIndexReadIntent intent, PlanFragment protectedFragment) {
+        var owner = session.queryAuthority().orElseThrow();
+        if (!session.queryId().equals(owner.queryId()) || owner.isClosed()
+                || !session.tenantId().equals(accepted.tenant())) {
+            throw invalid();
+        }
+        return new LiveStage(owner, session.tenantId(), bind(relation, accepted, intent), relation.sources(),
+                protectedFragment);
+    }
+
+    /** Live serialization is already bound to exact protected source and query, with no alternate SQL plan. */
+    @Internal
+    public static final class LiveStage implements StagePlanAccess {
+        private final ConnectorQueryAuthority queryOwner;
+        private final String executionId;
+        private final String tenant;
+        private final Plan plan;
+        private final List<SplitSourceDescriptor> sources;
+        private final List<String> output;
+        private final List<ResultColumnLogicalType> types;
+        private final PlanFragment protectedFragment;
+
+        private LiveStage(ConnectorQueryAuthority queryOwner, String tenant, Plan plan,
+                List<SplitSourceDescriptor> sources, PlanFragment protectedFragment) {
+            this.queryOwner = queryOwner;
+            executionId = queryOwner.queryId();
+            this.tenant = tenant;
+            this.plan = plan;
+            this.sources = List.copyOf(sources);
+            this.protectedFragment = java.util.Objects.requireNonNull(protectedFragment);
+            output = List.copyOf(plan.getRelations(0).getRoot().getNamesList());
+            types = NativeOfficialIndexReadCodec.resultColumnTypes(plan, List.of());
+        }
+
+        @Override public StagePlanMode mode() { return StagePlanMode.LIVE_QUERY; }
+        @Override public Optional<StageCoordinates> frozenCoordinates() {
+            return Optional.of(new StageCoordinates(0, 1, "OUTPUT"));
+        }
+        @Override public List<SplitSourceDescriptor> splitSources() { return sources; }
+        @Override public List<String> queryOutputColumns() { return output; }
+        @Override public List<String> fieldNames() { return output; }
+        @Override public List<ResultColumnModel> resultColumnModels() { return List.of(); }
+        @Override public List<ResultColumnLogicalType> resultColumnTypes() { return types; }
+
+        @Override
+        public SerializedPlanFragment toSerializedPlan(SqlCompiler compiler, List<String> columnNames) {
+            requireOutput(columnNames);
+            return new SerializedPlanFragment(plan.toByteArray(), List.of(), List.of());
+        }
+
+        @Override
+        public PlanFragment requireLiveFragment() {
+            return protectedFragment;
+        }
+
+        /** Reuses the original connector selection from the protected fragment, never recompiles SQL. */
+        public org.pangrova.planner.analysis.PlanSplitSourceExtractor.PreparedSources prepareSources(
+                QuerySession session) {
+            requireOwner(session);
+            var prepared = protectedFragment.prepareSplitSources();
+            if (!sources.equals(prepared.descriptors())) throw invalid();
+            prepared.requireCurrent();
+            return prepared;
+        }
+
+        public CompiledStagePlan compile(QuerySession session, List<String> columnNames) {
+            requireOwner(session);
+            requireOutput(columnNames);
+            return new CompiledStagePlan(plan, List.of(), List.of());
+        }
+
+        /** Binds only the payload previously compiled for the same live owner. */
+        public BoundExecutionPlan bound(QuerySession session, CompiledStagePlan compiled) {
+            requireOwner(session);
+            if (!plan.equals(compiled.plan()) || !compiled.retrievalTopKHints().isEmpty()
+                    || !compiled.aiInvocationHints().isEmpty() || compiled.requiresFullTextResolution()) {
+                throw invalid();
+            }
+            return new BoundExecutionPlan(plan.toByteArray(), List.of(), types);
+        }
+
+        private void requireOwner(QuerySession session) {
+            var owner = session.queryAuthority().orElseThrow();
+            if (owner != queryOwner || owner.isClosed() || !owner.queryId().equals(executionId)
+                    || !session.queryId().equals(executionId) || !tenant.equals(session.tenantId())) {
+                throw invalid();
+            }
+        }
+
+        private void requireOutput(List<String> columnNames) {
+            if (!output.equals(columnNames)) throw invalid();
+        }
     }
 
     static Plan bindDirect(Plan original, LanceOfficialIndexReadIntent intent) {

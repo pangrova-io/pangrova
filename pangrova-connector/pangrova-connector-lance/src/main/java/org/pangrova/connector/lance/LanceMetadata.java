@@ -23,6 +23,7 @@ import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.StableRowDelete;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
+import org.pangrova.connector.api.metadata.ScalarIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
@@ -47,6 +48,7 @@ import java.util.function.Supplier;
 
 /** Tenant-scoped SQL metadata and catalog CAS after one journaled Native publication. */
 public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPublicationMetadata,
+        ScalarIndexPublicationMetadata,
         RealtimeCdcWriteMetadata, org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanceMetadata.class);
     private final String catalog;
@@ -622,11 +624,13 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     /** The first private official BTree operation; no public SQL capability is opened by this method. */
-    SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
+    @Override
+    public SourceSnapshot publishQualifiedScalarIndex(ConnectorSession session, ConnectorTableHandle table,
             int stableFieldId, String field, String index,
             SourceScalarIndexIntent.Budget budget,
             byte[] originalAuthorizationScope) {
         var selected = requireTable(session, table);
+        requireOrdinaryTable(selected);
         var owner = session.getQueryAuthority().orElseThrow();
         try (var ignored = owner.enterOperation()) {
             var accepted = store.get().loadSnapshot(selected);
