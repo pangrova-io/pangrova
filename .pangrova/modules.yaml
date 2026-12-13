@@ -607,6 +607,7 @@ artifacts:
         - org.pangrova.worker.catalog.IcebergNativeSortWorkerRole
         - org.pangrova.worker.catalog.IcebergDeleteAwareWorkerRole
         - org.pangrova.worker.catalog.PaimonMowWorkerRole
+        - org.pangrova.worker.catalog.LanceOrdinaryWorkerCompactionStageRole
 
   pangrova-standalone:
     path: pangrova-standalone
@@ -660,6 +661,8 @@ artifacts:
         - org.pangrova.connector.lance.LanceConnectorFactory
       org.pangrova.protocol.catalog.LanceCompactionCatalogFormat:
         - org.pangrova.connector.lance.compaction.LanceSdkCompactionCatalogFormat
+      org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat:
+        - org.pangrova.connector.lance.compaction.LanceSdkRecordedCompactionPlanning
 
   pangrova-connector-paimon:
     path: pangrova-connector/pangrova-connector-paimon
@@ -826,7 +829,9 @@ artifacts:
     moduleName: org.pangrova.server.bootstrap
     packageRoots: [org.pangrova.server.bootstrap]
     exports: [org.pangrova.server.bootstrap]
-    allowedImports: [pangrova-config]
+    allowedImports: [pangrova-config, pangrova-common]
+    friendExports:
+      pangrova-common: [org.pangrova.common.json]
     forbiddenImports: [pangrova-worker, pangrova-server-worker, pangrova-server-coordinator, pangrova-planner, pangrova-coordination-control]
     providers: {}
 
@@ -850,6 +855,7 @@ artifacts:
       org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeploymentFactory:
         - org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
         - org.pangrova.server.coordinator.bootstrap.IcebergCompactionDeploymentFactory
+        - org.pangrova.server.coordinator.bootstrap.LanceCompactionDeploymentFactory
 
 
   pangrova-transport-flight:

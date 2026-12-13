@@ -1,10 +1,7 @@
 package org.pangrova.persistence.catalog.postgresql.source;
 
-import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
-import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.sql.Connection;
 import java.sql.SQLException;
@@ -13,9 +10,8 @@ import java.sql.SQLException;
 final class JdbcLancePlanningIssuance {
     private JdbcLancePlanningIssuance() {}
 
-    static TaskAdmissionSealRequest requireOriginal(Connection connection, LanceRecordedPlanningCommand command,
-            ExecutionAnchor owner, String registeredWorkerId, WorkerExecutionIdentity registeredWorker,
-            long exactDeadline) throws SQLException {
+    static byte[] requireOriginal(Connection connection, LanceRecordedPlanningCommand command,
+            ExecutionAnchor owner, String registeredWorkerId) throws SQLException {
         if (connection.getAutoCommit() || !command.run().toString().equals(owner.executionId())) {
             throw new IllegalStateException("Planning journal lookup requires the original owner transaction");
         }
@@ -35,26 +31,10 @@ final class JdbcLancePlanningIssuance {
             query.setLong(i, owner.fencingToken());
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("No journal issuance for the original Lance planner");
-                var seal = parse(row.getBytes(1));
-                var attempt = seal.getAttempt();
-                var issued = attempt.getExecutionOwner();
-                if (row.next() || !registeredWorker.toProto().equals(attempt.getWorkerExecutionIdentity())
-                        || !owner.ownerId().equals(issued.getOwnerId())
-                        || !owner.ownerIncarnation().equals(issued.getOwnerIncarnation())
-                        || owner.fencingToken() != issued.getFencingToken()) {
-                    throw new IllegalStateException("Lance planner journal differs from its exact registered owner");
-                }
-                command.requireSeal(seal, exactDeadline);
-                return seal;
+                byte[] stored = row.getBytes(1);
+                if (row.next()) throw new IllegalStateException("Ambiguous original Lance planner journal seal");
+                return stored;
             }
-        }
-    }
-
-    private static TaskAdmissionSealRequest parse(byte[] stored) {
-        try {
-            return TaskAdmissionSealRequest.parseFrom(stored);
-        } catch (InvalidProtocolBufferException failure) {
-            throw new IllegalStateException("Malformed original Lance planning journal seal", failure);
         }
     }
 }

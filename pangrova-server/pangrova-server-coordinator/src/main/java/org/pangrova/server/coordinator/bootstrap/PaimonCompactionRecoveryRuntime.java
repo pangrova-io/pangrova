@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.coordinator.coordination.HighAvailabilityCoordinationService;
 import org.pangrova.coordinator.query.statement.MaintenanceLeaseGuard;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
-import org.pangrova.persistence.catalog.postgresql.enums.PaimonCompactionPreparationPhase;
+import org.pangrova.protocol.catalog.PaimonCompactionPreparationPhase;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement;
 import org.pangrova.persistence.coordination.api.lease.DistributedLease;
 import org.pangrova.table.api.enums.MaintenanceRunState;
