@@ -17,6 +17,7 @@ import java.nio.channels.SeekableByteChannel;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Objects;
 
 /** Closed ordinary Native output transferred via the same original V306 physical journal. */
@@ -80,17 +81,37 @@ final class WorkerLanceRewriteTransfer {
             var selected = Objects.requireNonNull(inventory.get(row.slot().output()));
             transferMember(session, accessor, location, closed, checkpoint, row, selected);
         }
+        checkpoint.run();
+        session.requireActive();
         var verified = session.verifiedOutputs();
-        if (verified.size() != count || verified.stream().mapToLong(v -> v.revision().sizeBytes()).sum() != bytes) {
-            throw new IllegalStateException("Original SDK verified output differs from its closed inventory");
-        }
         var scope = new CatalogObjectMembership.Scope(location.revisionScopeSha256(), root);
-        var membership = CatalogObjectMembership.verifyExact(scope, verified.stream()
-                .map(v -> new CatalogObjectMembership.Required(v.uri(), v.revision().sizeBytes())).iterator(),
-                verified.iterator());
+        var membership = verifyClosedInventory(scope, List.copyOf(inventory.keySet()), verified);
+        checkpoint.run();
+        session.requireActive();
         var result = verified.stream().filter(value -> value.uri().equals(resultUri)).findFirst().orElseThrow();
         return new CompactionStage.Receipt(attempt.identity(), membership.digest(scope),
                 MaintenanceStageObjectAuthority.resultReference(result), count, bytes);
+    }
+
+    /** Prove exact per-object correspondence to the originally closed SDK outputs, not just count and bytes. */
+    static CatalogObjectMembership verifyClosedInventory(CatalogObjectMembership.Scope scope,
+            List<MaintenanceStageObjectAuthority.Output> outputs,
+            List<CatalogObjectMembership.ExactReceipt> verified) {
+        var remaining = new HashSet<>(outputs);
+        if (remaining.size() != outputs.size() || outputs.size() != verified.size()) {
+            throw new IllegalStateException("Original SDK verified output differs from its closed inventory");
+        }
+        for (var receipt : verified) {
+            if (!remaining.remove(new MaintenanceStageObjectAuthority.Output(receipt.uri(),
+                    receipt.revision().sizeBytes(), receipt.sha256()))) {
+                throw new IllegalStateException("Original SDK verified member differs from its closed output");
+            }
+        }
+        var expected = outputs.stream()
+                .map(output -> new CatalogObjectMembership.Required(output.uri(), output.bytes()))
+                .sorted(java.util.Comparator.comparing(CatalogObjectMembership.Required::uri,
+                        org.pangrova.common.text.Utf8Order::compareUnsigned));
+        return CatalogObjectMembership.verifyExact(scope, expected.iterator(), verified.iterator());
     }
 
     private static void transferMember(MaintenanceStageObjectAuthority.Session session, ObjectStoreAccessor accessor,
