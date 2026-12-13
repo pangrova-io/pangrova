@@ -88,6 +88,19 @@ class JdbcTableControlStoreTest extends ContainerTestBase {
     }
 
     @Test
+    void registrationNamespaceSurvivesRestartAndCannotBeReboundByNewerRevision() {
+        var record = managed("images").toBuilder().observationTenant("team_a").build();
+        store.save(record);
+        var reopened = new JdbcTableControlStore(dataSource);
+        var current = reopened.findById(record.tableId()).orElseThrow();
+        assertThat(current.observationTenant()).isEqualTo("team_a");
+        var rebound = current.toBuilder().observationTenant("team_b")
+                .metadataRevision(current.metadataRevision() + 1).build();
+        assertThatThrownBy(() -> reopened.save(rebound)).hasMessageContaining("Stale");
+        assertThat(store.findById(record.tableId()).orElseThrow().observationTenant()).isEqualTo("team_a");
+    }
+
+    @Test
     void recordSurvivesAStoreRestartAndKeepsItsIdentity() {
         TableControlRecord record = managed("orders");
         store.save(record);

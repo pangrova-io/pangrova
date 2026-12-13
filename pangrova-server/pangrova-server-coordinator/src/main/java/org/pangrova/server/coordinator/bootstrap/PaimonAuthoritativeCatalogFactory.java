@@ -490,7 +490,8 @@ public final class PaimonAuthoritativeCatalogFactory {
                             root.schemaFingerprint());
                     var record = TableRegistrations.freshCreatedRecord(deployment.catalog(), root.schema(),
                             root.table(), actor.principal(), identity, java.time.Instant.now(),
-                            new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision()));
+                            new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision()),
+                            root.tenant());
                     registrations.insertFresh(connection, record);
                 }
             };

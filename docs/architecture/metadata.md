@@ -826,7 +826,10 @@ Pangrova may write, drop, or maintain it.
 - Resolution caches a controlled entry only while its `metadata_revision` and version token
   still match the registry; `OBSERVED` entries use the short-lived local cache.
 - `TableVersionObserver` reconciles every live `LINKED`/`MANAGED` record with the connector on
-  the leader's metadata-sync cadence. A new `version_token` advances `metadata_revision`,
+  the leader's metadata-sync cadence. CREATE and ADOPT bind the authenticated tenant to the
+  registration in `observation_tenant`. The system principal uses that namespace for each
+  lookup after checking current tenant visibility and catalog deployment identity. Loss of
+  access records a failed observation and leaves the table state unchanged. A new `version_token` advances `metadata_revision`,
   appends `table_control_version_observation`, writes `invalidation_log`, and emits
   `ExternalCommitObservedEvent`. An observation is not a Pangrova write commit and never enters
   the write commit journal.

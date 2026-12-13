@@ -195,7 +195,7 @@ final class IcebergOriginalSdkWriteRuntime implements OriginalSdkWriteRuntime {
             var name = definition.table();
             var control = TableRegistrations.freshCreatedRecord(catalog.name(), name.schema(), name.table(),
                     actor.principal(), seed.identity(), Instant.now(),
-                    new CatalogDeploymentIdentity(catalog.incarnationId(), catalog.revision()))
+                    new CatalogDeploymentIdentity(catalog.incarnationId(), catalog.revision()), tenant)
                     .toBuilder().state(TableControlState.QUARANTINED).build();
             var receipt = statement.receipt();
             byte[] binding = new IcebergInitialCreateContract(control.tableId(), seed).encode();

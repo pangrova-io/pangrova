@@ -77,7 +77,8 @@ public final class InMemoryTableControlStore implements TableControlStore {
     @Override
     public synchronized void save(TableControlRecord record) {
         TableControlRecord previous = byId.get(record.tableId());
-        if (previous != null && previous.metadataRevision() >= record.metadataRevision()) {
+        if (previous != null && (previous.metadataRevision() >= record.metadataRevision()
+                || !java.util.Objects.equals(previous.observationTenant(), record.observationTenant()))) {
             throw TableControlException.staleWrite(
                     "Stale table control write for " + record.qualifiedName());
         }

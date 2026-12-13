@@ -263,10 +263,10 @@ class CatalogMetadataControlTest {
         assertThat(service.resolveTable(session(), ref("orders")).versionToken())
                 .contains("uuid-orders:snapshot-1");
 
-        registry.tableControl().registrations().registerCreated("cat", "db", "orders", "alice",
-                Optional.of(new TableIdentity(
-                        "ICEBERG", "uuid-orders", "s3://bucket/db.orders", "schema")),
-                Optional.of(TableVersionToken.of("ICEBERG", "uuid-orders", "snapshot-2")));
+        connectorMetadata.setVersion("db.orders", "snapshot-2");
+        var observer = new org.pangrova.metadata.outbox.TableVersionObserver(
+                registry, dispatcher, java.time.Clock.systemUTC());
+        assertThat(observer.observeCatalog("cat").versionChanges()).isEqualTo(1);
 
         assertThat(service.resolveTable(session(), ref("orders")).versionToken())
                 .contains("uuid-orders:snapshot-2");

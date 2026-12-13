@@ -47,10 +47,10 @@ public final class JdbcTableControlStore
             + "format, format_table_uuid, format_location, ownership_mode, state, provenance, "
             + "catalog_incarnation_id, catalog_revision, metadata_revision, version_token, "
             + "version_observed_at, owner_principal, properties, source_signature, "
-            + "created_at, updated_at, last_synced_at, last_maintained_at";
+            + "created_at, updated_at, last_synced_at, last_maintained_at, observation_tenant";
 
     private static final String INSERT = "INSERT INTO table_control_registry (" + COLUMNS + ") "
-            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
+            + "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
 
     private static final String UPSERT = INSERT
             + " ON CONFLICT (table_id) DO UPDATE SET "
@@ -73,6 +73,7 @@ public final class JdbcTableControlStore
             // able to undo a newer state (for example revert QUARANTINED to ACTIVE)
             // or bind the record back to an older catalog revision of the same incarnation.
             + "WHERE table_control_registry.metadata_revision < EXCLUDED.metadata_revision "
+            + "AND table_control_registry.observation_tenant IS NOT DISTINCT FROM EXCLUDED.observation_tenant "
             + "AND (table_control_registry.catalog_incarnation_id IS DISTINCT FROM EXCLUDED.catalog_incarnation_id "
             + "OR table_control_registry.catalog_revision IS NULL OR EXCLUDED.catalog_revision IS NULL "
             + "OR table_control_registry.catalog_revision <= EXCLUDED.catalog_revision)";
@@ -504,6 +505,7 @@ public final class JdbcTableControlStore
         JdbcOperations.setInstant(ps, 20, record.updatedAt());
         JdbcOperations.setNullableInstant(ps, 21, record.lastSyncedAt());
         JdbcOperations.setNullableInstant(ps, 22, record.lastMaintainedAt());
+        ps.setString(23, record.observationTenant());
     }
 
     private static String toJson(Map<String, String> properties) {
@@ -531,6 +533,7 @@ public final class JdbcTableControlStore
                 .metadataRevision(rs.getLong("metadata_revision"))
                 .version(rs.getString("version_token"), JdbcOperations.getInstant(rs, "version_observed_at"))
                 .ownerPrincipal(rs.getString("owner_principal"))
+                .observationTenant(rs.getString("observation_tenant"))
                 .properties(fromJson(rs.getString("properties")))
                 .sourceSignature(rs.getString("source_signature"))
                 .createdAt(JdbcOperations.getInstant(rs, "created_at"))

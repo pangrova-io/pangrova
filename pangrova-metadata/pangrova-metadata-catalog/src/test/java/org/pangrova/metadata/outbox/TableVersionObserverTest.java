@@ -160,6 +160,49 @@ class TableVersionObserverTest {
         assertThat(managedRecord("orders").state()).isEqualTo(TableControlState.ACTIVE);
     }
 
+    @Test
+    void resolvesEachObservationInItsOriginalTenantWithTheSystemPrincipal() {
+        for (String tenant : List.of("team_a", "team_b")) {
+            connectorMetadata.create(new SchemaTableName("db", tenant), "uuid-" + tenant);
+            connectorMetadata.version("db." + tenant, "2");
+            registry.tableControl().registrations().adopt("cat", "db", tenant, "alice",
+                    Optional.of(new TableIdentity("ICEBERG", "uuid-" + tenant, "s3://bucket/db." + tenant, "schema")),
+                    Optional.of(TableVersionToken.of("ICEBERG", "uuid-" + tenant, "1")), tenant);
+        }
+        var result = observer.observeCatalog("cat");
+        assertThat(result.errors()).isEmpty();
+        assertThat(result.versionChanges()).isEqualTo(2);
+        assertThat(connectorMetadata.observers).containsExactlyInAnyOrderEntriesOf(
+                Map.of("db.team_a", "system/team_a", "db.team_b", "system/team_b"));
+        assertThat(managedRecord("team_a").observationTenant()).isEqualTo("team_a");
+    }
+
+    @Test
+    void lostVisibilityPreventsConnectorLookupWithoutReclassifyingTheTable() {
+        registry.register(new CatalogDescriptor("restricted", CatalogType.CONNECTOR, "test",
+                CatalogState.ACTIVE, Map.of(), "", Set.of("team_b")));
+        registry.tableControl().registrations().adopt("restricted", "db", "orders", "alice",
+                Optional.of(identity("uuid-orders")), Optional.empty(), "team_a");
+
+        var report = observer.observeCatalog("restricted");
+
+        assertThat(report.errors()).hasSize(1);
+        assertThat(connectorMetadata.observers).isEmpty();
+        assertThat(registry.tableControl().find("restricted", "db", "orders").orElseThrow().state())
+                .isEqualTo(TableControlState.ACTIVE);
+    }
+
+    @Test
+    void rejectsChangingAnExistingNamespaceByAdoption() {
+        var identity = Optional.of(identity("uuid-orders"));
+        var registrations = registry.tableControl().registrations();
+        registrations.adopt("cat", "db", "orders", "alice", identity, Optional.empty(), "team_a");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> registrations.adopt("cat", "db", "orders",
+                "alice", identity, Optional.empty(), "team_b"))
+                .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);
+        assertThat(managedRecord("orders").observationTenant()).isEqualTo("team_a");
+    }
+
     private void registerManaged(String table) {
         connectorMetadata.create(new SchemaTableName("db", table), "uuid-" + table);
         connectorMetadata.version("db." + table, "1");
@@ -180,6 +223,7 @@ class TableVersionObserverTest {
 
         private final Map<String, ConnectorTableMetadata> tables = new LinkedHashMap<>();
         private final Map<String, String> uuids = new LinkedHashMap<>();
+        private final Map<String, String> observers = new LinkedHashMap<>();
         private final Map<String, String> versions = new LinkedHashMap<>();
 
         void create(SchemaTableName name, String uuid) {
@@ -237,6 +281,7 @@ class TableVersionObserverTest {
 
         @Override
         public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName name) {
+            observers.put(key(name), session.getUser() + "/" + session.getProperties().get("tenant_id"));
             return tables.containsKey(key(name)) ? new TestHandle(key(name)) : null;
         }
 
