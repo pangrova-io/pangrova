@@ -136,7 +136,7 @@ public final class LanceRecordedCompactionDeployment {
 
     /** Offline peer provisioning is separate from the live registered-Worker view. */
     public record EnrolledPeer(org.pangrova.server.bootstrap.enums.TrustedReleaseRole role,
-            org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding worker, String tlsLeafSha256) {}
+            org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity worker, String tlsLeafSha256) {}
 
     /** Verifies the independent release roles against the artifact actually running this Coordinator. */
     public static Startup verifiedStartup(java.nio.file.Path key, java.nio.file.Path manifest,

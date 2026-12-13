@@ -23,10 +23,10 @@ import java.util.function.Supplier;
 @Internal
 public final class LanceFinalizationPeerEnrollments {
     /** The trusted deployment independently observes both the installed role and the actual private certificate. */
-    public record Enrollment(LanceCompactionWorkerBinding registered, LanceFinalizationQualification qualification,
+    public record Enrollment(LanceCompactionPeerIdentity registered, LanceFinalizationQualification qualification,
             String tlsLeafSha256) {
         public Enrollment(WorkerInfo registered, LanceFinalizationQualification qualification, String tlsLeafSha256) {
-            this(LanceCompactionWorkerBinding.from(registered), qualification, tlsLeafSha256);
+            this(LanceCompactionPeerIdentity.from(registered), qualification, tlsLeafSha256);
         }
         public Enrollment {
             Objects.requireNonNull(registered);

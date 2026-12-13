@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.config.PangrovaConfiguration;
-import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
+import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
@@ -190,7 +190,7 @@ class TrustedDatasetReleaseBootstrapTest {
                     "signature", java.util.Base64.getEncoder().encodeToString(signer.sign()),
                     "report", root.resolve(role.name()).toString()));
             String worker = "fixture-worker-" + peers.size();
-            peers.add(new LanceCoordinatorRoleEvidence.Peer(role, new LanceCompactionWorkerBinding(worker,
+            peers.add(new LanceCoordinatorRoleEvidence.Peer(role, new LanceCompactionPeerIdentity(worker,
                     new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()),
                     worker + ".example", 8080, 8443, fixture.identities.inventorySha256()),
                     org.pangrova.common.crypto.Sha256Digests.sha256Hex(worker)));

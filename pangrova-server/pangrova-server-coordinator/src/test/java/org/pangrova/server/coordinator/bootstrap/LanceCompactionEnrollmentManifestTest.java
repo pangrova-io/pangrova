@@ -3,7 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.json.JsonMapperFactory;
-import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
+import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -21,7 +21,7 @@ class LanceCompactionEnrollmentManifestTest {
     @Test
     void readsOnlyBoundedVersionedLocalEnrollment(@TempDir Path directory) throws Exception {
         var peer = new LanceRecordedCompactionDeployment.EnrolledPeer(TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
-                new LanceCompactionWorkerBinding("planner",
+                new LanceCompactionPeerIdentity("planner",
                         new WorkerExecutionIdentity(UUID.randomUUID().toString(), UUID.randomUUID().toString()),
                         "planner.example", 8080, 8443, "a".repeat(64)), "b".repeat(64));
         var mapper = JsonMapperFactory.create();

@@ -1,7 +1,7 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.pangrova.common.crypto.Sha256Digests;
-import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
+import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -18,7 +18,7 @@ record LanceCoordinatorRoleEvidence(TrustedLanceRecordedPlanningCoordinatorRelea
     private static final int MAX_PEERS = 64;
 
     /** Separately provisioned binding and exact TLS leaf; never relies on a heartbeat to establish trust. */
-    record Peer(TrustedReleaseRole role, LanceCompactionWorkerBinding worker, String tlsLeafSha256) {
+    record Peer(TrustedReleaseRole role, LanceCompactionPeerIdentity worker, String tlsLeafSha256) {
         Peer {
             Objects.requireNonNull(role);
             Objects.requireNonNull(worker);

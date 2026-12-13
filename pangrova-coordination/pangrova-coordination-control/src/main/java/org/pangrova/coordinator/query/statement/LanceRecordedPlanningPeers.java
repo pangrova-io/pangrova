@@ -18,10 +18,10 @@ import java.util.function.Supplier;
 @Internal
 public final class LanceRecordedPlanningPeers {
     /** Trusted release pins the registration, inventory and independently observed private TLS leaf. */
-    public record Enrollment(LanceCompactionWorkerBinding worker, LanceRecordedPlanningQualification qualification,
+    public record Enrollment(LanceCompactionPeerIdentity worker, LanceRecordedPlanningQualification qualification,
             String leafSha256) {
         public Enrollment(WorkerInfo worker, LanceRecordedPlanningQualification qualification, String leafSha256) {
-            this(LanceCompactionWorkerBinding.from(worker), qualification, leafSha256);
+            this(LanceCompactionPeerIdentity.from(worker), qualification, leafSha256);
         }
         public Enrollment {
             Objects.requireNonNull(worker);

@@ -11,11 +11,11 @@ import java.util.Objects;
 
 /** Immutable release enrollment; mutable Worker health and capacity come only from the live registry. */
 @Internal
-public record LanceCompactionWorkerBinding(String workerId, WorkerExecutionIdentity identity,
+public record LanceCompactionPeerIdentity(String workerId, WorkerExecutionIdentity identity,
         String host, int httpPort, int copyTaskTlsPort, String nativeInventorySha256) {
     private static final int MAX_TCP_PORT = 65535;
 
-    public LanceCompactionWorkerBinding {
+    public LanceCompactionPeerIdentity {
         Objects.requireNonNull(identity);
         if (workerId == null || workerId.isBlank() || host == null || host.isBlank()
                 || httpPort <= 0 || httpPort > MAX_TCP_PORT || copyTaskTlsPort <= 0 || copyTaskTlsPort > MAX_TCP_PORT) {
@@ -25,8 +25,8 @@ public record LanceCompactionWorkerBinding(String workerId, WorkerExecutionIdent
     }
 
     /** Captures only immutable fields from an independently observed actual Worker. */
-    public static LanceCompactionWorkerBinding from(WorkerInfo worker) {
-        return new LanceCompactionWorkerBinding(worker.workerId(), worker.workerExecutionIdentity(),
+    public static LanceCompactionPeerIdentity from(WorkerInfo worker) {
+        return new LanceCompactionPeerIdentity(worker.workerId(), worker.workerExecutionIdentity(),
                 worker.host(), worker.httpPort(), worker.copyTaskTlsPort(),
                 Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()));
     }

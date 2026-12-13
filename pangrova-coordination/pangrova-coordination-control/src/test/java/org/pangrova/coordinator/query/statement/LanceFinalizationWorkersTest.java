@@ -99,7 +99,7 @@ class LanceFinalizationWorkersTest {
     void preflightEnrollmentDoesNotNeedASyntheticWorkerOrTrustDifferentLiveRegistration() {
         var active = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
         var inventory = Sha256Digests.sha256Hex(active.capabilityInventory().toByteArray());
-        var enrollment = new LanceCompactionWorkerBinding("planner", active.workerExecutionIdentity(),
+        var enrollment = new LanceCompactionPeerIdentity("planner", active.workerExecutionIdentity(),
                 "worker-a", active.httpPort(), PRIVATE_PORT, inventory);
         var qualified = new LanceRecordedPlanningQualification("a".repeat(64), inventory);
         var live = new AtomicReference<List<WorkerInfo>>(List.of());

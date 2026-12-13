@@ -4,7 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningPeers;
 import org.pangrova.coordinator.worker.WorkerInfo;
-import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
+import org.pangrova.coordinator.query.statement.LanceCompactionPeerIdentity;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
@@ -17,11 +17,11 @@ import java.util.function.Supplier;
 /** Connects independent planner acceptance to the existing Coordinator registration, never to a request flag. */
 @Internal
 public record TrustedLanceRecordedPlanningCoordinatorRelease(List<WorkerRelease> workers) {
-    public record WorkerRelease(LanceCompactionWorkerBinding registered, TrustedReleaseEvidence.VerifiedRole verified,
+    public record WorkerRelease(LanceCompactionPeerIdentity registered, TrustedReleaseEvidence.VerifiedRole verified,
             String independentlyObservedLeafSha256) {
         public WorkerRelease(WorkerInfo registered, TrustedReleaseEvidence.VerifiedRole verified,
                 String independentlyObservedLeafSha256) {
-            this(LanceCompactionWorkerBinding.from(registered), verified, independentlyObservedLeafSha256);
+            this(LanceCompactionPeerIdentity.from(registered), verified, independentlyObservedLeafSha256);
         }
         public WorkerRelease {
             Objects.requireNonNull(registered);
