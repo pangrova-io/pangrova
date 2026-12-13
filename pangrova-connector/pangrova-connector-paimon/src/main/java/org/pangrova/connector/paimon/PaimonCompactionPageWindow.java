@@ -26,12 +26,17 @@ final class PaimonCompactionPageWindow {
 
     static CompactionPlanPage page(CompactionPlanPage.Cursor start, int totalGroups,
             IntFunction<CompactionPlan.Group> groupAt, Runnable requireActive) {
+        // A nonempty plan's last emitted page has no continuation. On a reopened
+        // inventory, an ordinal at or beyond its end is a stale position, not no work.
+        if (totalGroups < 0 || (start.ordinal() != 0 && start.ordinal() >= totalGroups)) {
+            throw new IllegalStateException("Paimon compaction cursor is outside the original group inventory");
+        }
         var plan = start.plan();
         var budget = plan.budget();
         var selected = new ArrayList<CompactionPlan.Group>();
         Optional<CompactionPlanPage.Cursor> next = Optional.empty();
         long used = cursorBytes(start);
-        for (int ordinal = (int) Math.min(start.ordinal(), totalGroups);
+        for (int ordinal = Math.toIntExact(start.ordinal());
                 ordinal < totalGroups && selected.size() < budget.maxGroupsPerPage(); ordinal++) {
             var group = groupAt.apply(ordinal);
             var continuation = ordinal + 1 < totalGroups

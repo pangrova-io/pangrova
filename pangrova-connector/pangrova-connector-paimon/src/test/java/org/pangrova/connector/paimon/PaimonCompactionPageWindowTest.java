@@ -105,6 +105,21 @@ class PaimonCompactionPageWindowTest {
         assertThat(last.next()).isEmpty();
     }
 
+    @Test
+    void aReopenedCursorCannotSilentlyBecomeNoWorkForAShorterInventory() {
+        var originalGroups = groups(3);
+        var plan = plan(new CompactionPlan.Budget(1, 4096, 2, 4096, 4096, 2, 4096));
+        var first = page(PaimonCompactionPageWindow.cursor(plan, 0), originalGroups);
+        var selected = first.next().orElseThrow();
+        assertThatThrownBy(() -> page(selected, groups(1)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("outside the original group inventory");
+        assertThatThrownBy(() -> page(selected, List.of())).isInstanceOf(IllegalStateException.class);
+        var empty = page(PaimonCompactionPageWindow.cursor(plan, 0), List.of());
+        assertThat(empty.groups()).isEmpty();
+        assertThat(empty.next()).isEmpty();
+    }
+
     private static CompactionPlanPage page(CompactionPlanPage.Cursor cursor, List<CompactionPlan.Group> groups) {
         return PaimonCompactionPageWindow.page(cursor, groups.size(), groups::get, () -> {});
     }
