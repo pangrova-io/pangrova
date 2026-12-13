@@ -418,6 +418,7 @@ public final class InMemoryMaterializationRepository implements MaterializationR
         }
         var receipt = UnchangedCommandReceipt.observe(commandId, current, requester, intent);
         Generation existing = findGeneration(receipt.generation()).orElseThrow();
+        receipt.requireObservedRefreshGeneration(existing);
         if (existing.state() != GenerationState.PUBLISHED || existing.evidence().isEmpty()) {
             throw MaterializationException.evidenceMismatch("unchanged command has no positive existing publication");
         }

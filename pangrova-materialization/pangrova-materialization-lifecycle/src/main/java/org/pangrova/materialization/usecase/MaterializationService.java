@@ -17,6 +17,7 @@ import org.pangrova.materialization.api.domain.MaterializationId;
 import org.pangrova.materialization.api.domain.MaterializationObject;
 import org.pangrova.materialization.api.enums.ObjectState;
 import org.pangrova.materialization.api.domain.Principal;
+import org.pangrova.materialization.api.domain.SourceVector;
 import org.pangrova.materialization.api.enums.RefreshMode;
 import org.pangrova.materialization.api.domain.Schedule;
 import org.pangrova.materialization.api.identity.StrategyId;
@@ -400,7 +401,7 @@ public final class MaterializationService {
     public MaterializationOutcome refresh(RefreshMaterialization command) {
         var intent = new AttemptCommandIntent.Refresh(command.trigger(),
                 command.scheduleClaim().flatMap(claim -> claim.schedule().nextDueAt()));
-        Optional<AttemptCommandReceipt> receipt = ports.repository().findAttemptCommand(
+        Optional<MaterializationCommandReceipt> receipt = ports.repository().findMaterializationCommand(
                 command.object().tenant(), command.commandId());
         MaterializationObject header = ports.repository().findObject(command.object())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
@@ -408,9 +409,17 @@ public final class MaterializationService {
             ports.authorizer().requireManage(command.object(), command.requester(), MaterializationAction.REFRESH);
         }
         if (receipt.isPresent()) {
-            var original = receipt.orElseThrow();
+            var stored = receipt.orElseThrow();
+            stored.requireScope(header, command.requester());
+            if (stored instanceof UnchangedCommandReceipt unchanged) {
+                if (command.trigger() != TriggerKind.MANUAL
+                        || !(unchanged.requestedIntent() instanceof AttemptCommandIntent.NoWorkRefresh)) {
+                    throw MaterializationException.requestRejected("command has a different original refresh intent");
+                }
+                return replay(unchanged, header);
+            }
+            var original = (AttemptCommandReceipt) stored;
             original.requireIntent(MaterializationAttemptAdmission.RESERVED, command.trigger());
-            original.requireScope(header, command.requester());
             original.requireInvocation(intent);
             if (original.publication().isPresent()) {
                 return replay(original, header);
@@ -427,6 +436,12 @@ public final class MaterializationService {
         DefinitionRevision definition = ports.repository()
                 .findDefinition(command.object(), header.definitionRevision())
                 .orElseThrow(() -> MaterializationException.notFound(command.object().canonicalName()));
+        if (receipt.isEmpty() && command.trigger() == TriggerKind.MANUAL && manualRefreshUnchanged(
+                header, published, definition)) {
+            var noWork = new AttemptCommandIntent.NoWorkRefresh(published.sourceVector().canonicalHash());
+            return replay(ports.repository().observeUnchanged(
+                    header, command.commandId(), command.requester(), noWork), header);
+        }
         PlannedDefinition planned = definitions.planAndValidate(command.object(), header.kind(), header.refreshMode(),
                 definition, header.definer(), definition.definerGroups(), definition.sessionProperties(),
                 publishedInterval(header, header.refreshMode(), header.incrementalStrategy(), () -> published));
@@ -434,6 +449,29 @@ public final class MaterializationService {
         return attemptExecutor.execute(header, definition, planned, command.requester(),
                 definition.sessionProperties(), command.commandId(), intent, command.trigger(),
                 command.scheduleClaim(), resolution);
+    }
+
+    private boolean manualRefreshUnchanged(MaterializationObject header, Generation published,
+            DefinitionRevision definition) {
+        return UnchangedCommandReceipt.supportsManualNoWork(header)
+                && header.publishedGeneration().filter(published.id()::equals).isPresent()
+                && published.state() == GenerationState.PUBLISHED
+                && published.definitionRevision() == definition.revision()
+                && published.sourceVector().snapshots().size() == 1
+                && definition.sources().equals(published.sourceVector().snapshots().keySet())
+                && definition.dependencies().isEmpty()
+                && ports.planner().observeExactCurrent(definition, header.kind(), published.sourceVector())
+                        .filter(observed -> sameExactManualSource(published.sourceVector(), observed)).isPresent();
+    }
+
+    private static boolean sameExactManualSource(SourceVector published, SourceVector observed) {
+        if (!published.sameSnapshots(observed) || observed.snapshots().size() != 1) {
+            return false;
+        }
+        var source = published.snapshots().entrySet().iterator().next();
+        var prior = source.getValue();
+        return observed.snapshotOf(source.getKey()).filter(now -> prior.connectorId().equals(now.connectorId())
+                && prior.snapshotToken().equals(now.snapshotToken()) && prior.hasSameShape(now)).isPresent();
     }
 
     private static Optional<PlanningRequest.PublishedInterval> publishedInterval(
@@ -601,6 +639,7 @@ public final class MaterializationService {
                 || generation.evidence().isEmpty() || generation.publishedAt().isEmpty()) {
             throw MaterializationException.evidenceMismatch("unchanged receipt does not own its existing generation");
         }
+        receipt.requireObservedRefreshGeneration(generation);
         return new MaterializationOutcome(header, generation, false);
     }
 
