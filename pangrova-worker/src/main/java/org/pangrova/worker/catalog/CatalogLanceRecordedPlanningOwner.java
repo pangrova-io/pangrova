@@ -6,7 +6,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceRecordedPlanObservation;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
-import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.http.endpoint.LanceRecordedPlanningResource;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
@@ -27,12 +27,14 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
 
     /** Existing authenticated scope and live registration callback; no permission is inferred from wire fields. */
     public record Issued(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource retained,
-            LanceOrdinaryRewriteGroup.Profile profile, TaskAttemptId attempt, Runnable requireLiveRegistration) {
+            LanceOrdinaryRewriteGroup.Profile profile, TaskAdmissionSealRequest seal,
+            Runnable requireLiveRegistration) {
         public Issued {
             Objects.requireNonNull(request);
             Objects.requireNonNull(retained);
             Objects.requireNonNull(profile);
-            Objects.requireNonNull(attempt);
+            Objects.requireNonNull(seal);
+            var attempt = seal.getAttempt();
             Objects.requireNonNull(requireLiveRegistration);
             if (!request.run().runId().toString().equals(attempt.getQueryOrJobId())
                     || !attempt.hasExecutionOwner() || !attempt.hasWorkerExecutionIdentity()) {
@@ -61,9 +63,10 @@ public final class CatalogLanceRecordedPlanningOwner implements LanceRecordedPla
             throws IOException {
         var original = resolver.requireOriginal(caller, command);
         command.requireOriginal(original.request(), original.retained(), original.profile());
+        command.requireSeal(original.seal(), original.request().deadlineEpochMs());
         Runnable requireOwned = () -> {
             original.requireLiveRegistration().run();
-            var task = original.attempt();
+            var task = original.seal().getAttempt();
             if (!current.workerExecutionIdentity().toProto().equals(task.getWorkerExecutionIdentity())) {
                 throw new IllegalStateException("Recorded Lance planner is assigned to another Worker incarnation");
             }

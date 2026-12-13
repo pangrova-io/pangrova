@@ -241,6 +241,29 @@ class LanceOrdinaryPlanResultTest {
                 .isInstanceOf(IOException.class).hasMessageContaining("exceeds its bound");
     }
 
+    @Test
+    void planningJournalSealBindsTheExactWorkerAndOnlyTheOriginalReadCommand() {
+        var original = sourceFixture();
+        var command = LanceRecordedPlanningCommand.from(original.request(), original.source(), profile());
+        var owner = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
+                .setOwnerIncarnation("original-incarnation").setFencingToken(9).build();
+        var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId(command.run().toString())
+                .setTaskId(command.taskId()).setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setExecutionOwner(owner).setWorkerExecutionIdentity(finalWorker("original").identity().toProto())
+                .build();
+        long deadline = original.request().deadlineEpochMs();
+        var seal = command.seal(attempt, deadline);
+        command.requireSeal(seal, deadline);
+        assertThatThrownBy(() -> command.requireSeal(seal, deadline + 1))
+                .hasMessageContaining("original task admission seal");
+        var changedWorker = attempt.toBuilder()
+                .setWorkerExecutionIdentity(finalWorker("restarted").identity().toProto()).build();
+        assertThatThrownBy(() -> command.requireSeal(seal.toBuilder().setAttempt(changedWorker).build(), deadline))
+                .hasMessageContaining("original task admission seal");
+        assertThatThrownBy(() -> command.seal(attempt.toBuilder().setTaskId("compact-rewrite").build(), deadline))
+                .hasMessageContaining("exact control authority");
+    }
+
     private static LanceOrdinaryRewriteGroup.Profile profile() {
         return new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,
                 64, 64, 8 * MIB, Float.floatToRawIntBits(0.1F));
