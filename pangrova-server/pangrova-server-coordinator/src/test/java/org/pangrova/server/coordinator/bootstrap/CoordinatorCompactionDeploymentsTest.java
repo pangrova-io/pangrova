@@ -31,6 +31,15 @@ class CoordinatorCompactionDeploymentsTest {
     }
 
     @Test
+    void packagedLanceProviderIsOptInAndRequiresAnExplicitManifest() {
+        var configuration = PangrovaConfiguration.fromYaml(Map.of(OPTION, "lance-static"));
+        assertThatThrownBy(() -> PangrovaCoordinatorMain.configuredBootstrap(configuration, CONFIG))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("requires only manifest-file");
+        assertThat(PangrovaCoordinatorMain.configuredBootstrap(
+                PangrovaConfiguration.fromYaml(Map.of()), CONFIG).isStarted()).isFalse();
+    }
+
+    @Test
     void configuredProviderReceivesOnlyItsScopedPropertiesBeforeStartup() {
         var prepares = new AtomicInteger();
         var expected = deployment();

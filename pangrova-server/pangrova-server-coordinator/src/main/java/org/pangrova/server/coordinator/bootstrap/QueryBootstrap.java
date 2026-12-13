@@ -192,14 +192,23 @@ final class QueryBootstrap {
         return new LanceRecordedCompactionDeployment.Runtime(
                 java.util.Objects.requireNonNull(inventory), stateJournal, queryDispatcher.taskDispatcher(),
                 queryDispatcher.workerSelector(), workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
-                request -> {
-                    var execution = request.run().runId().toString();
-                    var owner = coordinationService.requireExecutionAnchor(execution);
-                    if (!coordinationService.validateDurableExecutionToken(execution, owner.fencingToken())) {
-                        throw new IllegalStateException("The original Lance compaction execution is no longer owned");
-                    }
-                    return owner;
-                }, java.util.Objects.requireNonNull(grants));
+                this::originalLanceCompactionOwner, java.util.Objects.requireNonNull(grants));
+    }
+
+    private org.pangrova.execution.api.ownership.ExecutionAnchor originalLanceCompactionOwner(
+            org.pangrova.protocol.catalog.CompactionPlanningRequest request) {
+        var execution = request.run().runId().toString();
+        var owner = coordinationService.requireExecutionAnchor(execution);
+        if (!coordinationService.validateDurableExecutionToken(execution, owner.fencingToken())) {
+            throw new IllegalStateException("The original Lance compaction execution is no longer owned");
+        }
+        return owner;
+    }
+
+    LanceCompactionPlanningArtifact.GrantSource originalLanceFinalizationGrants(
+            LanceCompactionFinalizationBudget budget) {
+        return request -> budget.bind(request, originalLanceCompactionOwner(request),
+                coordinationService.getCurrentEpoch());
     }
 
     /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */

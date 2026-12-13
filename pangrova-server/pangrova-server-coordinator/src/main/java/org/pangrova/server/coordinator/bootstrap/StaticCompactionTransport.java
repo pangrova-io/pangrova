@@ -35,12 +35,16 @@ final class StaticCompactionTransport {
             CoordinatorCompactionDeploymentFactory.IndependentPeerCredentialPolicy credentials,
             List<CompactionStageControlTransport.Endpoint<?>> routes) {
         var peers = qualifiedPeers(workers, credentials);
+        return CompactionStageControlTransport.start(settings(listener),
+                (tls, token) -> authenticatedPeer(peers, token), routes);
+    }
+
+    static CompactionStageControlTransport.Settings settings(Listener listener) {
         var address = new InetSocketAddress(listener.host(), listener.port());
-        var settings = new CompactionStageControlTransport.Settings(address,
+        return new CompactionStageControlTransport.Settings(address,
                 PemMutualTls.context(path(listener.certificateChain()), path(listener.privateKey()),
                         path(listener.rootCa())),
                 listener.backlog(), listener.threads(), listener.queue(), millis(listener.drainTimeoutMs()));
-        return CompactionStageControlTransport.start(settings, (tls, token) -> authenticatedPeer(peers, token), routes);
     }
 
     static <T> T readManifest(Map<String, String> properties, Class<T> type) {
@@ -61,39 +65,44 @@ final class StaticCompactionTransport {
         }
     }
 
-    private static Map<String, IssuedCompactionStages.Peer> qualifiedPeers(
+    static Map<String, IssuedCompactionStages.Peer> qualifiedPeers(
             List<StaticCompactionAdmission.PeerResources> workers,
             CoordinatorCompactionDeploymentFactory.IndependentPeerCredentialPolicy credentials) {
         var result = new HashMap<String, IssuedCompactionStages.Peer>();
         for (var worker : workers) {
-            try (var input = Files.newInputStream(path(worker.credentialFile()))) {
-                byte[] bytes = input.readNBytes(MAX_CREDENTIAL_BYTES + 1);
-                try {
-                    if (bytes.length < MIN_CREDENTIAL_BYTES || bytes.length > MAX_CREDENTIAL_BYTES) {
-                        throw new IllegalArgumentException("Invalid independently provisioned peer credential size");
-                    }
-                    String credential = new String(bytes, StandardCharsets.UTF_8).strip();
-                    if (credential.length() < MIN_CREDENTIAL_BYTES || credential.chars().anyMatch(
-                            c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
-                        throw new IllegalArgumentException("Invalid independently provisioned peer credential");
-                    }
-                    credentials.requireIndependent(credential);
-                    var peer = new IssuedCompactionStages.Peer(
-                            worker.workerId(), worker.key().identity().toProto());
-                    if (result.putIfAbsent(Sha256Digests.sha256Hex(credential), peer) != null) {
-                        throw new IllegalArgumentException("Peer credentials must be independent per exact Worker");
-                    }
-                } finally {
-                    java.util.Arrays.fill(bytes, (byte) 0);
-                }
-            } catch (IOException failure) {
-                throw new IllegalArgumentException("Cannot read independently provisioned peer credential", failure);
+            var value = credential(worker.credentialFile(), credentials);
+            var peer = new IssuedCompactionStages.Peer(worker.workerId(), worker.key().identity().toProto());
+            if (result.putIfAbsent(Sha256Digests.sha256Hex(value), peer) != null) {
+                throw new IllegalArgumentException("Peer credentials must be independent per exact Worker");
             }
         }
         return Map.copyOf(result);
     }
 
-    private static Optional<IssuedCompactionStages.Peer> authenticatedPeer(
+    static String credential(String file,
+            CoordinatorCompactionDeploymentFactory.IndependentPeerCredentialPolicy credentials) {
+        try (var input = Files.newInputStream(path(file))) {
+            byte[] bytes = input.readNBytes(MAX_CREDENTIAL_BYTES + 1);
+            try {
+                if (bytes.length < MIN_CREDENTIAL_BYTES || bytes.length > MAX_CREDENTIAL_BYTES) {
+                    throw new IllegalArgumentException("Invalid independently provisioned peer credential size");
+                }
+                String credential = new String(bytes, StandardCharsets.UTF_8).strip();
+                if (credential.length() < MIN_CREDENTIAL_BYTES || credential.chars().anyMatch(
+                        c -> Character.isWhitespace(c) || Character.isISOControl(c))) {
+                    throw new IllegalArgumentException("Invalid independently provisioned peer credential");
+                }
+                credentials.requireIndependent(credential);
+                return credential;
+            } finally {
+                java.util.Arrays.fill(bytes, (byte) 0);
+            }
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Cannot read independently provisioned peer credential", failure);
+        }
+    }
+
+    static Optional<IssuedCompactionStages.Peer> authenticatedPeer(
             Map<String, IssuedCompactionStages.Peer> peers, String authorization) {
         if (authorization == null || !authorization.startsWith("Bearer ")
                 || authorization.length() > MAX_CREDENTIAL_BYTES + 7) return Optional.empty();

@@ -208,6 +208,9 @@ class TrustedDatasetReleaseBootstrapTest {
         Files.write(enrollment, mapper.writeValueAsBytes(Map.of("version", 1, "peers", peers)));
         assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 0))
                 .contains("VERIFIED_LANCE_DEPLOYMENT");
+        var standard = packagedStaticManifest(root, key, manifest, enrollment, peers);
+        assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 0, standard))
+                .contains("BUILTIN_LANCE_PREPARED");
         assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.worker, peers))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
         proofs.remove(2);
@@ -239,13 +242,14 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     private static String runLancePackage(Path root, Path jar, Path key, Path release, Path enrollment,
-            int expectedExit) throws Exception {
+            int expectedExit, Path... staticManifest) throws Exception {
         var log = root.resolve("lance-packaged-start.log");
         var command = Path.of(System.getProperty("java.home"), "bin", "java").toString();
-        var process = new ProcessBuilder(command, "-cp",
+        var arguments = new ArrayList<>(List.of(command, "-cp",
                 jar + java.io.File.pathSeparator + System.getProperty("java.class.path"),
-                PackagedLanceProbe.class.getName(), key.toString(), release.toString(), enrollment.toString())
-                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+                PackagedLanceProbe.class.getName(), key.toString(), release.toString(), enrollment.toString()));
+        if (staticManifest.length != 0) arguments.add(staticManifest[0].toString());
+        var process = new ProcessBuilder(arguments).redirectErrorStream(true).redirectOutput(log.toFile()).start();
         try {
             assertThat(process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
             var output = Files.readString(log);
@@ -256,12 +260,56 @@ class TrustedDatasetReleaseBootstrapTest {
         }
     }
 
+    private static Path packagedStaticManifest(Path root, Path key, Path release, Path enrollment,
+            List<LanceCoordinatorRoleEvidence.Peer> enrolled) throws Exception {
+        var coordinatorCredential = Files.writeString(root.resolve("coordinator-token"), "q".repeat(48));
+        var workers = new ArrayList<LanceCompactionDeploymentFactory.Worker>();
+        for (var peer : enrolled) {
+            var binding = peer.worker();
+            var token = Files.writeString(root.resolve(binding.workerId() + ".token"),
+                    UUID.randomUUID().toString() + "fixture");
+            workers.add(new LanceCompactionDeploymentFactory.Worker(new StaticCompactionAdmission.PeerResources(
+                    binding.workerId(), binding.identity().admissionDomainId(), binding.identity().incarnationId(),
+                    token.toString(), Set.of("fixture"), 1, 8192, 8192, 8192, 8192), peer.tlsLeafSha256()));
+        }
+        var profile = new org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4,
+                4096, 0, 4, 1024, 1024, 4, 64, 4096, 0);
+        var scope = new StaticCompactionAdmission.CatalogScope(
+                "lance", UUID.randomUUID().toString(), 1, "a".repeat(64), "fixture");
+        var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(
+                4, 65536, 8, 4096, 4096, 4, 4096);
+        var run = new StaticCompactionTransport.Run(1, 15000, budget, 10000, 1, 1, 5000, 50);
+        var t = root.resolve("test-tls");
+        try (var ca = new org.pangrova.testing.testkit.security.TestTlsAuthority(Files.createDirectory(t))) {
+            var coordinator = ca.issue("coordinator", "localhost", true);
+            var listener = new StaticCompactionTransport.Listener("127.0.0.1", 8445,
+                    Files.copy(coordinator.certificateChain(), root.resolve("listener.pem")).toString(),
+                    Files.copy(coordinator.privateKey(), root.resolve("listener-key.pem")).toString(),
+                    Files.copy(ca.root(), root.resolve("listener-ca.pem")).toString(), 8, 2, 8, 1000);
+            var bundle = new LanceCompactionDeploymentFactory.Manifest(1, key.toString(), release.toString(),
+                    enrollment.toString(), coordinatorCredential.toString(), listener, run, 1000,
+                    List.of(new LanceCompactionDeploymentFactory.Catalog(scope, profile)), workers,
+                    new LanceCompactionFinalizationBudget(4096, 4096, 4096, 5000));
+            return Files.write(root.resolve("lance-built-in.json"),
+                    org.pangrova.common.json.JsonMapperFactory.create().writeValueAsBytes(bundle));
+        }
+    }
+
     /** Child JVM verifies the actual standard configured launcher without opening runtime resources. */
     public static final class PackagedLanceProbe {
         private PackagedLanceProbe() {}
 
         /** Uses the test provider declared in the packaged Coordinator service descriptor. */
         public static void main(String[] args) {
+            if (args.length == 4) {
+                var configured = PangrovaConfiguration.fromYaml(Map.of(
+                        "coordinator.compaction.deployment-provider", "lance-static",
+                        "coordinator.compaction.deployment.properties.manifest-file", args[3]));
+                var config = PangrovaCoordinatorMain.buildBootstrapConfig(configured);
+                PangrovaCoordinatorMain.configuredBootstrap(configured, config);
+                System.out.println("BUILTIN_LANCE_PREPARED");
+                return;
+            }
             var configuration = PangrovaConfiguration.fromYaml(Map.of(
                     "coordinator.compaction.deployment-provider", "lance-test-packaged",
                     "coordinator.compaction.deployment.properties.key", args[0],

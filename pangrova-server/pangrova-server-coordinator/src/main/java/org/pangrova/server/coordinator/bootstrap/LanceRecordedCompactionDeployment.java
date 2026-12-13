@@ -112,12 +112,13 @@ public final class LanceRecordedCompactionDeployment {
     public static final class Startup {
         private final LanceCoordinatorRoleEvidence evidence;
         private final Function<HostedCatalogs, ResolvedCatalogs> catalogSource;
-        private final LanceCompactionPlanningArtifact.GrantSource grants;
+        private final Function<QueryBootstrap, LanceCompactionPlanningArtifact.GrantSource> grants;
         private final PrivateTransport transport;
         private final StageAdmission stages;
 
         private Startup(LanceCoordinatorRoleEvidence evidence, Function<HostedCatalogs, ResolvedCatalogs> catalogSource,
-                LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages) {
+                Function<QueryBootstrap, LanceCompactionPlanningArtifact.GrantSource> grants,
+                PrivateTransport transport, StageAdmission stages) {
             this.evidence = Objects.requireNonNull(evidence);
             this.catalogSource = Objects.requireNonNull(catalogSource);
             this.grants = Objects.requireNonNull(grants);
@@ -128,7 +129,7 @@ public final class LanceRecordedCompactionDeployment {
         CoordinatorCompactionDeployment activate(CoordinatorCompactionDeployment base, QueryBootstrap query,
                 HostedCatalogs hosted) {
             var catalogs = catalogSource.apply(hosted);
-            var runtime = query.lanceCompactionRuntime(catalogs.inventory(), grants);
+            var runtime = query.lanceCompactionRuntime(catalogs.inventory(), grants.apply(query));
             return compose(base, evidence, catalogs.scopes(), runtime, transport, stages);
         }
     }
@@ -143,7 +144,8 @@ public final class LanceRecordedCompactionDeployment {
             LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
             throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
         var resolved = new ResolvedCatalogs(catalogs, inventory);
-        return new Startup(verify(key, manifest, peers), ignored -> resolved, grants, transport, stages);
+        Objects.requireNonNull(grants);
+        return new Startup(verify(key, manifest, peers), ignored -> resolved, ignored -> grants, transport, stages);
     }
 
     private static LanceCoordinatorRoleEvidence verify(java.nio.file.Path key, java.nio.file.Path manifest,
@@ -159,18 +161,20 @@ public final class LanceRecordedCompactionDeployment {
     }
 
     static Startup verifiedHostedStartup(java.nio.file.Path key, java.nio.file.Path releaseManifest,
-            java.nio.file.Path enrollments, List<LanceCompactionCatalogs.Scope> catalogs,
-            LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
+            List<EnrolledPeer> enrollments, List<LanceCompactionCatalogs.Scope> catalogs,
+            LanceCompactionFinalizationBudget finalization, PrivateTransport transport, StageAdmission stages)
             throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
         var scopes = List.copyOf(catalogs);
         if (scopes.isEmpty() || scopes.size() > 64) {
             throw new IllegalArgumentException("Lance compaction needs bounded, explicitly qualified catalogs");
         }
-        var evidence = verify(key, releaseManifest, LanceCompactionEnrollmentManifest.read(enrollments));
+        var evidence = verify(key, releaseManifest, enrollments);
+        Objects.requireNonNull(finalization);
         return new Startup(evidence, hosted -> new ResolvedCatalogs(scopes.stream()
                 .map(scope -> LanceCompactionCatalogs.resolve(scope, hosted.catalog()::getCatalogDescriptor,
                         hosted.plugins(), hosted.secrets(), hosted.owner()))
-                .toList(), hosted.plugins()), grants, transport, stages);
+                .toList(), hosted.plugins()), query -> query.originalLanceFinalizationGrants(finalization),
+                transport, stages);
     }
 
     /** Prepares a named provider from explicit local enrollment and separate signed release evidence. */
