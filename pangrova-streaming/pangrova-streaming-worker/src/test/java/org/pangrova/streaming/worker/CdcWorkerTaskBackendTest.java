@@ -303,6 +303,26 @@ class CdcWorkerTaskBackendTest {
     }
 
     @Test
+    void preservesDeterministicStagingQuotaInTheTerminalDrain() throws Exception {
+        try (var backend = new CdcWorkerTaskBackend(request -> new Resources(reader(), envelopes -> {
+            throw new org.pangrova.streaming.exception.RealtimeEventBatchTooLargeException();
+        }), options())) {
+            long handle = backend.create(request());
+            backend.start(handle);
+            awaitFinished(backend, handle);
+            assertThat(backend.getCommitFragments(handle)).isEmpty();
+            var report = TaskReport.parseFrom(backend.release(handle).orElseThrow());
+            assertThat(report.getState()).isEqualTo(TaskState.TASK_STATE_FAILED);
+            assertThat(report.getError().getErrorClass()).isEqualTo(
+                    org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_BUDGET_EXHAUSTED);
+            assertThat(report.getError().getCode()).isEqualTo(
+                    org.pangrova.common.enums.PangrovaErrorCode.STREAMING_CDC_QUOTA_EXCEEDED.getCode());
+            assertThat(report.getError().getFailedComponent()).isEqualTo("worker-cdc");
+            assertThat(report.hasCdcEventTime()).isFalse();
+        }
+    }
+
+    @Test
     void cancellationProducesAnUnsuccessfulNoNativeOwnerReceipt() {
         CdcWorkerTaskBackend backend = new CdcWorkerTaskBackend(
                 request -> new Resources(reader(), envelopes -> List.of(new byte[]{1})), options());

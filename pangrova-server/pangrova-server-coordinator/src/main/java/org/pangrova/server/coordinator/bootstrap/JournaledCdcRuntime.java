@@ -421,10 +421,7 @@ final class JournaledCdcRuntime implements AutoCloseable {
         } catch (UnsupportedCdcTargetException rejection) {
             // No connector write or task exists yet. Fence the exact stream revision, then retire
             // this execution normally. A transient Worker outage never reaches this transition.
-            requireCurrentOwner(state, owner);
-            var failed = state.withError(rejection.getMessage()).toBuilder()
-                    .epoch(Math.incrementExact(state.epoch())).build();
-            stateStore.saveStateIfEpoch(failed, state.epoch());
+            failStreamRevision(state, owner, rejection.getMessage());
             LOG.warn("event=cdc_target_rejected stream={} epoch={}", state.streamName(), state.epoch(), rejection);
             return false;
         }
@@ -504,15 +501,31 @@ final class JournaledCdcRuntime implements AutoCloseable {
                     workers.dispatcher().dispatch(request);
                 }, workers.completions(), journal, publisher, acknowledger,
                 TASK_TIMEOUT, offsetStore.watermarkEnrollment(state), workers.preparedRecorder());
-        execution.execute(plan, writePlan, state, session, baseSnapshotId,
-                System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
-                () -> {
-                    requireCurrentOwner(state, owner);
-                    return reader.exactInventory().orElseThrow(() ->
-                            new IllegalStateException("CDC post-staging physical source is unavailable"));
-                });
+        try {
+            execution.execute(plan, writePlan, state, session, baseSnapshotId,
+                    System.currentTimeMillis(), anchor.ownerId(), anchor.ownerIncarnation(), anchor.fencingToken(),
+                    () -> {
+                        requireCurrentOwner(state, owner);
+                        return reader.exactInventory().orElseThrow(() ->
+                                new IllegalStateException("CDC post-staging physical source is unavailable"));
+                    });
+        } catch (org.pangrova.common.exception.PangrovaException failure) {
+            if (events && failure.getErrorCode()
+                    == org.pangrova.common.enums.PangrovaErrorCode.STREAMING_CDC_QUOTA_EXCEEDED) {
+                // The worker rejected a fixed grant. Sibling tasks may still be draining, so yield the
+                // execution through the normal failure path even after fencing the stream revision.
+                failStreamRevision(state, owner, failure.getMessage());
+            }
+            throw failure;
+        }
         LOG.info("event=cdc_worker_stream_committed stream={} tasks={}", state.streamName(), plan.tasks().size());
         return true;
+    }
+
+    private void failStreamRevision(StreamState state, BatchOwner owner, String reason) {
+        requireCurrentOwner(state, owner);
+        var failed = state.withError(reason).toBuilder().epoch(Math.incrementExact(state.epoch())).build();
+        stateStore.saveStateIfEpoch(failed, state.epoch());
     }
 
     private Optional<IcebergOriginalSdkWriteRuntime> originalCdcRole(StreamState state,

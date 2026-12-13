@@ -103,6 +103,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     assertThat(unpinned.exitCode()).isNotZero();
                     assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
                     verifyFrozenHistory(processes, s3, original, wal, broker);
+                    sendRecord(broker, RECORD.replace("original event", "x".repeat(131072)), 2);
+                    await("over-budget event fences its revision without a third commit")
+                            .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifyQuotaFence(processes));
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Realtime event diagnostics at " + processes.retainDiagnostics()));
@@ -271,6 +274,27 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 String execution = rows.getString(3);
                 assertThat(rows.next()).isFalse();
                 return execution;
+            }
+        }
+    }
+
+    private static void verifyQuotaFence(IndependentLocalProcesses processes) throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT s.lifecycle_state, s.epoch, s.error_message, o.committed_offset,
+                               (SELECT COUNT(*) FROM write_commit_receipts r WHERE r.cdc_stream_id=s.stream_name)
+                        FROM ingestion_stream_state s JOIN ingestion_stream_offsets o USING (stream_name)
+                        WHERE s.stream_name='orders_stream' AND o.topic=? AND o.partition_id=0
+                        """)) {
+            statement.setString(1, TOPIC);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo("FAILED");
+                assertThat(rows.getLong(2)).isOne();
+                assertThat(rows.getString(3)).contains("staging budget");
+                assertThat(rows.getLong(4)).isEqualTo(2);
+                assertThat(rows.getLong(5)).isEqualTo(2);
+                assertThat(rows.next()).isFalse();
             }
         }
     }

@@ -71,6 +71,16 @@ ordinary ingestion Worker needs no history grant. Omit the realtime options
 to leave these grants disabled. A missing proof file, duplicate role, or
 artifact mismatch stops startup.
 
+Each staging task must fit both event object I/O grants. The Worker counts
+the cumulative Arrow IPC bytes, including recovered fragments, before it
+requests another durable object slot. If a complete source record cannot
+fit or the task exhausts its fixed grant, the Worker reports
+`STREAMING-0002`. The Coordinator fences the affected stream revision as
+`FAILED` and leaves the last committed offset unchanged. Reduce `batch_size`
+for a multi-record batch or increase the applicable per-task grant before
+resuming the stream. A single record must still fit the Arrow fragment
+limit. Temporary loss of Worker capacity does not trigger this transition.
+
 On failover, journal recovery starts after the Coordinator can receive
 authenticated Worker callbacks. A committed shard whose journal entry
 is still pending must be reopened at its recorded version and writer epoch.

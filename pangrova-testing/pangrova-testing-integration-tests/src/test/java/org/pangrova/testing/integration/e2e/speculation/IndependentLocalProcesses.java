@@ -1262,7 +1262,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 + (realtime || artifactRoot != null && artifactRoot.startsWith("s3://")
                         ? "coordinator.training-dataset.source-read.max-bytes-per-task: 67108864\n" : "")
                 + (realtime ? "coordinator.cdc.event-stage.read.max-bytes-per-task: 67108864\n"
-                        + "coordinator.cdc.event-stage.write.max-bytes-per-task: 67108864\n" : "")
+                        + "coordinator.cdc.event-stage.write.max-bytes-per-task: 65536\n" : "")
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");

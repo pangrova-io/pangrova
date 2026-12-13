@@ -1,5 +1,7 @@
 package org.pangrova.worker.catalog;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.connector.api.data.RealtimeCdcEventStage;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -21,8 +23,7 @@ final class WorkerRealtimeEventStage implements RealtimeCdcEventStage {
     private final ObjectLocation location;
     private final ObjectStoreAccessor accessor;
     private final RealtimeEventStageAuthority.Session owner;
-    private long readBytes;
-    private long writeBytes;
+    private long stagedBytes;
 
     WorkerRealtimeEventStage(TaskRequest request, ObjectLocation location, ObjectStoreAccessor accessor,
             RealtimeEventStageAuthority.Session owner) {
@@ -33,6 +34,9 @@ final class WorkerRealtimeEventStage implements RealtimeCdcEventStage {
     }
 
     @Override public synchronized byte[] stage(Batch batch) {
+        // The issuance and the final joined receipt both cover the complete logical byte extent,
+        // including recovered fragments. Check it before asking custody to create a durable slot.
+        chargeFragment(batch.ipc().remaining());
         var original = RealtimeEventStageReceipts.template(request, batch);
         var path = original.getRelativePath();
         var expected = ReservedObjectTransfer.preflight(
@@ -46,15 +50,9 @@ final class WorkerRealtimeEventStage implements RealtimeCdcEventStage {
         var slot = new OriginalSlot(owner, reserved.slot());
         try {
             var verified = switch (reserved.state()) {
-                case RESERVED -> {
-                    reserveIo(expected.target().sizeBytes(), expected.target().sizeBytes());
-                    yield ReservedObjectTransfer.submit(accessor, location, path, slot,
-                            new ArrowInput(batch.ipc()), "application/vnd.apache.arrow.stream");
-                }
-                case ACKNOWLEDGED -> {
-                    reserveIo(expected.target().sizeBytes(), 0);
-                    yield ReservedObjectTransfer.recoverAcknowledged(accessor, location, path, slot);
-                }
+                case RESERVED -> ReservedObjectTransfer.submit(accessor, location, path, slot,
+                        new ArrowInput(batch.ipc()), "application/vnd.apache.arrow.stream");
+                case ACKNOWLEDGED -> ReservedObjectTransfer.recoverAcknowledged(accessor, location, path, slot);
                 case VERIFIED -> new ReservedObjectTransfer.Verified(
                         reserved.revision().orElseThrow(), batch.sha256());
                 case STARTED -> throw new IllegalStateException("Original event object submission remains unresolved");
@@ -65,14 +63,14 @@ final class WorkerRealtimeEventStage implements RealtimeCdcEventStage {
         }
     }
 
-    private void reserveIo(long read, long write) {
+    private void chargeFragment(long bytes) {
         var grant = request.getResourceGrant();
-        if (read > grant.getObjectStoreReadBytes() - readBytes
-                || write > grant.getObjectStoreWriteBytes() - writeBytes) {
-            throw new IllegalStateException("Original realtime object I/O grant exhausted");
+        long limit = Math.min(grant.getObjectStoreReadBytes(), grant.getObjectStoreWriteBytes());
+        if (bytes > limit - stagedBytes || bytes > RealtimeEventStageReceipts.MAX_FRAGMENT_BYTES) {
+            throw new PangrovaException(PangrovaErrorCode.STREAMING_CDC_QUOTA_EXCEEDED,
+                    "Realtime event fragment exceeds the original task staging budget");
         }
-        readBytes += read;
-        writeBytes += write;
+        stagedBytes += bytes;
     }
 
     @Override public byte[] empty() {

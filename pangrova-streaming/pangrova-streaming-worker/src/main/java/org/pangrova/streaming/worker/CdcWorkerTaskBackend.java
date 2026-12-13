@@ -1,5 +1,7 @@
 package org.pangrova.streaming.worker;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.cdc.CdcSourceIncarnation;
 import org.pangrova.common.api.annotation.Experimental;
 import org.pangrova.protocol.task.WorkerTerminalTaskReports;
@@ -291,9 +293,15 @@ public final class CdcWorkerTaskBackend implements WorkerExecutedTaskBackend {
             } catch (CdcIngestCancelledException stoppedTask) {
                 report = !cancelled.get() && deadlineExpired() ? deadlineReport() : cancelledReport();
             } catch (RuntimeException | Error failure) {
-                report = failure(TaskState.TASK_STATE_FAILED,
-                        ErrorClass.ERROR_CLASS_INTERNAL, "CDC_INGEST_FAILED",
-                        failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage());
+                if (failure instanceof PangrovaException classified
+                        && classified.getErrorCode() == PangrovaErrorCode.STREAMING_CDC_QUOTA_EXCEEDED) {
+                    report = failure(TaskState.TASK_STATE_FAILED, ErrorClass.ERROR_CLASS_BUDGET_EXHAUSTED,
+                            classified.getErrorCode().getCode(), "CDC task exceeded its admitted staging budget");
+                } else {
+                    report = failure(TaskState.TASK_STATE_FAILED,
+                            ErrorClass.ERROR_CLASS_INTERNAL, "CDC_INGEST_FAILED",
+                            failure.getMessage() == null ? failure.getClass().getSimpleName() : failure.getMessage());
+                }
                 LOG.error("event=worker_cdc_task_failed stream={}", spec.streamId(), failure);
             }
             synchronized (this) {

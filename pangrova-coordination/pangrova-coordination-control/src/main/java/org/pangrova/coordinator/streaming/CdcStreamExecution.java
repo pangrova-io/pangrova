@@ -1,5 +1,7 @@
 package org.pangrova.coordinator.streaming;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
+import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.cdc.CdcSourceInventory;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.persistence.query.api.commit.CdcPreparedExecution;
@@ -298,6 +300,15 @@ public final class CdcStreamExecution {
         collected[ready.planned.ordinal()] = collect(ready);
     }
 
+    private static boolean failedEventBudget(org.pangrova.protocol.v2.TaskReport terminal) {
+        if (terminal == null || terminal.getState() != org.pangrova.protocol.v2.TaskState.TASK_STATE_FAILED
+                || !terminal.hasError()) return false;
+        var error = terminal.getError();
+        return error.getErrorClass() == org.pangrova.protocol.v2.ErrorClass.ERROR_CLASS_BUDGET_EXHAUSTED
+                && PangrovaErrorCode.STREAMING_CDC_QUOTA_EXCEEDED.getCode().equals(error.getCode())
+                && "worker-cdc".equals(error.getFailedComponent());
+    }
+
     private CollectedTask collect(PendingTask pending) {
         var task = pending.planned.request();
         CdcTaskCompletionRegistry.CompletedTask completed;
@@ -308,6 +319,11 @@ public final class CdcStreamExecution {
         }
         TaskStatusReport report = completed.report();
         String taskId = task.getAttempt().getTaskId();
+        if (task.getCdcIngest().hasRealtimeOutput() && "FAILED".equals(report.state())
+                && failedEventBudget(report.canonicalStatus())) {
+            throw new PangrovaException(PangrovaErrorCode.STREAMING_CDC_QUOTA_EXCEEDED,
+                    "Event task exceeded its staging budget. Reduce batch_size or increase the event I/O grant");
+        }
         if (!"FINISHED".equals(report.state())) {
             throw new IllegalStateException("CDC task did not finish: task=" + taskId + " state=" + report.state());
         }
