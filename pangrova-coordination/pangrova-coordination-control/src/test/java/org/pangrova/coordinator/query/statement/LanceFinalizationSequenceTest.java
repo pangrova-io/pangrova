@@ -143,6 +143,14 @@ class LanceFinalizationSequenceTest {
             var expected = decoded.reopen(locator);
             assertThat(expected.identity()).isEqualTo(identity);
             assertThat(expected.bind(fixture.snapshot)).isEqualTo(dispatch);
+            if (role == Role.OBSERVER) {
+                var plan = wire.plan();
+                var wrongProducer = new LanceFinalizationPlanContext(plan.plan(), plan.key(), plan.security(),
+                        plan.deadline(), plan.accepted(), plan.profile(), plan.identity(), plan.tableRevision(),
+                        plan.receiptProtocol(), dispatch.lease());
+                var invalid = new LanceFinalizationCatalogExchange.Resolved(catalog, wrongProducer);
+                assertThatThrownBy(() -> invalid.reopen(locator)).hasMessageContaining("original Worker pair");
+            }
             var wrongRole = role == Role.PRODUCER ? Role.OBSERVER : Role.PRODUCER;
             assertThatThrownBy(() -> decoded.reopen(LanceCompactionFinalCommand.from(wrongRole, invocation(wrongRole))))
                     .isInstanceOf(java.io.IOException.class);

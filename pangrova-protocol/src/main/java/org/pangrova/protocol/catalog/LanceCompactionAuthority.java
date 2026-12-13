@@ -232,18 +232,29 @@ public interface LanceCompactionAuthority {
             Objects.requireNonNull(lease);
             Objects.requireNonNull(privateEndpoint);
             Objects.requireNonNull(originalProducer);
-            boolean readingBack = lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER;
-            if (readingBack != originalProducer.isPresent() || originalProducer.filter(producer ->
-                    producer.role() != LanceCompactionFinalWorkerLease.Role.PRODUCER
-                            || !producer.producer().equals(lease.producer())
-                            || !producer.observer().equals(lease.observer())).isPresent()) {
-                throw new IllegalArgumentException("Lance finalization changed the original Worker pair");
-            }
-            if (!"https".equals(privateEndpoint.getScheme()) || privateEndpoint.getHost() == null
-                    || privateEndpoint.getPort() <= 0 || privateEndpoint.getUserInfo() != null
-                    || privateEndpoint.getQuery() != null || privateEndpoint.getFragment() != null) {
-                throw new IllegalArgumentException("Lance finalization requires its original private Worker endpoint");
-            }
+            requireOriginalWorkerPair(lease, originalProducer);
+            requirePrivateFinalizationEndpoint(privateEndpoint);
+        }
+    }
+
+    /** Applies the same qualified Worker-pair check before either side uses a dispatch. */
+    static void requireOriginalWorkerPair(LanceCompactionFinalWorkerLease lease,
+            Optional<LanceCompactionFinalWorkerLease> originalProducer) {
+        boolean readingBack = lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER;
+        if (readingBack != originalProducer.isPresent() || originalProducer.filter(producer ->
+                producer.role() != LanceCompactionFinalWorkerLease.Role.PRODUCER
+                        || !producer.producer().equals(lease.producer())
+                        || !producer.observer().equals(lease.observer())).isPresent()) {
+            throw new IllegalArgumentException("Lance finalization changed the original Worker pair");
+        }
+    }
+
+    /** Applies the original private HTTPS endpoint shape check to dispatch and wire input. */
+    static void requirePrivateFinalizationEndpoint(URI privateEndpoint) {
+        if (!"https".equals(privateEndpoint.getScheme()) || privateEndpoint.getHost() == null
+                || privateEndpoint.getPort() <= 0 || privateEndpoint.getUserInfo() != null
+                || privateEndpoint.getQuery() != null || privateEndpoint.getFragment() != null) {
+            throw new IllegalArgumentException("Lance finalization requires its original private Worker endpoint");
         }
     }
 

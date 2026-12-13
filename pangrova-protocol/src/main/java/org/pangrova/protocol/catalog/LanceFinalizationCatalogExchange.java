@@ -37,12 +37,8 @@ public final class LanceFinalizationCatalogExchange {
         public RoleInput {
             Objects.requireNonNull(assignment);
             Objects.requireNonNull(invocation);
-            var endpoint = java.net.URI.create(invocation.workerEndpoint());
-            if (!"https".equals(endpoint.getScheme()) || endpoint.getHost() == null || endpoint.getPort() <= 0
-                    || endpoint.getUserInfo() != null || endpoint.getQuery() != null
-                    || endpoint.getFragment() != null) {
-                throw new IllegalArgumentException("Lance role input needs its exact private HTTPS endpoint");
-            }
+            LanceCompactionAuthority.requirePrivateFinalizationEndpoint(
+                    java.net.URI.create(invocation.workerEndpoint()));
         }
 
         void requireOriginal(LanceCompactionFinalCommand locator) {

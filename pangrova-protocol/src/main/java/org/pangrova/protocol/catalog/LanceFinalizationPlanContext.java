@@ -78,6 +78,7 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
         }
         var readPlan = new LanceFinalizationReadPlan(plan, original, tableRevision);
         identity.requireOriginalTargets(readPlan);
+        LanceCompactionAuthority.requireOriginalWorkerPair(role.assignment(), Optional.ofNullable(originalProducer));
         return new Expected(request, profile, readPlan, identity, receiptProtocol, role, originalProducer);
     }
 
