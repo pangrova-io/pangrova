@@ -35,6 +35,8 @@ import org.pangrova.metadata.api.enums.CatalogType;
 import org.pangrova.metadata.connector.ConnectorCatalogHandle;
 import org.pangrova.metadata.api.catalog.CatalogHandle;
 import org.pangrova.planner.generation.GeneratedValueGenerationPlanBuilder;
+import org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors;
+import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.AllColumns;
 import org.pangrova.parser.api.ast.Query;
@@ -122,7 +124,7 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                         "lake", CatalogType.CONNECTOR, "test", CatalogState.ACTIVE,
                         Map.of(), "", Set.of()),
                 connector);
-        splitPlanner = new SnapshotGenerationSplitPlanner(name -> catalogHandle);
+        splitPlanner = new SnapshotGenerationSplitPlanner(new FixedCatalogRegistry(catalogHandle));
         GeneratedAuthorityTestFixtures.provisionModel(dataSource);
         org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
                 dataSource, TENANT, "alice", authorizationScope());
@@ -761,6 +763,23 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
             public org.pangrova.planner.analysis.AuthorizedRelation compileSelected(String sql, QuerySession actor,
                     QualifiedTableName table,
                     org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected) {
+                var snapshots = actor.sourceSnapshots();
+                var session = SessionContextConverter.toConnectorSession(actor);
+                var bound = PlanningSnapshotSelectors.bindExactSources(
+                        session, snapshots, Map.of(table, selected), Map.of());
+                assertThat(PlanningSnapshotSelectors.hasExactSourceScope(bound)).isTrue();
+                var wrong = Map.of(PlanningSnapshotSelectors.tableKey(table.catalog(), table.schema(), table.table()),
+                        selected.snapshotId().orElse(0) + 1);
+                assertThatThrownBy(() -> PlanningSnapshotSelectors.bindExactSources(
+                        session, wrong, Map.of(table, selected), Map.of()))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("mismatched exact selected source");
+                if (selected.snapshotId().isPresent()) {
+                    assertThat(snapshots).containsExactlyEntriesOf(
+                            Map.of(table.toString(), selected.snapshotId().getAsLong()));
+                } else {
+                    assertThat(snapshots).isEmpty();
+                }
                 var compiled = original.compile(sql, actor);
                 return GeneratedProtectedInputFixtures.compiled(compiled.outputNames(),
                         selected.declaration().metadata().typedColumns(), compiled.sources().get(0).tableColumns(),

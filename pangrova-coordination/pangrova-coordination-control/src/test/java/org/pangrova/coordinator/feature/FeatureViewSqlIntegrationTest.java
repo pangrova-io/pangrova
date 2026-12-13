@@ -22,7 +22,6 @@ import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.metadata.MetadataBootstrap;
 import org.pangrova.coordinator.metadata.PluginConnectorHandleFactory;
 import org.pangrova.query.runtime.QueryManager;
-import org.pangrova.query.lifecycle.QueryStateMachine;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.coordinator.query.session.SessionContextConverter;
 import org.pangrova.planner.analysis.AuthorizedRelation;
@@ -241,18 +240,42 @@ class FeatureViewSqlIntegrationTest {
         policies.savePolicy(new RowPolicy(0, "changed_rows", "lake", "raw", "customers",
                 "customer_id >= 200", List.of("feature-role"), true, 1, null));
         observedCompile.set(null);
-        // The real empty table has no snapshot 41. Recompilation must happen first;
-        // snapshot lookup then fails instead of executing unpinned current data.
+        // A missing historical selector must fail before compilation can bind a substitute head.
         Throwable failure = catchThrowable(() -> dispatch(
                 "MATERIALIZE FEATURE VIEW customer_features VERSION 1 SNAPSHOT '41'"));
         assertThat(failure).isInstanceOf(PangrovaException.class)
                 .hasMessageContaining("Snapshot not found: snapshot-id=41");
         assertThat(((PangrovaException) failure).getErrorCode())
                 .isEqualTo(PangrovaErrorCode.CONNECTOR_SNAPSHOT_NOT_FOUND);
-        assertThat(observedCompile.get()).as("Current secure compilation must precede snapshot failure: %s", failure)
-                .isNotNull();
+        assertThat(observedCompile.get()).isNull();
+        long snapshot = commitSourceRows();
+        commitSourceRows();
+        provisionExport("customer_features");
+        dispatch("MATERIALIZE FEATURE VIEW customer_features VERSION 1 SNAPSHOT '" + snapshot + "'");
+        assertPinnedPageCoverage(completed.get().rows().get(0).getString("job_id"), snapshot);
+        assertThat(observedCompile.get()).isNotNull();
         assertThat(observedCompile.get().observedPolicies().get("lake.raw.customers").rowFilter())
                 .hasValueSatisfying(filter -> assertThat(filter).contains("200"));
+    }
+
+    @Test
+    void changedDefinitionCannotBecomeThePublishedVersionOrAdvanceTheEpoch() throws Exception {
+        dispatch("CREATE FEATURE VIEW customer_features VERSION 1 AS '" + definition("customers") + "'");
+        dispatch("CREATE FEATURE VIEW customer_features VERSION 2 AS '"
+                + definition("customers").replace("v1", "v2") + "'");
+        try (var connection = dataSource.getConnection(); var update = connection.prepareStatement("""
+                UPDATE feature_view_versions SET definition_sha256=repeat('0',64)
+                WHERE tenant_id=? AND feature_view_name='customer_features' AND version=1
+                """)) {
+            update.setString(1, TENANT);
+            assertThat(update.executeUpdate()).isOne();
+        }
+        assertThatThrownBy(() -> dispatch("ALTER FEATURE VIEW customer_features PUBLISH VERSION 1"))
+                .hasMessageContaining("logical definition identity");
+        assertThatThrownBy(() -> dispatch("MATERIALIZE FEATURE VIEW customer_features VERSION 1 SNAPSHOT '41'"))
+                .hasMessageContaining("logical definition identity");
+        dispatch("ALTER FEATURE VIEW customer_features PUBLISH VERSION 2");
+        assertThat(completed.get().rows().get(0).getLong("publication_epoch")).isOne();
     }
 
     @Test
@@ -287,12 +310,7 @@ class FeatureViewSqlIntegrationTest {
     @Test
     void globalRelationFreezesTheProtectedDagExactPinnedPagesAndClosedConsumerBarrier() throws Exception {
         long snapshot = commitSourceRows();
-        var target = new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "sales", "global_limit");
-        var scope = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
-                new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "raw", "customers"),
-                Set.of("customer_id", "event_ts", "secret"), target);
-        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
-                dataSource, TENANT, USER.principal(), scope);
+        provisionExport("global_limit");
         dispatch("CREATE FEATURE VIEW global_limit VERSION 1 AS '"
                 + definition("customers").replace("FROM customers", "FROM customers ORDER BY customer_id DESC LIMIT 1")
                 + "'");
@@ -377,6 +395,15 @@ class FeatureViewSqlIntegrationTest {
         }
     }
 
+    private void provisionExport(String view) throws Exception {
+        var target = new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "sales", view);
+        var scope = org.pangrova.security.api.authorization.DeferredAuthorizationScope.raw(
+                new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "raw", "customers"),
+                Set.of("customer_id", "event_ts", "secret"), target);
+        org.pangrova.metadata.testinfra.GenerationAuthorityFixtures.provision(
+                dataSource, TENANT, USER.principal(), scope);
+    }
+
     private void assertPinnedPageCoverage(String jobId, long snapshot) throws Exception {
         var pinned = enumeratePinnedCoverage(snapshot);
         assertThat(pinned).isNotEmpty();
@@ -388,30 +415,26 @@ class FeatureViewSqlIntegrationTest {
             try (var rows = query.executeQuery()) {
                 while (rows.next()) ids.add(rows.getString(1));
             }
-            assertThat(ids).containsExactlyInAnyOrderElementsOf(pinned.stream().map(value -> value.dataObjectId()).toList());
+            assertThat(ids).containsExactlyInAnyOrderElementsOf(pinned);
             assertThat(ids).doesNotHaveDuplicates();
         }
     }
 
-    /** Independent component oracle with a real engine-issued, state-bound and explicitly closed lifetime. */
-    private List<org.pangrova.generation.api.page.GenerationSplit> enumeratePinnedCoverage(long snapshot) {
-        String queryId = "feature-coverage";
-        var state = new QueryStateMachine();
-        var authority = state.bindConnectorAuthority(taskTracker.openQueryIssuance(queryId));
-        var actor = SessionContextConverter.toConnectorSession(
-                session().withQueryId(queryId).withQueryAuthority(authority), "lake", "raw");
-        try {
-            authority.beginMetadata("lake", () -> metadata.catalogRegistry().getCatalog("lake").getMetadata(actor));
-            return new SnapshotGenerationSplitPlanner(metadata.catalogRegistry()).enumerate(
-                    new org.pangrova.connector.api.metadata.table.QualifiedTableName("lake", "raw", "customers"),
-                    Long.toString(snapshot), actor);
-        } finally {
-            state.tryTransition(QueryState.CANCELLED);
-            taskTracker.sealQueryIssuance(queryId);
-            authority.requireDrained();
-            authority.cleanupMetadata().requireSuccess();
-            taskTracker.retireQueryIssuance(queryId);
-            assertThat(authority.isClosed()).isTrue();
+    /** Direct SDK oracle, independent of the Coordinator split planner and its allocation. */
+    private List<String> enumeratePinnedCoverage(long snapshot) throws Exception {
+        var options = new org.apache.paimon.options.Options();
+        options.setString("warehouse", warehouse.toUri().toString());
+        try (var catalog = org.apache.paimon.catalog.CatalogFactory.createCatalog(
+                org.apache.paimon.catalog.CatalogContext.create(options))) {
+            var table = (org.apache.paimon.table.FileStoreTable) catalog.getTable(
+                    org.apache.paimon.catalog.Identifier.create("raw", "customers"));
+            var selected = table.snapshotManager().snapshot(snapshot);
+            var paths = new java.util.ArrayList<String>();
+            for (var split : table.newSnapshotReader().withSnapshot(selected).read().dataSplits()) {
+                var factory = table.store().pathFactory().createDataFilePathFactory(split.partition(), split.bucket());
+                for (var file : split.dataFiles()) paths.add(factory.toPath(file).toString());
+            }
+            return List.copyOf(paths);
         }
     }
 

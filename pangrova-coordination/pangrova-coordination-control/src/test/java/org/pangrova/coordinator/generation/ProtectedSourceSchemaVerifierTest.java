@@ -25,10 +25,11 @@ class ProtectedSourceSchemaVerifierTest {
         var connector = new GeneratedBuildTestConnectors.SnapshotConnector(Map.of(), token, () -> {});
         var catalog = new ConnectorCatalogHandle(new CatalogDescriptor(
                 "lake", CatalogType.CONNECTOR, "test", CatalogState.ACTIVE, Map.of(), "", Set.of()), connector);
-        var verifier = new ProtectedSourceSchemaVerifier(
-                new GeneratedBuildTestConnectors.FixedCatalogRegistry(catalog));
+        var session = session();
+        var metadata = catalog.getMetadata(session);
 
-        assertThatCode(() -> verifier.verify(SOURCE, token, session(), GeneratedProtectedInputFixtures.compiled()))
+        assertThatCode(() -> ProtectedSourceSchemaVerifier.selectCompatible(
+                SOURCE, token, session, metadata))
                 .doesNotThrowAnyException();
     }
 
@@ -37,10 +38,11 @@ class ProtectedSourceSchemaVerifierTest {
         var connector = new GeneratedBuildTestConnectors.SnapshotConnector(Map.of(), "41", () -> {});
         var catalog = new ConnectorCatalogHandle(new CatalogDescriptor(
                 "lake", CatalogType.CONNECTOR, "test", CatalogState.ACTIVE, Map.of(), "", Set.of()), connector);
-        var verifier = new ProtectedSourceSchemaVerifier(
-                new GeneratedBuildTestConnectors.FixedCatalogRegistry(catalog));
+        var session = session();
+        var metadata = catalog.getMetadata(session);
 
-        assertThatThrownBy(() -> verifier.verify(SOURCE, " ", session(), GeneratedProtectedInputFixtures.compiled()))
+        assertThatThrownBy(() -> ProtectedSourceSchemaVerifier.selectCompatible(
+                SOURCE, " ", session, metadata))
                 .hasMessageContaining("exact source snapshot token");
     }
 

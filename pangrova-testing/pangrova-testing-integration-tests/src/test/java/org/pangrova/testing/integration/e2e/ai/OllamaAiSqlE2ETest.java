@@ -338,6 +338,27 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
             assertThat(visible).hasSize(1);
             assertEmbedding(visible.get(0).get("embedding"), expected);
             assertThat(generatedPublicationReads() - queries).as("generated projection publication reads").isOne();
+
+            var initial = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                    stateStoreDataSource(), table, "embedding");
+            requirePublishedStatus(qualified, initial.snapshot());
+            executeDml("INSERT INTO " + qualified + " (id, content) VALUES (2, 'second committed value')");
+            await().atMost(Duration.ofMinutes(2)).pollInterval(Duration.ofMillis(250)).untilAsserted(() -> {
+                var next = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                        stateStoreDataSource(), table, "embedding", 2);
+                assertThat(next.snapshot()).isNotEqualTo(initial.snapshot());
+                assertThat(next.commitFingerprint()).isNotEqualTo(initial.commitFingerprint());
+            });
+            var next = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                    stateStoreDataSource(), table, "embedding", 2);
+            requirePublishedStatus(qualified, next.snapshot());
+            var rows = executeQuery("SELECT id, embedding FROM " + qualified + " ORDER BY id");
+            assertThat(rows).hasSize(2);
+            assertEmbedding(rows.get(0).get("embedding"), expected);
+            assertEmbedding(rows.get(1).get("embedding"), directEmbedding(DOCUMENT_PREFIX + "second committed value"));
+            assertThat(executeQuery("CANCEL BACKFILL ON " + qualified + " COLUMN embedding"))
+                    .singleElement().satisfies(row -> assertThat(row.getInt("cancelled_jobs")).isZero());
+            requirePublishedStatus(qualified, next.snapshot());
         } finally {
             executeDdl("DROP TABLE " + qualified);
         }
@@ -402,13 +423,24 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
         }
     }
 
+    private void requirePublishedStatus(String table, String snapshot) {
+        assertThat(executeQuery("SHOW BACKFILL STATUS ON " + table)).singleElement().satisfies(row -> {
+            assertThat(row.getString("column_name")).isEqualTo("embedding");
+            assertThat(row.getString("source_snapshot")).isEqualTo(snapshot);
+            assertThat(row.getString("state")).isEqualTo("PUBLISHED");
+            assertThat(row.getInt("completed_pages")).isPositive().isEqualTo(row.getInt("expected_pages"));
+        });
+    }
+
     private static long generatedPublicationReads() throws Exception {
         try (var connection = stateStoreDataSource().getConnection(); var statement = connection.createStatement();
                 var rows = statement.executeQuery("""
                         SELECT COALESCE(SUM(calls), 0) FROM public.pg_stat_statements
                         WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
                           AND toplevel
-                          AND query LIKE 'SELECT tenant_id,artifact_id,generation,source_id,source_snapshot,target_column%'
+                          AND query LIKE 'WITH scoped AS (%'
+                          AND query LIKE '%FROM artifact_build_dispatch_specs%'
+                          AND query LIKE '%FROM artifact_build_jobs%'
                           AND query LIKE '%FROM generated_value_generation_manifests%'
                         """)) {
             assertThat(rows.next()).isTrue();

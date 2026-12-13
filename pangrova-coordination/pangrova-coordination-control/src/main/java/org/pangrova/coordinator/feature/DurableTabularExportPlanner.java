@@ -34,6 +34,7 @@ import org.pangrova.common.exception.PangrovaException;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.generation.SnapshotGenerationSplitPlanner;
 import org.pangrova.coordinator.generation.ProtectedSourceSchemaVerifier;
+import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.coordinator.metadata.RetainedCatalogDeployment;
 
 import org.pangrova.planner.analysis.AuthorizedRelation;
@@ -87,7 +88,6 @@ final class DurableTabularExportPlanner {
 
     private final SnapshotGenerationSplitPlanner splitPlanner;
     private final String baseArtifactUri;
-    private final ProtectedSourceSchemaVerifier sourceSchemaVerifier;
     private final CatalogRegistry catalogs;
     private final CurrentStorageProfile profiles;
     private final long retainedComputeSourceReadBytesPerTask;
@@ -116,7 +116,6 @@ final class DurableTabularExportPlanner {
             throw new IllegalArgumentException("baseArtifactUri must not be blank");
         }
         this.baseArtifactUri = baseArtifactUri.replaceAll("/+$", "");
-        this.sourceSchemaVerifier = new ProtectedSourceSchemaVerifier(catalogRegistry);
         this.catalogs = Objects.requireNonNull(catalogRegistry);
         this.profiles = Objects.requireNonNull(profiles);
     }
@@ -159,11 +158,18 @@ final class DurableTabularExportPlanner {
             String sourceSnapshot,
             ConnectorSession connectorSession,
             String requestedBy,
-            AuthorizedRelation compiled) {
-        if (feature.kind() != CatalogExportKind.FEATURE_VIEW) {
-            throw validation("Training export requires exact retained inputs");
+            java.util.function.Function<ConnectorReadSelection, AuthorizedRelation> compile) {
+        if (feature.kind() != CatalogExportKind.FEATURE_VIEW
+                || !feature.tenantId().equals(connectorSession.getProperties().get("tenant_id"))
+                || !requestedBy.equals(connectorSession.getUser())) {
+            throw validation("Feature export requires its original authenticated source owner");
         }
-        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(), false, false);
+        var source = parseSource(feature.sourceTable());
+        var selected = splitPlanner.selectProtected(source, sourceSnapshot, connectorSession);
+        var compiled = compile.apply(selected.read());
+        ProtectedSourceSchemaVerifier.verifySelected(source, selected.read(), compiled);
+        return prepare(feature, sourceSnapshot, connectorSession, requestedBy, compiled, List.of(),
+                Optional.of(selected), false, false);
     }
 
     /** Restricted training path: callers must validate every retained owner before and after preparation. */
@@ -192,11 +198,12 @@ final class DurableTabularExportPlanner {
             throw validation("Training export primary differs from its canonical source vector");
         }
         return prepare(feature, primary.hold().source().snapshot(), primary.session(), requestedBy, compiled, members,
-                materializedVector, privateMaterialized);
+                Optional.empty(), materializedVector, privateMaterialized);
     }
 
     private Prepared prepare(ExportDefinition feature, String sourceSnapshot, ConnectorSession connectorSession,
             String requestedBy, AuthorizedRelation compiled, List<RetainedTrainingExportSources.Member> members,
+            Optional<SnapshotGenerationSplitPlanner.ProtectedSource> featureSource,
             boolean materializedVector, boolean privateMaterialized) {
         Objects.requireNonNull(feature, "feature must not be null");
         Objects.requireNonNull(connectorSession, "connectorSession must not be null");
@@ -218,7 +225,8 @@ final class DurableTabularExportPlanner {
         var storageScope = destination == null ? null : TrainingDatasetStorageAuthority.bindDeployment(
                 destination, baseArtifactUri + "/v2", privateMaterialized);
         if (materializedVector && !privateMaterialized) requirePublicMaterializedDestination(storageScope);
-        var sourcePlan = members.isEmpty() ? planFeatureSource(source, sourceSnapshot, connectorSession, compiled)
+        var sourcePlan = members.isEmpty() ? planFeatureSource(
+                source, sourceSnapshot, connectorSession, featureSource.orElseThrow())
                 : RetainedTrainingExportSources.plan(feature.tenantId(), requestedBy, compiled, members, splitPlanner);
         if (materializedVector && !privateMaterialized) {
             validatePublicMaterializedCompilation(compiled);
@@ -314,10 +322,9 @@ final class DurableTabularExportPlanner {
     }
 
     private RetainedTrainingExportSources.Selection planFeatureSource(QualifiedTableName source, String snapshot,
-            ConnectorSession session, AuthorizedRelation compiled) {
-        sourceSchemaVerifier.verify(source, snapshot, session, compiled);
+            ConnectorSession session, SnapshotGenerationSplitPlanner.ProtectedSource selected) {
         return RetainedTrainingExportSources.Selection.single(source, snapshot,
-                splitPlanner.enumerate(source, snapshot, session));
+                splitPlanner.enumerateSelected(source, snapshot, session, selected.read(), selected.deployment()));
     }
 
     static NamedStruct trainingOutputSchema(AuthorizedRelation compiled) {

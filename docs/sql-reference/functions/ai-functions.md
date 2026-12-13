@@ -863,19 +863,29 @@ CREATE TABLE products (
 
 ## Backfill Operations
 
-The parser reserves the following forms, but the current Coordinator does not dispatch them. Do not execute them as a backfill workflow or assume any status/result schema. Generated-value materialization is currently driven by the connector commit lifecycle described above.
+In ASYNC mode a committed write schedules generation for the declared
+columns. The Coordinator uses the original writer's authorization and the
+exact source snapshot when preparing the protected query. Each later commit
+has its own source snapshot and generation.
 
 ### ALTER TABLE BACKFILL COLUMN
 
-Reserved statement: `ALTER TABLE table_name BACKFILL COLUMN column_name` (with optional filter and batch/concurrency syntax).
+The parser recognizes this form. Manual job submission is unavailable.
 
 ### CANCEL BACKFILL
 
-Reserved statement: `CANCEL BACKFILL ON table_name COLUMN column_name`.
+`CANCEL BACKFILL ON table_name COLUMN column_name` requires ALTER permission
+and returns `cancelled_jobs`. It applies to cancellable jobs for the current
+tenant, principal and generated column. A completed publication remains
+visible and cancelling it returns zero.
 
 ### SHOW BACKFILL STATUS
 
-Reserved statement: `SHOW BACKFILL STATUS ON table_name`.
+`SHOW BACKFILL STATUS ON table_name` requires SELECT and unfiltered metadata
+access. Each row identifies the caller's current target generation by
+`column_name` and `source_snapshot` and reports `state`, `expected_pages`,
+`completed_pages` and `updated_at`. A completed page count alone does not
+prove publication. Check for `PUBLISHED` at the expected source snapshot.
 
 For current boundaries, see [Auto-Embedding](#auto-embedding-generated-columns) and [AI_EMBED](#ai_embed).
 

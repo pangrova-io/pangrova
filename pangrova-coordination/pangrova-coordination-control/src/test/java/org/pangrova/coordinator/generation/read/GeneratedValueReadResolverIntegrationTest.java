@@ -281,7 +281,10 @@ class GeneratedValueReadResolverIntegrationTest {
                 return store.findGenerationForDeclaration(tenant, source, target, snapshot, declaration);
             }
         };
-        var resolver = new GeneratedValueReadResolver(ModelAuthorityFixtures.artifacts().builds(dataSource), measured);
+        var resolver = new GeneratedValueReadResolver(ModelAuthorityFixtures.artifacts().builds(dataSource),
+                measured, job -> {
+                    throw new AssertionError("Unexpected generated publication");
+                }, registry);
         return new Fixture(catalog, table, registry, resolver, dataSource);
     }
 

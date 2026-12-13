@@ -26,14 +26,23 @@ Feature View definitions accept logical `source_query`, an exact
 schema, transform version, freshness target and lineage. Client execution plans
 (`source_plan_base64`, plan hashes or other executable payloads) are rejected.
 
+Use a positive signed 64-bit integer for `freshness_target_ms`. The lineage array
+must include the fully qualified source table. Entries must be unique, nonblank
+strings. Additional descriptions never authorize a read. The server rejects
+duplicate JSON keys and trailing values. PUBLISH checks the stored definition
+and its digest before advancing the publication epoch.
+
 CREATE and every MATERIALIZE compile the logical SQL through the same
 authenticated, query-scoped SQL compiler as ordinary queries. The source catalog
 and schema, not the Feature View's namespace, bind relative source names. Actual
 compiled output names/types must match the declared schema, entity keys and event
 column. Stored server plans are audit evidence only and are never replayed.
 
-MATERIALIZE accepts one canonical positive numeric snapshot. Historical connector
-metadata must match the actual server-compiled scan schema. Lance records each
+MATERIALIZE accepts one canonical positive numeric snapshot. The Coordinator
+binds the requested historical read before compiling the protected query and
+uses the same connector selection to plan the Worker splits. The selected
+declaration must match the compiled scan schema. A missing snapshot fails
+before job creation. Lance records each
 published version's typed handle and actual manifest SHA in the catalog CAS
 transaction, then uses Native exact-version checkout to verify physical schema
 and manifest SHA before exposing historical metadata or splits. Missing historical

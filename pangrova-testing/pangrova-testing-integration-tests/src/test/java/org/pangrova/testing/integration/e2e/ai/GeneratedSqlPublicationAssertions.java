@@ -24,6 +24,12 @@ final class GeneratedSqlPublicationAssertions {
     /** Each generated target must have its own actual publication while retaining the original commit identity. */
     static PublicationReceipt requireColumnPublished(DataSource dataSource, String table, String target)
             throws SQLException {
+        return requireColumnPublished(dataSource, table, target, 1);
+    }
+
+    /** The fixture commits one physical source object per row, each with its own independently fenced pair. */
+    static PublicationReceipt requireColumnPublished(DataSource dataSource, String table, String target,
+            int expectedRows) throws SQLException {
         PublicationReceipt receipt;
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT g.active_generation, g.active_source_snapshot, m.manifest_sha256,
@@ -50,11 +56,11 @@ final class GeneratedSqlPublicationAssertions {
                 assertThat(rows.getString(1)).isNotBlank();
                 assertThat(rows.getString(2)).isNotBlank();
                 assertThat(rows.getString(3)).matches("[0-9a-f]{64}");
-                assertThat(rows.getLong(4)).isGreaterThanOrEqualTo(2);
-                assertThat(rows.getLong(5)).isPositive();
+                assertThat(rows.getLong(4)).isEqualTo(2L * expectedRows);
+                assertThat(rows.getLong(5)).isEqualTo(expectedRows);
                 assertThat(rows.getLong(6)).isPositive();
                 assertThat(rows.getString(7)).isEqualTo("PUBLISHED");
-                assertThat(rows.getInt(8)).isPositive();
+                assertThat(rows.getInt(8)).isEqualTo(expectedRows);
                 assertThat(rows.getInt(9)).isEqualTo(rows.getInt(8));
                 assertThat(rows.getString(10)).matches("[0-9a-f]{64}");
                 assertThat(rows.getBoolean(11)).isTrue();
@@ -62,11 +68,12 @@ final class GeneratedSqlPublicationAssertions {
                 assertThat(rows.next()).as("Exactly one generation/event identity for this target and write").isFalse();
             }
         }
-        requireNativeOutputs(dataSource, table, target);
+        requireNativeOutputs(dataSource, table, target, expectedRows);
         return receipt;
     }
 
-    private static void requireNativeOutputs(DataSource dataSource, String table, String target) throws SQLException {
+    private static void requireNativeOutputs(DataSource dataSource, String table, String target, int expectedPages)
+            throws SQLException {
         try (var connection = dataSource.getConnection(); var statement = connection.prepareStatement("""
                 SELECT o.object_role,o.size_bytes,o.row_count,o.checksum_sha256,
                        p.report_bytes,p.report_sha256,p.execution_owner_token,
@@ -85,17 +92,20 @@ final class GeneratedSqlPublicationAssertions {
                 """)) {
             statement.setString(1, table);
             statement.setString(2, target);
-            var roles = new java.util.ArrayList<String>();
+            var roles = new java.util.HashMap<String, java.util.List<String>>();
             try (var rows = statement.executeQuery()) {
                 while (rows.next()) {
-                    roles.add(rows.getString(1));
+                    roles.computeIfAbsent(rows.getString("page_id"), ignored -> new java.util.ArrayList<>())
+                            .add(rows.getString(1));
                     assertThat(rows.getLong(2)).isPositive();
                     assertThat(rows.getLong(3)).isEqualTo(1);
                     assertThat(rows.getString(4)).matches("[0-9a-f]{64}");
                     requireFencedReport(rows);
                 }
             }
-            assertThat(roles).containsExactlyInAnyOrder("GENERATED_VALUES", "ROW_LOCATORS");
+            assertThat(roles).hasSize(expectedPages);
+            roles.values().forEach(pair -> assertThat(pair)
+                    .containsExactlyInAnyOrder("GENERATED_VALUES", "ROW_LOCATORS"));
         }
     }
 

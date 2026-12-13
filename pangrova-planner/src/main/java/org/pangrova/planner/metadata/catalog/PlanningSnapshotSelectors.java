@@ -61,11 +61,17 @@ public final class PlanningSnapshotSelectors {
             throw new IllegalArgumentException("Metadata-only deployment is outside the exact selected source vector");
         }
         var names = new java.util.HashSet<String>();
+        var versioned = new java.util.HashSet<String>();
         exact.forEach((table, selection) -> {
             String key = tableKey(table.catalog(), table.schema(), table.table());
             Long snapshot = snapshots.get(key);
-            if (table.table().indexOf('$') >= 0 || !names.add(key) || snapshot == null
-                    || selection.snapshotId().orElse(-1) != snapshot
+            // A physically owned empty read has no numeric version. Never synthesize a snapshot
+            // or allow an unowned empty declaration to stand in for an admitted table.
+            boolean empty = selection.state() == org.pangrova.connector.api.enums.ReadSnapshotState.EMPTY;
+            if (!empty) versioned.add(key);
+            boolean matches = empty ? snapshot == null && selection.physicalOwner().isPresent()
+                    : snapshot != null && selection.snapshotId().orElse(-1) == snapshot;
+            if (table.table().indexOf('$') >= 0 || !names.add(key) || !matches
                     || selection.handle().incrementalRange().isPresent()
                     || !selection.declaration().metadata().table().equals(
                             new SchemaTableName(table.schema(), table.table()))) {
@@ -79,7 +85,7 @@ public final class PlanningSnapshotSelectors {
                 throw new IllegalArgumentException("Metadata-only source lacks its exact physical deployment proof");
             }
         });
-        if (names.isEmpty() || !names.equals(snapshots.keySet())) {
+        if (names.isEmpty() || !versioned.equals(snapshots.keySet())) {
             throw new IllegalArgumentException("Exact selections must cover the complete source snapshot vector");
         }
         var bound = (SelectedSession) bind(session, snapshots);

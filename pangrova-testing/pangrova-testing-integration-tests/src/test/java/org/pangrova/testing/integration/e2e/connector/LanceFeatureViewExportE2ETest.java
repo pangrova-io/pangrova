@@ -103,6 +103,9 @@ class LanceFeatureViewExportE2ETest extends PangrovaE2ETestBase {
         executeDml("INSERT INTO " + source + " VALUES (4, TIMESTAMP '2025-01-04 00:00:00', 'newer')");
         configurePolicies(2, "'hidden'");
         String definition = definition(source);
+        String forged = definition.replace("\"lineage\":[\"" + source + "\"]", "\"lineage\":[\"other.raw.rows\"]");
+        assertThat(executeExpectingError("CREATE FEATURE VIEW " + view + " VERSION 1 AS '" + forged + "'"))
+                .contains("lineage");
         executeDdl("CREATE FEATURE VIEW " + view + " VERSION 1 AS '" + definition + "'");
         TypedRow first = executeQuery("MATERIALIZE FEATURE VIEW " + view + " VERSION 1 SNAPSHOT '" + snapshot + "'")
                 .get(0);

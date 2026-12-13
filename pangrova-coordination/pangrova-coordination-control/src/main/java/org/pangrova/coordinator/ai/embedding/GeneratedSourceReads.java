@@ -55,6 +55,11 @@ final class GeneratedSourceReads {
         var actor = new QuerySession(owner.queryId(), Map.of("catalog", table.catalog(), "schema", table.schema()),
                 new UserIdentity(session.getUser(), Set.of(), Map.of("tenant_id", tenant), Instant.EPOCH),
                 tenant, java.util.Optional.of(owner), traceContexts.capture());
+        if (selection.snapshotId().isPresent()) {
+            var key = org.pangrova.planner.metadata.catalog.PlanningSnapshotSelectors.tableKey(
+                    table.catalog(), table.schema(), table.table());
+            actor = actor.withSourceSnapshots(Map.of(key, selection.snapshotId().getAsLong()));
+        }
         var compiled = observe(compiler.compileSelected(sql, actor, table, selection), table, columns);
         if (compiled.relation().sources().get(0).readBinding().filter(selection::equals).isEmpty()) {
             throw new AuthorizationDeniedException("Generated compiler lost its original selected source");

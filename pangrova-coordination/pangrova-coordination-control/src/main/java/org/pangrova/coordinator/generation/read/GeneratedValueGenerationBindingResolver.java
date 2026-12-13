@@ -88,15 +88,21 @@ public final class GeneratedValueGenerationBindingResolver {
         return resolveRetainedTemplate(tenantId, sourceId, targetColumn, sourceSnapshot, splits, () -> {
             var physicalOwner = selected.physicalOwner().orElseThrow(() ->
                     new IllegalStateException("Generated read has no selected physical source owner"));
-            return new NativeSourceIdentity(
-                    selected.sourceIdentity(), physicalOwner.identity());
+            var catalog = splits.get(0).getCatalog();
+            if (splits.stream().anyMatch(split -> !catalog.equals(split.getCatalog()))) {
+                throw new IllegalStateException("Generated retained read spans different source deployments");
+            }
+            return new SourceProof(new NativeSourceIdentity(selected.sourceIdentity(), physicalOwner.identity()),
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(catalog.toByteArray()));
         }, executionId, declaration);
     }
+
+    record SourceProof(NativeSourceIdentity identity, String deploymentSha256) {}
 
     /** A format's extra proof is observed only for an existing immutable generated publication. */
     Optional<ResolvedRead> resolveRetainedTemplate(String tenantId, String sourceId, String targetColumn,
             String sourceSnapshot, List<DataSplit> splits,
-            Supplier<NativeSourceIdentity> sourceEvidence, String executionId, WriteDeclarationSnapshot declaration) {
+            Supplier<SourceProof> sourceEvidence, String executionId, WriteDeclarationSnapshot declaration) {
         var table = declaration.table();
         if (!declaration.hasGeneratedColumns() || !table.toString().equals(sourceId)) {
             throw new IllegalStateException("Generated read differs from its exact selected declaration");
@@ -106,18 +112,14 @@ public final class GeneratedValueGenerationBindingResolver {
         var reference = metadataStore.findGenerationForDeclaration(requireText(tenantId, "tenantId"),
                 sourceId, targetColumn, sourceSnapshot, requested).orElse(null);
         if (reference == null) return Optional.empty();
-        if (splits.isEmpty() || splits.stream().anyMatch(split -> !split.hasCatalog())) {
-            throw new IllegalStateException("Generated retained read has no exact source catalog deployment");
+        if (splits.isEmpty()) {
+            throw new IllegalStateException("Generated retained read has no source splits");
         }
-        var catalog = splits.get(0).getCatalog();
-        if (splits.stream().anyMatch(split -> !catalog.equals(split.getCatalog()))) {
-            throw new IllegalStateException("Generated retained read spans different source deployments");
-        }
+        var proof = sourceEvidence.get();
         var expected = org.pangrova.generation.api.dependency.GenerationDependencySet.nativeSourceSnapshot(
-                sourceId, sourceSnapshot, sourceEvidence.get());
-        String deploymentSha256 = org.pangrova.common.crypto.Sha256Digests.sha256Hex(catalog.toByteArray());
+                sourceId, sourceSnapshot, proof.identity());
         return resolve(reference, tenantId, sourceId, targetColumn, sourceSnapshot, splits, Optional.of(expected),
-                deploymentSha256, executionId, Optional.of(declaration));
+                proof.deploymentSha256(), executionId, Optional.of(declaration));
     }
 
     private Optional<ResolvedRead> resolve(GeneratedValueGenerationReference reference,

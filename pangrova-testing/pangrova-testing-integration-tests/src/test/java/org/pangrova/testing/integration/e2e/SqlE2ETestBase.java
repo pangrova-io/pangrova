@@ -2413,7 +2413,7 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 new org.pangrova.coordinator.generation.read.GeneratedValueReadResolver(
                         sharedArtifactBuildStore,
                         ModelAuthorityFixtures.artifacts().generatedPublications(stateStoreDataSource),
-                        SqlE2ETestBase::validateGeneratedReadSnapshot));
+                        SqlE2ETestBase::validateGeneratedReadSnapshot, metadataBootstrap.catalogRegistry()));
         var queryDispatcher = new QueryDispatcher(
                 deps, statementDispatcher, null, sharedWriteAuthoritySupplier);
         queryDispatcher.setWriteCommitTracker(writeCommitTracker);
@@ -2739,6 +2739,10 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 new org.pangrova.coordinator.query.execution.dispatch.task.branch.CreateTagTask(branchExecutor));
         tasks.put(org.pangrova.parser.api.ast.statement.DropTagStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.branch.DropTagTask(branchExecutor));
+        if (sharedGeneratedValueCoordinator != null && currentAccessControl != null) {
+            org.pangrova.coordinator.query.execution.dispatch.task.GeneratedValueBackfillTasks.register(
+                    tasks, sharedGeneratedValueCoordinator, currentAccessControl);
+        }
         var metadataFactory = new org.pangrova.coordinator.query.execution.dispatch.MetadataExecutionFactory(tasks);
         var fileSpaces = new org.pangrova.persistence.file.postgresql.space.JdbcFileSpaceRegistry(stateStoreDataSource);
         var fileAudit = new org.pangrova.coordinator.query.audit.FileSpaceAuditEmitter(event -> {});
