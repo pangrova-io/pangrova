@@ -1173,13 +1173,28 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
                 @Override public org.pangrova.connector.api.metadata.NativeDatasetScanPage page(
                         OptionalLong after, int pageSize, SplitPlanningBudget budget) {
-                    if (role.get().filter(qualified::equals).isEmpty()) {
-                        throw new IllegalStateException("Original OSS Dataset role is no longer active");
-                    }
-                    return scanQualifiedOssSelectedPartitions(
-                            session, table, owner, snapshot, after, pageSize, budget, qualified, selectedWorker);
+                    return withCurrentOssSelectedRole(role, qualified, () -> scanQualifiedOssSelectedPartitions(
+                            session, table, owner, snapshot, after, pageSize, budget, qualified, selectedWorker));
                 }
             });
+        }
+    }
+
+    /** A page from an in-flight scan cannot outlive the exact installed release that admitted it. */
+    static <T> T withCurrentOssSelectedRole(
+            Supplier<Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>> installed,
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification admitted, Supplier<T> scan) {
+        requireCurrentOssSelectedRole(installed, admitted);
+        T page = scan.get();
+        requireCurrentOssSelectedRole(installed, admitted);
+        return page;
+    }
+
+    private static void requireCurrentOssSelectedRole(
+            Supplier<Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>> installed,
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification admitted) {
+        if (installed.get().filter(admitted::equals).isEmpty()) {
+            throw new IllegalStateException("Original OSS Dataset role is no longer active");
         }
     }
 

@@ -17,6 +17,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.protocol.catalog.LanceOssBlobReadQualification;
+import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -44,6 +45,30 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class WorkerNativeDatasetOperationsTest {
+    @Test
+    void retainedOssMetadataDoesNotEscapeItsOriginalInstalledRelease() {
+        var cohorts = Set.of("LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64));
+        var original = new LanceOssSelectedReadQualification(cohorts, "b".repeat(64), "c".repeat(64));
+        var replacement = new LanceOssSelectedReadQualification(cohorts, "d".repeat(64), "c".repeat(64));
+        var installed = new AtomicReference<>(Optional.of(original));
+        assertThat(WorkerNativeDatasetControl.withCurrentOssSelectedRole(
+                installed::get, original, () -> "page")).isEqualTo("page");
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.withCurrentOssSelectedRole(
+                installed::get, original, () -> {
+                    installed.set(Optional.of(replacement));
+                    return "stale page";
+                })).hasMessageContaining("no longer active");
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.withCurrentOssSelectedRole(
+                installed::get, original, () -> {
+                    throw new AssertionError("Obsolete release must not issue a scan");
+                })).hasMessageContaining("no longer active");
+        assertThatThrownBy(() -> WorkerNativeDatasetControl.withCurrentOssSelectedRole(
+                installed::get, replacement, () -> {
+                    installed.set(Optional.empty());
+                    return "withdrawn page";
+                })).hasMessageContaining("no longer active");
+    }
+
     @Test
     void ordinaryScanDeadlineUsesTheRemainingStageTimeRatherThanASeparateRpcTimeout() {
         var budget = new org.pangrova.connector.api.metadata.SplitPlanningBudget(
