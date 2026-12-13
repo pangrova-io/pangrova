@@ -11,10 +11,12 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.UUID;
 
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.WHERE_KEY;
 import static org.pangrova.persistence.ai.postgresql.feature.JdbcTrainingDatasetLifecycleStore.bindKey;
+import static org.pangrova.persistence.jdbc.operation.JdbcOperations.canonicalInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.getInstant;
 import static org.pangrova.persistence.jdbc.operation.JdbcOperations.setInstant;
 
@@ -24,7 +26,30 @@ final class JdbcDatasetPhysicalManifestIntakes {
 
     private JdbcDatasetPhysicalManifestIntakes() {}
 
-    record Claim(Key key, String buildId, String logicalManifestSha256, String storageScopeSha256) {}
+    /** One sequential writer owns this token. Takeover keeps the build ID but advances the lease. */
+    static final class Claim {
+        private final Key key;
+        private final String buildId;
+        private final String logicalManifestSha256;
+        private final String storageScopeSha256;
+        private Instant leaseUntil;
+
+        private Claim(Version version, String buildId, String scope, Instant leaseUntil) {
+            key = version.definition().key();
+            this.buildId = buildId;
+            logicalManifestSha256 = version.snapshot().orElseThrow().manifestSha256();
+            storageScopeSha256 = scope;
+            this.leaseUntil = leaseUntil;
+        }
+
+        Key key() { return key; }
+        String buildId() { return buildId; }
+        String logicalManifestSha256() { return logicalManifestSha256; }
+        String storageScopeSha256() { return storageScopeSha256; }
+        Instant leaseUntil() { return leaseUntil; }
+    }
+
+    record Frozen(Claim claim, Progress progress) {}
 
     record Progress(int segments, int members, long retainedBytes) {
         static Progress empty() { return new Progress(0, 0, 0); }
@@ -52,7 +77,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
 
     /**
      * Avoid connector enumeration while this exact owner's previous private
-     * build exists. The original reaper alone owns its expiry and reclamation.
+     * build exists. Only explicit recovery may claim a frozen build.
      * Caller holds the existing lifecycle row lock; open still arbitrates
      * competing first seals after the connector enumeration.
      */
@@ -73,8 +98,7 @@ final class JdbcDatasetPhysicalManifestIntakes {
     /** Caller must lock and revalidate the exact published Dataset owner first. */
     static Claim open(Connection connection, Version version, String scope, Instant now) throws SQLException {
         var key = version.definition().key();
-        var claim = new Claim(key, UUID.randomUUID().toString(),
-                version.snapshot().orElseThrow().manifestSha256(), scope);
+        var claim = new Claim(version, UUID.randomUUID().toString(), scope, canonicalInstant(now.plus(LEASE)));
         try (var insert = connection.prepareStatement("""
                 INSERT INTO dataset_physical_manifest_intakes(tenant_id,catalog_name,schema_name,dataset_name,
                     version,build_id,logical_manifest_sha256,storage_scope_sha256,lease_until)
@@ -84,12 +108,39 @@ final class JdbcDatasetPhysicalManifestIntakes {
             insert.setString(index++, claim.buildId());
             insert.setString(index++, claim.logicalManifestSha256());
             insert.setString(index++, scope);
-            setInstant(insert, index, now.plus(LEASE));
+            setInstant(insert, index, claim.leaseUntil());
             if (insert.executeUpdate() != 1) {
                 throw pendingIntake();
             }
         }
         return claim;
+    }
+
+    /** Owner lock first. Whichever locks the intake first wins between recovery and reclamation. */
+    static Optional<Frozen> resume(Connection connection, Version version, String scope, Instant now)
+            throws SQLException {
+        try (var select = connection.prepareStatement("""
+                SELECT build_id,logical_manifest_sha256,storage_scope_sha256,lease_until,
+                    frozen,segment_count,member_count,retained_bytes,reclaiming
+                FROM dataset_physical_manifest_intakes
+                """ + WHERE_KEY + " FOR UPDATE")) {
+            bindKey(select, version.definition().key(), 1);
+            try (var row = select.executeQuery()) {
+                if (!row.next()) return Optional.empty();
+                var claim = new Claim(version, row.getString("build_id"), scope, getInstant(row, "lease_until"));
+                if (row.getBoolean("reclaiming") || !row.getBoolean("frozen") || claim.leaseUntil().isAfter(now)) {
+                    throw pendingIntake();
+                }
+                if (!claim.logicalManifestSha256().equals(row.getString("logical_manifest_sha256"))
+                        || !scope.equals(row.getString("storage_scope_sha256"))) {
+                    throw new IllegalStateException("Frozen Dataset intake differs from its retained publication");
+                }
+                var progress = new Progress(row.getInt("segment_count"), row.getInt("member_count"),
+                        row.getLong("retained_bytes"));
+                update(connection, claim, progress, true, now);
+                return Optional.of(new Frozen(claim, progress));
+            }
+        }
     }
 
     /** Requires the same live immutable version and build, and an exact expected progress vector. */
@@ -197,7 +248,8 @@ final class JdbcDatasetPhysicalManifestIntakes {
                 """ + WHERE_KEY + " AND build_id=? FOR UPDATE")) {
             select.setString(bindKey(select, claim.key(), 1), claim.buildId());
             try (var row = select.executeQuery()) {
-                if (!row.next() || row.getBoolean("reclaiming") || !getInstant(row, "lease_until").isAfter(now)
+                if (!row.next() || row.getBoolean("reclaiming") || !claim.leaseUntil().isAfter(now)
+                        || !claim.leaseUntil().equals(getInstant(row, "lease_until"))
                         || !claim.logicalManifestSha256().equals(row.getString("logical_manifest_sha256"))
                         || !claim.storageScopeSha256().equals(row.getString("storage_scope_sha256"))
                         || row.getBoolean("frozen") != frozen
@@ -211,17 +263,22 @@ final class JdbcDatasetPhysicalManifestIntakes {
 
     private static void update(Connection connection, Claim claim, Progress progress, boolean frozen, Instant now)
             throws SQLException {
+        Instant until = canonicalInstant(now.plus(LEASE));
+        if (until.isBefore(claim.leaseUntil())) until = claim.leaseUntil();
         try (var update = connection.prepareStatement("""
                 UPDATE dataset_physical_manifest_intakes
-                SET segment_count=?,member_count=?,retained_bytes=?,frozen=?,lease_until=? WHERE build_id=?
+                SET segment_count=?,member_count=?,retained_bytes=?,frozen=?,lease_until=?
+                WHERE build_id=? AND lease_until=? AND NOT reclaiming
                 """)) {
             update.setInt(1, progress.segments());
             update.setInt(2, progress.members());
             update.setLong(3, progress.retainedBytes());
             update.setBoolean(4, frozen);
-            setInstant(update, 5, now.plus(LEASE));
+            setInstant(update, 5, until);
             update.setString(6, claim.buildId());
+            setInstant(update, 7, claim.leaseUntil());
             if (update.executeUpdate() != 1) throw new IllegalStateException("Physical Dataset intake lost its build");
+            claim.leaseUntil = until;
         }
     }
 

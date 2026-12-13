@@ -29,6 +29,8 @@ public final class TrainingDatasetRetentionMaintenance {
     private static final int VERSION_LIMIT = 32;
     private static final int PAGE_SIZE = 4;
     private static final int METADATA_RECLAIM_LIMIT = 16;
+    // Let a new authorized reader resume a frozen intake before routine cleanup can take its lock.
+    private static final Duration INTAKE_RECOVERY_WINDOW = Duration.ofMinutes(1);
     private static final long METADATA_RECLAIM_NANOS = Duration.ofMillis(250).toNanos();
     private static final long VERSION_RECLAIM_NANOS = Duration.ofMillis(250).toNanos();
     private static final long RETRY_BACKOFF_SECONDS = 900;
@@ -141,7 +143,8 @@ public final class TrainingDatasetRetentionMaintenance {
             preferIntake = !intake;
             try {
                 if (intake) {
-                    intakePending = lifecycle.reclaimExpiredPhysicalManifestIntakes(1, now) > 0;
+                    intakePending = lifecycle.reclaimExpiredPhysicalManifestIntakes(
+                            1, now.minus(INTAKE_RECOVERY_WINDOW)) > 0;
                 } else {
                     retiredPending = lifecycle.reclaimRetiredPhysicalManifests(1) > 0;
                 }

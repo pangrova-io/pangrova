@@ -114,6 +114,10 @@ public final class DatasetPhysicalManifest {
         Header sealMembers(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 String storageScopeSha256, Members members, java.time.Clock clock);
 
+        /** Continue an expired frozen build under the same retained owner before any new source visit. */
+        Optional<Header> resumePrepared(TrainingDatasetLifecycleStore.Key key,
+                TrainingDatasetLifecycleStore.Intent intent, String storageScopeSha256, java.time.Clock clock);
+
         Optional<Header> find(TrainingDatasetLifecycleStore.Key key, TrainingDatasetLifecycleStore.Intent intent,
                 java.time.Instant now);
 

@@ -160,10 +160,13 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             assertThat(version.columns()).containsExactly("event_id", "source_record_sha256");
             assertThat(datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout))
                     .isEqualTo(version);
+            var committedPage = interruptFirstPublication(processes, api, path, version.manifestSha256());
             var draft = new java.io.ByteArrayOutputStream();
             var candidate = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
                     java.nio.channels.Channels.newChannel(draft), timeout);
             assertThat(candidate.rowCount()).isOne();
+            assertThat(physicalPage(processes, version.manifestSha256(), "SEALED")).isEqualTo(committedPage);
+            assertThat(candidate.checkpoint().planSha256()).isEqualTo(committedPage.plan());
             assertThat(candidate.checkpoint().exhausted()).isTrue();
             assertThat(candidate.checkpoint().confirmedPosition()).isEqualTo(-1);
             verifyFrozenRows(draft.toByteArray(), wal.eventId());
@@ -182,6 +185,70 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
                     .info("Frozen event execution={} wal={} manifest={} plan={} member={}", original.execution(),
                             wal.sha256(), version.manifestSha256(), replay.planSha256(), replay.memberId());
+        }
+    }
+
+    private record CommittedPage(String plan, String digest, String transaction) {}
+
+    /** Fail just the visibility transaction in the isolated database, leaving the real page committed. */
+    private static CommittedPage interruptFirstPublication(IndependentLocalProcesses processes,
+            IndependentDatasetSnapshotE2ETest.Api api, String path, String manifest) throws Exception {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.createStatement()) {
+            statement.execute("""
+                    CREATE FUNCTION interrupt_history_seal() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN
+                        RAISE EXCEPTION 'Injected failure after history page commit';
+                    END; $$
+                    """);
+            statement.execute("""
+                    CREATE TRIGGER interrupt_history_seal BEFORE UPDATE ON dataset_physical_split_manifests
+                    FOR EACH ROW WHEN (OLD.dataset_name='orders_frozen' AND OLD.publication_state='PREPARING'
+                        AND NEW.publication_state='SEALED') EXECUTE FUNCTION interrupt_history_seal()
+                    """);
+            try {
+                var request = org.pangrova.common.json.JsonMapperFactory.shared().createObjectNode()
+                        .put("manifestSha256", manifest).putNull("checkpointToken");
+                var failed = api.request("POST", path + "/open-stage", request);
+                assertThat(failed.statusCode()).as(failed.body()).isIn(409, 500);
+            } finally {
+                statement.execute("DROP TRIGGER interrupt_history_seal ON dataset_physical_split_manifests");
+                statement.execute("DROP FUNCTION interrupt_history_seal()");
+            }
+            var page = physicalPage(processes, manifest, "PREPARING");
+            // Advance only the abandoned lease. No progress, payload or publication state is injected.
+            try (var expire = connection.prepareStatement("""
+                    UPDATE dataset_physical_manifest_intakes SET lease_until=clock_timestamp()-interval '1 second'
+                    WHERE dataset_name='orders_frozen' AND logical_manifest_sha256=? AND frozen AND NOT reclaiming
+                        AND prepared_page_count=1 AND prepared_member_count=member_count
+                    """)) {
+                expire.setString(1, manifest);
+                assertThat(expire.executeUpdate()).isOne();
+            }
+            org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
+                    .info("Interrupted history seal plan={} page={} xmin={}", page.plan(), page.digest(),
+                            page.transaction());
+            return page;
+        }
+    }
+
+    private static CommittedPage physicalPage(IndependentLocalProcesses processes, String manifest, String state)
+            throws java.sql.SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT p.plan_sha256,p.page_sha256,p.xmin::text,m.publication_state
+                        FROM dataset_physical_split_pages p JOIN dataset_physical_split_manifests m
+                        USING (tenant_id,catalog_name,schema_name,dataset_name,version,plan_sha256)
+                        WHERE dataset_name='orders_frozen' AND logical_manifest_sha256=?
+                        """)) {
+            statement.setString(1, manifest);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(4)).isEqualTo(state);
+                var page = new CommittedPage(rows.getString(1), rows.getString(2), rows.getString(3));
+                assertThat(rows.next()).isFalse();
+                return page;
+            }
         }
     }
 

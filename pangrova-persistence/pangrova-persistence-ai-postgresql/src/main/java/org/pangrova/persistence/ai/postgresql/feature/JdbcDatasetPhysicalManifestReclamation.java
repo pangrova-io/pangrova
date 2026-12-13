@@ -17,8 +17,10 @@ final class JdbcDatasetPhysicalManifestReclamation {
 
     static void discard(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim) throws SQLException {
         try (var mark = connection.prepareStatement("UPDATE dataset_physical_manifest_intakes SET reclaiming=TRUE"
-                + WHERE_KEY + " AND build_id=?")) {
-            mark.setString(bindKey(mark, claim.key(), 1), claim.buildId());
+                + WHERE_KEY + " AND build_id=? AND lease_until=? AND NOT reclaiming")) {
+            int index = bindKey(mark, claim.key(), 1);
+            mark.setString(index++, claim.buildId());
+            setInstant(mark, index, claim.leaseUntil());
             if (mark.executeUpdate() == 0) return;
         }
         drainStep(connection, claim.buildId());

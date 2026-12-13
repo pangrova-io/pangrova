@@ -227,6 +227,7 @@ class DatasetPhysicalSplitPlanTest {
         var clock = java.time.Clock.fixed(now, java.time.ZoneOffset.UTC);
         var readPages = new AtomicInteger();
         var pointReads = new AtomicInteger();
+        var prepared = new AtomicReference<DatasetPhysicalManifest.Header>();
         var storedHeader = new AtomicReference<DatasetPhysicalManifest.Header>();
         var storedPages = new ArrayList<DatasetPhysicalManifest.Page>();
         var files = new ArrayList<DataSplit>();
@@ -245,6 +246,17 @@ class DatasetPhysicalSplitPlanTest {
                 pages.visit(storedPages::add);
                 storedHeader.set(header);
                 return header;
+            }
+
+            @Override
+            public Optional<DatasetPhysicalManifest.Header> resumePrepared(TrainingDatasetLifecycleStore.Key requested,
+                    TrainingDatasetLifecycleStore.Intent owner, String scope, java.time.Clock lifecycleClock) {
+                assertThat(requested).isEqualTo(key);
+                assertThat(owner).isEqualTo(intent);
+                assertThat(scope).isEqualTo(route.revisionScopeSha256());
+                var pending = Optional.ofNullable(prepared.getAndSet(null));
+                pending.ifPresent(storedHeader::set);
+                return pending;
             }
 
             @Override
@@ -325,6 +337,11 @@ class DatasetPhysicalSplitPlanTest {
         assertThatThrownBy(() -> DatasetPhysicalSplitManifest.open(
                 context(), route, store, key, intent, clock, priorPlan, inventory))
                 .isInstanceOf(IllegalStateException.class).hasMessage("Checkpoint belongs to another Dataset plan");
+        prepared.set(storedHeader.getAndSet(null));
+        var resumed = DatasetPhysicalSplitManifest.open(context(), route, store, key, intent, clock,
+                Optional.empty(), ignored -> { throw new AssertionError("Unexpected re-enumeration"); });
+        assertThat(resumed.sha256()).isEqualTo(original.sha256());
+        assertThat(prepared.get()).isNull();
         var reopened = DatasetPhysicalSplitManifest.open(context(), route, store, key, intent, clock,
                 Optional.of(first.sha256()), inventory);
         assertThat(enumerations.get()).isEqualTo(1);

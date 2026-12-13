@@ -327,6 +327,12 @@ class RealtimeHistoryTaskShapeTest {
         }
 
         @Override
+        public Optional<DatasetPhysicalManifest.Header> resumePrepared(Key key, Intent intent,
+                String scope, Clock clock) {
+            throw new AssertionError("A checkpoint must only read a sealed manifest");
+        }
+
+        @Override
         public DatasetPhysicalManifest.Header sealMembers(Key requested, Intent owner, String scope,
                 DatasetPhysicalManifest.Members enumerate, Clock clock) {
             throw new AssertionError("A history checkpoint cannot begin source observation");

@@ -53,7 +53,9 @@ final class JdbcDatasetPhysicalManifestSeal {
         var header = new DatasetPhysicalManifest.Header(
                 digest(connection, identity, claim.buildId(), progress, vector), identity.logicalManifestSha256(),
                 identity.storageScopeSha256(), progress.members());
-        JdbcDatasetPhysicalManifests.prepareHeader(connection, claim, header);
+        if (!JdbcDatasetPhysicalManifests.hasPreparedHeader(connection, claim, header)) {
+            JdbcDatasetPhysicalManifests.prepareHeader(connection, claim, header);
+        }
         JdbcDatasetPhysicalManifestIntakes.renewFrozen(connection, claim, progress, clock.instant());
         return new Preparation(header, false);
     }

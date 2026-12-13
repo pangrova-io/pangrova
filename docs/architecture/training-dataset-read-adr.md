@@ -393,10 +393,20 @@ than requiring a second public cursor API. Their configuration remains
 disabled by default; ordinary Dataset capability metadata remains unchanged.
 
 V253 binds descriptor pages and their immutable manifest header to the original
-published scalar Dataset row, logical manifest and durable source owner. Page
-insertions and the complete header seal commit in one lifecycle transaction:
-no incomplete preparation becomes visible. A deferred count/ordinal/keyset
-chain check backs the Java canonical descriptor and digest verification.
+published scalar Dataset row, logical manifest and durable source owner.
+Streamed discovery freezes verified members before committing bounded pages
+under a private PREPARING header. Only the final SEALED transition makes the
+pages readable. A reader without a checkpoint can resume an expired frozen
+build for the same authorized publication and storage scope. The coordinator
+recomputes the ordered digest, checks the prepared header and continues after
+the last committed member without enumerating the source again. The lease
+timestamp fences stale writes and cleanup even when the build ID is unchanged.
+
+The writer lease lasts five minutes after renewal. Routine cleanup gives
+expired intakes one additional minute before claiming them. A live writer,
+an incomplete member inventory or cleanup already in progress blocks takeover.
+After cleanup drains an abandoned build, discovery can start again. Requests
+carrying a checkpoint always require the original SEALED root.
 Reopened pages use the exact sealed plan digest and previous member identity
 under the existing lifecycle lock and authorization. No provider HEAD,
 secondary retention authority or new read lease is introduced. Metadata remains

@@ -160,7 +160,10 @@ class TrainingDatasetRetentionMaintenanceTest {
                     new Class<?>[]{TrainingDatasetLifecycleStore.class},
                     (proxy, method, args) -> switch (method.getName()) {
                         case "retentionCandidates" -> List.copyOf(due);
-                        case "reclaimExpiredPhysicalManifestIntakes" -> reclaimIntake();
+                        case "reclaimExpiredPhysicalManifestIntakes" -> {
+                            assertEquals(NOW.minusSeconds(60), args[1]);
+                            yield reclaimIntake();
+                        }
                         case "reclaimRetiredPhysicalManifests" -> reclaimRetired();
                         case "retire" -> retire((Key) args[0]);
                         case "claimSourceReleases", "artifactReclaimCandidates" -> List.of();

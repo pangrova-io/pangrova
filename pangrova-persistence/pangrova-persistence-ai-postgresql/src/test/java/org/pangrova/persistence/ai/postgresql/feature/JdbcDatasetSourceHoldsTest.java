@@ -480,6 +480,11 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     }
 
     @Test
+    void resumesCommittedPagesWithoutRewritingTheFrozenInventory() throws Exception {
+        verifyStreamedPhysicalManifest(MigratedPostgres.create(), 513, 128, false, true);
+    }
+
+    @Test
     void streamedFirstSealUsesRetainedBytesRatherThanOnlyMemberCount() throws Exception {
         verifyStreamedPhysicalManifest(MigratedPostgres.create(), 129, 9000);
     }
@@ -502,18 +507,23 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
 
     static void verifyStreamedPhysicalManifest(DataSource db, int memberCount, int payloadBytes,
             boolean racingReader) throws Exception {
+        verifyStreamedPhysicalManifest(db, memberCount, payloadBytes, racingReader, false);
+    }
+
+    private static void verifyStreamedPhysicalManifest(DataSource db, int memberCount, int payloadBytes,
+            boolean racingReader, boolean resume) throws Exception {
         var config = new com.zaxxer.hikari.HikariConfig();
         config.setDataSource(db);
         config.setMaximumPoolSize(1);
         config.setMinimumIdle(0);
         config.setConnectionTimeout(1000);
         try (var pool = new com.zaxxer.hikari.HikariDataSource(config)) {
-            verifyStreamedPhysicalManifestWithPool(pool, memberCount, payloadBytes, racingReader);
+            verifyStreamedPhysicalManifestWithPool(pool, memberCount, payloadBytes, racingReader, resume);
         }
     }
 
     private static void verifyStreamedPhysicalManifestWithPool(com.zaxxer.hikari.HikariDataSource db,
-            int memberCount, int payloadBytes, boolean racingReader) throws Exception {
+            int memberCount, int payloadBytes, boolean racingReader, boolean resume) throws Exception {
         var key = new Key(new TrainingDatasetId("tenant-a", "lake", "ml", "streamed_manifest"), 89);
         String root = "s3://bucket/table";
         var catalog = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder()
@@ -568,7 +578,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         // Simulate a coordinator that stopped after committing an independent intake segment.
         var resumedAt = NOW.plusSeconds(301);
         String abandonedDigest = verifyAbandonedPhysicalIntake(
-                db, store, key, definition, intent, storageScope, member, resumedAt);
+                db, store, key, definition, intent, storageScope, member, resumedAt, resume);
         var resumedClock = java.time.Clock.fixed(resumedAt, java.time.ZoneOffset.UTC);
 
         // Independent expectation retains only digests, not the canonical descriptor payloads.
@@ -607,7 +617,8 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         long before = memory.getHeapMemoryUsage().getUsed();
         var sampled = new java.util.concurrent.atomic.AtomicLong(before);
         var emitted = new AtomicInteger();
-        var header = store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
+        var header = resume ? store(db).physicalManifests().resumePrepared(key, intent, storageScope, resumedClock)
+                .orElseThrow() : store.physicalManifests().sealMembers(key, intent, storageScope, visitor -> {
             // A connector performs its own ordinary catalogue lookup during split enumeration.
             // With one available connection, the old inside-transaction callback could not do so.
             assertThat(db.getHikariPoolMXBean().getActiveConnections()).isZero();
@@ -638,7 +649,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
                 if ((index & 63) == 0) sampled.accumulateAndGet(memory.getHeapMemoryUsage().getUsed(), Math::max);
             }
         }, resumedClock);
-        assertThat(emitted.get()).isEqualTo(memberCount);
+        assertThat(emitted.get()).isEqualTo(resume ? 0 : memberCount);
         assertThat(header.memberCount()).isEqualTo(memberCount);
         assertThat(header.planSha256()).isEqualTo(java.util.HexFormat.of().formatHex(plan.digest()));
         if (memberCount == 513) {
@@ -737,7 +748,7 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
     private static String verifyAbandonedPhysicalIntake(DataSource db, JdbcTrainingDatasetLifecycleStore store,
             Key key, Definition definition, Intent intent, String scope,
             java.util.function.IntFunction<org.pangrova.ai.control.feature.DatasetPhysicalManifest.Member> member,
-            Instant resumedAt) throws SQLException {
+            Instant resumedAt, boolean resume) throws SQLException {
         var version = store.find(key).orElseThrow();
         var manifestVerifier = new org.pangrova.ai.control.feature.DatasetPhysicalManifest.MemberVerifier(
                 version, scope);
@@ -822,7 +833,36 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, scope, repeat, recoveryClock))
                 .hasMessageContaining("awaiting cleanup");
         assertThat(redundantVisits.get()).isZero();
+        assertThatThrownBy(() -> store.resumePrepared(key, intent, scope, clock))
+                .hasMessageContaining("already active");
+        assertThatThrownBy(() -> store.resumePrepared(key, intent, "a".repeat(64), recoveryClock))
+                .hasMessageContaining("differs from its retained publication");
         var beforeReclaim = privateInventory(db);
+        if (resume) {
+            // Hold the replacement lease inside a rollback-only transaction to exercise the stale writer
+            // with its original clock, then let an independent store perform the real takeover.
+            try (var connection = db.getConnection()) {
+                connection.setAutoCommit(false);
+                try {
+                    var replacement = JdbcDatasetPhysicalManifestIntakes.resume(
+                            connection, version, scope, resumedAt).orElseThrow();
+                    assertThat(replacement.claim().buildId()).isEqualTo(claim.buildId());
+                    assertThat(replacement.progress()).isEqualTo(progress);
+                    assertThatThrownBy(() -> JdbcDatasetPhysicalManifestSeal.writeNextPage(
+                            connection, claim, progress, preparation.header(), clock))
+                            .hasMessageContaining("lost its frozen build");
+                    JdbcDatasetPhysicalManifestIntakes.discard(connection, claim);
+                    JdbcDatasetPhysicalManifestIntakes.requireFrozen(
+                            connection, replacement.claim(), progress, resumedAt);
+                    assertThat(JdbcDatasetPhysicalManifestIntakes.pageProgress(connection,
+                            replacement.claim()).pages()).isEqualTo(2);
+                } finally {
+                    connection.rollback();
+                }
+            }
+            assertThat(privateInventory(db)).isEqualTo(beforeReclaim);
+            return preparation.header().planSha256();
+        }
         assertThat(store.reclaimExpiredPhysicalManifestIntakes(1, resumedAt)).isOne();
         var afterReclaim = privateInventory(db);
         assertThat(afterReclaim.members()).isPositive();
@@ -830,6 +870,8 @@ class JdbcDatasetSourceHoldsTest extends ContainerTestBase {
         assertThat(beforeReclaim.bytes() - afterReclaim.bytes()).isBetween(1L, 1024L * 1024);
         assertThat(beforeReclaim.pages() - afterReclaim.pages()).isOne();
         assertThat(afterReclaim.reclaiming()).isTrue();
+        assertThatThrownBy(() -> store.resumePrepared(key, intent, scope, recoveryClock))
+                .hasMessageContaining("awaiting cleanup");
         assertThatThrownBy(() -> store.physicalManifests().sealMembers(key, intent, scope, repeat, recoveryClock))
                 .hasMessageContaining("awaiting cleanup");
         assertThat(redundantVisits.get()).isZero();

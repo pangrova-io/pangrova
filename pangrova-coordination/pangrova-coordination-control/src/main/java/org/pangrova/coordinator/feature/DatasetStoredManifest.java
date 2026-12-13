@@ -88,7 +88,8 @@ final class DatasetStoredManifest<T> {
             TrainingDatasetLifecycleStore.Intent intent, Clock clock,
             DatasetPhysicalManifest.Members enumerate, Decoder<T> decoder) {
         var header = store.find(key, intent, clock.instant()).orElseGet(() -> {
-            var sealed = store.sealMembers(key, intent, storageScope, enumerate, clock);
+            var sealed = store.resumePrepared(key, intent, storageScope, clock)
+                    .orElseGet(() -> store.sealMembers(key, intent, storageScope, enumerate, clock));
             var reopened = store.find(key, intent, clock.instant()).orElseThrow();
             if (!sealed.equals(reopened)) {
                 throw new IllegalStateException("Persisted physical Dataset header differs from its seal");

@@ -402,11 +402,15 @@ public final class JdbcTrainingDatasetLifecycleStore
         @Override
         public DatasetPhysicalManifest.Header sealMembers(Key key, Intent intent, String scope,
                 DatasetPhysicalManifest.Members members, java.time.Clock clock) {
-            if (!vector.sha256().equals(scope)) {
-                throw new IllegalArgumentException("Vector manifest scope differs from its source commitment");
-            }
             return JdbcTrainingDatasetLifecycleStore.this.sealMembers(
                     key, intent, scope, members, clock, Optional.of(vector));
+        }
+
+        @Override
+        public Optional<DatasetPhysicalManifest.Header> resumePrepared(Key key, Intent intent, String scope,
+                java.time.Clock clock) {
+            return JdbcTrainingDatasetLifecycleStore.this.resumePrepared(
+                    key, intent, scope, clock, Optional.of(vector));
         }
 
         @Override
@@ -449,6 +453,56 @@ public final class JdbcTrainingDatasetLifecycleStore
         return sealMembers(key, intent, storageScopeSha256, members, clock, Optional.empty());
     }
 
+    @Override
+    public Optional<DatasetPhysicalManifest.Header> resumePrepared(Key key, Intent intent, String scope,
+            java.time.Clock clock) {
+        return resumePrepared(key, intent, scope, clock, Optional.empty());
+    }
+
+    private Optional<DatasetPhysicalManifest.Header> resumePrepared(Key key, Intent intent, String scope,
+            java.time.Clock clock, Optional<DatasetPhysicalSourceVector> vector) {
+        var reservation = transaction(connection -> {
+            var version = requirePhysicalManifestOwner(
+                    connection, key, intent, clock.instant(), TrainingReadLock.UPDATE, vector);
+            requirePhysicalScope(connection, version, scope, vector);
+            // A competing writer may have published since discovery. Its private cleanup can still be pending.
+            var sealed = sealedPhysicalHeader(connection, version, scope, vector);
+            if (sealed.isPresent()) {
+                return new PhysicalRecovery(version, sealed, Optional.empty());
+            }
+            return new PhysicalRecovery(version, Optional.empty(),
+                    JdbcDatasetPhysicalManifestIntakes.resume(connection, version, scope, clock.instant()));
+        });
+        return reservation.sealed().or(() -> reservation.frozen().map(frozen ->
+                finishPhysicalManifest(key, intent, clock, reservation.version(), frozen, vector)));
+    }
+
+    private record PhysicalRecovery(Version version, Optional<DatasetPhysicalManifest.Header> sealed,
+            Optional<JdbcDatasetPhysicalManifestIntakes.Frozen> frozen) {}
+
+    private static Optional<DatasetPhysicalManifest.Header> sealedPhysicalHeader(Connection connection,
+            Version version, String scope, Optional<DatasetPhysicalSourceVector> vector) throws SQLException {
+        var sealed = JdbcDatasetPhysicalManifests.find(connection, version.definition().key())
+                .map(header -> requirePhysicalHeader(version, header, vector));
+        if (sealed.isPresent() && !Sha256Digests.equalSha256(sealed.orElseThrow().storageScopeSha256(), scope)) {
+            throw new IllegalStateException("Physical Dataset manifest differs from its existing immutable seal");
+        }
+        return sealed;
+    }
+
+    private static Optional<HistoryOwner> requirePhysicalScope(Connection connection, Version version, String scope,
+            Optional<DatasetPhysicalSourceVector> vector) throws SQLException {
+        if (vector.isPresent() && !vector.orElseThrow().sha256().equals(scope)) {
+            throw new IllegalArgumentException("Vector manifest scope differs from its source commitment");
+        }
+        var history = historyOwner(connection, version);
+        if (history.isPresent() && (vector.isPresent()
+                || !Sha256Digests.equalSha256(history.orElseThrow().selector().exactScopeSha256(), scope))) {
+            throw new IllegalStateException("Retained event manifest differs from its original scope");
+        }
+        return history;
+    }
+
     private DatasetPhysicalManifest.Header sealMembers(Key key, Intent intent, String storageScopeSha256,
             DatasetPhysicalManifest.Members members, java.time.Clock clock,
             Optional<DatasetPhysicalSourceVector> vector) {
@@ -457,15 +511,9 @@ public final class JdbcTrainingDatasetLifecycleStore
         var selection = transaction(connection -> {
             var version = requirePhysicalManifestOwner(
                     connection, key, intent, clock.instant(), TrainingReadLock.UPDATE, vector);
-            var history = historyOwner(connection, version);
-            if (history.isPresent() && (vector.isPresent()
-                    || !Sha256Digests.equalSha256(history.orElseThrow().selector().exactScopeSha256(),
-                            storageScopeSha256))) {
-                throw new IllegalStateException("Retained event manifest differs from its original scope");
-            }
-            var existing = JdbcDatasetPhysicalManifests.find(connection, key)
-                    .map(header -> requirePhysicalHeader(version, header, vector));
-            // A retained reader cannot take over an unpublished intake. Check
+            var history = requirePhysicalScope(connection, version, storageScopeSha256, vector);
+            var existing = sealedPhysicalHeader(connection, version, storageScopeSha256, vector);
+            // A fresh enumeration cannot take over an unpublished intake. Check
             // before visiting the original connector or allocating a spool;
             // retrying an active/draining build must not repeat a full root scan.
             // Recheck in the actual reservation after enumeration as before.
@@ -474,13 +522,7 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             return new PhysicalManifestSelection(version, existing, history);
         });
-        if (selection.header().isPresent()) {
-            var header = selection.header().orElseThrow();
-            if (!Sha256Digests.equalSha256(header.storageScopeSha256(), storageScopeSha256)) {
-                throw new IllegalStateException("Physical Dataset manifest differs from its existing immutable seal");
-            }
-            return header;
-        }
+        if (selection.header().isPresent()) return selection.header().orElseThrow();
         var verifier = selection.history().map(history -> new DatasetPhysicalManifest.MemberVerifier(
                 selection.version(), storageScopeSha256, history.selector(), history.hold()))
                 .orElseGet(() -> vector.map(value ->
@@ -503,13 +545,8 @@ public final class JdbcTrainingDatasetLifecycleStore
             var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
             // Another admitted reader may have published while this connector was enumerating.
             // Its still-reclaiming private intake does not block reuse of the visible immutable root.
-            var published = JdbcDatasetPhysicalManifests.find(connection, key)
-                    .map(header -> requirePhysicalHeader(version, header, vector));
+            var published = sealedPhysicalHeader(connection, version, scope, vector);
             if (published.isPresent()) {
-                if (!Sha256Digests.equalSha256(published.orElseThrow().storageScopeSha256(), scope)) {
-                    throw new IllegalStateException(
-                            "Physical Dataset manifest differs from its existing immutable seal");
-                }
                 return new PhysicalIntakeReservation(published, Optional.empty());
             }
             return new PhysicalIntakeReservation(Optional.empty(),
@@ -517,6 +554,7 @@ public final class JdbcTrainingDatasetLifecycleStore
         });
         if (reservation.published().isPresent()) return reservation.published().orElseThrow();
         var claim = reservation.claim().orElseThrow();
+        JdbcDatasetPhysicalManifestIntakes.Progress progress;
         try {
             var writer = new JdbcDatasetPhysicalManifestIntakes.Writer(verifier, segment -> transaction(connection -> {
                 requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
@@ -524,42 +562,12 @@ public final class JdbcTrainingDatasetLifecycleStore
                 return null;
             }));
             spool.visit(writer::accept);
-            var progress = writer.finish();
+            progress = writer.finish();
             transaction(connection -> {
                 requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
                 JdbcDatasetPhysicalManifestIntakes.freeze(connection, claim, progress, clock.instant());
                 return null;
             });
-            var preparation = transaction(connection -> {
-                var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
-                return JdbcDatasetPhysicalManifestSeal.prepare(
-                        connection, version, claim, progress, clock, vector.isPresent());
-            });
-            var header = preparation.header();
-            if (!preparation.alreadyPublished()) {
-                while (transaction(connection -> {
-                    requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
-                    return JdbcDatasetPhysicalManifestSeal.writeNextPage(connection, claim, progress, header, clock);
-                })) {
-                    // Each iteration committed one independently bounded descriptor page.
-                }
-                transaction(connection -> {
-                    var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
-                    JdbcDatasetPhysicalManifestSeal.publish(connection, claim, progress, header, clock);
-                    requireUnexpired(version, clock.instant());
-                    authorize(connection, key, intent);
-                    return null;
-                });
-            }
-            // A visible root no longer references this intake. Deleting the staged member inventory
-            // is intentionally outside its visibility transaction; bounded maintenance drains any remainder.
-            try {
-                discardPhysicalIntake(claim);
-            } catch (RuntimeException cleanup) {
-                org.slf4j.LoggerFactory.getLogger(JdbcTrainingDatasetLifecycleStore.class).warn(
-                        "event=dataset_physical_intake_cleanup_deferred buildId={}", claim.buildId(), cleanup);
-            }
-            return header;
         } catch (RuntimeException | Error failure) {
             try {
                 discardPhysicalIntake(claim);
@@ -568,6 +576,46 @@ public final class JdbcTrainingDatasetLifecycleStore
             }
             throw failure;
         }
+        // Frozen membership is durable. Keep it recoverable if any subsequent page transaction fails.
+        return finishPhysicalManifest(key, intent, clock, selected,
+                new JdbcDatasetPhysicalManifestIntakes.Frozen(claim, progress), vector);
+    }
+
+    private DatasetPhysicalManifest.Header finishPhysicalManifest(Key key, Intent intent, java.time.Clock clock,
+            Version selected, JdbcDatasetPhysicalManifestIntakes.Frozen frozen,
+            Optional<DatasetPhysicalSourceVector> vector) {
+        var claim = frozen.claim();
+        var progress = frozen.progress();
+        var preparation = transaction(connection -> {
+            var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
+            return JdbcDatasetPhysicalManifestSeal.prepare(
+                    connection, version, claim, progress, clock, vector.isPresent());
+        });
+        var header = preparation.header();
+        if (!preparation.alreadyPublished()) {
+            while (transaction(connection -> {
+                requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
+                return JdbcDatasetPhysicalManifestSeal.writeNextPage(connection, claim, progress, header, clock);
+            })) {
+                // Each iteration committed one independently bounded descriptor page.
+            }
+            transaction(connection -> {
+                var version = requireSamePhysicalOwner(connection, key, intent, selected, clock.instant(), vector);
+                JdbcDatasetPhysicalManifestSeal.publish(connection, claim, progress, header, clock);
+                requireUnexpired(version, clock.instant());
+                authorize(connection, key, intent);
+                return null;
+            });
+        }
+        // A visible root no longer references this intake. Deleting the staged member inventory
+        // is intentionally outside its visibility transaction; bounded maintenance drains any remainder.
+        try {
+            discardPhysicalIntake(claim);
+        } catch (RuntimeException cleanup) {
+            org.slf4j.LoggerFactory.getLogger(JdbcTrainingDatasetLifecycleStore.class).warn(
+                    "event=dataset_physical_intake_cleanup_deferred buildId={}", claim.buildId(), cleanup);
+        }
+        return header;
     }
 
     private record PhysicalIntakeReservation(Optional<DatasetPhysicalManifest.Header> published,

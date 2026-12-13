@@ -92,6 +92,26 @@ final class JdbcDatasetPhysicalManifests {
     }
 
     /** Insert an invisible root owned by one frozen intake. No physical readers acquire it. */
+    static boolean hasPreparedHeader(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim,
+            DatasetPhysicalManifest.Header expected) throws SQLException {
+        try (var statement = connection.prepareStatement("""
+                SELECT intake_build_id,plan_sha256,logical_manifest_sha256,storage_scope_sha256,member_count
+                FROM dataset_physical_split_manifests
+                """ + WHERE_KEY + " AND publication_state='PREPARING'")) {
+            bindKey(statement, claim.key(), 1);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) return false;
+                var stored = new DatasetPhysicalManifest.Header(rows.getString("plan_sha256"),
+                        rows.getString("logical_manifest_sha256"), rows.getString("storage_scope_sha256"),
+                        rows.getInt("member_count"));
+                if (!claim.buildId().equals(rows.getString("intake_build_id")) || !stored.equals(expected)) {
+                    throw new IllegalStateException("Prepared Dataset root differs from the frozen inventory");
+                }
+                return true;
+            }
+        }
+    }
+
     static void prepareHeader(Connection connection, JdbcDatasetPhysicalManifestIntakes.Claim claim,
             DatasetPhysicalManifest.Header header) throws SQLException {
         try (var statement = connection.prepareStatement("""
