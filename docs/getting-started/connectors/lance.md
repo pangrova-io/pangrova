@@ -198,6 +198,12 @@ manifest and its exact object revisions. A separate Worker checks the frozen
 transaction and surviving rows before the catalog publishes the new version.
 Earlier snapshots retain their original objects.
 
+A subsequent `INSERT INTO` uses the accepted deletion manifest. It counts
+only visible rows and keeps all previously allocated row IDs reserved,
+including after deleting the entire table contents. For example, after
+the delete above, inserting another row with score 20 makes only that new
+row visible for this score. The original matching rows stay deleted.
+
 This route requires SELECT and DELETE on the same table, without row filters,
 column masks or generated columns. It accepts up to 4,096 physical rows including
 tombstones and 256 data objects within an 8 MiB read grant. It rejects other

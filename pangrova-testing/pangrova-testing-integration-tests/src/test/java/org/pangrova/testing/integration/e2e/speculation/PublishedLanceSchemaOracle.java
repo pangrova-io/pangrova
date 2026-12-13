@@ -30,7 +30,10 @@ final class PublishedLanceSchemaOracle {
         var renamed = read(database, catalog, before + 1, s3, root, List.of("id", "points", "payload"));
         var dropped = read(database, catalog, before + 2, s3, root, List.of("id", "points"));
         var added = read(database, catalog, before + 3, s3, root, List.of("id", "points", "quality"));
-        verifyTransactions(database, catalog, before, s3);
+        var names = List.of("id", "points", "quality");
+        var appended = read(database, catalog, before + 4, s3, root, names, true);
+        assertThat(appended).isEqualTo(added);
+        verifyTransactions(database, catalog, before, before + 4, s3);
         assertThat(renamed).isEqualTo(original);
         assertThat(dropped).isEqualTo(original.subList(0, 2));
         assertThat(added.subList(0, 2)).isEqualTo(dropped);
@@ -44,7 +47,7 @@ final class PublishedLanceSchemaOracle {
         // Export unchanged SDK inputs for the independent Rust SDK consumer.
         String destination = System.getenv("PANGROVA_LANCE_DELETE_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
-        for (long version = before; version <= before + 3; version++) {
+        for (long version = before; version <= before + 7; version++) {
             var root = Files.createDirectory(output.resolve(Long.toString(version)));
             copySnapshot(database, catalog, version, s3, root);
         }
@@ -68,28 +71,37 @@ final class PublishedLanceSchemaOracle {
             assertThat(keys.keySet()).containsExactlyInAnyOrder(101L, 205L, 303L, 409L);
             assertThat(keys.values()).doesNotHaveDuplicates();
         }
-        verifyTransactions(database, catalog, before, s3);
+        verifyTransactions(database, catalog, before, before + 7, s3);
     }
 
-    private static void verifyTransactions(DataSource database, String catalog, long before, S3Client s3)
+    private static void verifyTransactions(DataSource database, String catalog, long before, long last, S3Client s3)
             throws Exception {
         try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
-                SELECT p.published_version,m.invocation_id,m.transaction_object_key,m.transaction_version_id,
+                WITH published AS (
+                    SELECT p.published_version,p.fingerprint,p.execution_id,p.dataset_uri,
+                        p.exact_revision_scope_sha256,s.invocation_id,s.response_sha256
+                    FROM managed_source_publications p
+                    JOIN managed_source_exact_closure_seals s USING(fingerprint)
+                    WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                        AND p.published_version BETWEEN ? AND ? AND p.state='ACCEPTED'
+                )
+                SELECT p.published_version,p.invocation_id,m.transaction_object_key,m.transaction_version_id,
                     m.transaction_size,m.transaction_sha256
-                FROM managed_source_publications p
-                JOIN managed_source_mutation_preparations m USING(fingerprint,execution_id)
-                JOIN managed_source_exact_closure_seals s USING(fingerprint,invocation_id)
-                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
-                    AND p.published_version BETWEEN ? AND ? AND p.state='ACCEPTED'
-                    AND m.transaction_provider='S3' AND m.response_bytes IS NOT NULL
-                    AND m.response_sha256=s.response_sha256
-                ORDER BY p.published_version
+                FROM published p JOIN managed_source_mutation_preparations m USING(fingerprint,execution_id,invocation_id)
+                WHERE m.transaction_provider='S3' AND m.response_bytes IS NOT NULL
+                    AND m.response_sha256=p.response_sha256
+                UNION ALL
+                SELECT p.published_version,p.invocation_id,t.object_key,t.object_version,t.bytes,encode(t.sha256,'hex')
+                FROM published p JOIN write_commit_reserved_objects t USING(fingerprint)
+                WHERE t.uri=p.dataset_uri||'/'||ordinary_final_transaction_relative(p.fingerprint)
+                    AND t.provider='S3' AND t.storage_scope=p.exact_revision_scope_sha256 AND t.state='VERIFIED'
+                ORDER BY published_version
                 """)) {
             statement.setString(1, catalog);
-            statement.setLong(2, before + 1);
-            statement.setLong(3, before + 3);
+            statement.setLong(2, before);
+            statement.setLong(3, last);
             try (var rows = statement.executeQuery()) {
-                for (long version = before + 1; version <= before + 3; version++) {
+                for (long version = before; version <= last; version++) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getLong("published_version")).isEqualTo(version);
                     String key = rows.getString("transaction_object_key");
@@ -113,6 +125,11 @@ final class PublishedLanceSchemaOracle {
 
     private static List<Integer> read(DataSource database, String catalog, long version, S3Client s3,
             Path parent, List<String> names) throws Exception {
+        return read(database, catalog, version, s3, parent, names, false);
+    }
+
+    private static List<Integer> read(DataSource database, String catalog, long version, S3Client s3,
+            Path parent, List<String> names, boolean appended) throws Exception {
         var root = Files.createDirectory(parent.resolve(Long.toString(version)));
         copySnapshot(database, catalog, version, s3, root);
         try (var allocator = new RootAllocator(32L << 20);
@@ -123,14 +140,20 @@ final class PublishedLanceSchemaOracle {
             assertThat(dataset.version()).isEqualTo(version);
             var fields = dataset.getLanceSchema().fields();
             assertThat(fields).extracting(LanceField::getName).containsExactlyElementsOf(names);
-            assertThat(batches.loadNextBatch()).isTrue();
-            var batch = batches.getVectorSchemaRoot();
-            assertThat(batch.getRowCount()).isOne();
-            assertThat(batch.getVector(0).getObject(0)).isEqualTo(1L);
-            assertThat(batch.getVector(1).getObject(0)).isEqualTo(10L);
-            if (names.contains("payload")) assertThat(batch.getVector("payload").getObject(0)).isEqualTo(100L);
-            if (names.contains("quality")) assertThat(batch.getVector("quality").isNull(0)).isTrue();
-            assertThat(batches.loadNextBatch()).isFalse();
+            var seen = new java.util.HashSet<Long>();
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                for (int row = 0; row < batch.getRowCount(); row++) {
+                    var id = (Long) batch.getVector(0).getObject(row);
+                    assertThat(seen.add(id)).isTrue();
+                    assertThat(batch.getVector(1).getObject(row)).isEqualTo(id == 1L ? 10L : 22L);
+                    if (names.contains("payload")) assertThat(batch.getVector("payload").getObject(row)).isEqualTo(100L);
+                    if (names.contains("quality")) {
+                        assertThat(batch.getVector("quality").getObject(row)).isEqualTo(id == 1L ? null : 202L);
+                    }
+                }
+            }
+            assertThat(seen).containsExactlyInAnyOrderElementsOf(appended ? List.of(1L, 2L) : List.of(1L));
             return fields.stream().map(LanceField::getId).toList();
         }
     }

@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 
 #[test]
-#[ignore = "Requires the four exact revisions exported by IndependentLancePartitionDatasetE2ETest"]
+#[ignore = "Requires the eight exact revisions exported by IndependentLancePartitionDatasetE2ETest"]
 fn public_delete_preserves_stable_ids() {
     let root = PathBuf::from(std::env::var_os("PANGROVA_LANCE_DELETE_ORACLE_ROOT").unwrap());
     tokio::runtime::Builder::new_multi_thread()
@@ -20,7 +20,17 @@ fn public_delete_preserves_stable_ids() {
         .unwrap()
         .block_on(async {
             let mut original = BTreeMap::new();
-            let expected: [&[i64]; 4] = [&[101, 205, 303, 409], &[101, 409], &[409], &[]];
+            let expected: [&[i64]; 8] = [
+                &[101, 205, 303, 409],
+                &[101, 409],
+                &[409],
+                &[],
+                &[551, 602],
+                &[551],
+                &[551, 703],
+                &[551, 703, 804],
+            ];
+            let mut allocated = BTreeSet::new();
             for (offset, keys) in expected.into_iter().enumerate() {
                 let version = offset as u64 + 1;
                 let dir = root.join(version.to_string());
@@ -59,16 +69,21 @@ fn public_delete_preserves_stable_ids() {
                     }
                 }
                 assert_eq!(rows.keys().copied().collect::<Vec<_>>(), keys);
-                if version == 1 {
-                    let ids: BTreeSet<_> = rows.values().map(|row| row.0).collect();
-                    assert_eq!(ids.len(), keys.len());
-                    for (key, score, payload) in
-                        [(101, 10, 1), (205, 20, 2), (303, 20, 3), (409, 40, 4)]
-                    {
-                        assert_eq!((rows[&key].1, rows[&key].2), (score, payload));
-                    }
-                    original.clone_from(&rows);
+                let fresh: &[(i64, i64, i64)] = match version {
+                    1 => &[(101, 10, 1), (205, 20, 2), (303, 20, 3), (409, 40, 4)],
+                    5 => &[(551, 50, 5), (602, 60, 6)],
+                    7 => &[(703, 70, 7)],
+                    8 => &[(804, 80, 8)],
+                    _ => &[],
+                };
+                for &(key, score, payload) in fresh {
+                    assert_eq!((rows[&key].1, rows[&key].2), (score, payload));
+                    assert!(allocated.insert(rows[&key].0));
+                    assert!(original.insert(key, rows[&key]).is_none());
                 }
+                let frontier = dataset.manifest().next_row_id;
+                assert_eq!(frontier, allocated.len() as u64);
+                assert!(allocated.iter().copied().eq(0..frontier));
                 for key in keys {
                     assert_eq!(rows[key], original[key]);
                 }

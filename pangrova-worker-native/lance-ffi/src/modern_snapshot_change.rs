@@ -112,15 +112,39 @@ pub(crate) async fn read_original_ordinary_base(
         || original.data_storage_format.lance_file_format() != ConcreteFileVersion::V2_0
         || !original.uses_stable_row_ids() || !original.uses_non_reusable_field_ids()
         || original.branch.is_some() || original.index_section.is_some() || !original.base_paths.is_empty()
-        || (original.fragments.is_empty() && original.next_row_id != 0)
         || original.fragments.iter().any(|fragment| {
-            fragment.deletion_file.is_some() || !fragment.overlays.is_empty()
+            !fragment.overlays.is_empty()
                 || fragment.physical_rows.is_none() || fragment.row_id_meta.is_none()
                 || fragment.files.len() != 1
         }) {
         return Err(invalid("Original APPEND requires its unchanged ordinary V2.0 lineage"));
     }
+    ordinary_append_rows(&original)?;
     Ok(original)
+}
+
+/// The allocation frontier includes fully removed fragments. Surviving
+/// fragments keep their original, disjoint ID ranges even when only some
+/// rows are visible. Only the SDK manifest determines the live count.
+#[cfg(feature = "official-candidate")]
+fn ordinary_append_rows(base: &Manifest) -> Result<u64> {
+    use lance_table::{format::RowIdMeta, rowids::{read_row_ids, RowIdSequence}};
+    let facts = crate::modern_preparation::managed_manifest_facts(base).map_err(Error::invalid_input)?;
+    let mut frontier = 0;
+    for fragment in base.fragments.iter() {
+        let Some(RowIdMeta::Inline(bytes)) = fragment.row_id_meta.as_ref() else {
+            return Err(invalid("Ordinary APPEND requires inline stable row IDs"));
+        };
+        let ids = read_row_ids(bytes)?;
+        let start = ids.iter().next().ok_or_else(|| invalid("Empty ordinary APPEND fragment"))?;
+        let rows = fragment.physical_rows.ok_or_else(|| invalid("Missing ordinary APPEND row count"))?;
+        let end = start.checked_add(rows as u64).ok_or_else(|| invalid("Ordinary APPEND ID overflow"))?;
+        if start < frontier || end > base.next_row_id || ids != RowIdSequence::from(start..end) {
+            return Err(invalid("Ordinary APPEND differs from its stable ordinary row domain"));
+        }
+        frontier = end;
+    }
+    Ok(facts.visible_rows)
 }
 
 /// The original, independently selected DATA and TRANSACTION objects. The
@@ -351,13 +375,7 @@ pub(crate) async fn prepare_append_from_original_winners(
         rows = rows.checked_add(winner.rows).ok_or_else(|| invalid("Original APPEND row count overflow"))?;
         fragments.extend(original_files);
     }
-    let base_rows = base.fragments.iter().try_fold(0u64, |total, fragment| {
-        let count = fragment.physical_rows.ok_or_else(|| invalid("Original APPEND lacks its base row count"))?;
-        total.checked_add(count as u64).ok_or_else(|| invalid("Original APPEND base row count overflow"))
-    })?;
-    if base_rows != base.next_row_id {
-        return Err(invalid("Original APPEND differs from its stable ordinary row domain"));
-    }
+    let base_rows = ordinary_append_rows(base)?;
     let candidate = prepare_append_fragments(base, source_manifest_sha256, fragments, rows,
         intent_id, transaction_id, timestamp_nanos, metadata_budget)?;
     Ok((candidate, base_rows.checked_add(rows).ok_or_else(|| invalid("Original APPEND total row count overflow"))?))
@@ -510,6 +528,23 @@ mod initial_ordinary_tests {
                 ..Default::default()
             };
             let base = read_original_ordinary_base(&frozen.manifest_bytes, &exact).await.unwrap();
+            let mut retained = base.clone();
+            let mut fragments = retained.fragments.as_ref().clone();
+            assert_eq!(fragments.len(), 2);
+            let first = fragments.remove(0);
+            let second = fragments[0].clone();
+            retained.fragments = Arc::new(fragments);
+            assert_eq!(ordinary_append_rows(&retained).unwrap(), second.physical_rows.unwrap() as u64);
+            retained.fragments = Arc::new(vec![second.clone(), second.clone()]);
+            assert!(ordinary_append_rows(&retained).is_err());
+            retained.fragments = Arc::new(vec![second, first]);
+            assert!(ordinary_append_rows(&retained).is_err());
+            retained.fragments = Arc::new(Vec::new());
+            assert!(retained.next_row_id > 0);
+            assert_eq!(ordinary_append_rows(&retained).unwrap(), 0);
+            retained = base.clone();
+            retained.next_row_id -= 1;
+            assert!(ordinary_append_rows(&retained).is_err());
             // A SQL table has V2.0 carriers. Dropping its highest visible field
             // must not make the ID available to the next nullable addition.
             let mut projected = base.schema.clone();
@@ -1224,7 +1259,7 @@ fn prepare_append_fragments(
         return Err(invalid("Ordinary append data file allocations repeat"));
     }
     if original.fragments.iter().any(|fragment| {
-        fragment.deletion_file.is_some()
+        fragment.deletion_file.as_ref().is_some_and(|deletion| !deletion.is_inline() || deletion.base_id.is_some())
             || !fragment.overlays.is_empty()
             || fragment.files.iter().any(|file| names.contains(file.path.as_str()))
     }) {

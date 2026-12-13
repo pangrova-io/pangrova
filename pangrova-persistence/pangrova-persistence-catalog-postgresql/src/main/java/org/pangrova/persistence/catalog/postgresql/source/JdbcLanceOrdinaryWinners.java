@@ -45,8 +45,7 @@ final class JdbcLanceOrdinaryWinners {
         var baseManifest = Optional.<ExactReceipt>empty();
         if (reservation.baseSnapshot().isPresent()) {
             var accepted = reservation.baseSnapshot().orElseThrow();
-            JdbcLanceOrdinaryFinalSlots.requireSealed(c, accepted);
-            var original = JdbcSourceExactClosures.accepted(c, accepted).orElseThrow().manifest();
+            var original = JdbcLanceOrdinaryFinalSlots.appendParent(c, accepted).manifest();
             LanceOrdinaryTerminalWinners.requireBaseReceipt(project(intent), original);
             baseManifest = Optional.of(original);
         }

@@ -155,15 +155,21 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 // Re-enrollment replaces the Coordinator JVM while retaining the same admitted Workers.
                 processes.enrollOrdinaryWorkers();
                 assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 3);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (2, 22, 202)", FLIGHT);
+                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 4);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verify(processes.metadataDataSource(), CATALOG, before, s3, oracle);
                 }
                 try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
-                    try (var rows = sql.executeQuery("SELECT id, points, quality FROM " + SOURCE)) {
+                    try (var rows = sql.executeQuery("SELECT id, points, quality FROM " + SOURCE + " ORDER BY id")) {
                         assertThat(rows.next()).isTrue();
                         assertThat(rows.getLong(1)).isEqualTo(1);
                         assertThat(rows.getLong(2)).isEqualTo(10);
                         assertThat(rows.getObject(3)).isNull();
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getLong(1)).isEqualTo(2);
+                        assertThat(rows.getLong(2)).isEqualTo(22);
+                        assertThat(rows.getLong(3)).isEqualTo(202);
                         assertThat(rows.next()).isFalse();
                     }
                     try (var rows = sql.executeQuery("SELECT score, payload FROM " + SOURCE
@@ -216,6 +222,19 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 requireKeys(processes, "");
                 requireKeys(processes, " FOR VERSION AS OF " + before, 101L, 205L, 303L, 409L);
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 1), 101L, 409L);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (551, 50, 5), (602, 60, 6)", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 4);
+                requireKeys(processes, "", 551L, 602L);
+                processes.command("DELETE FROM " + SOURCE + " WHERE id = 602", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 5);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (703, 70, 7)", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 6);
+                requireKeys(processes, "", 551L, 703L);
+                processes.command("INSERT INTO " + SOURCE + " VALUES (804, 80, 8)", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(before + 7);
+                requireKeys(processes, "", 551L, 703L, 804L);
+                requireKeys(processes, " FOR VERSION AS OF " + (before + 3));
+                requireKeys(processes, " FOR VERSION AS OF " + (before + 5), 551L);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyDeletion(db, CATALOG, before, s3, oracle);
                 }

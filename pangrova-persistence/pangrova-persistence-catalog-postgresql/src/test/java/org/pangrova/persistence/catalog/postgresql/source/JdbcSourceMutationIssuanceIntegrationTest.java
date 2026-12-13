@@ -177,6 +177,27 @@ class JdbcSourceMutationIssuanceIntegrationTest {
         assertThat(replay.reference().membershipId()).isEqualTo(published.reference().membershipId());
         assertThat(replay.table().rows()).isOne();
         requireObserved(fixture.source(), intent.executionId(), request.toByteArray(), response.toByteArray());
+        var append = catalog.reopenOrdinaryAppendBase(replay.table());
+        assertThat(append.manifest()).isEqualTo(manifest);
+        assertThat(append.snapshot().reference().membershipId()).isEqualTo(replay.reference().membershipId());
+        assertThatThrownBy(() -> fixture.catalog().reopenOrdinaryAppendBase(intent.base().table()))
+                .isInstanceOf(IllegalStateException.class);
+        try (var connection = source.getConnection(); var query = connection.prepareStatement("""
+                SELECT ordinary_append_mutation_parent(p),
+                    ordinary_append_mutation_parent(jsonb_populate_record(p, '{"state":"PREPARED"}')),
+                    ordinary_append_mutation_parent(jsonb_populate_record(p, '{"row_count":2}')),
+                    ordinary_append_mutation_parent(jsonb_populate_record(p, '{"manifest_size":1}'))
+                FROM managed_source_publications p WHERE p.fingerprint=?
+                """)) {
+            query.setString(1, replay.reference().membershipId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getBoolean(1)).isTrue();
+                for (int column = 2; column <= 4; column++) {
+                    assertThat(row.getObject(column)).isEqualTo(false);
+                }
+            }
+        }
 
         // The candidate only references its surviving original physical
         // member. The manifest and complete closure still belong to this

@@ -212,9 +212,11 @@ The assignment of stable IDs can vary with file order.
 
 Java SDK 0.39.0 cannot open a snapshot carrying the inline deletion reader flag
 (`1 << 19`). Consumers of these versions need an SDK that supports inline
-deletions. The independent Rust SDK 15 check reads the four exact snapshots
-from the SQL deletion test, including preserved row IDs after two deletes
-and the empty result after deleting the remaining row.
+deletions. The independent Rust SDK 15 check reads eight exact snapshots
+from the SQL deletion test. It checks the empty snapshot, the first append
+after deleting every row, and appends with retained inline deletions. Each
+new row receives an ID above the previous allocation boundary. Earlier IDs
+stay reserved even after the last fragment disappears.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,
 region and credential options. An isolated SDK open confirms that omitting the

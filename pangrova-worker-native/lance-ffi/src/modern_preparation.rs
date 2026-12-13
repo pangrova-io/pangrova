@@ -256,15 +256,15 @@ fn file_data_objects(fragments: &[Fragment]) -> Result<HashSet<String>, String> 
     Ok(objects)
 }
 
-struct ManagedManifestFacts {
+pub(crate) struct ManagedManifestFacts {
     data_objects: HashSet<String>,
-    visible_rows: u64,
+    pub(crate) visible_rows: u64,
 }
 
 /// Actual immutable SDK metadata drives both the data membership and the
 /// publication row count. Only inline deletion has no additional physical
 /// object and can be inherited by the ordinary APPEND publication.
-fn managed_manifest_facts(manifest: &Manifest) -> Result<ManagedManifestFacts, String> {
+pub(crate) fn managed_manifest_facts(manifest: &Manifest) -> Result<ManagedManifestFacts, String> {
     use crate::exact_object::MetadataReadBudget;
     use crate::row_visibility::read_manifest_inline_deletion;
     use lance_table::feature_flags::{FLAG_DELETION_FILES, FLAG_INLINE_DELETIONS};

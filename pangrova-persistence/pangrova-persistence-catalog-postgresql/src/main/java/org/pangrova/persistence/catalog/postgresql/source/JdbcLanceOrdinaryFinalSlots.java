@@ -6,6 +6,7 @@ import org.pangrova.connector.api.enums.SourceObjectPurpose;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.PreparedSourcePublication;
 import org.pangrova.connector.api.metadata.SourceObjectPage;
+import org.pangrova.protocol.catalog.AcceptedSourceClosure;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
@@ -81,6 +82,22 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
         }
     }
 
+    /** A mutation has its own verified transaction. Never report it as a task writer's receipt. */
+    static AcceptedSourceClosure appendParent(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
+        var closure = JdbcSourceExactClosures.accepted(c, reference).orElseThrow();
+        try (var query = c.prepareStatement("""
+                SELECT ordinary_append_mutation_parent(p)
+                FROM managed_source_publications p WHERE p.fingerprint=?
+                """)) {
+            query.setString(1, reference.membershipId());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("Original APPEND parent is missing");
+                if (!row.getBoolean(1)) requireSealed(c, reference);
+            }
+        }
+        return closure;
+    }
+
     static void requireSealed(Connection c, AcceptedSourceSnapshot reference) throws SQLException {
         sealedTransaction(c, reference);
     }
@@ -124,8 +141,11 @@ final class JdbcLanceOrdinaryFinalSlots implements LanceOrdinaryFinalObjects.Ses
                         OR (p.base_version>0 AND EXISTS (
                             SELECT 1 FROM managed_source_publications b
                             JOIN managed_source_exact_closure_seals bs ON bs.fingerprint=b.fingerprint
-                            JOIN iceberg_object_owners bo ON bo.ordinary_publication_fingerprint=b.fingerprint
                             WHERE b.fingerprint=p.inherited_membership AND b.state='ACCEPTED'
+                                AND (EXISTS (SELECT 1 FROM iceberg_object_owners bo
+                                    WHERE bo.ordinary_publication_fingerprint=b.fingerprint
+                                        AND bo.fingerprint=b.fingerprint)
+                                    OR ordinary_append_mutation_parent(b))
                                 AND b.published_version=p.base_version AND b.table_id=p.table_id
                                 AND b.tenant_id=p.tenant_id AND b.catalog_name=p.catalog_name
                                 AND b.catalog_incarnation=p.catalog_incarnation

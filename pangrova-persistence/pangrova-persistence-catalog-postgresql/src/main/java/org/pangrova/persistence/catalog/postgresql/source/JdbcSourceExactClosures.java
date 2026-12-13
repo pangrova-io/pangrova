@@ -148,8 +148,7 @@ final class JdbcSourceExactClosures {
                     selected, receipts, "", joinedCandidateSha256);
         } else {
             var base = reservation.baseSnapshot().orElseThrow();
-            JdbcLanceOrdinaryFinalSlots.requireSealed(connection, base);
-            var old = accepted(connection, base).orElseThrow();
+            var old = JdbcLanceOrdinaryFinalSlots.appendParent(connection, base);
             if (!original.publication().baseManifest().equals(Optional.of(old.manifest()))) {
                 throw new IllegalStateException("Ordinary APPEND differs from its original accepted manifest");
             }
@@ -771,16 +770,19 @@ final class JdbcSourceExactClosures {
     private static void insertSeal(Connection connection, SourcePublicationReservation reservation,
             SourcePrepareInvocation invocation, byte[] ack, long count, String digest, byte[] candidateObservation)
             throws SQLException {
-        try (var insert = connection.prepareStatement("INSERT INTO managed_source_exact_closure_seals "
-                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256,"
-                + "candidate_observation_sha256) VALUES(?,?,?,?,?,?,?)")) {
+        // Only an independently observed candidate owns the additional digest.
+        String columns = "INSERT INTO managed_source_exact_closure_seals "
+                + "(fingerprint,manifest_relative_path,data_count,data_sha256,invocation_id,response_sha256";
+        String sql = candidateObservation == null ? columns + ") VALUES(?,?,?,?,?,?)"
+                : columns + ",candidate_observation_sha256) VALUES(?,?,?,?,?,?,?)";
+        try (var insert = connection.prepareStatement(sql)) {
             insert.setString(1, reservation.fingerprint());
             insert.setString(2, reservation.manifestRelativePath());
             insert.setLong(3, count);
             insert.setString(4, digest);
             insert.setString(5, invocation.invocationId());
             insert.setBytes(6, ack);
-            insert.setBytes(7, candidateObservation);
+            if (candidateObservation != null) insert.setBytes(7, candidateObservation);
             insert.executeUpdate();
         }
     }

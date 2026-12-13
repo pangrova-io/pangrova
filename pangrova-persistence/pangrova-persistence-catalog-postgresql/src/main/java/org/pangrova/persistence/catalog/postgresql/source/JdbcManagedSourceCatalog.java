@@ -3705,8 +3705,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, original.key().tenant());
             requireBase(head(connection, original.key(), false), original);
             var accepted = exactSnapshot(connection, original, true);
-            var closure = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
-            return new LanceSourceDefinitions.AppendBase(accepted, closure.manifest());
+            var manifest = JdbcLanceOrdinaryFinalSlots.appendParent(connection, accepted.reference()).manifest();
+            return new LanceSourceDefinitions.AppendBase(accepted, manifest);
         });
     }
 
