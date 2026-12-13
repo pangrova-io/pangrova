@@ -133,6 +133,17 @@ class LanceOrdinaryPlanResultTest {
         var receipt = new CompactionStage.Receipt(attempt.identity(), MEMBERSHIP,
                 MaintenanceStageObjectAuthority.resultReference(result), 2, 128);
         var settled = List.of(new MaintenanceStageObjectAuthority.Settled(receipt, result, List.of(newData)));
+        var encoded = LanceCompactionAuthority.stageReadbackReceipts(admitted, attempt, settled.get(0));
+        assertThat(encoded).extracting(org.pangrova.protocol.v2.LanceReadObjectReceipt::getRelativePath)
+                .containsExactly("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", "data/z.lance");
+        assertThat(metadata.observationReceipts()).extracting(
+                org.pangrova.protocol.v2.LanceReadObjectReceipt::getRelativePath)
+                .containsExactly(reservation.manifestRelativePath(),
+                        LanceCompactionAuthority.transactionRelativePath(reservation));
+        var unrelated = new CompactionStage.Attempt(plan, pages.get(0).groups().get(0), UUID.randomUUID());
+        assertThatThrownBy(() -> LanceCompactionAuthority.stageReadbackReceipts(admitted, unrelated, settled.get(0)))
+                .hasMessageContaining("original Lance settled stage");
+
         var retained = new CatalogObjectMembership.Required(ROOT + "/data/b.lance", 569);
         var generated = new CatalogObjectMembership.Required(newData.uri(), newData.revision().sizeBytes());
         var proof = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA,

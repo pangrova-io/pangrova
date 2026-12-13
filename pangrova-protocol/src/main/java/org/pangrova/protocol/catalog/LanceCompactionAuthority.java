@@ -230,6 +230,12 @@ public interface LanceCompactionAuthority {
         public CatalogObjectMembership.ExactReceipt manifest() { return manifest; }
         public CatalogObjectMembership.ExactReceipt transaction() { return transaction; }
 
+        /** Observer ABI order is manifest then transaction, independent of provider ordinal. */
+        public List<LanceReadObjectReceipt> observationReceipts() {
+            return List.of(NativeDatasetReadReceiptCodec.encodeObject(identity.root(), manifest),
+                    NativeDatasetReadReceiptCodec.encodeObject(identity.root(), transaction));
+        }
+
         void requireOriginal(Admission admission, AcceptedSourceSnapshotRef original) {
             var expected = admission.source();
             if (!reservation.base().key().equals(expected.table().key())
@@ -288,6 +294,33 @@ public interface LanceCompactionAuthority {
     /** Private format metadata path, shared with the Native ordinary rewrite stage result. */
     static String stageResultUri(String tableRoot, UUID originalAttempt) {
         return tableRoot + "/_pangrova/maintenance/" + Objects.requireNonNull(originalAttempt) + ".rewrite";
+    }
+
+    /** Canonical result-first object roster for the independently reopened durable stage. */
+    static List<LanceReadObjectReceipt> stageReadbackReceipts(Admission admission, CompactionStage.Attempt attempt,
+            MaintenanceStageObjectAuthority.Settled settled) {
+        var root = admission.source().reference().datasetUri();
+        var budget = admission.plan().budget();
+        if (!admission.plan().equals(attempt.plan()) || !attempt.identity().equals(settled.receipt().identity())
+                || settled.data().isEmpty() || settled.receipt().outputFiles() > budget.maxOutputFilesPerGroup()
+                || settled.receipt().outputBytes() > budget.maxOutputBytesPerGroup()
+                || !settled.result().uri().equals(stageResultUri(root, attempt.attemptId()))) {
+            throw new IllegalArgumentException("Readback differs from its original Lance settled stage");
+        }
+        var scope = new CatalogObjectMembership.Scope(admission.source().reference().exactRevisionScopeSha256(),
+                root);
+        settled.result().toMembershipReceipt(scope);
+        var result = new ArrayList<LanceReadObjectReceipt>(settled.receipt().outputFiles());
+        result.add(NativeDatasetReadReceiptCodec.encodeObject(root, settled.result()));
+        var paths = new java.util.HashSet<String>();
+        for (var data : settled.data()) {
+            data.toMembershipReceipt(scope);
+            if (!data.uri().startsWith(root + "/data/") || !paths.add(data.uri())) {
+                throw new IllegalArgumentException("Finalization requires unique original settled data");
+            }
+            result.add(NativeDatasetReadReceiptCodec.encodeObject(root, data));
+        }
+        return List.copyOf(result);
     }
 
     /** The actual catalog independently reopens every original settled page and source receipt. */
