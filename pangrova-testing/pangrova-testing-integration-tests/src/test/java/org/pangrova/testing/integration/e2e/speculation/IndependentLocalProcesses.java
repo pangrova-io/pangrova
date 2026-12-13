@@ -499,7 +499,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         launchQueryCoordinator();
     }
 
-    private void stopWorkers() {
+    void stopWorkers() {
         for (var worker : workers.values()) {
             terminateGracefully(worker, Duration.ofSeconds(60));
         }
@@ -1265,8 +1265,12 @@ final class IndependentLocalProcesses implements AutoCloseable {
 
     private Exception stopAllOwned(boolean[] interrupted) {
         Exception failure = null;
-        for (int index = owned.size() - 1; index >= 0; index--) {
-            OwnedProcess owner = owned.get(index);
+        // Enrollment and failover can start the current Coordinator after its Workers.
+        // Keep its membership endpoint alive until every other owner has drained.
+        var shutdown = new ArrayList<>(owned);
+        if (shutdown.remove(coordinator)) shutdown.add(0, coordinator);
+        for (int index = shutdown.size() - 1; index >= 0; index--) {
+            OwnedProcess owner = shutdown.get(index);
             try {
                 if (owner.process().isAlive()) {
                     owner.process().destroy();

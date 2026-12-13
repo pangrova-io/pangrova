@@ -152,6 +152,9 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 2);
                 processes.command("ALTER TABLE " + SOURCE + " ADD COLUMN quality BIGINT", FLIGHT);
                 assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 3);
+                // Re-enrollment replaces the Coordinator JVM while retaining the same admitted Workers.
+                processes.enrollOrdinaryWorkers();
+                assertThat(acceptedVersion(processes.metadataDataSource())).isEqualTo(before + 3);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verify(processes.metadataDataSource(), CATALOG, before, s3, oracle);
                 }
@@ -171,6 +174,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         assertThat(rows.next()).isFalse();
                     }
                 }
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Lance ALTER diagnostics retained at "
                         + processes.retainDiagnostics()));

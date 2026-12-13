@@ -30,10 +30,51 @@ final class PublishedLanceSchemaOracle {
         var renamed = read(database, catalog, before + 1, s3, root, List.of("id", "points", "payload"));
         var dropped = read(database, catalog, before + 2, s3, root, List.of("id", "points"));
         var added = read(database, catalog, before + 3, s3, root, List.of("id", "points", "quality"));
+        verifyTransactions(database, catalog, before, s3);
         assertThat(renamed).isEqualTo(original);
         assertThat(dropped).isEqualTo(original.subList(0, 2));
         assertThat(added.subList(0, 2)).isEqualTo(dropped);
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
+    }
+
+    private static void verifyTransactions(DataSource database, String catalog, long before, S3Client s3)
+            throws Exception {
+        try (var connection = database.getConnection(); var statement = connection.prepareStatement("""
+                SELECT p.published_version,m.invocation_id,m.transaction_object_key,m.transaction_version_id,
+                    m.transaction_size,m.transaction_sha256
+                FROM managed_source_publications p
+                JOIN managed_source_mutation_preparations m USING(fingerprint,execution_id)
+                JOIN managed_source_exact_closure_seals s USING(fingerprint,invocation_id)
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    AND p.published_version BETWEEN ? AND ? AND p.state='ACCEPTED'
+                    AND m.transaction_provider='S3' AND m.response_bytes IS NOT NULL
+                    AND m.response_sha256=s.response_sha256
+                ORDER BY p.published_version
+                """)) {
+            statement.setString(1, catalog);
+            statement.setLong(2, before + 1);
+            statement.setLong(3, before + 3);
+            try (var rows = statement.executeQuery()) {
+                for (long version = before + 1; version <= before + 3; version++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getLong("published_version")).isEqualTo(version);
+                    String key = rows.getString("transaction_object_key");
+                    String revision = rows.getString("transaction_version_id");
+                    long size = rows.getLong("transaction_size");
+                    assertThat(size).isBetween(1L, LIMIT);
+                    try (var object = s3.getObject(r -> r.bucket("fixture-bucket").key(key).versionId(revision))) {
+                        assertThat(object.response().versionId()).isEqualTo(revision);
+                        var bytes = object.readNBytes(Math.toIntExact(size) + 1);
+                        assertThat(bytes).hasSize(Math.toIntExact(size));
+                        String digest = Sha256Digests.sha256Hex(bytes);
+                        assertThat(digest).isEqualTo(rows.getString("transaction_sha256"));
+                        org.slf4j.LoggerFactory.getLogger(PublishedLanceSchemaOracle.class)
+                                .info("Lance invocation={} transaction={}", rows.getString("invocation_id"), digest);
+                    }
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
     }
 
     private static List<Integer> read(DataSource database, String catalog, long version, S3Client s3,
