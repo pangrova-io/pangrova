@@ -7,7 +7,6 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import java.security.MessageDigest;
 import java.sql.Connection;
@@ -83,14 +82,14 @@ final class JdbcLanceFinalizationInvocations {
 
     static Original join(Connection connection, SourcePublicationReservation reservation, ExecutionAnchor owner,
             LanceCompactionFinalWorkerLease lease, String endpoint, byte[] digest,
-            LanceCompactionAuthority.FinalIdentity identity, LanceCompactionFinalJoin joined, String registeredWorker,
-            WorkerExecutionIdentity live) throws SQLException {
+            LanceCompactionAuthority.FinalIdentity identity, LanceCompactionFinalJoin joined,
+            LanceCompactionFinalWorkerLease.Target worker) throws SQLException {
         requireOwner(reservation, owner, lease);
         var found = reopen(connection, reservation, owner, lease.role()).orElseThrow(() ->
                 new IllegalStateException("No original Lance finalization invocation to acknowledge"));
         var invocation = found.issuance();
         requireAssigned(invocation, endpoint, digest);
-        byte[] response = joined.verifyOriginal(invocation, lease, identity, registeredWorker, live);
+        byte[] response = joined.verifyOriginal(invocation, lease, identity, worker.workerId(), worker.identity());
         // The existing lane owns publication; this only records genuine drain. Both roles must
         // have verified immutable final objects and neither a new response nor an expiry imputes success.
         requireJoinedMetadata(verifiedFinalPair(connection, reservation), identity, joined.outcome());

@@ -96,7 +96,6 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.common.text.Utf8Order;
-import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionObservationProof;
@@ -107,7 +106,6 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority.Settled;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.CompactionStageRequest;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -310,16 +308,15 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public LanceCompactionAuthority.AssignedPlanningSource openAssignedPlanningSource(
             LanceCompactionAuthority.PlanningAdmission admission, LanceRecordedPlanningCommand locator,
-            LanceOrdinaryRewriteGroup.Profile profile, String registeredWorkerId,
-            WorkerExecutionIdentity registeredWorker) {
+            LanceOrdinaryRewriteGroup.Profile profile, LanceCompactionFinalWorkerLease.Target worker) {
         var request = admission.request();
         var owner = currentOwner.apply(request.run().runId().toString());
         return transaction(c -> {
             var source = originalPlanningSource(c, admission, owner);
             locator.requireOriginal(request, source, profile);
-            var seal = JdbcLancePlanningIssuance.requireOriginal(c, locator, owner, registeredWorkerId,
-                    registeredWorker, request.deadlineEpochMs());
-            return new LanceCompactionAuthority.AssignedPlanningSource(source, seal);
+            var seal = JdbcLancePlanningIssuance.requireOriginal(c, locator, owner, worker.workerId());
+            return LanceCompactionAuthority.AssignedPlanningSource.fromJournal(source, seal, locator, owner,
+                    worker.identity(), request.deadlineEpochMs());
         });
     }
 
@@ -559,8 +556,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public LanceCompactionAuthority.FinalizationIssued reopenFinalization(
             LanceCompactionAuthority.FinalizationDispatch dispatch, SourcePrepareInvocation offered,
-            String registeredWorker, WorkerExecutionIdentity live) {
-        dispatch.lease().requireLocal(registeredWorker, live);
+            LanceCompactionFinalWorkerLease.Target worker) {
+        dispatch.lease().requireLocal(worker.workerId(), worker.identity());
         return finalizeInvocation(dispatch, (connection, prepared) ->
                 JdbcLanceFinalizationInvocations.requireIssued(connection, dispatch.reservation(), prepared.owner(),
                         dispatch.lease(), prepared.endpoint(), prepared.request(), offered));
@@ -569,9 +566,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public LanceCompactionAuthority.FinalizationIssued reopenFinalization(
             LanceCompactionAuthority.FinalizationDispatch dispatch, LanceCompactionFinalCommand locator,
-            String registeredWorker, WorkerExecutionIdentity live) {
+            LanceCompactionFinalWorkerLease.Target worker) {
         var lease = dispatch.lease();
-        lease.requireLocal(registeredWorker, live);
+        lease.requireLocal(worker.workerId(), worker.identity());
         return finalizeInvocation(dispatch, (connection, prepared) ->
                 JdbcLanceFinalizationInvocations.reopenLocated(connection, dispatch.reservation(), prepared.owner(),
                         lease, prepared.endpoint(), prepared.request(), locator));
@@ -580,15 +577,14 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public LanceCompactionAuthority.FinalizationIssued joinFinalization(
             LanceCompactionAuthority.FinalizationDispatch dispatch,
-            LanceCompactionFinalJoin joined, String registeredWorker,
-            WorkerExecutionIdentity live) {
+            LanceCompactionFinalJoin joined, LanceCompactionFinalWorkerLease.Target worker) {
         if (dispatch.lease().role() != LanceCompactionFinalWorkerLease.Role.PRODUCER) {
             throw new IllegalArgumentException("Lance final observer joins only with publication");
         }
         return finalizeInvocation(dispatch, (connection, prepared) ->
                 JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), prepared.owner(),
                         dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.identity(),
-                        joined, registeredWorker, live));
+                        joined, worker));
     }
 
     private record FinalizationContext(ExecutionAnchor owner, String endpoint, byte[] request,
@@ -632,20 +628,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     @Override
     public void retainFinalObservation(LanceCompactionAuthority.FinalizationDispatch dispatch,
             SourcePrepareInvocation issued, CompactionMaintenance.SettlementSource settlements,
-            LanceCompactionFinalJoin observation, String workerId, WorkerExecutionIdentity worker,
+            LanceCompactionFinalJoin observation, LanceCompactionFinalWorkerLease.Target worker,
             LanceCompactionAuthority.FinalObserverDrain drain) {
-        dispatch.lease().requireLocal(workerId, worker);
+        dispatch.lease().requireLocal(worker.workerId(), worker.identity());
         drain.requireOriginal(issued, dispatch.lease());
         withOriginalLanceObserver(dispatch, issued, settlements, (connection, original) -> {
             var witness = LanceCompactionObservationProof.freeze(observation, original.issuance(), dispatch.lease(),
-                    original.identity(), workerId, worker, original.originalData());
+                    original.identity(), worker.workerId(), worker.identity(), original.originalData());
             witness.reopen(original.issuance(), dispatch.lease(), original.identity(), original.originalData(),
                     original.facts());
-            if (!originalLanceObserverSeal(connection, dispatch, original.issuance()).equals(drain.seal())) {
-                throw new IllegalArgumentException("Observer release differs from its original Coordinator journal");
-            }
+            var locator = LanceCompactionFinalCommand.from(dispatch.lease().role(), original.issuance());
+            drain.requireJournal(originalLanceObserverSeal(connection, dispatch, original.issuance(), locator),
+                    locator, dispatch.lease());
             JdbcLanceObserverWitness.retain(connection, dispatch.request().run().runId(), original.issuance(),
-                    witness, drain.release());
+                    witness, drain.releaseBytes());
             return null;
         });
     }
@@ -659,19 +655,20 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                     original.issuance());
             if (witness.isEmpty()) return Optional.empty();
             var retained = witness.orElseThrow();
-            var journal = originalLanceObserverSeal(connection, dispatch, original.issuance());
-            var drain = new LanceCompactionAuthority.FinalObserverDrain(journal, retained.release());
+            var locator = LanceCompactionFinalCommand.from(dispatch.lease().role(), original.issuance());
+            var journal = originalLanceObserverSeal(connection, dispatch, original.issuance(), locator);
+            var drain = LanceCompactionAuthority.FinalObserverDrain.fromJournal(journal, retained.release(),
+                    locator, dispatch.lease());
             drain.requireOriginal(original.issuance(), dispatch.lease());
             return Optional.of(retained.proof().reopen(original.issuance(), dispatch.lease(), original.identity(),
                     original.originalData(), original.facts()));
         });
     }
 
-    private static TaskAdmissionSealRequest originalLanceObserverSeal(Connection connection,
-            LanceCompactionAuthority.FinalizationDispatch dispatch, SourcePrepareInvocation issued)
-            throws SQLException {
+    private static byte[] originalLanceObserverSeal(Connection connection,
+            LanceCompactionAuthority.FinalizationDispatch dispatch, SourcePrepareInvocation issued,
+            LanceCompactionFinalCommand locator) throws SQLException {
         var lease = dispatch.lease();
-        var locator = LanceCompactionFinalCommand.from(lease.role(), issued);
         try (var query = connection.prepareStatement("""
                 SELECT admission_seal FROM task_state_journal
                 WHERE query_id=? AND task_id=? AND worker_id=? AND coordinator_id=? AND owner_incarnation=?
@@ -689,11 +686,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 if (bytes == null || bytes.length > LanceCompactionFinalCommand.MAX_BYTES || rows.next()) {
                     throw new IllegalStateException("Ambiguous original Lance observer task journal");
                 }
-                var seal = TaskAdmissionSealRequest.parseFrom(bytes);
-                locator.requireSeal(seal, lease);
-                return seal;
-            } catch (java.io.IOException failure) {
-                throw new IllegalStateException("Invalid original Lance observer task seal", failure);
+                return bytes;
             }
         }
     }
@@ -901,7 +894,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         // Do not commit a hash-only observer result separately from the accepted publication.
         return JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), expected, dispatch.lease(),
                 dispatch.privateEndpoint().toASCIIString(), java.util.HexFormat.of().parseHex(request), identity,
-                adoption.joined(), adoption.workerId(), adoption.worker());
+                adoption.joined(), new LanceCompactionFinalWorkerLease.Target(adoption.workerId(), adoption.worker()));
     }
 
     private static JdbcLanceFinalizationInvocations.Original requireJoinedFinalObserver(Connection connection,

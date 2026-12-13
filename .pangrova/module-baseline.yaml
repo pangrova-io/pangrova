@@ -426,7 +426,8 @@ artifacts:
         - pangrova-common
         - pangrova-testing-kit
         - pangrova-transport-client
-    exportedPackages: []
+    exportedPackages:
+      - org.pangrova.client.jdbc
     providers:
       "java.sql.Driver":
         - org.pangrova.client.jdbc.PangrovaDriver
@@ -1490,6 +1491,7 @@ artifacts:
         - pangrova-testing-kit
     exportedPackages:
       - org.pangrova.filesystem.s3.blob
+      - org.pangrova.filesystem.s3.client
       - org.pangrova.filesystem.s3.object
     providers:
       "org.pangrova.filesystem.api.blob.BlobStorageFactory":
@@ -3838,7 +3840,6 @@ artifacts:
       - org.pangrova.protocol.rest.maintenance
       - org.pangrova.protocol.rest.task
       - org.pangrova.protocol.rest.task.exchange
-      - org.pangrova.protocol.rest.version
       - org.pangrova.protocol.rest.worker
       - org.pangrova.protocol.retrieval
       - org.pangrova.protocol.shuffle.codec
@@ -3901,7 +3902,6 @@ artifacts:
       - org.pangrova.protocol.rest.maintenance
       - org.pangrova.protocol.rest.task
       - org.pangrova.protocol.rest.task.exchange
-      - org.pangrova.protocol.rest.version
       - org.pangrova.protocol.rest.worker
       - org.pangrova.protocol.retrieval
       - org.pangrova.protocol.shuffle.codec
@@ -4407,9 +4407,11 @@ artifacts:
       - org.pangrova.server.bootstrap
       - org.pangrova.server.bootstrap.enums
     pomDependencies:
+      pangrova-common: compile
       pangrova-config: compile
     imports:
       main:
+        - pangrova-common
         - pangrova-config
       test: []
     exportedPackages:
@@ -4732,6 +4734,7 @@ artifacts:
       "org.pangrova.server.coordinator.bootstrap.CoordinatorCompactionDeploymentFactory":
         - org.pangrova.server.coordinator.bootstrap.PaimonCompactionDeploymentFactory
         - org.pangrova.server.coordinator.bootstrap.IcebergCompactionDeploymentFactory
+        - org.pangrova.server.coordinator.bootstrap.LanceCompactionDeploymentFactory
   pangrova-server-worker:
     path: pangrova-server/pangrova-server-worker
     mainPackages:
@@ -4779,6 +4782,7 @@ artifacts:
         - pangrova-transport-http
         - pangrova-worker
       test:
+        - pangrova-common
         - pangrova-config
         - pangrova-filesystem-api
         - pangrova-protocol
@@ -4787,6 +4791,7 @@ artifacts:
         - pangrova-streaming-api
         - pangrova-streaming-pipeline
         - pangrova-testing-kit
+        - pangrova-transport-http
         - pangrova-worker
     exportedPackages:
       - org.pangrova.server.worker.bootstrap
@@ -5199,6 +5204,7 @@ artifacts:
       - org.pangrova.table.api.rename
       - org.pangrova.table.api.statistics
       - org.pangrova.table.config
+      - org.pangrova.table.identity
       - org.pangrova.table.maintenance
       - org.pangrova.table.ownership
       - org.pangrova.table.policy
@@ -5340,6 +5346,7 @@ artifacts:
       pangrova-security-policy-builtin: test
       pangrova-security-secret-file: test
       pangrova-security-secrets: test
+      pangrova-server-bootstrap: test
       pangrova-server-coordinator: test
       pangrova-server-worker: test
       pangrova-shuffle-api: test
@@ -5373,6 +5380,7 @@ artifacts:
         - pangrova-batch
         - pangrova-client-cli
         - pangrova-client-http
+        - pangrova-client-jdbc
         - pangrova-common
         - pangrova-config
         - pangrova-connector-api
@@ -5447,6 +5455,7 @@ artifacts:
         - pangrova-security-policy-builtin
         - pangrova-security-secret-file
         - pangrova-security-secrets
+        - pangrova-server-bootstrap
         - pangrova-server-coordinator
         - pangrova-server-worker
         - pangrova-shuffle-api

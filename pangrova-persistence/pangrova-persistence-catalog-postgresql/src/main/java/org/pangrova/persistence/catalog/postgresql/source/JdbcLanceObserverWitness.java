@@ -2,7 +2,6 @@ package org.pangrova.persistence.catalog.postgresql.source;
 
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.LanceCompactionObservationProof;
-import org.pangrova.protocol.v2.TaskReport;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -18,12 +17,12 @@ import java.util.UUID;
 final class JdbcLanceObserverWitness {
     private JdbcLanceObserverWitness() {}
 
-    record Retained(LanceCompactionObservationProof proof, TaskReport release) {}
+    record Retained(LanceCompactionObservationProof proof, byte[] release) {}
 
     private static final int MAX_RELEASE_BYTES = 2048;
 
     static void retain(Connection connection, UUID run, SourcePrepareInvocation issued,
-            LanceCompactionObservationProof proof, TaskReport released) throws SQLException {
+            LanceCompactionObservationProof proof, byte[] release) throws SQLException {
         byte[] bytes;
         try {
             var output = new ByteArrayOutputStream();
@@ -33,7 +32,6 @@ final class JdbcLanceObserverWitness {
             throw new IllegalArgumentException("Invalid original Lance observer witness", failed);
         }
         String encoded = new String(bytes, StandardCharsets.UTF_8);
-        byte[] release = released.toByteArray();
         if (release.length == 0 || release.length > MAX_RELEASE_BYTES) {
             throw new IllegalArgumentException("Invalid bounded original Lance observer release");
         }
@@ -85,7 +83,7 @@ final class JdbcLanceObserverWitness {
                     if (physical.length == 0 || physical.length > MAX_RELEASE_BYTES) {
                         throw new IllegalArgumentException("Invalid durable Lance observer release length");
                     }
-                    return Optional.of(new Retained(proof, TaskReport.parseFrom(physical)));
+                    return Optional.of(new Retained(proof, physical));
                 } catch (IOException | IllegalArgumentException failed) {
                     throw new IllegalStateException("Invalid durable original Lance observer witness", failed);
                 }

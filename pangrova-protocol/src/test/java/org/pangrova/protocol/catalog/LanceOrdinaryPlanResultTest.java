@@ -302,15 +302,20 @@ class LanceOrdinaryPlanResultTest {
         var command = LanceRecordedPlanningCommand.from(original.request(), original.source(), profile());
         var owner = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
                 .setOwnerIncarnation("original-incarnation").setFencingToken(9).build();
+        var worker = finalWorker("original").identity();
         var attempt = org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId(command.run().toString())
                 .setTaskId(command.taskId()).setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
-                .setExecutionOwner(owner).setWorkerExecutionIdentity(finalWorker("original").identity().toProto())
+                .setExecutionOwner(owner).setWorkerExecutionIdentity(worker.toProto())
                 .build();
         long deadline = original.request().deadlineEpochMs();
         var seal = command.seal(attempt, deadline);
         command.requireSeal(seal, deadline);
-        var opened = LanceRecordedPlanningExchange.Opened.from(original.request(), profile(),
-                new LanceCompactionAuthority.AssignedPlanningSource(original.source(), seal));
+        var anchor = new ExecutionAnchor(command.run().toString(), owner.getOwnerId(), owner.getOwnerIncarnation(),
+                owner.getFencingToken(), Instant.ofEpochMilli(deadline - 1), Instant.ofEpochMilli(deadline));
+        var journaled = LanceCompactionAuthority.AssignedPlanningSource.fromJournal(original.source(),
+                seal.toByteArray(), command, anchor, worker, deadline);
+        assertThat(journaled.seal().toByteArray()).containsExactly(seal.toByteArray());
+        var opened = LanceRecordedPlanningExchange.Opened.from(original.request(), profile(), journaled);
         var encoded = CompactionStageFrames.encode(opened, CompactionStageFrames.MAX_REPLY_BYTES);
         var resolved = encoded.read(LanceRecordedPlanningExchange.Opened.class).reopen(command);
         assertThat(resolved.request()).isEqualTo(original.request());
