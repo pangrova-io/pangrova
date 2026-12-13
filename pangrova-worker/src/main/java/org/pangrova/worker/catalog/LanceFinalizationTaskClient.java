@@ -38,6 +38,15 @@ public final class LanceFinalizationTaskClient {
         }
     }
 
+    /** Resolves the original catalog identity over the separately authenticated Coordinator channel. */
+    public static org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened readOriginalCatalog(
+            CompactionStageChannel channel, LanceCompactionFinalCommand locator) throws IOException {
+        var reply = channel.exchange(org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.PATH, locator,
+                org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened.class);
+        reply.reopen(locator);
+        return reply;
+    }
+
     /** The local resolver still owns source and provider access; it cannot supply the journal seal itself. */
     public static CatalogLanceFinalizationOwner.OriginalResolver bind(CompactionStageChannel channel,
             LocalResolver resolver) {

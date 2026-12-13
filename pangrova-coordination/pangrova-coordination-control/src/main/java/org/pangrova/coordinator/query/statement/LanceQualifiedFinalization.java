@@ -53,14 +53,33 @@ public final class LanceQualifiedFinalization {
     /** Returns only the original live task seal after the authenticated Worker reopens its V51 issuance. */
     public TaskAdmissionSealRequest readOriginalTask(IssuedCompactionStages.Peer peer,
             LanceCompactionFinalCommand locator) throws IOException {
+        return originalForWorker(peer, locator).scope().seal();
+    }
+
+    /** Resolves the exact live task catalog without transferring any SDK options or authority. */
+    public org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened readOriginalCatalog(
+            IssuedCompactionStages.Peer peer, LanceCompactionFinalCommand locator) throws IOException {
+        var opened = originalForWorker(peer, locator);
+        var dispatch = opened.scope().dispatch();
+        locator.requireOriginal(dispatch.lease().role(), opened.invocation().invocation());
+        return org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened.from(locator,
+                dispatch.request().tenant(), dispatch.request().catalog());
+    }
+
+    private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,
+            LanceCompactionAuthority.FinalizationIssued invocation) {}
+
+    private ReopenedWorkerScope originalForWorker(IssuedCompactionStages.Peer peer,
+            LanceCompactionFinalCommand locator) throws IOException {
         var original = scopes.reopen(locator);
         var registered = peers.requireOriginalRegistration(original.dispatch());
         if (!registered.workerId().equals(peer.id()) || !registered.workerExecutionIdentity().equals(peer.identity())) {
             throw new IllegalArgumentException("Finalization task is assigned to another registered Worker");
         }
-        original.authority().reopenFinalization(original.dispatch(), locator, peer.id(), peer.identity());
+        var invocation = original.authority().reopenFinalization(
+                original.dispatch(), locator, peer.id(), peer.identity());
         scopes.requireActive(locator, original);
-        return original.seal();
+        return new ReopenedWorkerScope(original, invocation);
     }
 
     private LanceFinalizationSequence.AuthenticatedReply dispatch(LanceCompactionAuthority authority,
