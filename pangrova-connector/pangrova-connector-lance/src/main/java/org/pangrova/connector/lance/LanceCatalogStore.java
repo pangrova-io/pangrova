@@ -1,6 +1,9 @@
 package org.pangrova.connector.lance;
 
+import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceSourceDefinitions;
+import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
@@ -154,6 +157,32 @@ final class LanceCatalogStore {
     }
 
     ManagedSourceCatalog retentionAuthority() { return authority; }
+
+    // A candidate only: the recorded owner independently rechecks the original run and source
+    // before it opens the official Native planner. This method grants no Worker or catalog access.
+    boolean hasOrdinaryCompactionSource(LanceTableHandle selected) {
+        requireCatalog(selected.catalog());
+        if (!(authority instanceof LanceCompactionAuthority.Provider)
+                || !(authority instanceof SourceExactClosureAuthority exact)) {
+            return false;
+        }
+        var current = load(selected.catalog(), selected.tenantId(), selected.table());
+        if (!selected.equals(current)) return false;
+        var snapshot = loadSnapshot(current);
+        var reference = snapshot.reference();
+        if (!current.equals(snapshot.table()) || !authority.deployment().equals(reference.deployment())
+                || !current.tableId().equals(reference.tableId()) || !current.tenantId().equals(reference.tenant())
+                || !current.datasetUri().equals(reference.datasetUri()) || current.version() != reference.version()
+                || !java.security.MessageDigest.isEqual(current.schemaFence(), reference.schemaSha256())
+                || reference.exactRevisionScopeSha256().isEmpty() || !"V2".equals(reference.namingScheme())) {
+            return false;
+        }
+        return exact.acceptedExactClosure(reference).filter(closure ->
+                SourceRetentionIdentity.from(reference).equals(closure.publication())
+                        && closure.dataObjects() > 0
+                        && closure.dataObjects() <= SourceExactClosureAuthority.MAX_SELECTED_MEMBERS)
+                .isPresent();
+    }
 
     Snapshot loadSnapshot(LanceTableHandle selector) {
         requireCatalog(selector.catalog());

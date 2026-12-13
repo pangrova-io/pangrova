@@ -262,6 +262,18 @@ public final class LanceMetadata implements ConnectorMetadata,
         return Optional.of(version(requireDefinition(session, table)));
     }
 
+    /** Only an exact ordinary S3 source is a candidate for the recorded Native Worker planner. */
+    @Override
+    public boolean supportsQualifiedWorkerCompaction(ConnectorSession session, ConnectorTableHandle table) {
+        if (!(table instanceof LanceTableHandle) || !warehouse.startsWith("s3://")) {
+            return false;
+        }
+        var selected = requireTable(session, table);
+        return selected.version() > 0 && !LanceManagedBlobDeclaration.declared(selected.properties())
+                && !LanceRealtimeTableDeclaration.declared(selected.properties())
+                && store.get().hasOrdinaryCompactionSource(selected);
+    }
+
     private static TableVersionToken version(LanceTableHandle table) {
         return LanceReadSelection.version(table);
     }
