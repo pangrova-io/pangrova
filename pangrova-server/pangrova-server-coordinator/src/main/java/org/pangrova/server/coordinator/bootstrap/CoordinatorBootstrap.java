@@ -942,6 +942,17 @@ public final class CoordinatorBootstrap {
         nativeDatasetControl.installOfficialIndex(release, nativeReadReceiptPorts);
     }
 
+    /** Trusted installation for the original independently qualified S3 B-tree Worker pair. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedScalarIndexRoles(TrustedScalarIndexCoordinatorRelease release) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null
+                || !config.tenantEnabled() || config.shuffleTlsConfig() == null) {
+            throw new IllegalStateException("Scalar index qualification requires running authenticated Native control");
+        }
+        config.requireAuthenticatedTenancy();
+        nativeDatasetControl.installScalarIndex(java.util.Objects.requireNonNull(release));
+    }
+
     /** Starts a protected ranked query for the installed private read role, not for protocol callers. */
     @org.pangrova.common.api.annotation.Internal
     public java.util.concurrent.CompletionStage<org.pangrova.query.api.submission.QuerySubmissionResult>

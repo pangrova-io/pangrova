@@ -66,6 +66,12 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var release = new TrustedScalarIndexCoordinatorRelease(build, observe);
         assertThat(release.producer().worker()).isSameAs(producer);
         assertThat(release.observer().worker()).isSameAs(observer);
+        assertThat(release.producer().matches(producer)).isTrue();
+        assertThat(release.producer().matches(observer)).isFalse();
+        assertThat(release.observer().matches(observer.withHealthState(
+                org.pangrova.scheduler.api.enums.HealthState.DECOMMISSIONING))).isFalse();
+        var moved = TestWorkerInfoBuilder.active("scalar-build", "worker-a", 8180, 9090);
+        assertThat(release.producer().matches(moved)).isFalse();
         var sameProcess = new TrustedScalarIndexCoordinatorRelease.WorkerRole(producer,
                 signed(root, producer, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE, cohort));
         assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease(build, sameProcess))
