@@ -1,0 +1,79 @@
+package org.pangrova.protocol.catalog;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+
+import java.time.Instant;
+import java.util.HexFormat;
+import java.util.UUID;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class LanceCompactionFinalJoinTest {
+    private static final UUID RUN = new UUID(0, 1);
+    private static final String INTENT = "a".repeat(64);
+    private static final String REQUEST = "b".repeat(64);
+    private static final String INVOCATION = "c".repeat(32);
+    private static final String ROOT = "s3://bucket/table";
+    private static final String MANIFEST = ROOT + "/_pangrova/prepared/" + INTENT + ".manifest";
+    private static final String TXN = ROOT + "/_transactions/1-" + RUN + ".txn";
+    private static final LanceCompactionAuthority.FinalIdentity IDENTITY =
+            new LanceCompactionAuthority.FinalIdentity(RUN, INTENT, 1, ROOT, INTENT, MANIFEST, TXN);
+    private static final SourcePrepareInvocation ISSUED = new SourcePrepareInvocation(RUN.toString(), INTENT,
+            INVOCATION, 1, "_pangrova/maintenance/finalization/producer", "https://worker:8443/internal",
+            HexFormat.of().parseHex(REQUEST));
+    private static final LanceCompactionFinalWorkerLease.Target PRODUCER = worker("producer", 2);
+    private static final LanceCompactionFinalWorkerLease.Target OBSERVER = worker("observer", 3);
+
+    @Test
+    void sameJoinedProducerReplaysExactDigestAndChangingFinalBytesChangesIt() {
+        var first = joined(MANIFEST, 42);
+        var lease = lease(50, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        var proof = first.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER.workerId(), PRODUCER.identity());
+        assertThat(joined(MANIFEST, 42).verifyOriginal(ISSUED, lease, IDENTITY,
+                PRODUCER.workerId(), PRODUCER.identity())).isEqualTo(proof);
+        assertThat(joined(MANIFEST, 43).verifyOriginal(ISSUED, lease, IDENTITY,
+                PRODUCER.workerId(), PRODUCER.identity())).isNotEqualTo(proof);
+    }
+
+    @Test
+    void joinedProducerCannotSubstitutePathsOrExceedOriginalPhysicalGrant() {
+        var lease = lease(50, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        assertThatThrownBy(() -> joined(ROOT + "/wrong.manifest", 42).verifyOriginal(ISSUED, lease, IDENTITY,
+                PRODUCER.workerId(), PRODUCER.identity())).hasMessageContaining("metadata reservation");
+        var smaller = lease(39, LanceCompactionFinalWorkerLease.Role.PRODUCER);
+        assertThatThrownBy(() -> joined(MANIFEST, 42).verifyOriginal(ISSUED, smaller, IDENTITY,
+                PRODUCER.workerId(), PRODUCER.identity())).hasMessageContaining("original invocation or grant");
+    }
+
+    @Test
+    void verificationUsesAuthenticatedLiveWorkerNotTheResponseTarget() {
+        var lease = lease(50, LanceCompactionFinalWorkerLease.Role.OBSERVER);
+        var producer = joined(MANIFEST, 42);
+        assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, PRODUCER.workerId(),
+                PRODUCER.identity())).hasMessageContaining("Worker incarnation");
+        assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, OBSERVER.workerId(),
+                OBSERVER.identity())).hasMessageContaining("original invocation or grant");
+    }
+
+    private static LanceCompactionFinalJoin joined(String manifest, long bytes) {
+        return new LanceCompactionFinalJoin(INVOCATION, REQUEST, PRODUCER,
+                new LanceCompactionFinalJoin.PhysicalReads(40, 40, 1, 2, 0),
+                new LanceCompactionFinalJoin.Frozen(new LanceCompactionFinalJoin.Metadata(manifest, bytes, INTENT),
+                        new LanceCompactionFinalJoin.Metadata(TXN, 16, REQUEST)));
+    }
+
+    private static LanceCompactionFinalWorkerLease lease(long bytes, LanceCompactionFinalWorkerLease.Role role) {
+        var owner = new ExecutionAnchor(RUN.toString(), "coordinator", "process", 1, Instant.EPOCH,
+                Instant.ofEpochMilli(10));
+        return new LanceCompactionFinalWorkerLease(owner, 1, 1, PRODUCER, OBSERVER, role, bytes, 1024);
+    }
+
+    private static LanceCompactionFinalWorkerLease.Target worker(String key, long id) {
+        return new LanceCompactionFinalWorkerLease.Target(key, new WorkerExecutionIdentity(
+                new UUID(1, id).toString(), new UUID(2, id).toString()));
+    }
+}
