@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.feature;
 
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.enums.RetainedSnapshotUse;
@@ -20,6 +21,7 @@ import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
@@ -70,24 +72,17 @@ final class TrainingDatasetSourceRetention {
                 || !"LANCE".equals(source.format()) || !source.location().startsWith("oss://")) {
             throw new IllegalStateException("Held selection differs from the original OSS Dataset source");
         }
-        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
-        var deployment = deployment(name, connector, hold.catalogSha256());
-        var metadata = deployment.queryCatalog(connector).metadata();
-        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
-        if (table == null) throw new IllegalStateException("Retained OSS Dataset source disappeared");
         var budget = SplitPlanningBudget.standard();
-        var asOf = table.withTimeTravelSnapshot(selector.snapshot());
-        var expectedDeployment = new SourceCatalogDeployment(deployment.descriptor().name(),
-                deployment.descriptor().incarnationId(), deployment.descriptor().revision());
-        var declaration = metadata.retainedPartitionDeclaration(connector, asOf, budget).orElseThrow(() ->
-                new IllegalStateException("Retained OSS Dataset source lacks its independent Worker"));
-        var observed = declaredPartitionHold(selector, session.tenantId(), expectedDeployment,
-                deployment.fingerprint(), hold.owner(), declaration);
-        if (!observed.equals(hold)) {
+        var declared = declarePartitionContext(session, selector, hold.owner(), hold.catalogSha256(), budget);
+        if (!declared.member().equals(hold)) {
             throw new IllegalStateException("Retained OSS Dataset declaration differs from its original hold");
         }
-        var selected = metadata.heldPartitionSelection(connector, asOf,
-                SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(), budget).orElseThrow(() ->
+        var context = declared.source();
+        var connector = context.connector();
+        var metadata = context.deployment().queryCatalog(connector).metadata();
+        var selected = metadata.heldPartitionSelection(connector, declared.declaration().selection().handle(),
+                SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(), budget)
+                .orElseThrow(() ->
                         new IllegalStateException("Retained OSS Dataset source lacks its independent Worker"));
         if (!hold.readIdentity().equals(selected.sourceIdentity())
                 || selected.snapshotId().isEmpty()
@@ -97,9 +92,76 @@ final class TrainingDatasetSourceRetention {
             throw new IllegalStateException("Held OSS Dataset declaration differs from the immutable version");
         }
         requireRetainedSnapshotUse(metadata, connector, selected, TrainingDatasetReadStrategy.SNAPSHOT);
-        deployment.verifyCurrent();
-        return new SourceContext(selector, connector, deployment, Optional.empty(), false,
+        context.deployment().verifyCurrent();
+        return new SourceContext(selector, connector, context.deployment(), Optional.empty(), false,
                 Optional.of(new HeldSelection(hold, selected)));
+    }
+
+    record DeclaredPartitionContext(SourceContext source,
+            ConnectorSnapshotMetadata.RetainedPartitionDeclaration declaration, DatasetSourceHold member) {
+        SourceRetentionIdentity publication() {
+            return SourceRetentionIdentity.from(declaration.publication());
+        }
+
+        String fingerprint() {
+            var exact = declaration.publication();
+            var table = member.source();
+            var digest = Sha256Digests.sha256();
+            for (String value : java.util.List.of("pangrova-dataset-original-partition-v1", member.catalogSha256(),
+                    member.owner(), table.id(), table.snapshot(), table.format(), table.uuid(), table.location(),
+                    table.schemaFingerprint(), member.readIdentity(), exact.tenant(), Long.toString(exact.generation()),
+                    exact.membershipId(), HexFormat.of().formatHex(exact.manifestSha256()),
+                    exact.manifestRelativePath(),
+                    Long.toString(exact.manifestSize()), exact.namingScheme(), exact.exactRevisionScopeSha256(),
+                    Long.toString(exact.acceptedOriginRevision()))) {
+                Sha256Digests.updateUtf8Frame(digest, value);
+            }
+            return HexFormat.of().formatHex(digest.digest());
+        }
+    }
+
+    /** Observes the selected catalog definition without any provider read, durable hold, or task grant. */
+    DeclaredPartitionContext declarePartitionContext(QuerySession session, SourceSelector selector, String owner,
+            String catalogSha256) {
+        return declarePartitionContext(session, selector, owner, catalogSha256, SplitPlanningBudget.standard());
+    }
+
+    private DeclaredPartitionContext declarePartitionContext(QuerySession session, SourceSelector selector,
+            String owner, String catalogSha256, SplitPlanningBudget budget) {
+        var name = selector.name();
+        var connector = SessionContextConverter.toConnectorSession(session, name.catalog(), name.schema());
+        var deployment = deployment(name, connector, catalogSha256);
+        var metadata = deployment.queryCatalog(connector).metadata();
+        var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
+        if (table == null) throw new IllegalStateException("Retained partition source disappeared");
+        var asOf = table.withTimeTravelSnapshot(selector.snapshot());
+        var descriptor = deployment.descriptor();
+        var identity = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
+                descriptor.revision());
+        var declared = metadata.retainedPartitionDeclaration(connector, asOf, budget)
+                .orElseThrow(() -> new IllegalStateException("Retained partition source lacks its independent Worker"));
+        var member = declaredPartitionHold(selector, session.tenantId(), identity, deployment.fingerprint(), owner,
+                declared);
+        requireRetainedSnapshotUse(metadata, connector, declared.selection(), TrainingDatasetReadStrategy.SNAPSHOT);
+        deployment.verifyCurrent();
+        return new DeclaredPartitionContext(
+                new SourceContext(selector, connector, deployment, Optional.empty(), false), declared, member);
+    }
+
+    /** Only used after the original Dataset lifecycle has reserved the exact immutable hold intent. */
+    void pinDeclaredPartition(DeclaredPartitionContext context, DatasetSourceHold member) {
+        if (!context.member().equals(member)) {
+            throw new IllegalStateException("Declared partition differs from its original hold intent");
+        }
+        var source = context.source();
+        var name = source.selector().name();
+        var deployment = source.deployment();
+        deployment.requireExpected(member.catalogSha256()).verifyCurrent();
+        var metadata = deployment.queryCatalog(source.connector()).metadata();
+        provider(metadata, source.connector()).pinDeclaredPartition(name.catalog(), name.schema(), name.table(),
+                SnapshotPinOwner.fromId(member.owner()).requireTrainingDataset(), expected(member.source()),
+                context.publication());
+        deployment.verifyCurrent();
     }
 
     /** Seals the catalog-only observation; no physical read or retention acquisition happens here. */

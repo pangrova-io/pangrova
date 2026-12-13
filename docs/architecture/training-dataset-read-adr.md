@@ -31,6 +31,18 @@ must agree. A same-name replacement cannot satisfy the original read. Retiring t
 original Dataset can release only that incarnation’s hold, after its retention and
 reader-drain barriers. Session/clock-dependent SQL does not qualify for replay.
 
+The internal ordinary Lance OSS partition candidate keeps enrollment separate from
+physical verification. Enrollment records one exact catalog-declared publication
+in the existing immutable Dataset definition; it neither holds nor reads data.
+Publication uses the existing Dataset hold owner and checks the accepted ordinary
+Lance write seal and exact OSS route. It must reopen the same manifest through a
+separately qualified Native Worker, even when resuming an already acknowledged
+hold. A positive version with no partitions is valid only when that Native
+observation confirms the accepted zero-row manifest. The candidate has no
+ordinary SQL or public Dataset description, publication or read route.
+A successful local component check is not proof that OSS publication and
+Flight checkpoint recovery work end to end.
+
 A materialized Dataset has an order only for the rows of its published export.
 The durable export must match the complete enrolled source-version map, every
 confirmed retention owner, the protected dispatch, and the exact output schema.

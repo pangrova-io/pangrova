@@ -3013,7 +3013,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             guard.requireCatalog(connection, key.tenant());
             return JdbcRetainedSourceSnapshotAuthority.byTable(connection, deployment,
                     new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), version, identity,
-                    retainedReads());
+                    retainedReads(owner));
         });
     }
 
@@ -3068,7 +3068,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return transaction(connection -> {
             guard.requireCatalog(connection, key.tenant());
             return JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
-                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), expected, retainedReads());
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, operation), expected,
+                    retainedReads(owner));
         });
     }
 
@@ -3097,6 +3098,23 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private JdbcRetainedSourceSnapshotAuthority.ReadAccess retainedReads() {
         return new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
                 (connection, key) -> head(connection, key, false), this::mapSnapshot, this::requireSnapshotScope);
+    }
+
+    private JdbcRetainedSourceSnapshotAuthority.ReadAccess retainedReads(SnapshotPinOwner owner) {
+        if (!owner.isTrainingDataset()) return retainedReads();
+        return new JdbcRetainedSourceSnapshotAuthority.ReadAccess(
+                (connection, key) -> head(connection, key, false), this::mapSnapshot, (connection, accepted) -> {
+                    var reference = accepted.reference();
+                    if (reference.datasetUri().startsWith("oss://")
+                            && !reference.exactRevisionScopeSha256().isEmpty()
+                            && !JdbcLanceBlobStages.hasOriginalOssSeal(connection, reference, false)) {
+                        // Only the existing ordinary file seal can prove this provider's original immutable scope.
+                        // The separate signed read role is still required before a Dataset can confirm the hold.
+                        requireOriginalOrdinaryClosureRead(connection, reference);
+                    } else {
+                        requireSnapshotScope(connection, accepted);
+                    }
+                });
     }
 
     @Override public Optional<RetainedLogicalRowIdentity> retainedLogicalRowIdentity(SourceTableState base) {

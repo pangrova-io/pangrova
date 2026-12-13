@@ -253,6 +253,51 @@ public final class TrainingDatasetStatementService {
         return createCandidate(statement, session, DatasetCreationMode.MATERIALIZED_QUALIFICATION);
     }
 
+    /** Establishes the immutable internal definition. Creating one does not issue a hold or confer read authority. */
+    @org.pangrova.common.api.annotation.Internal
+    public Version createDeclaredPartitionCandidate(CreateTrainingDatasetStatement statement, QuerySession session) {
+        var owner = session.queryAuthority().orElseThrow();
+        try (var operation = owner.enterOperation()) {
+            var key = key(statement.datasetName(), statement.version(), session);
+            var id = key.id();
+            access.checkCanCreateTable(session.userIdentity(), id.catalogName(), id.schemaName(), id.datasetName());
+            var requested = validator.validate(statement.definitionJson());
+            if (requested.sources().size() != 1 || requested.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                    || !requested.retentionUntil().isAfter(clock.instant())) {
+                throw invalid("Declared partition requires one fixed source and future retention");
+            }
+            var selectedSession = sourceSession(session, requested);
+            var pinOwner = SnapshotPinOwner.forTrainingDataset(keyDigest(key)).id();
+            var context = retention.declarePartitionContext(selectedSession, requested.primary(), pinOwner, null);
+            var definition = validator.enrollDeclaredPartition(requested, context.fingerprint());
+            var relation = compileDeclaredPartition(definition, selectedSession, context);
+            var output = validator.verifyCompiled(definition, relation);
+            var candidate = new TrainingDatasetVersion(id, key.version(), principal(session),
+                    definition.sourceSnapshots(), Map.of(), null, relation.planBytes(),
+                    Sha256Digests.sha256Hex(relation.planBytes()), FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
+                    definition.schemaJson(), definition.lineageJson(), definition.canonicalJson(),
+                    definition.sha256(), clock.instant());
+            var hold = context.member();
+            var durable = new Definition(key, hold.source(), relation.outputNames(), output.base64(), output.sha256(),
+                    definition.retentionUntil(), pinOwner, definition.strategy(), hold.catalogSha256(), false, false);
+            if (owner.isClosed()) throw invalid("Declared partition enrollment lost its original query");
+            context.source().deployment().verifyCurrent();
+            return lifecycle.createWithSources(candidate, durable, List.of(hold), statement.ifNotExists(),
+                    clock.instant());
+        }
+    }
+
+    private AuthorizedRelation compileDeclaredPartition(TrainingDatasetDefinitionValidator.Definition definition,
+            QuerySession session, TrainingDatasetSourceRetention.DeclaredPartitionContext context) {
+        var relation = compiler.compile(definition.query(), session,
+                Map.of(definition.primary().name(), context.declaration().selection()), Map.of());
+        var member = context.member();
+        DatasetSelectedSourceEvidence.requireSelection(member, exactScan(relation, definition.primary()),
+                relation.requireSourceSchema(member.source().id()));
+        context.source().deployment().verifyCurrent();
+        return relation;
+    }
+
     /** Only the original read owner can resolve the actual journal receipt into an immutable history definition. */
     Version createRealtimeHistoryCandidate(CreateTrainingDatasetStatement statement, QuerySession session,
             org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
@@ -689,6 +734,92 @@ public final class TrainingDatasetStatementService {
         return members;
     }
 
+    private record CompiledDeclaredPartition(TrainingDatasetDefinitionValidator.Definition definition,
+            QuerySession session, TrainingDatasetSourceRetention.DeclaredPartitionContext context,
+            AuthorizedRelation relation, Intent intent, List<SourceHoldStatus> members) {}
+
+    private CompiledDeclaredPartition compileDeclaredPartition(Key key, QuerySession caller,
+            TrainingDatasetVersion logical, Version version) {
+        var stored = validator.restoreDeclaredPartition(logical);
+        var definition = stored.definition();
+        requirePersistedDefinition(logical, version, definition);
+        var members = authorizeSource(version, logical, caller);
+        authorizeTarget(key, caller);
+        if (members.size() != 1 || version.definition().publicSourceVector()
+                || version.definition().privateSingletonQualification()
+                || version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT) {
+            throw invalid("Declared partition requires its original private scalar source");
+        }
+        var session = sourceSession(caller, definition);
+        var context = retention.declarePartitionContext(session, definition.primary(),
+                version.definition().pinOwner(), version.definition().sourceCatalogSha256());
+        if (!context.member().equals(members.get(0).hold())
+                || !Sha256Digests.equalSha256(context.fingerprint(), stored.declarationSha256())) {
+            throw invalid("Declared partition differs from its immutable enrollment");
+        }
+        var relation = compileDeclaredPartition(definition, session, context);
+        var output = validator.verifyCompiled(definition, relation);
+        if (!Sha256Digests.equalSha256(output.sha256(), version.definition().outputSchemaSha256())
+                || !relation.outputNames().equals(version.definition().columns())
+                || !Sha256Digests.matchesSha256(relation.planBytes(), logical.normalizedPlanSha256())) {
+            throw invalid("Declared partition compilation differs from its immutable version");
+        }
+        var export = new DurableTabularExportPlanner.ExportDefinition(key.id().tenantId(),
+                CatalogExportKind.TRAINING_DATASET, key.id().catalogName(), key.id().schemaName(),
+                key.id().datasetName(), key.version(), version.definition().source().id(),
+                definition.sha256(), "training-dataset/" + keyDigest(key));
+        var intent = new Intent(principal(caller), DurableTabularExportPlanner.authorizationScope(export, relation));
+        return new CompiledDeclaredPartition(definition, session, context, relation, intent, members);
+    }
+
+    /** Private publication uses the same durable intent and requires the independently verified Native source. */
+    @org.pangrova.common.api.annotation.Internal
+    public Version publishDeclaredPartitionCandidate(Key key, QuerySession caller) {
+        var owner = caller.queryAuthority().orElseThrow();
+        try (var operation = owner.enterOperation()) {
+            var logical = requireOwner(key, caller);
+            var version = requireVersion(key);
+            var compiled = compileDeclaredPartition(key, caller, logical, version);
+            var hold = compiled.context().member();
+            if (!version.definition().retentionUntil().isAfter(clock.instant()) || owner.isClosed()) {
+                throw invalid("Original partition publication is no longer active");
+            }
+            if (version.state() == TrainingDatasetState.PUBLISHED) {
+                requireDeclaredPartitionPublication(logical, version, compiled);
+                retention.heldContext(compiled.session(), compiled.definition().primary(), hold);
+                return version;
+            }
+            if (version.state() != TrainingDatasetState.DEFINED && version.state() != TrainingDatasetState.PUBLISHING) {
+                throw invalid("Declared partition cannot enter publication from its current state");
+            }
+            lifecycle.reservePublication(key, compiled.intent(), clock.instant());
+            var pinned = lifecycle.confirmSourceHold(key, compiled.intent(), hold, member -> {
+                if (owner.isClosed()) throw invalid("Declared partition publication lost its original query");
+                retention.pinDeclaredPartition(compiled.context(), member);
+            }, clock.instant());
+            DatasetRetainedSourceAuthority.requireSinglePinned(pinned, lifecycle.sourceHolds(key));
+            // A recovered PINNED receipt alone is insufficient: re-open the original signed Native source.
+            retention.heldContext(compiled.session(), compiled.definition().primary(), hold);
+            if (owner.isClosed() || !pinned.definition().retentionUntil().isAfter(clock.instant())) {
+                throw invalid("Original partition publication is no longer active");
+            }
+            var publication = new SnapshotPublication(snapshotFingerprint(pinned.definition(), logical,
+                    compiled.intent(), hold.readIdentity()), hold.readIdentity(), clock.instant());
+            return lifecycle.markSnapshotPublished(key, publication, compiled.intent(), clock.instant());
+        }
+    }
+
+    private static void requireDeclaredPartitionPublication(TrainingDatasetVersion logical, Version version,
+            CompiledDeclaredPartition compiled) {
+        var readIdentity = compiled.context().member().readIdentity();
+        var expected = snapshotFingerprint(version.definition(), logical, compiled.intent(), readIdentity);
+        if (!version.intent().orElseThrow().equals(compiled.intent())
+                || !version.snapshot().orElseThrow().sourceReadIdentity().equals(readIdentity)
+                || !Sha256Digests.equalSha256(expected, version.snapshot().orElseThrow().manifestSha256())) {
+            throw invalid("Declared partition publication differs from its original immutable owner");
+        }
+    }
+
     private record CompiledHistory(TrainingDatasetDefinitionValidator.Definition definition,
             DatasetRealtimeHistorySelector selector, QuerySession session,
             TrainingDatasetSourceRetention.HistoryContext context, AuthorizedRelation relation,
@@ -979,6 +1110,9 @@ public final class TrainingDatasetStatementService {
     /** Internal process-selected mode; no caller metadata or public route can select qualification. */
     private VersionDescription describeVersion(Key key, QuerySession session, MaterializedReadAdmission admission) {
         var candidate = requireOwner(key, session);
+        if (TrainingDatasetDefinitionValidator.isDeclaredPartition(candidate)) {
+            throw invalid("Declared partition has no ordinary Dataset description");
+        }
         if (DatasetRealtimeHistorySelector.fromDefinition(candidate).isPresent()) {
             throw invalid("Private retained event history has no ordinary Dataset description");
         }
@@ -1314,6 +1448,9 @@ public final class TrainingDatasetStatementService {
     private SnapshotRead snapshotRead(Key key, QuerySession caller, String manifestSha256, boolean privatePhysical) {
         var candidate = requireOwner(key, caller);
         var version = requireVersion(key);
+        if (privatePhysical && TrainingDatasetDefinitionValidator.isDeclaredPartition(candidate)) {
+            return declaredPartitionSnapshotRead(key, caller, manifestSha256, candidate, version);
+        }
         var members = authorizePublicSources(version, candidate, caller);
         if (version.definition().strategy() != TrainingDatasetReadStrategy.SNAPSHOT
                 || version.state() != TrainingDatasetState.PUBLISHED
@@ -1354,6 +1491,30 @@ public final class TrainingDatasetStatementService {
                 validateOwner);
         return new SnapshotRead(version, compiled.selectedSession().withSnapshotReadFence(fence),
                 compiled.definition().query(), intent, compiled.relation(), members, validateOwner, candidate);
+    }
+
+    private SnapshotRead declaredPartitionSnapshotRead(Key key, QuerySession caller, String manifestSha256,
+            TrainingDatasetVersion logical, Version version) {
+        if (version.state() != TrainingDatasetState.PUBLISHED
+                || !version.definition().retentionUntil().isAfter(clock.instant())
+                || version.readManifestSha256().filter(value -> Sha256Digests.equalSha256(value, manifestSha256))
+                        .isEmpty()) {
+            throw invalid("Declared partition publication is not readable");
+        }
+        var compiled = compileDeclaredPartition(key, caller, logical, version);
+        requireDeclaredPartitionPublication(logical, version, compiled);
+        DatasetRetainedSourceAuthority.requireSinglePinned(version, compiled.members());
+        var original = compiled.context().member();
+        Consumer<DatasetSourceHold> validateOwner = hold -> {
+            if (!original.equals(hold)) throw invalid("Declared partition owner changed");
+            retention.validateDeclaredHold(version, hold);
+        };
+        retention.heldContext(compiled.session(), compiled.definition().primary(), original);
+        var fence = DatasetRetainedSourceAuthority.pinnedFence(version, logical, compiled.members(),
+                compiled.relation(), validateOwner);
+        return new SnapshotRead(version, compiled.session().withSnapshotReadFence(fence),
+                compiled.definition().query(), compiled.intent(), compiled.relation(), compiled.members(),
+                validateOwner, logical);
     }
 
     /** Reopens the original sealed physical source member under the actual live Dataset read lease. */
@@ -1539,6 +1700,9 @@ public final class TrainingDatasetStatementService {
 
     private List<TrainingDatasetLifecycleStore.SourceHoldStatus> authorizePublicSources(Version version,
             TrainingDatasetVersion logical, QuerySession session) {
+        if (TrainingDatasetDefinitionValidator.isDeclaredPartition(logical)) {
+            throw invalid("Declared partition has no ordinary Dataset publication or read route");
+        }
         if (DatasetRealtimeHistorySelector.fromDefinition(logical).isPresent()) {
             throw invalid("Private retained event history has no ordinary Dataset publication or read route");
         }

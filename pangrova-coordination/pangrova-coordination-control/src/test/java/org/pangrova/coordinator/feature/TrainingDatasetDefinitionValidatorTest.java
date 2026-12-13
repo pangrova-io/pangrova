@@ -1,6 +1,12 @@
 package org.pangrova.coordinator.feature;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId;
+import org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion;
+import org.pangrova.common.crypto.Sha256Digests;
+
+import java.time.Instant;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -66,6 +72,35 @@ class TrainingDatasetDefinitionValidatorTest {
         assertThatThrownBy(() -> validator.validate(DEFINITION.replace("MATERIALIZED", "UNKNOWN")))
                 .hasMessageContaining("Unsupported Dataset read_strategy");
         assertThat(validator.validate(DEFINITION).canonicalJson()).contains("\"read_strategy\"");
+    }
+
+    @Test
+    void onlyTheInternalOwnerCanAttachAnImmutablePartitionDeclaration() {
+        var base = validator.validate(DEFINITION.replace("MATERIALIZED", "SNAPSHOT"));
+        var fingerprint = "a".repeat(64);
+        var declared = validator.enrollDeclaredPartition(base, fingerprint);
+        assertThat(declared.canonicalJson()).contains(fingerprint);
+        assertThat(declared.sha256()).isNotEqualTo(base.sha256());
+        assertThat(declared.sourceSnapshots()).isEqualTo(base.sourceSnapshots());
+        var logical = stored(declared, declared.canonicalJson());
+        assertThat(TrainingDatasetDefinitionValidator.isDeclaredPartition(logical)).isTrue();
+        assertThat(validator.restoreDeclaredPartition(logical).definition()).isEqualTo(declared);
+        var changed = stored(declared, declared.canonicalJson().replace(fingerprint, "b".repeat(64)));
+        assertThatThrownBy(() -> validator.restoreDeclaredPartition(changed))
+                .hasMessageContaining("immutable Dataset");
+        assertThatThrownBy(() -> validator.validatePublic(declared.canonicalJson(), false))
+                .hasMessageContaining("definition");
+        assertThatThrownBy(() -> validator.enrollDeclaredPartition(validator.validate(DEFINITION), fingerprint))
+                .hasMessageContaining("one original immutable source");
+    }
+
+    private static TrainingDatasetVersion stored(TrainingDatasetDefinitionValidator.Definition definition,
+            String raw) {
+        byte[] plan = {1};
+        return new TrainingDatasetVersion(new TrainingDatasetId("tenant", "lake", "ml", "candidate"), 1,
+                "owner", definition.sourceSnapshots(), Map.of(), null, plan, Sha256Digests.sha256Hex(plan),
+                org.pangrova.ai.control.enums.FeatureSplitKind.ALL, 0, "{\"kind\":\"ALL\"}",
+                definition.schemaJson(), definition.lineageJson(), raw, definition.sha256(), Instant.EPOCH);
     }
 
     @Test

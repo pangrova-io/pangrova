@@ -187,7 +187,11 @@ final class LanceSnapshotResolver {
                 });
     }
 
-    static void requireFirstPage(LanceTableHandle table,
+    static void requireFirstPage(LanceTableHandle table, NativeDatasetScanPage page) {
+        requireFirstPage(table.rowCount(), page);
+    }
+
+    static void requireFirstPage(long acceptedRows,
             org.pangrova.connector.api.metadata.NativeDatasetScanPage page) {
         long total = page.totalPartitions();
         int count = page.partitions().size();
@@ -196,7 +200,7 @@ final class LanceSnapshotResolver {
         }
         var first = count == 0 ? null : page.partitions().get(0);
         long rows = first == null ? 0 : first.visibleRows().orElse(first.physicalRows());
-        if (rows > table.rowCount() || (total <= 1 && rows != table.rowCount())) {
+        if (rows > acceptedRows || (total <= 1 && rows != acceptedRows)) {
             throw new IllegalStateException(first != null && first.visibleRows().isPresent()
                     ? "Lance initial manifest page differs from accepted visible rows"
                     : "Lance initial manifest page differs from accepted physical rows");

@@ -1,6 +1,7 @@
 package org.pangrova.connector.api.index;
 
 import org.pangrova.common.api.annotation.Experimental;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.table.PhysicalSourceOwner;
 
 import java.util.List;
@@ -60,6 +61,15 @@ public interface SnapshotPinProvider {
     default void pinRetainedSnapshot(String catalog, String schema, String table, String snapshot,
             SnapshotPinOwner owner, org.pangrova.connector.api.metadata.table.TableIdentity expected) {
         throw new UnsupportedOperationException("Connector does not support incarnation-fenced retained snapshots");
+    }
+
+    /**
+     * Acquires the original training hold and proves the exact partition with its separate Native authority.
+     * Ordinary pin/scan fallback does not satisfy a declared partition acquisition.
+     */
+    default void pinDeclaredPartition(String catalog, String schema, String table, SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.table.TableIdentity expected, SourceRetentionIdentity publication) {
+        throw new UnsupportedOperationException("Connector does not support declared partition retention");
     }
 
     default void validateRetainedSnapshot(String catalog, String schema, String table, String snapshot,

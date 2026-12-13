@@ -4,7 +4,9 @@ import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.index.SnapshotPinReference;
 import org.pangrova.connector.api.metadata.NativeDatasetControlPlane;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -40,6 +42,30 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
         // The hold precedes Native verification. On uncertain failure retain it for durable lifecycle recovery.
         verify(key, owner, store.get().retentionAuthority().pinRetainedSnapshot(
                 key, version(snapshot), expected, owner));
+    }
+
+    @Override public void pinDeclaredPartition(String catalogName, String schema, String table, SnapshotPinOwner owner,
+            TableIdentity expected, SourceRetentionIdentity publication) {
+        var key = key(catalogName, schema, table, expected);
+        owner.requireTrainingDataset();
+        if (!expected.location().startsWith("oss://")
+                || !publication.schemaSha256().equals(expected.schemaFingerprint())) {
+            throw new IllegalArgumentException("Declared Lance partitions require their original OSS provider");
+        }
+        var authority = store.get().retentionAuthority();
+        var accepted = authority.pinRetainedSnapshot(key, publication, owner);
+        if (!SourceRetentionIdentity.from(accepted.reference()).equals(publication)
+                || !accepted.table().tableId().equals(expected.formatTableUuid())
+                || !accepted.table().datasetUri().equals(expected.location())) {
+            throw new IllegalStateException("Retained Lance partition differs from its declared publication");
+        }
+        var cursor = control.openRetainedPartitionCursor(session, key, owner, accepted.reference()).orElseThrow(
+                () -> new IllegalStateException("The original Native Lance partition authority is unavailable"));
+        var budget = SplitPlanningBudget.standard();
+        var page = cursor.page(OptionalLong.empty(), 1, budget);
+        verifyPage(accepted, page);
+        LanceSnapshotResolver.requireFirstPage(accepted.table().rows(), page);
+        budget.check(0);
     }
 
     @Override public void validateRetainedSnapshot(String catalogName, String schema, String table, String snapshot,
@@ -98,6 +124,11 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
         var page = original.isPresent()
                 ? original.orElseThrow().page(OptionalLong.empty(), 1, budget)
                 : control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1, budget);
+        verifyPage(accepted, page);
+    }
+
+    private static void verifyPage(SourceSnapshot accepted,
+            org.pangrova.connector.api.metadata.NativeDatasetScanPage page) {
         if (page.version() != accepted.table().version()
                 || !MessageDigest.isEqual(page.schemaFingerprint(), accepted.table().schemaSha256())
                 || !MessageDigest.isEqual(page.manifestSha256(), accepted.reference().manifestSha256())) {

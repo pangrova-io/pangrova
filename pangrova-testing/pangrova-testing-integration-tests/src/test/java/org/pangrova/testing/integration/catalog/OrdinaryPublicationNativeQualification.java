@@ -2,7 +2,11 @@ package org.pangrova.testing.integration.catalog;
 
 import com.sun.net.httpserver.HttpServer;
 import org.pangrova.common.json.JsonMapperFactory;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.coordinator.metadata.OrdinaryPublicationStorage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.ExactReceipt;
 import org.pangrova.protocol.catalog.LanceOrdinaryPublication;
@@ -130,6 +134,7 @@ public final class OrdinaryPublicationNativeQualification {
                             return;
                         }
                         var first = publish(cohort, original, control, initialRows, Optional.empty());
+                        verifyDatasetHold(original, first.accepted());
                         verifyRows(cohort, original, first, directory.resolve("first-accepted-oracle"), 2);
                         if (multi) {
                             assertThat(first.members().size()).isBetween(2, 5);
@@ -430,6 +435,23 @@ public final class OrdinaryPublicationNativeQualification {
             }
         }
         return java.util.Objects.requireNonNull(candidateRef.get());
+    }
+
+    private static void verifyDatasetHold(LanceOrdinaryFileOwnerIntegrationTest.Original original,
+            AcceptedSourceSnapshot snapshot) {
+        var key = new SourceTableKey(snapshot.tenant(), original.output().targetTable().orElseThrow());
+        var publication = SourceRetentionIdentity.from(snapshot);
+        var owner = SnapshotPinOwner.forTrainingDataset(snapshot.membershipId());
+        var table = new TableIdentity("LANCE", snapshot.tableId(), snapshot.datasetUri(), publication.schemaSha256());
+        var catalog = original.catalog();
+        var held = catalog.pinRetainedSnapshot(key, publication, owner);
+        assertThat(SourceRetentionIdentity.from(held.reference())).isEqualTo(publication);
+        try {
+            var reopened = catalog.validateRetainedSnapshot(key, snapshot.version(), table, owner);
+            assertThat(SourceRetentionIdentity.from(reopened.reference())).isEqualTo(publication);
+        } finally {
+            catalog.unpinRetainedSnapshot(key, publication, owner);
+        }
     }
 
     private static void verifyRows(Cohort cohort, LanceOrdinaryFileOwnerIntegrationTest.Original original,

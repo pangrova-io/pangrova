@@ -135,11 +135,11 @@ public final class MaterializedDatasetQualificationMain {
     }
 
     /** Use the same durable query owner as normal internal metadata/read operations. */
-    private static <T> T admitted(QueryManager queries, QuerySession caller, Function<QuerySession, T> operation)
+    static <T> T admitted(QueryManager queries, QuerySession caller, Function<QuerySession, T> operation)
             throws Exception {
         String id = UUID.randomUUID().toString();
         var result = new AtomicReference<T>();
-        var finished = queries.submitAdmittedRead(id, "MATERIALIZED DATASET TEST FIXTURE",
+        var finished = queries.submitAdmittedRead(id, "RETAINED DATASET TEST FIXTURE",
                 caller.withQueryId(id), (state, session) -> {
                     if (!state.hasJournalOwnership() || !state.tryTransition(QueryState.PLANNING)) {
                         throw new IllegalStateException("Fixture metadata operation lacks an ordinary query owner");

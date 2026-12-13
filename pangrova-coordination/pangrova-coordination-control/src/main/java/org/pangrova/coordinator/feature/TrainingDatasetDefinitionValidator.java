@@ -30,6 +30,7 @@ import java.util.Set;
 
 /** Strict phase-one logical definition; no client-authored wire plans or physical object references. */
 final class TrainingDatasetDefinitionValidator {
+    private static final String DECLARED_PARTITION_FIELD = "original_retained_partition_sha256";
     private static final long MAX_RETENTION_EPOCH_MS = 253402300799999L;
     private static final int MAX_BYTES = 1024 * 1024;
     private static final ObjectMapper STRICT = new ObjectMapper()
@@ -103,6 +104,54 @@ final class TrainingDatasetDefinitionValidator {
             return restored;
         } catch (JsonProcessingException failure) {
             throw invalid("Invalid original retained history definition");
+        }
+    }
+
+    /** A server-authored binding in the existing immutable definition; never accepted in public input. */
+    Definition enrollDeclaredPartition(Definition base, String declarationSha256) {
+        if (base.sources().size() != 1 || base.strategy() != TrainingDatasetReadStrategy.SNAPSHOT
+                || !Sha256Digests.isSha256Hex(declarationSha256)) {
+            throw invalid("Declared partitions require one original immutable source");
+        }
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(base.canonicalJson());
+            tree.put(DECLARED_PARTITION_FIELD, declarationSha256);
+            String canonical = CanonicalJsonMapper.writeValueAsString(DatasetDefinitionJson.canonicalize(tree));
+            return new Definition(base.sources(), base.query(), base.schemaJson(), base.lineageJson(),
+                    base.retentionUntil(), canonical, Sha256Digests.sha256Hex(canonical), base.strategy());
+        } catch (JsonProcessingException failure) {
+            throw invalid("Cannot enroll the original partition declaration");
+        }
+    }
+
+    record DeclaredPartitionDefinition(Definition definition, String declarationSha256) {}
+
+    DeclaredPartitionDefinition restoreDeclaredPartition(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        try {
+            var tree = (com.fasterxml.jackson.databind.node.ObjectNode) STRICT.readTree(logical.definitionJson());
+            var marker = tree.remove(DECLARED_PARTITION_FIELD);
+            if (marker == null || !marker.isTextual()) {
+                throw invalid("Missing original partition declaration");
+            }
+            var base = validate(CanonicalJsonMapper.writeValueAsString(tree));
+            var original = enrollDeclaredPartition(base, marker.textValue());
+            if (!Sha256Digests.equalSha256(original.sha256(), logical.definitionSha256())
+                    || !original.sourceSnapshots().equals(logical.sourceSnapshots())) {
+                throw invalid("Original partition declaration differs from its immutable Dataset");
+            }
+            return new DeclaredPartitionDefinition(original, marker.textValue());
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid original partition declaration");
+        }
+    }
+
+    static boolean isDeclaredPartition(
+            org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetVersion logical) {
+        try {
+            return STRICT.readTree(logical.definitionJson()).has(DECLARED_PARTITION_FIELD);
+        } catch (JsonProcessingException failure) {
+            throw invalid("Invalid immutable Dataset definition");
         }
     }
 
