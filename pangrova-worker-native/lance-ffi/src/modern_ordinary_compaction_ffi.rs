@@ -30,8 +30,9 @@ type Result<T> = std::result::Result<T, String>;
 const MAX_SOURCE_WIRE: usize = 2 * 1024 * 1024;
 const MAX_PATH: usize = 2048;
 const OUTPUT_CHUNK: usize = 64 * 1024;
-// The original V306 final metadata reservation allows both objects together up to 8 MiB.
-const FINAL_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+// V306 bounds each object independently and the combined pair by the original grant.
+const FINAL_METADATA_OBJECT_BYTES: u64 = 8 * 1024 * 1024;
+const FINAL_METADATA_BYTES: u64 = 2 * FINAL_METADATA_OBJECT_BYTES;
 
 #[repr(C)]
 pub(crate) struct LanceCRewriteBytes { pub(crate) data: *const u8, pub(crate) len: usize }
@@ -496,6 +497,10 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_prepare_final(
             &intent, transaction, u128::from(timestamp_nanos)).map_err(|error| error.to_string())?;
         let candidate = task.runtime.block_on(prepared.freeze_in_memory(candidate_budget))
             .map_err(|error| error.to_string())?;
+        if candidate.manifest_bytes.len() as u64 > FINAL_METADATA_OBJECT_BYTES
+            || candidate.transaction_bytes.len() as u64 > FINAL_METADATA_OBJECT_BYTES {
+            return Err("One original final metadata object exceeds its extent".into());
+        }
         remaining_commit_time(task.deadline)?;
         task.joined.require_active().map_err(|error| error.to_string())?;
         readback.candidate = Some(candidate);
@@ -614,13 +619,16 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_observe_final(
         let transaction_path = format!("{root}/_transactions/{}-{}.txn",
             task.plan.descriptor().source_version, transaction.hyphenated());
         if manifest.path.as_ref() != format!("{root}/_pangrova/prepared/{intent}.manifest")
-            || txn.path.as_ref() != transaction_path || manifest.bytes == 0 || txn.bytes == 0 {
+            || txn.path.as_ref() != transaction_path || manifest.bytes == 0 || txn.bytes == 0
+            || manifest.bytes > FINAL_METADATA_OBJECT_BYTES || txn.bytes > FINAL_METADATA_OBJECT_BYTES {
             return Err("Final observation paths differ from their original reservation".into());
         }
         let bytes = manifest.bytes.checked_add(txn.bytes).filter(|bytes| *bytes <= FINAL_METADATA_BYTES)
             .ok_or("Final observed metadata exceeds its original extent")?;
         let total = (wire[0].len as u64).checked_add(wire[1].len as u64)
             .and_then(|wire_bytes| wire_bytes.checked_add(bytes)).ok_or("Final metadata extent overflow")?;
+        // This checks descriptor and artifact extents. The joined provider owner separately
+        // meters every real physical range, including any independent SDK rereads.
         readback.metadata.charge(total).map_err(|error| error.to_string())?;
         readback.failed = true;
         let manifest_hash = manifest.sha256;

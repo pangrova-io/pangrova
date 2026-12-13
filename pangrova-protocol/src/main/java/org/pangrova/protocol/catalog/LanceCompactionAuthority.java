@@ -172,14 +172,73 @@ public interface LanceCompactionAuthority {
     record FinalPublication(SourcePublicationReservation reservation, Instant startedAt,
             MaintenanceStageObjectAuthority.Session objects) {
         public FinalPublication {
-            Objects.requireNonNull(reservation);
-            Objects.requireNonNull(startedAt);
             Objects.requireNonNull(objects);
-            UUID.fromString(reservation.executionId());
+            FinalIdentity.from(reservation, startedAt);
         }
 
         /** One immutable publication per original run; the complete settlement fingerprint remains the SDK tag. */
-        public UUID transactionId() { return UUID.fromString(reservation.executionId()); }
+        public UUID transactionId() { return identity().transactionId(); }
+
+        /** The exact original persisted time and transaction are used for preparation, observation and retry. */
+        public FinalIdentity identity() { return FinalIdentity.from(reservation, startedAt); }
+
+        /** Match observed metadata to the same physical receipt slots before attempting original catalog CAS. */
+        public FinalMetadataReceipts verifyMetadata(CatalogObjectMembership.ExactReceipt observedManifest,
+                CatalogObjectMembership.ExactReceipt observedTransaction) {
+            Objects.requireNonNull(observedManifest);
+            Objects.requireNonNull(observedTransaction);
+            objects.requireActive();
+            var identity = identity();
+            var verified = objects.verifiedOutputs();
+            if (verified.size() != 2) {
+                throw new IllegalStateException("Final rewrite requires its two original verified objects");
+            }
+            var manifest = identity.requireObject(verified, identity.manifestUri(), observedManifest);
+            var transaction = identity.requireObject(verified, identity.transactionUri(), observedTransaction);
+            objects.requireActive();
+            return new FinalMetadataReceipts(identity, manifest, transaction);
+        }
+    }
+
+    /** Evidence of the two existing receipt slots; not a confirmation that catalog CAS has run. */
+    record FinalMetadataReceipts(FinalIdentity identity, CatalogObjectMembership.ExactReceipt manifest,
+            CatalogObjectMembership.ExactReceipt transaction) {}
+
+    /** Nonsecret immutable values the native producer and the independent observer must share. */
+    record FinalIdentity(UUID transactionId, String intentSha256, long timestampEpochNanos, String root,
+            String scopeSha256, String manifestUri, String transactionUri) {
+        private static final long NANOS_PER_SECOND = 1_000_000_000L;
+
+        static FinalIdentity from(SourcePublicationReservation reservation, Instant startedAt) {
+            Objects.requireNonNull(reservation);
+            Objects.requireNonNull(startedAt);
+            var txn = UUID.fromString(reservation.executionId());
+            long timestamp = Math.addExact(Math.multiplyExact(startedAt.getEpochSecond(), NANOS_PER_SECOND),
+                    startedAt.getNano());
+            var root = reservation.base().datasetUri();
+            var base = reservation.baseSnapshot().orElseThrow(
+                    () -> new IllegalArgumentException("Final rewrite requires its exact original snapshot"));
+            if (timestamp <= 0 || txn.equals(new UUID(0, 0)) || !txn.toString().equals(reservation.executionId())
+                    || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())
+                    || !base.exactRevisionScopeSha256().equals(reservation.exactRevisionScopeSha256())
+                    || !(root.startsWith("s3://") || root.startsWith("oss://"))) {
+                throw new IllegalArgumentException("Final rewrite requires its original exact durable reservation");
+            }
+            return new FinalIdentity(txn, reservation.fingerprint(), timestamp, root,
+                    reservation.exactRevisionScopeSha256(), root + "/" + reservation.manifestRelativePath(),
+                    root + "/" + transactionRelativePath(reservation));
+        }
+
+        private CatalogObjectMembership.ExactReceipt requireObject(List<CatalogObjectMembership.ExactReceipt> all,
+                String uri, CatalogObjectMembership.ExactReceipt observed) {
+            var receipt = all.stream().filter(value -> uri.equals(value.uri())).findFirst()
+                    .orElseThrow(() -> new IllegalStateException("Missing original final metadata receipt"));
+            var bound = receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(scopeSha256, root));
+            if (bound.bytes() <= 0 || bound.bytes() > MAX_FINAL_METADATA_BYTES || !receipt.equals(observed)) {
+                throw new IllegalStateException("Observed final metadata differs from its original receipt");
+            }
+            return receipt;
+        }
     }
 
     static String transactionRelativePath(SourcePublicationReservation reservation) {

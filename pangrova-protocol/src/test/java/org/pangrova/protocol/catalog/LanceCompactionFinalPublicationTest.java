@@ -1,0 +1,106 @@
+package org.pangrova.protocol.catalog;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.enums.StorageType;
+import org.pangrova.common.file.ExactObjectRevision;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePublicationReservation;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
+
+import java.lang.reflect.Proxy;
+import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class LanceCompactionFinalPublicationTest {
+    private static final String ROOT = "s3://bucket/warehouse/table.lance";
+    private static final String SCOPE = "a".repeat(64);
+    private static final String INTENT = "b".repeat(64);
+    private static final String PARENT = "c".repeat(64);
+    private static final String MANIFEST = "d".repeat(64);
+    private static final String TRANSACTION = "e".repeat(64);
+    private static final UUID RUN = UUID.fromString("12345678-90ab-4cde-8f01-23456789abcd");
+    private static final Instant TIME = Instant.ofEpochSecond(1_700_000_000L, 123_456_000);
+
+    @Test
+    void preparationAndObservationShareTheSameOriginalReservationAfterReopen() {
+        var reservation = reservation();
+        var gates = new AtomicInteger();
+        var initial = publication(TIME, gates, List.of());
+        var identity = initial.identity();
+        var manifest = exact(reservation.manifestRelativePath(), SCOPE, MANIFEST);
+        var transaction = exact(LanceCompactionAuthority.transactionRelativePath(reservation), SCOPE, TRANSACTION);
+        var reopened = publication(TIME, gates, List.of(transaction, manifest));
+        assertThat(reopened.identity()).isEqualTo(identity);
+        assertThat(identity.transactionId()).isEqualTo(RUN);
+        assertThat(identity.timestampEpochNanos()).isEqualTo(1_700_000_000_123_456_000L);
+        assertThat(identity.intentSha256()).isEqualTo(INTENT);
+        var evidence = reopened.verifyMetadata(manifest, transaction);
+        assertThat(evidence.manifest()).isEqualTo(manifest);
+        assertThat(evidence.transaction()).isEqualTo(transaction);
+        assertThat(gates).hasValue(2);
+    }
+
+    @Test
+    void finalObserverCannotReuseTheWrongScopeDigestOrOnlyOneReceipt() {
+        var reservation = reservation();
+        var gates = new AtomicInteger();
+        var manifest = exact(reservation.manifestRelativePath(), SCOPE, MANIFEST);
+        var txnPath = LanceCompactionAuthority.transactionRelativePath(reservation);
+        var transaction = exact(txnPath, SCOPE, TRANSACTION);
+        assertThatThrownBy(() -> publication(TIME, gates, List.of(manifest)).verifyMetadata(manifest, transaction))
+                .hasMessageContaining("two original verified objects");
+        assertThatThrownBy(() -> publication(TIME, gates, List.of(manifest, transaction))
+                .verifyMetadata(transaction, manifest)).hasMessageContaining("original receipt");
+        var differentVersion = new CatalogObjectMembership.ExactReceipt(transaction.uri(),
+                new ExactObjectRevision(StorageType.S3, SCOPE, transaction.revision().objectKey(), "new-version", 64),
+                TRANSACTION);
+        assertThatThrownBy(() -> publication(TIME, gates, List.of(manifest, transaction))
+                .verifyMetadata(manifest, differentVersion)).hasMessageContaining("original receipt");
+        var mismatched = exact(txnPath, PARENT, TRANSACTION);
+        assertThatThrownBy(() -> publication(TIME, gates, List.of(manifest, mismatched))
+                .verifyMetadata(manifest, transaction)).hasMessageContaining("original route");
+        assertThatThrownBy(() -> publication(Instant.EPOCH, gates, List.of()))
+                .hasMessageContaining("original exact durable reservation");
+    }
+
+    private static LanceCompactionAuthority.FinalPublication publication(Instant timestamp, AtomicInteger gates,
+            List<CatalogObjectMembership.ExactReceipt> available) {
+        var session = (MaintenanceStageObjectAuthority.Session) Proxy.newProxyInstance(
+                MaintenanceStageObjectAuthority.Session.class.getClassLoader(),
+                new Class<?>[] {MaintenanceStageObjectAuthority.Session.class}, (proxy, method, args) ->
+                        switch (method.getName()) {
+                            case "requireActive" -> {
+                                gates.incrementAndGet();
+                                yield null;
+                            }
+                            case "verifiedOutputs" -> available;
+                            default -> throw new AssertionError("Must only reopen verified outputs: " + method);
+                        });
+        return new LanceCompactionAuthority.FinalPublication(reservation(), timestamp, session);
+    }
+
+    private static SourcePublicationReservation reservation() {
+        var source = new SourceTableState(new SourceTableKey("tenant", new SchemaTableName("schema", "table")),
+                "table", ROOT, 1, 7, 4, 21, new byte[32], new byte[]{1});
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("catalog", "incarnation", 1),
+                "tenant", "table", 1, ROOT, 4, "_pangrova/prepared/" + PARENT + ".manifest",
+                new byte[32], new byte[32], 32, "V2", PARENT, 1, SCOPE);
+        return new SourcePublicationReservation(source, RUN.toString(), INTENT,
+                "_pangrova/prepared/" + INTENT + ".manifest", Optional.of(snapshot), SCOPE);
+    }
+
+    private static CatalogObjectMembership.ExactReceipt exact(String relative, String scope, String hash) {
+        return new CatalogObjectMembership.ExactReceipt(ROOT + "/" + relative,
+                new ExactObjectRevision(StorageType.S3, scope, "warehouse/table.lance/" + relative, "old-version", 64),
+                hash);
+    }
+}

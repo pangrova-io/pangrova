@@ -298,10 +298,18 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var replay = catalog(source, owner).openPublicationObjects(admission, results);
         assertThat(replay.transactionId()).isEqualTo(publication.transactionId());
         assertThat(replay.startedAt()).isEqualTo(publication.startedAt());
+        assertThat(replay.identity()).isEqualTo(publication.identity());
         assertThat(replay.reservation().fingerprint()).isEqualTo(reservation.fingerprint());
         assertThat(replay.objects().reserveAll(outputs)).allSatisfy(row ->
                 assertThat(row.state().name()).isEqualTo("VERIFIED"));
         assertThat(replay.objects().verifiedOutputs()).containsExactlyElementsOf(exact);
+        var manifestReceipt = exact.stream().filter(receipt -> receipt.uri().equals(replay.identity().manifestUri()))
+                .findFirst().orElseThrow();
+        var transactionReceipt = exact.stream()
+                .filter(receipt -> receipt.uri().equals(replay.identity().transactionUri())).findFirst().orElseThrow();
+        var paired = replay.verifyMetadata(manifestReceipt, transactionReceipt);
+        assertThat(paired.manifest()).isEqualTo(manifestReceipt);
+        assertThat(paired.transaction()).isEqualTo(transactionReceipt);
         try (var freshStores = new S3ObjectStoreAccessorProvider(
                 StaticCredentialsProvider.create(AwsBasicCredentials.create("fixture", "fixture")))) {
             var fresh = freshStores.accessor(location.profile());
