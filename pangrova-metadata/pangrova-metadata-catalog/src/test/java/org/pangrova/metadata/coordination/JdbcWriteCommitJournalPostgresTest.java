@@ -252,8 +252,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
     void cdcCheckpointPrefersPendingAndIsScopedToTheExactStreamGeneration() throws Exception {
         var source = new CdcSourceCommitIdentity("orders", "stream:orders-v1",
                 List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 0, 10)), Optional.empty(), Optional.empty(),
-                Optional.of(fixturePhysicalSource("orders-v1")));
-        initializePhysicalSource(source);
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
         var olderPending = pending("cdc-pending", 1_000L, source);
         var confirmed = pending("cdc-confirmed", 2_000L, source);
         journal.recordIntent(olderPending);
@@ -277,8 +277,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         var source = new CdcSourceCommitIdentity("orders", "orders-v1", List.of(
                 new CdcSourceCommitIdentity.OffsetRange("source", 1, 4, 8),
                 new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 3)), Optional.empty(), Optional.empty(),
-                Optional.of(fixturePhysicalSource("orders-v1")));
-        initializePhysicalSource(source);
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, source);
         var intent = pending("cdc-compact", 1_000, source);
         journal.recordIntent(intent);
         journal.markCommitted(intent.queryId());
@@ -301,8 +301,8 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
             assertThat(statement.executeUpdate()).isEqualTo(1);
         }
         var replacement = new CdcSourceCommitIdentity("orders", "orders-v2", source.ranges(),
-                Optional.empty(), Optional.empty(), Optional.of(fixturePhysicalSource("orders-v2")));
-        initializePhysicalSource(replacement);
+                Optional.empty(), Optional.empty(), Optional.of(ObservedCdcCheckpointFixture.source("orders-v2")));
+        ObservedCdcCheckpointFixture.initialize(dataSource, replacement);
         var aborted = pending("cdc-aborted", 2_000, replacement);
         reopened.recordIntent(aborted);
         reopened.markAborted(aborted.queryId(), aborted.commitFingerprint());
@@ -311,7 +311,7 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
         assertThat(reopened.getEntry(intent.queryId())).isEmpty();
         var differentRange = new CdcSourceCommitIdentity("orders", "orders-v1",
                 List.of(new CdcSourceCommitIdentity.OffsetRange("source", 0, 1, 4)), Optional.empty(), Optional.empty(),
-                Optional.of(fixturePhysicalSource("orders-v1")));
+                Optional.of(ObservedCdcCheckpointFixture.source("orders-v1")));
         assertThatThrownBy(() -> reopened.recordIntent(pending(intent.queryId(), 2_000, differentRange)))
                 .isInstanceOf(JournalWriteException.class).hasMessageContaining("Conflicting write commit intent");
     }
@@ -743,58 +743,6 @@ class JdbcWriteCommitJournalPostgresTest extends ContainerTestBase {
             try (var result = query.executeQuery()) {
                 return result.next() && result.getBoolean(1);
             }
-        }
-    }
-
-    private static org.pangrova.common.cdc.CdcSourceIncarnation fixturePhysicalSource(String checkpoint) {
-        return new org.pangrova.common.cdc.CdcSourceIncarnation("kafka", "fixture-" + checkpoint);
-    }
-
-    /** This metadata module owns no streaming DAO dependency; use the actual original checkpoint rows. */
-    private void initializePhysicalSource(CdcSourceCommitIdentity source) throws java.sql.SQLException {
-        var physical = source.physicalSource().orElseThrow();
-        try (var connection = dataSource.getConnection()) {
-            connection.setAutoCommit(false);
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO ingestion_stream_state (stream_name, tenant_id, checkpoint_id, lifecycle_state,
-                        target_table, source_provider, source_properties, source_format, created_at, updated_at)
-                    VALUES (?, 'tenant-a', ?, 'RUNNING', 'iceberg.analytics.events', ?, '', 'debezium-json', now(), now())
-                    """)) {
-                statement.setString(1, source.streamId());
-                statement.setString(2, source.sourceEpoch());
-                statement.setString(3, physical.provider());
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-            try (var statement = connection.prepareStatement("""
-                    UPDATE ingestion_stream_state SET source_incarnation=? WHERE stream_name=? AND checkpoint_id=?
-                    """)) {
-                statement.setString(1, physical.incarnation());
-                statement.setString(2, source.streamId());
-                statement.setString(3, source.sourceEpoch());
-                assertThat(statement.executeUpdate()).isEqualTo(1);
-            }
-            try (var statement = connection.prepareStatement("""
-                    INSERT INTO ingestion_stream_offsets
-                        (stream_name,topic,partition_id,committed_offset,updated_at,initial_position)
-                    VALUES (?,?,?,?,now(),jsonb_build_object(
-                        'checkpointId',?::text,'provider',?::text,'origin','EARLIEST',
-                        'beginOffset',?::bigint,'endOffset',?::bigint,'nextOffset',?::bigint))
-                    """)) {
-                for (var range : source.ranges()) {
-                    statement.setString(1, source.streamId());
-                    statement.setString(2, range.topic());
-                    statement.setInt(3, range.partition());
-                    statement.setLong(4, range.startOffset());
-                    statement.setString(5, source.sourceEpoch());
-                    statement.setString(6, physical.provider());
-                    statement.setLong(7, range.startOffset());
-                    statement.setLong(8, range.endOffset());
-                    statement.setLong(9, range.startOffset());
-                    statement.addBatch();
-                }
-                assertThat(statement.executeBatch()).containsOnly(1);
-            }
-            connection.commit();
         }
     }
 
