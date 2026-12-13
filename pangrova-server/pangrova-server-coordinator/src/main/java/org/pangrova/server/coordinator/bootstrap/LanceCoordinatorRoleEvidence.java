@@ -26,12 +26,16 @@ record LanceCoordinatorRoleEvidence(TrustedLanceRecordedPlanningCoordinatorRelea
         }
     }
 
-    static LanceCoordinatorRoleEvidence load(Path key, Path release, Path runningCoordinator, List<Peer> peers)
-            throws IOException, GeneralSecurityException {
-        var provisioned = List.copyOf(peers);
-        if (provisioned.isEmpty() || provisioned.size() > MAX_PEERS) {
+    static <T> List<T> boundedPeers(List<T> peers) {
+        if (peers.isEmpty() || peers.size() > MAX_PEERS) {
             throw new IllegalArgumentException("Lance Coordinator needs a bounded list of enrolled peers");
         }
+        return List.copyOf(peers);
+    }
+
+    static LanceCoordinatorRoleEvidence load(Path key, Path release, Path runningCoordinator, List<Peer> peers)
+            throws IOException, GeneralSecurityException {
+        var provisioned = boundedPeers(peers);
         var proofs = VerifiedRoleDeployment.verifiedLanceCompaction(key, release, runningCoordinator);
         var planners = new ArrayList<TrustedLanceRecordedPlanningCoordinatorRelease.WorkerRelease>();
         var finalizers = new ArrayList<TrustedLanceFinalizationCoordinatorRelease.WorkerRelease>();
