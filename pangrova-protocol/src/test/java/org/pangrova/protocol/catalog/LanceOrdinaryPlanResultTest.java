@@ -139,6 +139,10 @@ class LanceOrdinaryPlanResultTest {
                 MaintenanceStageObjectAuthority.resultReference(result), 2, 128);
         var settled = List.of(new MaintenanceStageObjectAuthority.Settled(receipt, result, List.of(newData)));
         var encoded = LanceCompactionAuthority.stageReadbackReceipts(admitted, attempt, settled.get(0));
+        assertThat(LanceCompactionAuthority.stageReadbackReceipts(
+                LanceFinalizationReadPlan.from(admitted), attempt, settled.get(0))).isEqualTo(encoded);
+        assertThatThrownBy(() -> new LanceFinalizationReadPlan(plan, reference, state.revision() + 1))
+                .hasMessageContaining("exact accepted source");
         var locator = new LanceCompactionFinalCommand(1, LanceCompactionFinalWorkerLease.Role.PRODUCER,
                 plan.run().runId(), intent, "1".repeat(32), MANIFEST);
         var call = new LanceFinalizationSettlementExchange.Call(locator, 0, 0);
@@ -345,6 +349,8 @@ class LanceOrdinaryPlanResultTest {
                 LanceCompactionFinalWorkerLease.Role.OBSERVER, 17 * MIB, 32 * MIB);
         assertThat(lease.digest(request, admitted, identity, fixture.source(), profile()))
                 .isNotEqualTo(changed.digest(request, admitted, identity, fixture.source(), profile()));
+        assertThat(lease.digest(request, LanceFinalizationReadPlan.from(admitted), identity, fixture.source(), profile()))
+                .isEqualTo(lease.digest(request, admitted, identity, fixture.source(), profile()));
     }
 
     private static LanceCompactionFinalWorkerLease.Target finalWorker(String name) {

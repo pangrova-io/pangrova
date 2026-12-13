@@ -54,17 +54,29 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
     public String digest(CompactionPlanningRequest request, LanceCompactionAuthority.Admission admission,
             LanceCompactionAuthority.FinalIdentity publication, LanceCompactionAuthority.StageSource original,
             LanceOrdinaryRewriteGroup.Profile profile) {
-        var plan = admission.plan();
+        if (!request.key().equals(admission.source().table().key())
+                || !request.principal().equals(admission.principal())) {
+            throw new IllegalArgumentException("Lance finalization differs from its original invocation");
+        }
+        return digest(request, LanceFinalizationReadPlan.from(admission), publication, original, profile);
+    }
+
+    /** Computes the identical original invocation digest without requiring a mutable Worker catalog row. */
+    public String digest(CompactionPlanningRequest request, LanceFinalizationReadPlan readPlan,
+            LanceCompactionAuthority.FinalIdentity publication, LanceCompactionAuthority.StageSource original,
+            LanceOrdinaryRewriteGroup.Profile profile) {
+        var plan = readPlan.plan();
+        var accepted = readPlan.source();
         if (!request.run().equals(plan.run()) || !request.table().equals(plan.table())
-                || !request.budget().equals(plan.budget()) || !request.key().equals(admission.source().table().key())
-                || !request.principal().equals(admission.principal())
+                || !request.budget().equals(plan.budget()) || !request.tenant().equals(accepted.tenant())
                 || !request.run().runId().equals(publication.transactionId())
                 || !owner.executionId().equals(publication.transactionId().toString())
+                || !publication.root().equals(accepted.datasetUri())
+                || !publication.scopeSha256().equals(accepted.exactRevisionScopeSha256())
                 || deadlineEpochMs > request.deadlineEpochMs()
                 || profile.nativeBytes() > memoryBytes
                 || profile.nativeBytes() > plan.budget().maxWorkingSetBytesPerGroup()
-                || !original.accepted().equals(SourceSnapshotCodec.encode(admission.source().reference(),
-                        request.catalog()))) {
+                || !original.accepted().equals(SourceSnapshotCodec.encode(accepted, request.catalog()))) {
             throw new IllegalArgumentException("Lance finalization differs from its original invocation");
         }
         var digest = Sha256Digests.sha256();
@@ -79,7 +91,7 @@ public record LanceCompactionFinalWorkerLease(ExecutionAnchor owner, long contro
                 publication.scopeSha256(), publication.manifestUri(), publication.transactionUri(),
                 original.completeMembershipSha256(), Sha256Digests.sha256Hex(original.accepted().toByteArray()),
                 Sha256Digests.sha256Hex(original.orderedReceipts().get(0).toByteArray()),
-                Long.toString(admission.source().table().revision()), profile.reference()}) {
+                Long.toString(readPlan.tableRevision()), profile.reference()}) {
             Sha256Digests.updateUtf8Frame(digest, part);
         }
         return HexFormat.of().formatHex(digest.digest());

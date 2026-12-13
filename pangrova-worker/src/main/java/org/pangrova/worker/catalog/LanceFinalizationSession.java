@@ -3,6 +3,7 @@ package org.pangrova.worker.catalog;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.CatalogObjectMembership.Required;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure.Observed;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -25,13 +26,13 @@ import java.util.function.Supplier;
 final class LanceFinalizationSession implements AutoCloseable {
     enum Role { PRODUCER, OBSERVER }
 
-    record Run(LanceCompactionAuthority.Admission admission, LanceCompactionAuthority.StageSource original,
+    record Run(LanceFinalizationReadPlan admission, LanceCompactionAuthority.StageSource original,
             LanceCompactionAuthority.FinalIdentity identity, LanceOrdinaryRewriteGroup.Profile profile,
             ObjectStoreExecutionBinding storage, long deadline, long readBytes, long memoryBytes, Role role) {
         Run {
             Objects.requireNonNull(role);
             var accepted = original.accepted();
-            var reference = admission.source().reference();
+            var reference = admission.source();
             var plan = admission.plan();
             if (!accepted.equals(SourceSnapshotCodec.encode(reference, storage.getCatalog()))
                     || !storage.hasS3() || storage.hasOss() || storage.hasOrdinaryOssWritePolicy()
@@ -137,7 +138,7 @@ final class LanceFinalizationSession implements AutoCloseable {
             var plan = run.admission().plan();
             var identity = settled.receipt().identity();
             var group = LanceOrdinaryRewriteGroup.fromAttempt(attempt);
-            var parent = HEX.formatHex(run.admission().source().reference().manifestSha256());
+            var parent = HEX.formatHex(run.admission().source().manifestSha256());
             if (!began || identity.ordinal() != settledGroups || !group.profile().equals(run.profile())
                     || !group.sourceManifestSha256().equals(parent)
                     || settled.receipt().outputFiles() > plan.budget().maxOutputFilesPerGroup()

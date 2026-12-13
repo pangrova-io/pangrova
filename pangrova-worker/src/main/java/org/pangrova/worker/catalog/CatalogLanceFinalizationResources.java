@@ -7,6 +7,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
@@ -111,7 +112,8 @@ final class CatalogLanceFinalizationResources {
                 }
                 var storage = NativeStorageScopeResolver.create(
                         request.catalog(), request.tenant(), exposed.resolved());
-                var run = new LanceFinalizationSession.Run(original.admission(), source, original.identity(),
+                var run = new LanceFinalizationSession.Run(LanceFinalizationReadPlan.from(original.admission()), source,
+                        original.identity(),
                         original.profile(), storage, lease.deadlineEpochMs(), lease.readBytes(), lease.memoryBytes(),
                         lease.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER
                                 ? LanceFinalizationSession.Role.OBSERVER : LanceFinalizationSession.Role.PRODUCER);

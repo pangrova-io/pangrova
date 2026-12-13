@@ -460,7 +460,13 @@ public interface LanceCompactionAuthority {
     /** Canonical result-first object roster for the independently reopened durable stage. */
     static List<LanceReadObjectReceipt> stageReadbackReceipts(Admission admission, CompactionStage.Attempt attempt,
             MaintenanceStageObjectAuthority.Settled settled) {
-        var root = admission.source().reference().datasetUri();
+        return stageReadbackReceipts(LanceFinalizationReadPlan.from(admission), attempt, settled);
+    }
+
+    /** The Worker reopens the same stage receipts using only its verified physical read contract. */
+    static List<LanceReadObjectReceipt> stageReadbackReceipts(LanceFinalizationReadPlan admission,
+            CompactionStage.Attempt attempt, MaintenanceStageObjectAuthority.Settled settled) {
+        var root = admission.source().datasetUri();
         var budget = admission.plan().budget();
         if (!admission.plan().equals(attempt.plan()) || !attempt.identity().equals(settled.receipt().identity())
                 || settled.data().isEmpty() || settled.receipt().outputFiles() > budget.maxOutputFilesPerGroup()
@@ -468,7 +474,7 @@ public interface LanceCompactionAuthority {
                 || !settled.result().uri().equals(stageResultUri(root, attempt.attemptId()))) {
             throw new IllegalArgumentException("Readback differs from its original Lance settled stage");
         }
-        var scope = new CatalogObjectMembership.Scope(admission.source().reference().exactRevisionScopeSha256(),
+        var scope = new CatalogObjectMembership.Scope(admission.source().exactRevisionScopeSha256(),
                 root);
         settled.result().toMembershipReceipt(scope);
         var result = new ArrayList<LanceReadObjectReceipt>(settled.receipt().outputFiles());

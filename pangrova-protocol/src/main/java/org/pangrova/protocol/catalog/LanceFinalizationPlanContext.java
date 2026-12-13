@@ -22,7 +22,7 @@ import java.util.Optional;
 @Internal
 public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey key, byte[] security, long deadline,
         byte[] accepted, LanceOrdinaryRewriteGroup.Profile profile, LanceCompactionAuthority.FinalIdentity identity,
-        int receiptProtocol, LanceCompactionFinalWorkerLease originalProducer) {
+        long tableRevision, int receiptProtocol, LanceCompactionFinalWorkerLease originalProducer) {
     private static final int MAX_CONTROL_BYTES = 8 * 1024;
 
     public LanceFinalizationPlanContext {
@@ -32,7 +32,7 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
         Objects.requireNonNull(identity);
         security = bounded(security);
         accepted = bounded(accepted);
-        if (deadline <= 0 || identity.timestampEpochNanos() <= 0
+        if (deadline <= 0 || tableRevision <= 0 || identity.timestampEpochNanos() <= 0
                 || !plan.run().runId().equals(identity.transactionId())
                 || !plan.table().location().equals(identity.root())) {
             throw new IllegalArgumentException("Invalid original Lance finalization plan context");
@@ -50,7 +50,8 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
         var admission = dispatch.admission();
         return new LanceFinalizationPlanContext(admission.plan(), request.key(), request.security().toByteArray(),
                 request.deadlineEpochMs(), SourceSnapshotCodec.encode(admission.source().reference(), request.catalog())
-                        .toByteArray(), dispatch.profile(), identity, dispatch.reservation().receiptProtocol(),
+                        .toByteArray(), dispatch.profile(), identity, admission.source().table().revision(),
+                dispatch.reservation().receiptProtocol(),
                 dispatch.originalProducer().orElse(null));
     }
 
@@ -75,22 +76,26 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
                 || (locator.role() == LanceCompactionFinalWorkerLease.Role.OBSERVER) != (originalProducer != null)) {
             throw new IOException("Lance finalization context changed the original task");
         }
-        return new Expected(request, profile, plan, original, identity, receiptProtocol, role, originalProducer);
+        var readPlan = new LanceFinalizationReadPlan(plan, original, tableRevision);
+        return new Expected(request, profile, readPlan, identity, receiptProtocol, role, originalProducer);
     }
 
     /** Reconstitutes an exact dispatch from the Worker catalog, not from an incoming table-state payload. */
     public record Expected(CompactionPlanningRequest request, LanceOrdinaryRewriteGroup.Profile profile,
-            CompactionPlan plan, AcceptedSourceSnapshot source, LanceCompactionAuthority.FinalIdentity identity,
+            LanceFinalizationReadPlan readPlan, LanceCompactionAuthority.FinalIdentity identity,
             int receiptProtocol, LanceFinalizationCatalogExchange.RoleInput role,
             LanceCompactionFinalWorkerLease originalProducer) {
+        public CompactionPlan plan() { return readPlan.plan(); }
+        public AcceptedSourceSnapshot source() { return readPlan.source(); }
+
         /** Rebuilds a dispatch only from the exact independently reopened source. */
         public LanceCompactionAuthority.FinalizationDispatch bind(SourceSnapshot local) {
             var catalog = request.catalog();
-            if (!request.key().equals(local.table().key())
-                    || !canonical(source, catalog).equals(canonical(local.reference(), catalog))) {
+            if (!request.key().equals(local.table().key()) || local.table().revision() != readPlan.tableRevision()
+                    || !canonical(source(), catalog).equals(canonical(local.reference(), catalog))) {
                 throw new IllegalArgumentException("Local Lance catalog no longer has the original accepted source");
             }
-            var admission = new LanceCompactionAuthority.Admission(request.principal(), plan, local);
+            var admission = new LanceCompactionAuthority.Admission(request.principal(), plan(), local);
             var reservation = new SourcePublicationReservation(local.table(), identity.transactionId().toString(),
                     identity.intentSha256(), "_pangrova/prepared/" + identity.intentSha256() + ".manifest",
                     Optional.of(local.reference()), identity.scopeSha256(), receiptProtocol);
