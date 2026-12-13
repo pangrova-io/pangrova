@@ -181,6 +181,14 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     @Override
+    public Optional<RetainedPartitionDeclaration> retainedPartitionDeclaration(ConnectorSession session,
+            ConnectorTableHandle table, org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
+        return snapshots.declareRetainedPartition(session, requireTable(session, table), budget)
+                .map(original -> new RetainedPartitionDeclaration(LanceReadSelection.capture(original),
+                        original.publication().orElseThrow()));
+    }
+
+    @Override
     public Optional<ConnectorReadSelection> heldPartitionSelection(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.index.SnapshotPinOwner owner,
             org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {

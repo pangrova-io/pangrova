@@ -3,6 +3,7 @@ package org.pangrova.coordinator.feature;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Source;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.enums.RetainedSnapshotUse;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -19,6 +20,7 @@ import org.pangrova.ai.control.feature.DatasetSourceHold;
 import org.pangrova.ai.control.feature.DatasetRealtimeHistorySelector;
 import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata;
 import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
@@ -31,6 +33,7 @@ import org.pangrova.ai.control.enums.TrainingDatasetReadStrategy;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSchemaIdentity;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Map;
 import java.util.Optional;
@@ -72,9 +75,19 @@ final class TrainingDatasetSourceRetention {
         var metadata = deployment.queryCatalog(connector).metadata();
         var table = metadata.getTableHandle(connector, new SchemaTableName(name.schema(), name.table()));
         if (table == null) throw new IllegalStateException("Retained OSS Dataset source disappeared");
-        var selected = metadata.heldPartitionSelection(connector, table.withTimeTravelSnapshot(selector.snapshot()),
-                SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(),
-                org.pangrova.connector.api.metadata.SplitPlanningBudget.standard()).orElseThrow(() ->
+        var budget = SplitPlanningBudget.standard();
+        var asOf = table.withTimeTravelSnapshot(selector.snapshot());
+        var expectedDeployment = new SourceCatalogDeployment(deployment.descriptor().name(),
+                deployment.descriptor().incarnationId(), deployment.descriptor().revision());
+        var declaration = metadata.retainedPartitionDeclaration(connector, asOf, budget).orElseThrow(() ->
+                new IllegalStateException("Retained OSS Dataset source lacks its independent Worker"));
+        var observed = declaredPartitionHold(selector, session.tenantId(), expectedDeployment,
+                deployment.fingerprint(), hold.owner(), declaration);
+        if (!observed.equals(hold)) {
+            throw new IllegalStateException("Retained OSS Dataset declaration differs from its original hold");
+        }
+        var selected = metadata.heldPartitionSelection(connector, asOf,
+                SnapshotPinOwner.fromId(hold.owner()).requireTrainingDataset(), budget).orElseThrow(() ->
                         new IllegalStateException("Retained OSS Dataset source lacks its independent Worker"));
         if (!hold.readIdentity().equals(selected.sourceIdentity())
                 || selected.snapshotId().isEmpty()
@@ -87,6 +100,33 @@ final class TrainingDatasetSourceRetention {
         deployment.verifyCurrent();
         return new SourceContext(selector, connector, deployment, Optional.empty(), false,
                 Optional.of(new HeldSelection(hold, selected)));
+    }
+
+    /** Seals the catalog-only observation; no physical read or retention acquisition happens here. */
+    static DatasetSourceHold declaredPartitionHold(SourceSelector selector, String tenant,
+            SourceCatalogDeployment deployment, String fingerprint, String owner,
+            ConnectorSnapshotMetadata.RetainedPartitionDeclaration declaration) {
+        SnapshotPinOwner.fromId(owner).requireTrainingDataset();
+        var publication = declaration.publication();
+        var selected = declaration.selection();
+        var name = selector.name();
+        var identity = selected.schemaIdentity().map(ConnectorReadSchemaIdentity::tableIdentity)
+                .or(() -> selected.handle().tableIdentity()).orElseThrow(
+                        () -> new IllegalStateException("Retained Dataset declaration lacks exact table identity"));
+        if (!deployment.catalog().equals(name.catalog()) || !publication.deployment().equals(deployment)
+                || !publication.tenant().equals(tenant)
+                || selected.declaration().declarationEvidence() != TableDeclarationEvidence.EXACT
+                || !selected.declaration().metadata().table().equals(new SchemaTableName(name.schema(), name.table()))
+                || selected.snapshotId().isEmpty() || selected.snapshotId().orElseThrow() != publication.version()
+                || !selector.snapshot().equals(Long.toString(publication.version()))
+                || !identity.hasFormatUuid() || !identity.formatTableUuid().equals(publication.tableId())
+                || !identity.location().equals(publication.datasetUri())
+                || !identity.schemaFingerprint().equals(HexFormat.of().formatHex(publication.schemaSha256()))) {
+            throw new IllegalStateException("Retained Dataset declaration differs from its exact publication");
+        }
+        var source = new Source(name.toString(), selector.snapshot(), identity.format(), identity.formatTableUuid(),
+                identity.location(), identity.schemaFingerprint());
+        return new DatasetSourceHold(source, fingerprint, selected.sourceIdentity(), owner);
     }
 
     void validateDeclaredHold(Version version, DatasetSourceHold hold) {

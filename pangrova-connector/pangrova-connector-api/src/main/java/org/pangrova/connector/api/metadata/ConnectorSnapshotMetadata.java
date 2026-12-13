@@ -56,6 +56,20 @@ public interface ConnectorSnapshotMetadata {
         @Override public void close() { splits.close(); }
     }
 
+    /** Catalog-only declaration for enrollment; this neither pins data nor authorizes a partition read. */
+    record RetainedPartitionDeclaration(ConnectorReadSelection selection, AcceptedSourceSnapshot publication) {
+        public RetainedPartitionDeclaration {
+            java.util.Objects.requireNonNull(selection, "original catalog declaration");
+            java.util.Objects.requireNonNull(publication, "original accepted publication");
+        }
+    }
+
+    /** Private opt-in declaration before enrollment; a later durable hold still needs Native verification. */
+    default Optional<RetainedPartitionDeclaration> retainedPartitionDeclaration(ConnectorSession session,
+            ConnectorTableHandle table, SplitPlanningBudget budget) {
+        return Optional.empty();
+    }
+
     /** Exact historical declaration observed through a private durable hold, not a new ordinary selection. */
     default Optional<ConnectorReadSelection> heldPartitionSelection(ConnectorSession session,
             ConnectorTableHandle table, org.pangrova.connector.api.index.SnapshotPinOwner owner,

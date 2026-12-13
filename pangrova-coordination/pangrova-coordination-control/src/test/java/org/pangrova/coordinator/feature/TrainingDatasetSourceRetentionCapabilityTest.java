@@ -11,13 +11,20 @@ import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.index.SnapshotPinProvider;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.connector.api.metadata.ConnectorSnapshotMetadata.RetainedPartitionDeclaration;
+import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.session.ConnectorSession;
 
 import java.lang.reflect.Proxy;
+import java.util.HexFormat;
 import java.util.Optional;
 import java.util.Set;
 import java.util.List;
@@ -73,6 +80,51 @@ class TrainingDatasetSourceRetentionCapabilityTest {
                 .hasMessageContaining("not qualified");
     }
 
+    @Test
+    void declarationSealsTheExactCatalogVersionAndSchemaBeforeAnyRead() {
+        var deployment = new SourceCatalogDeployment("lake", "deployment", 2);
+        var name = new QualifiedTableName("lake", "db", "records");
+        var selector = new TrainingDatasetDefinitionValidator.SourceSelector(name, "7");
+        var schema = HexFormat.of().parseHex("a".repeat(64));
+        String location = "oss://bucket/records";
+        String membership = "b".repeat(64);
+        var source = new AcceptedSourceSnapshot(deployment, "tenant", "table-id", 1, location, 7,
+                "_pangrova/prepared/" + membership + ".manifest", new byte[32], schema, 30, "V2", membership, 2);
+        var identity = new TableIdentity("LANCE", "table-id", location, HexFormat.of().formatHex(schema));
+        var selectedHandle = new ConnectorTableHandle() {
+            @Override public Optional<TableIdentity> tableIdentity() { return Optional.of(identity); }
+        };
+        var declaration = new ConnectorTableReadMetadata(new ConnectorTableMetadata(
+                new SchemaTableName("db", "records"), List.of(), Map.of()), TableDeclarationEvidence.EXACT);
+        var selection = new ConnectorReadSelection(selectedHandle, declaration, TableStatistics.UNKNOWN,
+                ReadSnapshotState.SNAPSHOT, OptionalLong.of(7), "original-membership",
+                Optional.empty(), Optional.empty(), Optional.empty());
+        var candidate = new RetainedPartitionDeclaration(selection, source);
+        String fingerprint = "1".repeat(64);
+        String owner = SnapshotPinOwner.forTrainingDataset("2".repeat(64)).id();
+        var hold = TrainingDatasetSourceRetention.declaredPartitionHold(selector, "tenant", deployment,
+                fingerprint, owner, candidate);
+        assertThat(hold.source().snapshot()).isEqualTo("7");
+        assertThat(hold.source().schemaFingerprint()).isEqualTo(identity.schemaFingerprint());
+        assertThat(hold.catalogSha256()).isEqualTo(fingerprint);
+        assertThat(hold.readIdentity()).isEqualTo("original-membership");
+
+        var wrongSnapshot = new TrainingDatasetDefinitionValidator.SourceSelector(name, "8");
+        assertThatThrownBy(() -> TrainingDatasetSourceRetention.declaredPartitionHold(wrongSnapshot, "tenant",
+                deployment, fingerprint, owner, candidate)).hasMessageContaining("exact publication");
+        assertThatThrownBy(() -> TrainingDatasetSourceRetention.declaredPartitionHold(selector, "another-tenant",
+                deployment, fingerprint, owner, candidate)).hasMessageContaining("exact publication");
+
+        var incorrect = new ConnectorTableHandle() {
+            @Override public Optional<TableIdentity> tableIdentity() {
+                return Optional.of(new TableIdentity("LANCE", "table-id", location, "c".repeat(64)));
+            }
+        };
+        var changed = new RetainedPartitionDeclaration(selection.withHandle(incorrect), source);
+        assertThatThrownBy(() -> TrainingDatasetSourceRetention.declaredPartitionHold(selector, "tenant",
+                deployment, fingerprint, owner, changed)).hasMessageContaining("exact publication");
+    }
+
     private ConnectorMetadata metadata(TableCapabilities capabilities, boolean providesHold) {
         return ConnectorMetadata.class.cast(Proxy.newProxyInstance(
                 ConnectorMetadata.class.getClassLoader(), new Class<?>[] {ConnectorMetadata.class},
@@ -82,7 +134,7 @@ class TrainingDatasetSourceRetentionCapabilityTest {
                         assertThat(args[1]).isSameAs(handle);
                         return capabilities;
                     }
-                    if (method.getName().equals("getRetainedSnapshotPinProvider")) {
+                    if (method.getName().equals("getDatasetSourceHoldPinProvider")) {
                         return providesHold ? Optional.of(SnapshotPinProvider.class.cast(Proxy.newProxyInstance(
                                 SnapshotPinProvider.class.getClassLoader(), new Class<?>[] {SnapshotPinProvider.class},
                                 (pin, operation, parameters) -> { throw new AssertionError(operation); })))

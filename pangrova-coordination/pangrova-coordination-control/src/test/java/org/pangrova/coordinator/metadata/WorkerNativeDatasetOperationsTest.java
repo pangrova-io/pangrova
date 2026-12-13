@@ -24,6 +24,7 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
@@ -67,6 +68,57 @@ class WorkerNativeDatasetOperationsTest {
                     installed.set(Optional.empty());
                     return "withdrawn page";
                 })).hasMessageContaining("no longer active");
+    }
+
+    @Test
+    void enrollmentEligibilityNeitherPinsNorReadsTheOriginalOssSource() {
+        var descriptor = new CatalogDescriptor("lake", CatalogType.CONNECTOR, "lance", CatalogState.ACTIVE,
+                Map.of(), "", Set.of("tenant"), "catalog-incarnation", 1);
+        var enrolled = TestWorkerInfoBuilder.active("enrollment-reader", "reader.example", 8080, 9090);
+        var registered = new AtomicReference<>(List.of(enrolled));
+        var role = new AtomicReference<Optional<LanceOssSelectedReadQualification>>(Optional.empty());
+        String member = "a".repeat(64);
+        var snapshot = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "catalog-incarnation", 1),
+                "tenant", "table-identity", 1, "oss://bucket/warehouse/table", 1,
+                "_pangrova/prepared/" + member + ".manifest", new byte[32], new byte[32],
+                7, "V2", member, 1, "b".repeat(64));
+        var dependencies = new WorkerNativeDatasetControl.Dependencies(registered::get,
+                () -> { throw new AssertionError("Metadata eligibility must not issue a journal operation"); },
+                () -> { throw new AssertionError("Metadata eligibility must not look up a task owner"); },
+                () -> { throw new AssertionError("Metadata eligibility must not allocate a control epoch"); });
+        var authority = catalog((name, args) -> { throw new AssertionError("Metadata eligibility must not pin"); });
+        var exits = new java.util.concurrent.atomic.AtomicInteger();
+        var closed = new java.util.concurrent.atomic.AtomicBoolean();
+        var caller = session("tenant", Optional.of(new ConnectorQueryAuthority() {
+            @Override public String queryId() { return "original-dataset-enrollment"; }
+            @Override public boolean isClosed() { return closed.get(); }
+            @Override public void requireDrained() { throw new AssertionError("Enrollment is still live"); }
+            @Override public ConnectorQueryOperation enterOperation() {
+                if (isClosed()) throw new IllegalStateException("Original enrollment closed");
+                return exits::incrementAndGet;
+            }
+        }));
+        try (var client = new NativeDatasetControlClient("unused-test-credential")) {
+            var control = new WorkerNativeDatasetControl(descriptor, dependencies, client, authority);
+            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isFalse();
+            control.installQualifiedOssSelectedRead(role::get);
+            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isFalse();
+            var binding = CatalogExecutionBindingFactory.from(descriptor);
+            var cohort = LanceOssSelectedReadQualification.cohort(snapshot, binding,
+                    enrolled.workerExecutionIdentity());
+            role.set(Optional.of(new LanceOssSelectedReadQualification(Set.of(cohort), "c".repeat(64),
+                    Sha256Digests.sha256Hex(enrolled.capabilityInventory().toByteArray()))));
+            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isTrue();
+            assertThatThrownBy(() -> control.supportsRetainedPartitionDeclaration(session("another-tenant"), snapshot))
+                    .isInstanceOf(SecurityException.class)
+                    .hasMessageContaining("catalog tenant is unauthorized");
+            registered.set(List.of());
+            assertThat(control.supportsRetainedPartitionDeclaration(caller, snapshot)).isFalse();
+            closed.set(true);
+            assertThatThrownBy(() -> control.supportsRetainedPartitionDeclaration(caller, snapshot))
+                    .hasMessageContaining("Original enrollment closed");
+            assertThat(exits).hasValue(3);
+        }
     }
 
     @Test
@@ -263,12 +315,16 @@ class WorkerNativeDatasetOperationsTest {
     }
 
     private static ConnectorSession session(String tenant) {
+        return session(tenant, Optional.empty());
+    }
+
+    private static ConnectorSession session(String tenant, Optional<ConnectorQueryAuthority> owner) {
         return new ConnectorSession() {
             @Override public String getUser() { return "operator"; }
             @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
             @Override public Optional<String> getSchema() { return Optional.of("data"); }
             @Override public Map<String, String> getProperties() { return Map.of("tenant_id", tenant); }
-            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.empty(); }
+            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return owner; }
         };
     }
 

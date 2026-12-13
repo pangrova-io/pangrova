@@ -143,6 +143,22 @@ final class LanceSnapshotResolver {
         return new Selection(historical, selection.publication(), Optional.of(page));
     }
 
+    Optional<Selection> declareRetainedPartition(ConnectorSession session, LanceTableHandle selector,
+            SplitPlanningBudget budget) {
+        if (selector.version() <= 0 || !selector.datasetUri().startsWith("oss://") || control.isEmpty()) {
+            return Optional.empty();
+        }
+        budget.check(0);
+        var exact = exactCatalogSelection(session, selector);
+        if (LanceRealtimeTableDeclaration.declared(exact.table().properties())
+                || exact.publication().filter(publication -> control.orElseThrow()
+                        .supportsRetainedPartitionDeclaration(session, publication)).isEmpty()) {
+            return Optional.empty();
+        }
+        budget.check(0);
+        return Optional.of(exact);
+    }
+
     record HeldSelection(Selection selected, NativeDatasetControlPlane.RetainedPartitionCursor cursor) {}
 
     Optional<HeldSelection> selectHeld(ConnectorSession session, LanceTableHandle selector,

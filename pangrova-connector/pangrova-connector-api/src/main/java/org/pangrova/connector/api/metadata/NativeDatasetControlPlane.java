@@ -104,6 +104,11 @@ public interface NativeDatasetControlPlane {
         NativeDatasetScanPage page(OptionalLong afterPartitionId, int pageSize, SplitPlanningBudget budget);
     }
 
+    /** Readless eligibility check for the exact accepted publication; does not issue a lease or an RPC. */
+    default boolean supportsRetainedPartitionDeclaration(ConnectorSession session, AcceptedSourceSnapshot snapshot) {
+        return false;
+    }
+
     /** Optional private metadata lane for an already validated durable version hold. */
     default Optional<RetainedPartitionCursor> openRetainedPartitionCursor(ConnectorSession session,
             SourceTableKey table, org.pangrova.connector.api.index.SnapshotPinOwner owner,

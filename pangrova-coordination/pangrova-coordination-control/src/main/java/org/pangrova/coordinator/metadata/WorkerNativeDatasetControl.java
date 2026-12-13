@@ -1147,6 +1147,32 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     }
 
     @Override
+    public boolean supportsRetainedPartitionDeclaration(ConnectorSession session, AcceptedSourceSnapshot snapshot) {
+        var role = ossSelectedRead;
+        if (role == null || !snapshot.datasetUri().startsWith("oss://")
+                || !security(session).getTenantId().equals(snapshot.tenant())) {
+            return false;
+        }
+        var authority = session.getQueryAuthority().orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var admitted = role.get();
+            return admitted.isPresent()
+                    && eligibleOriginalOssSelectedWorker(snapshot, admitted.orElseThrow()).isPresent()
+                    && role.get().equals(admitted) && !authority.isClosed();
+        }
+    }
+
+    private Optional<WorkerInfo> eligibleOriginalOssSelectedWorker(AcceptedSourceSnapshot snapshot,
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualified) {
+        var binding = catalogBinding();
+        return dependencies.workers().get().stream()
+                .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
+                        && qualified.supports(snapshot, binding, candidate.workerExecutionIdentity(),
+                                candidate.capabilityInventory()))
+                .min(java.util.Comparator.comparing(WorkerInfo::workerId));
+    }
+
+    @Override
     public Optional<org.pangrova.connector.api.metadata.NativeDatasetControlPlane.RetainedPartitionCursor>
             openRetainedPartitionCursor(ConnectorSession session, SourceTableKey table, SnapshotPinOwner owner,
                     AcceptedSourceSnapshot snapshot) {
@@ -1157,14 +1183,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         var qualified = role.get().orElse(null);
         if (qualified == null) return Optional.empty();
         var query = session.getQueryAuthority().orElseThrow();
-        var binding = catalogBinding();
         try (var operation = query.enterOperation()) {
             selectedOssReadOwner(session, table, owner, snapshot);
-            var worker = dependencies.workers().get().stream()
-                    .filter(candidate -> candidate.healthState() == HealthState.ACTIVE
-                            && qualified.supports(snapshot, binding, candidate.workerExecutionIdentity(),
-                                    candidate.capabilityInventory()))
-                    .min(java.util.Comparator.comparing(WorkerInfo::workerId))
+            var worker = eligibleOriginalOssSelectedWorker(snapshot, qualified)
                     .orElseThrow(NativeDatasetWorkerUnavailableException::new);
             var selectedWorker = worker;
             var target = retainedReadWorker(selectedWorker);
