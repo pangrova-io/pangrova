@@ -1,6 +1,7 @@
 package org.pangrova.coordinator.indexing.ddl;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
@@ -17,6 +18,8 @@ import org.pangrova.security.api.exception.AccessDeniedException;
 import org.pangrova.security.api.identity.UserIdentity;
 import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec;
 
+import java.security.MessageDigest;
+import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Set;
 
@@ -42,6 +45,7 @@ public final class OfficialIndexPublicationExecutor {
             Objects.requireNonNull(specification);
             Objects.requireNonNull(budget);
             if (!table.catalog().equals(deployment.catalog()) || !identity.hasFormatUuid()
+                    || !Sha256Digests.isSha256Hex(identity.schemaFingerprint())
                     || snapshot <= 0 || fieldId < 0 || !name(field) || !name(index)) {
                 throw new IllegalArgumentException("Official index requires its original exact source and field");
             }
@@ -77,9 +81,34 @@ public final class OfficialIndexPublicationExecutor {
                 throw new IllegalStateException("Official index table identity changed during selection");
             }
             var selected = base.withTimeTravelSnapshot(Long.toString(request.snapshot()));
-            return publication.publishQualifiedOfficialIndex(connectorSession, selected, request.fieldId(),
+            var accepted = publication.publishQualifiedOfficialIndex(connectorSession, selected, request.fieldId(),
                     request.field(), request.index(), request.specification(), request.budget(), scope);
+            return requirePublished(request, session.tenantId(), accepted);
         }
+    }
+
+    /** The returned accepted version must belong to the admitted table, not merely be a successful RPC. */
+    static SourceSnapshot requirePublished(Request request, String tenant, SourceSnapshot accepted) {
+        var state = Objects.requireNonNull(accepted, "Missing original accepted index publication").table();
+        var proof = accepted.reference();
+        long successor = Math.addExact(request.snapshot(), 1);
+        var name = new SchemaTableName(request.table().schema(), request.table().table());
+        var schema = HexFormat.of().parseHex(request.identity().schemaFingerprint());
+        if (!proof.deployment().equals(request.deployment())
+                || !state.key().table().equals(name) || !state.key().tenant().equals(tenant)
+                || !proof.tenant().equals(tenant)
+                || !state.tableId().equals(request.identity().formatTableUuid())
+                || !proof.tableId().equals(state.tableId())
+                || !state.datasetUri().equals(request.identity().location())
+                || !proof.datasetUri().equals(state.datasetUri())
+                || proof.generation() != state.generation()
+                || proof.version() != successor || state.version() != successor
+                || proof.exactRevisionScopeSha256().isEmpty()
+                || !MessageDigest.isEqual(schema, state.schemaSha256())
+                || !MessageDigest.isEqual(schema, proof.schemaSha256())) {
+            throw new IllegalStateException("Official index result differs from its original accepted source");
+        }
+        return accepted;
     }
 
     static byte[] authorize(AccessControl access, UserIdentity actor, Request request) {

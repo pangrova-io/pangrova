@@ -1,9 +1,14 @@
 package org.pangrova.coordinator.indexing.ddl;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
+import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.security.api.authorization.AccessControl;
 import org.pangrova.security.api.authorization.DeferredAuthorizationScope;
@@ -15,6 +20,7 @@ import org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
 import java.lang.reflect.Proxy;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -55,6 +61,36 @@ class OfficialIndexPublicationExecutorTest {
                 new SourceCatalogDeployment("other", "incarnation", 3), IDENTITY, 10L, 5, "body",
                 "bm25_body", new SourceOfficialIndexIntent.Utf8Bm25(), BUDGET))
                 .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void returnedReceiptMustBeTheExactCatalogSuccessorAndPhysicalSchema() {
+        var accepted = snapshot("tenant", 11, "a".repeat(64), "b".repeat(64));
+        assertThat(OfficialIndexPublicationExecutor.requirePublished(request(), "tenant", accepted)).isSameAs(accepted);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requirePublished(request(), "tenant",
+                snapshot("tenant", 10, "a".repeat(64), "b".repeat(64))))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requirePublished(request(), "tenant",
+                snapshot("another", 11, "a".repeat(64), "b".repeat(64))))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requirePublished(request(), "tenant",
+                snapshot("tenant", 11, "c".repeat(64), "b".repeat(64))))
+                .isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> OfficialIndexPublicationExecutor.requirePublished(request(), "tenant",
+                snapshot("tenant", 11, "a".repeat(64), "")))
+                .isInstanceOf(IllegalStateException.class);
+    }
+
+    private static SourceSnapshot snapshot(String tenant, long version, String schema, String scope) {
+        var schemaBytes = HexFormat.of().parseHex(schema);
+        var key = new SourceTableKey(tenant, new SchemaTableName(TABLE.schema(), TABLE.table()));
+        var state = new SourceTableState(key, IDENTITY.formatTableUuid(), IDENTITY.location(),
+                1, 5, version, 1, schemaBytes, new byte[] {1});
+        String membership = "d".repeat(64);
+        var proof = new AcceptedSourceSnapshot(request().deployment(), tenant, state.tableId(), state.generation(),
+                state.datasetUri(), version, "_pangrova/prepared/" + membership + ".manifest",
+                new byte[32], schemaBytes, 8, "V2", membership, 3, scope);
+        return new SourceSnapshot(state, proof);
     }
 
     private static OfficialIndexPublicationExecutor.Request request() {
