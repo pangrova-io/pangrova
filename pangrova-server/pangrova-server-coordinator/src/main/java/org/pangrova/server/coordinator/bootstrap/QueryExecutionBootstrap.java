@@ -328,7 +328,7 @@ final class QueryExecutionBootstrap {
                         .compileCtasSource(sql, session));
         this.metadataFactory = buildMetadataFactory(
                 ddlExecutor, showDescribeExecutor, maintenanceExecutor, controlledMaintenance,
-                catalog, dmlDispatch, ctas);
+                catalog, dmlDispatch, ctas, queryDispatcherRef::get);
         registerOptionalMetadataTasks(indexing, ctas, queryDispatcherRef);
         registerBranchTasks(metadataFactory, catalog, accessControl);
         SecurityAdministrationBootstrap.register(metadataFactory, config, metadataDataSource);
@@ -443,7 +443,8 @@ final class QueryExecutionBootstrap {
             org.pangrova.coordinator.query.statement.MaintenanceExecutor maintenanceExecutor,
             org.pangrova.coordinator.query.statement.ControlledTableMaintenance controlledMaintenance,
             CatalogRegistry catalogRegistry,
-            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch, CtasTask ctas) {
+            org.pangrova.coordinator.query.execution.dispatch.NativeDmlCompileFunction dmlDispatch, CtasTask ctas,
+            java.util.function.Supplier<QueryDispatcher> dispatcher) {
         var tasks = new java.util.HashMap<Class<? extends org.pangrova.parser.api.ast.Statement>,
                 MetadataTask<?>>();
         // DDL
@@ -510,7 +511,7 @@ final class QueryExecutionBootstrap {
         // CALL procedure
         tasks.put(org.pangrova.parser.api.ast.statement.maintenance.CallStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CallProcedureTask(
-                        catalogRegistry, controlledMaintenance));
+                        catalogRegistry, controlledMaintenance, dispatcher));
         // Views
         tasks.put(org.pangrova.parser.api.ast.statement.CreateViewStatement.class,
                 new org.pangrova.coordinator.query.execution.dispatch.task.CreateViewTask(catalogRegistry));

@@ -40,6 +40,39 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
+    static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
+        String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
+        var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
+        for (long version = 1; version <= 4; version++) {
+            copySnapshot(database, catalog, version, s3, Files.createDirectory(output.resolve(Long.toString(version))));
+        }
+        verifyTransactions(database, catalog, 1, 4, s3);
+    }
+
+    static void requireNoUnacceptedBlobStage(DataSource database, String catalog) throws Exception {
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT p.state,p.published_version,p.row_count,
+                    (SELECT count(*) FROM managed_lance_blob_stage_members m
+                       WHERE m.fingerprint=p.fingerprint AND m.role='MEDIA' AND m.state='VERIFIED') AS media
+                FROM managed_source_publications p
+                WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                ORDER BY p.published_version
+                """)) {
+            query.setString(1, catalog);
+            try (var rows = query.executeQuery()) {
+                for (long version = 1; version <= 4; version++) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getString("state")).isEqualTo("ACCEPTED");
+                    assertThat(rows.getLong("published_version")).isEqualTo(version);
+                    assertThat(rows.getLong("row_count")).isEqualTo(version);
+                    if (version == 4) assertThat(rows.getLong("media")).isPositive();
+                    else assertThat(rows.getLong("media")).isZero();
+                }
+                assertThat(rows.next()).isFalse();
+            }
+        }
+    }
+
     static void verifyDeletion(DataSource database, String catalog, long before, S3Client s3, Path parent)
             throws Exception {
         assertThat(before).isOne();
@@ -124,6 +157,12 @@ final class PublishedLanceSchemaOracle {
                 FROM published p JOIN write_commit_reserved_objects t USING(fingerprint)
                 WHERE t.uri=p.dataset_uri||'/'||ordinary_final_transaction_relative(p.fingerprint)
                     AND t.provider='S3' AND t.storage_scope=p.exact_revision_scope_sha256 AND t.state='VERIFIED'
+                UNION ALL
+                SELECT p.published_version,p.invocation_id,t.object_key,t.version_id,t.bytes,t.sha256
+                FROM published p JOIN managed_lance_blob_stages b USING(fingerprint,invocation_id)
+                JOIN managed_lance_blob_stage_members t USING(fingerprint)
+                WHERE t.role='TRANSACTION' AND t.provider='S3' AND t.scope_sha256=p.exact_revision_scope_sha256
+                    AND t.state='VERIFIED' AND sha256(b.retirement_bytes)=p.response_sha256
                 ORDER BY published_version
                 """)) {
             statement.setString(1, catalog);

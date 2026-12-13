@@ -179,7 +179,7 @@ async fn plan_partition(storage: &StorageContext, request: &Request) -> Result<V
     }
     let manifest = ExactObject::new(store.clone(), observed, request.metadata_budget_bytes as usize)
         .map_err(|error| error.to_string())?;
-    let session = SnapshotReadSession::open(
+    let mut reader = SnapshotReadSession::open_projection(
         SnapshotReadInput {
             membership: ReadMembership::CatalogV1 {
                 id: reference.membership_id.clone(),
@@ -192,20 +192,16 @@ async fn plan_partition(storage: &StorageContext, request: &Request) -> Result<V
             bases: HashMap::new(),
             objects: HashMap::new(),
         },
+        None,
+        reference.dataset_uri.starts_with("s3://"),
         MAX_PARTITION_ROWS,
         request.metadata_budget_bytes,
         MAX_DECODED_BYTES,
+        partition.partition_id,
+        partition.physical_rows,
     )
     .await
     .map_err(|error| error.to_string())?;
-    let mut reader = session
-        .partition(
-            partition.partition_id,
-            partition.physical_rows,
-            manifest_sha256,
-            schema_sha256,
-        )
-        .map_err(|error| error.to_string())?;
     let columns: Vec<&str> = request
         .physical_projection
         .iter()

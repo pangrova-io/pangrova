@@ -532,21 +532,7 @@ final class QueryPipelineExecutor {
         var selected = oss ? original.selection() : metadata.bindRead(connector, handle);
         var snapshot = oss ? original.snapshot() : metadata.retainedPublication(connector, selected).orElseThrow(() ->
                 new IllegalArgumentException("Original media requires the current accepted parent"));
-        var relation = compileSelectedAuthorizedRelation(
-                "SELECT " + quoted(cell.column()) + " FROM " + quoted(source.catalog()) + "."
-                        + quoted(source.schema()) + "." + quoted(source.table()),
-                session.withSourceSnapshots(java.util.Map.of(PlanningSnapshotSelectors.tableKey(
-                        source.catalog(), source.schema(), source.table()), snapshot.version())),
-                java.util.Map.of(source, selected), java.util.Map.of());
-        var permissions = relation.requireReadPermissions();
-        if (permissions.size() != 1 || !permissions.get(0).table().equals(source)
-                || !permissions.get(0).columns().contains(cell.column())
-                || permissions.get(0).observedPolicy().rowFilter().isPresent()
-                || permissions.get(0).observedPolicy().columnMasks().values().stream()
-                        .anyMatch(java.util.Optional::isPresent)) {
-            throw new org.pangrova.security.api.exception.AccessDeniedException(
-                    "Original retained media requires the actual untransformed SELECT");
-        }
+        var protectedRead = authorizeBlobRead(session, source, selected, snapshot.version(), cell.column());
         var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
                 .or(selected.handle()::tableIdentity).orElseThrow();
         var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(session.queryId());
@@ -562,13 +548,33 @@ final class QueryPipelineExecutor {
             // An uncertain producer/read outcome retains this existing source hold.
             input = port.originalRetainedMedia(connector, key, pin, snapshot, cell);
         }
-        var protectedRead = permissions.get(0);
         var projection = new org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission(
                 source, java.util.Set.of(cell.column()), protectedRead.privilege(), protectedRead.readMode(),
                 new org.pangrova.security.api.authorization.DeferredAuthorizationScope.PolicySnapshot(
                         protectedRead.observedPolicy().rowFilter(), java.util.Map.of(cell.column(),
                                 protectedRead.observedPolicy().columnMasks().get(cell.column()))));
         return new RetainedMedia(input, projection);
+    }
+
+    org.pangrova.security.api.authorization.DeferredAuthorizationScope.TablePermission authorizeBlobRead(
+            QuerySession session, QualifiedTableName source, ConnectorReadSelection selected, long version,
+            String column) {
+        var relation = compileSelectedAuthorizedRelation(
+                "SELECT " + quoted(column) + " FROM " + quoted(source.catalog()) + "."
+                        + quoted(source.schema()) + "." + quoted(source.table()),
+                session.withSourceSnapshots(java.util.Map.of(PlanningSnapshotSelectors.tableKey(
+                        source.catalog(), source.schema(), source.table()), version)),
+                java.util.Map.of(source, selected), java.util.Map.of());
+        var permissions = relation.requireReadPermissions();
+        if (permissions.size() != 1 || !permissions.get(0).table().equals(source)
+                || !permissions.get(0).columns().contains(column)
+                || permissions.get(0).observedPolicy().rowFilter().isPresent()
+                || permissions.get(0).observedPolicy().columnMasks().values().stream()
+                        .anyMatch(java.util.Optional::isPresent)) {
+            throw new org.pangrova.security.api.exception.AccessDeniedException(
+                    "Reading retained media requires the actual untransformed SELECT");
+        }
+        return permissions.get(0);
     }
 
     private static String quoted(String component) {

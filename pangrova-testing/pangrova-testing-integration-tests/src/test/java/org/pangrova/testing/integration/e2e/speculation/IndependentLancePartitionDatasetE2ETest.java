@@ -191,6 +191,63 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void managedBlobSqlPreservesNullAndEmptyAcrossAppend(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
+        try (var objects = MinioContainer.create().withExposedPorts(9000)
+                .withEnv("MINIO_ROOT_USER", "minioadmin").withEnv("MINIO_ROOT_PASSWORD", "minioadmin")
+                .withCommand("server", "/data");
+             var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            var endpoint = versionedBucket(objects);
+            try {
+                processes.allowCatalog(CATALOG, "default");
+                processes.enableOrdinaryWriteReceipts();
+                processes.startCoordinatorAndFirstWorker();
+                processes.startSecondWorker();
+                processes.enrollOrdinaryWorkers();
+                createLanceCatalog(processes, endpoint);
+                processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, payload STRUCT(data VARBINARY, uri VARCHAR))"
+                        + " WITH ('lance.blob.managed'='true', 'lance.blob.column.payload'='true')", FLIGHT);
+                var db = processes.metadataDataSource();
+                var insert = "INSERT INTO " + SOURCE + " SELECT ";
+                var media = "ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR))";
+                processes.command(insert + "CAST(101 AS BIGINT), " + media, FLIGHT);
+                assertThat(acceptedVersion(db)).isOne();
+                processes.command(insert + "CAST(205 AS BIGINT), ROW(data => X'', uri => CAST(NULL AS VARCHAR))",
+                        FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(2);
+                processes.command(insert + "CAST(303 AS BIGINT), CASE WHEN 1=1 THEN NULL ELSE " + media + " END",
+                        FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(3);
+                var packed = "41ff00".repeat(32 * 1024);
+                processes.command(insert + "CAST(404 AS BIGINT), ROW(data => X'" + packed
+                        + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
+                assertThat(acceptedVersion(db)).isEqualTo(4);
+                try (var s3 = client(endpoint)) {
+                    PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
+                }
+                for (var uri : List.of("CAST(NULL AS VARCHAR)", "CAST('unbound' AS VARCHAR)")) {
+                    var rejected = processes.executeSql(insert + "CAST(409 AS BIGINT), "
+                            + "ROW(data => CAST(NULL AS VARBINARY), uri => " + uri + ")", FLIGHT);
+                    assertThat(rejected.exitCode()).isNotZero();
+                    assertThat(acceptedVersion(db)).isEqualTo(4);
+                }
+                PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG);
+                requireKeys(processes, "", 101L, 205L, 303L, 404L);
+                requireBlobWindows(processes, db, java.util.HexFormat.of().parseHex(packed));
+                String python = System.getProperty("pangrova.e2e.media.python");
+                if (python != null) processes.verifyInstalledMediaClient(java.nio.file.Path.of(python));
+                requireKeys(processes, " FOR VERSION AS OF 1", 101L);
+                assertThat(processes.reports().forwardingFailures()).isEmpty();
+                processes.stopWorkers();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException("Lance Blob diagnostics retained at "
+                        + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
+    @Test
     void stableDeleteRetainsHistoricalRowsAcrossRepeatedMutations(
             @org.junit.jupiter.api.io.TempDir java.nio.file.Path oracle) throws Exception {
         try (var objects = MinioContainer.create().withExposedPorts(9000)
@@ -264,6 +321,53 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
+    private static void requireBlobWindows(IndependentLocalProcesses processes, javax.sql.DataSource db,
+            byte[] media) throws Exception {
+        var read = "CALL " + CATALOG + ".read_blob('default.records', 'payload', ";
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement()) {
+            for (var range : List.of(new int[]{65529, 47}, new int[]{media.length - 29, 29},
+                    new int[]{0, 65536}, new int[]{37, 0})) {
+                try (var result = sql.executeQuery(read + "4, 3, " + range[0] + ", " + range[1] + ")")) {
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getBoolean(1)).isFalse();
+                    assertThat(result.getLong(2)).isEqualTo(media.length);
+                    assertThat(java.util.Base64.getDecoder().decode(result.getString(3)))
+                            .containsExactly(java.util.Arrays.copyOfRange(media, range[0], range[0] + range[1]));
+                    assertThat(result.next()).isFalse();
+                }
+            }
+            try (var result = sql.executeQuery(read + "1, 0, 1, 2)")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getLong(2)).isEqualTo(3);
+                assertThat(result.getString(3)).isEqualTo("/wA=");
+            }
+            try (var result = sql.executeQuery(read + "2, 1, 0, 0)")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(1)).isFalse();
+                assertThat(result.getLong(2)).isZero();
+                assertThat(result.wasNull()).isFalse();
+                assertThat(result.getString(3)).isEmpty();
+            }
+            try (var result = sql.executeQuery(read + "3, 2, 0, 0)")) {
+                assertThat(result.next()).isTrue();
+                assertThat(result.getBoolean(1)).isTrue();
+                assertThat(result.getObject(2)).isNull();
+                assertThat(result.getString(3)).isNull();
+            }
+        }
+        for (var invalid : List.of("1, 0, 2, 2)", "4, 3, 0, 65537)", "4, 4, 0, 1)")) {
+            assertThat(processes.executeSql(read + invalid, FLIGHT).exitCode()).isNotZero();
+        }
+        try (var check = db.getConnection(); var sql = check.createStatement(); var result = sql.executeQuery("""
+                SELECT count(*), count(released_at) FROM managed_source_retained_snapshot_pins
+                WHERE owner_namespace LIKE 'blob-read:%' AND owner_attempt='window'
+                """)) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getLong(1)).isEqualTo(8);
+            assertThat(result.getLong(2)).isEqualTo(8);
+        }
+    }
+
     private static void requireKeys(IndependentLocalProcesses processes, String version, Long... expected)
             throws Exception {
         try (var connection = processes.openJdbc(); var sql = connection.createStatement();
@@ -291,7 +395,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 .region(Region.US_EAST_1).credentialsProvider(credentials).build();
     }
 
-    private static void createLanceTable(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+    private static void createLanceCatalog(IndependentLocalProcesses processes, URI endpoint) throws Exception {
         processes.createSourceCatalog();
         processes.command("CREATE CATALOG " + CATALOG + " WITH ('connector'='lance',"
                 + "'warehouse'='s3://fixture-bucket/warehouse',"
@@ -300,6 +404,10 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 + "'native.storage.s3.access-key'='minioadmin','native.storage.s3.secret-key'='minioadmin')",
                 FLIGHT);
         processes.command("CREATE SCHEMA IF NOT EXISTS " + CATALOG + ".default", FLIGHT);
+    }
+
+    private static void createLanceTable(IndependentLocalProcesses processes, URI endpoint) throws Exception {
+        createLanceCatalog(processes, endpoint);
         processes.command("CREATE TABLE " + SOURCE + " (id BIGINT, score BIGINT, payload BIGINT)", FLIGHT);
     }
 

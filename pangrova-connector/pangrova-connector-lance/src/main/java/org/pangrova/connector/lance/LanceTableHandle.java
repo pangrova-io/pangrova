@@ -36,6 +36,21 @@ public record LanceTableHandle(String catalog, String tenantId, SchemaTableName 
         LanceFileDeclaration.requireExact(columns, properties);
     }
 
+    @Override public boolean supportsBlobWindow(String column, long stableRowId) {
+        return version > 0 && datasetUri.startsWith("s3://") && stableRowId >= 0 && stableRowId < rowCount
+                && LanceManagedBlobDeclaration.declared(properties)
+                && LanceManagedBlobDeclaration.qualifiedWriteColumns(properties, columns).contains(column);
+    }
+
+    @Override
+    public java.util.Optional<org.pangrova.connector.api.metadata.NativeOriginalInputLimits> sqlOriginalInputLimits() {
+        if (!datasetUri.startsWith("s3://") || !LanceManagedBlobDeclaration.declared(properties)) {
+            return java.util.Optional.empty();
+        }
+        LanceManagedBlobDeclaration.qualifiedWriteColumns(properties, columns);
+        return java.util.Optional.of(LanceManagedBlobDeclaration.sqlLimits(rowCount));
+    }
+
     @Override public boolean requiresStableRowIdentity() {
         return version > 0 && datasetUri.startsWith("s3://")
                 && !LanceManagedBlobDeclaration.declared(properties)

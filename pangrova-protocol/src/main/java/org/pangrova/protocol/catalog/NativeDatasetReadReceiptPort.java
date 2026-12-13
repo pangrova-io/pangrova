@@ -157,6 +157,33 @@ public interface NativeDatasetReadReceiptPort {
         }
     }
 
+    /** Logical selection only. The caller never chooses a storage path, field ID or fragment. */
+    record BlobWindow(String column, long rowId, long offset, int length) {
+        public static final int MAX_BYTES = 64 * 1024;
+
+        public BlobWindow {
+            if (column == null || column.isBlank() || rowId < 0 || offset < 0
+                    || length < 0 || length > MAX_BYTES || offset > Long.MAX_VALUE - length) {
+                throw new IllegalArgumentException("Invalid bounded Blob window");
+            }
+        }
+    }
+
+    /** Empty optional denotes SQL NULL. A present zero-byte object has size zero. */
+    record BlobPage(long size, com.google.protobuf.ByteString bytes) {
+        public BlobPage {
+            if (size < 0 || bytes.size() > size || bytes.size() > BlobWindow.MAX_BYTES) {
+                throw new IllegalArgumentException("Invalid joined Blob window");
+            }
+        }
+    }
+
+    /** Read one authorized window under the active query pin. An absent page means SQL NULL. */
+    default Optional<BlobPage> readBlobWindow(ConnectorSession session, SourceTableKey key,
+            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window) {
+        throw new UnsupportedOperationException("No retained Blob reader");
+    }
+
     /** Only an already-authorized raw read owner and its original live pin can supply this private input. */
     default OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
             SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, RetainedMediaCell cell) {

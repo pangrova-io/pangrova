@@ -26,10 +26,19 @@ final class LanceManagedBlobDeclaration {
     static final String MANAGED = "lance.blob.managed";
     static final String COLUMN_PREFIX = "lance.blob.column.";
 
+    private static final long MIB = 1024L * 1024;
     private static final String EXTENSION = "ARROW:extension:name";
     private static final String BLOB_V2 = "lance.blob.v2";
 
     private LanceManagedBlobDeclaration() {}
+
+    /** SQL admission is capped by the remaining sealed parent budget and the Native batch limit. */
+    static org.pangrova.connector.api.metadata.NativeOriginalInputLimits sqlLimits(long acceptedRows) {
+        long remaining = org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS - acceptedRows;
+        if (remaining <= 0) throw new IllegalArgumentException("Managed Blob table reached its row budget");
+        return new org.pangrova.connector.api.metadata.NativeOriginalInputLimits(
+                remaining, 8 * MIB, 16 * MIB, 16);
+    }
 
     static boolean declared(Map<String, String> properties) {
         return properties.keySet().stream().anyMatch(key -> key.startsWith("lance.blob."));

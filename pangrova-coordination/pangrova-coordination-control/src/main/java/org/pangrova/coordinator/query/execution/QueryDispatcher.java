@@ -490,6 +490,13 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
     /** Returns the dispatcher used for task transport. */
     public TaskDispatcher taskDispatcher() { return dispatcher; }
 
+    /** Require the same untransformed SELECT as an original retained media write source. */
+    public void authorizeBlobRead(QuerySession session,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected, long version, String column) {
+        pipelineExecutor.authorizeBlobRead(session, table, selected, version, column);
+    }
+
     /** Borrows the same exact Native receipt authority as ordinary dispatched reads. */
     public Optional<org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort> nativeReadReceipts(
             org.pangrova.metadata.api.catalog.CatalogDescriptor catalog) {

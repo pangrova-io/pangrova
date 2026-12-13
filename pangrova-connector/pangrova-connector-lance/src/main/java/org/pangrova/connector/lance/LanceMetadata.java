@@ -346,6 +346,16 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     }
 
     @Override public ConnectorOutputTableHandle createTable(ConnectorSession session, ConnectorTableMetadata metadata) {
+        if (warehouse.startsWith("s3://") && LanceManagedBlobDeclaration.declared(metadata.properties())) {
+            if (metadata.properties().keySet().stream().anyMatch(key -> !key.startsWith("lance.blob."))) {
+                throw new IllegalArgumentException("Managed Blob SQL only accepts Blob storage and column settings");
+            }
+            var owner = session.getQueryAuthority().orElseThrow(() ->
+                    new UnsupportedOperationException("Managed Blob CREATE requires a live query owner"));
+            try (var ignored = owner.enterOperation()) {
+                return createOriginalInputTable(session, metadata, LanceManagedBlobDeclaration.sqlLimits(0));
+            }
+        }
         return createManagedDefinition(session, metadata, false);
     }
 
@@ -431,7 +441,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
                 limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects()));
     }
 
-    /** Private deployment fixture and future qualified producer entry; not a public DDL route. */
+    /** Freeze the official physical schema before creating a managed original-input definition. */
     LanceOutputHandle createPrivateBlobDefinition(ConnectorSession session, ConnectorTableMetadata metadata,
             long rows, long objectBytes, long totalBytes, int objects) {
         if (LanceRealtimeTableDeclaration.declared(metadata.properties())) {

@@ -234,6 +234,22 @@ arrow::Result<std::shared_ptr<arrow::ArrayData>> bindData(
 
 }  // namespace
 
+int LanceBlobInputProjection::managedColumn(const arrow::Schema& logical) {
+  int selected = -1;
+  for (int i = 0; i < logical.num_fields(); ++i) {
+    if (!blobField(*logical.field(i))) continue;
+    const auto& type = *logical.field(i)->type();
+    if (selected != -1 || type.id() != arrow::Type::STRUCT || type.num_fields() != 2 ||
+        type.field(0)->name() != "data" || type.field(0)->type()->id() != arrow::Type::LARGE_BINARY ||
+        type.field(1)->name() != "uri" || type.field(1)->type()->id() != arrow::Type::STRING) {
+      throw std::invalid_argument("Managed Blob input requires one logical whole-object field");
+    }
+    selected = i;
+  }
+  if (selected == -1) throw std::invalid_argument("Missing declared managed Blob input field");
+  return selected;
+}
+
 LanceBlobInputProjection::LanceBlobInputProjection(std::shared_ptr<arrow::Schema> physical,
     std::shared_ptr<arrow::Schema> logical)
     : physical_(std::move(physical)), logical_(std::move(logical)) {

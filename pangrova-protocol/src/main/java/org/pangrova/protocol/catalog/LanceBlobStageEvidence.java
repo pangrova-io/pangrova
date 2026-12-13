@@ -220,20 +220,48 @@ public final class LanceBlobStageEvidence {
         }
     }
 
-    /** Checks the staged inventory against the original publication and its bounds. */
-    public static LanceBlobStageEvidence verify(SourcePublicationReservation reservation, Expected expected,
-            byte[] originalResponse) {
-        if (originalResponse == null || originalResponse.length == 0 || originalResponse.length > MAX_WIRE
-                || (reservation.base().version() == 0) != reservation.baseSnapshot().isEmpty()
-                || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())) {
-            throw new IllegalArgumentException("Managed Blob requires a bounded exact original candidate");
+    /** Only the original accepted, append-only singleton cohort can map logical rows by prefix. */
+    public record AcceptedField(int id, long rows) {
+        public AcceptedField {
+            if (id < 0 || rows <= 0 || rows > MAX_ROWS) {
+                throw new IllegalArgumentException("Invalid accepted Blob field or row bound");
+            }
         }
-        LanceBlobStageInventory report;
+    }
+
+    /** Bind the immutable SDK field and append row count to a retained publication. */
+    public static AcceptedField acceptedField(org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source,
+            byte[] inventoryBytes) {
+        var report = parseInventory(inventoryBytes);
+        if (!qualifiedField(report) || !source.datasetUri().startsWith("s3://")
+                || source.exactRevisionScopeSha256().isBlank() || report.getVersion() != source.version()
+                || !report.getPhysicalSchemaSha256().equals(ByteString.copyFrom(source.schemaSha256()))
+                || !report.getPublicationIntentSha256().equals(
+                        ByteString.copyFrom(HexFormat.of().parseHex(source.membershipId())))) {
+            throw new IllegalArgumentException("Blob inventory differs from the retained publication");
+        }
+        return new AcceptedField(report.getBlobFieldIds(0), report.getRows());
+    }
+
+    private static LanceBlobStageInventory parseInventory(byte[] bytes) {
+        if (bytes == null || bytes.length == 0 || bytes.length > MAX_WIRE) {
+            throw new IllegalArgumentException("Invalid managed Blob inventory size");
+        }
         try {
-            report = LanceBlobStageInventory.parseFrom(originalResponse);
+            return LanceBlobStageInventory.parseFrom(bytes);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Invalid Native managed Blob inventory", malformed);
         }
+    }
+
+    /** Checks the staged inventory against the original publication and its bounds. */
+    public static LanceBlobStageEvidence verify(SourcePublicationReservation reservation, Expected expected,
+            byte[] originalResponse) {
+        if ((reservation.base().version() == 0) != reservation.baseSnapshot().isEmpty()
+                || !Sha256Digests.isSha256Hex(reservation.exactRevisionScopeSha256())) {
+            throw new IllegalArgumentException("Managed Blob requires a bounded exact original candidate");
+        }
+        var report = parseInventory(originalResponse);
         var id = expected.transaction();
         var uuid = ByteBuffer.allocate(16).putLong(id.getMostSignificantBits()).putLong(id.getLeastSignificantBits());
         // Each binding is reported by name: one operator is rejected because Native published a different

@@ -30,7 +30,7 @@ class LanceBlobInputWriter final {
  public:
   LanceBlobInputWriter(std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
       facebook::velox::RowTypePtr planOutput, const LanceBlobInputSchema& allocation,
-      LanceBlobInputWriterConfig config);
+      LanceBlobInputWriterConfig config, const protocol::v2::OriginalArrowInputAllocation& input);
   // The owning connector allocation and the private metadata companion are
   // received together by an admitted Worker host. Local task grants are
   // independently supplied and are never raised by the metadata companion.
@@ -50,6 +50,8 @@ class LanceBlobInputWriter final {
   const std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
   const facebook::velox::RowTypePtr plan_output_;
   const LanceBlobInputSchema allocation_;
+  const int media_column_;
+  const bool retained_;
   std::shared_ptr<arrow::Schema> named_physical_schema_;
   std::shared_ptr<memory::ColumnarMemoryPool> arrow_pool_;
   std::unique_ptr<LanceBlobInputSpool> spool_;

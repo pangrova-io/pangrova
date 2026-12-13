@@ -3520,6 +3520,21 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     }
 
     @Override
+    public LanceBlobStageEvidence.AcceptedField retainedBlobField(SourceTableKey key,
+            SnapshotPinOwner owner, AcceptedSourceSnapshot source) {
+        if (!source.deployment().equals(deployment) || !source.tenant().equals(key.tenant())) {
+            throw new IllegalArgumentException("Retained Blob differs from source deployment");
+        }
+        return transaction(connection -> {
+            guard.requireCatalog(connection, key.tenant());
+            JdbcRetainedSourceSnapshotAuthority.byPublication(connection, deployment,
+                    new JdbcRetainedSourceSnapshotAuthority.Hold(key, owner, RetainedSourceSnapshotOperation.VALIDATE),
+                    SourceRetentionIdentity.from(source), retainedReads());
+            return JdbcLanceBlobStages.acceptedField(connection, source);
+        });
+    }
+
+    @Override
     public RealtimeEventHistoryAuthority.Page readRetainedEventStagePage(
             RealtimeEventHistoryAuthority.Selection selection, String afterStageSha256, int limit) {
         var base = selection.base();

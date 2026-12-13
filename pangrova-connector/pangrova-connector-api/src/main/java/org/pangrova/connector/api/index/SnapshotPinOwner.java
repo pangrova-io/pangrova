@@ -97,6 +97,12 @@ public record SnapshotPinOwner(String indexId, int generation, String attemptId)
         return requireTrainingDataset();
     }
 
+    /** One exact, read-only range while the original query is live. */
+    public static SnapshotPinOwner forBlobRead(String executionId) {
+        if (executionId == null || executionId.isBlank()) throw new IllegalArgumentException("Missing query owner");
+        return new SnapshotPinOwner("blob-read:" + executionId, 0, "window");
+    }
+
     /** Original retained media input is held by its actual write execution until joined publication. */
     public static SnapshotPinOwner forOriginalRetainedMedia(String executionId) {
         if (executionId == null || executionId.isBlank()) {

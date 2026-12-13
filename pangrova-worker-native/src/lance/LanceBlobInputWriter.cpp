@@ -7,6 +7,7 @@
 #include "velox/vector/LazyVector.h"
 #include "velox/vector/SelectivityVector.h"
 
+#include <arrow/array.h>
 #include <arrow/type.h>
 
 #include <algorithm>
@@ -20,8 +21,14 @@ namespace pangrova::lance {
 LanceBlobInputWriter::LanceBlobInputWriter(
     std::shared_ptr<facebook::velox::memory::MemoryPool> pool,
     facebook::velox::RowTypePtr planOutput, const LanceBlobInputSchema& allocation,
-    LanceBlobInputWriterConfig config)
-    : pool_(std::move(pool)), plan_output_(std::move(planOutput)), allocation_(allocation) {
+    LanceBlobInputWriterConfig config, const protocol::v2::OriginalArrowInputAllocation& input)
+    : pool_(std::move(pool)), plan_output_(std::move(planOutput)), allocation_(allocation),
+      media_column_(LanceBlobInputProjection::managedColumn(*allocation.schema())),
+      retained_(input.has_retained_media()) {
+  if (retained_ && (input.maximum_rows() != 1 ||
+      input.retained_media().destination_column() != allocation.schema()->field(media_column_)->name())) {
+    throw std::invalid_argument("Retained Blob placeholder differs from its single admitted destination");
+  }
   if (!pool_ || !plan_output_ ||
       plan_output_->size() != static_cast<size_t>(allocation.schema()->num_fields())) {
     throw std::invalid_argument("Original Blob input requires the task pool and its allocated output");
@@ -86,7 +93,7 @@ std::unique_ptr<LanceBlobInputWriter> LanceBlobInputWriter::fromAllocation(
   grants.maximumTotalBytes = input.maximum_total_bytes();
   grants.maximumObjects = input.maximum_objects();
   return std::make_unique<LanceBlobInputWriter>(
-      std::move(pool), std::move(planOutput), allocation, std::move(grants));
+      std::move(pool), std::move(planOutput), allocation, std::move(grants), input);
 }
 
 LanceBlobInputWriter::~LanceBlobInputWriter() = default;
@@ -102,7 +109,25 @@ void LanceBlobInputWriter::writeBatch(const facebook::velox::RowVectorPtr& batch
         batch, facebook::velox::SelectivityVector(batch->size()));
     velox::validateArrowExportTypes(batch);
     auto physical = velox::exportArrowRecordBatch(batch, pool_.get());
-    spool_->appendPhysical(velox::bindCanonicalArrowSchema(physical, named_physical_schema_));
+    auto named = velox::bindCanonicalArrowSchema(physical, named_physical_schema_);
+    // Reject malformed values before the attempt can return a closed input or request remote storage.
+    // Only an independently bound retained cell may use the non-null (NULL, NULL) placeholder.
+    auto media = std::dynamic_pointer_cast<arrow::StructArray>(named->column(media_column_));
+    if (!media || media->num_fields() != 2 || !media->Validate().ok()) {
+      throw std::invalid_argument("Invalid managed Blob input structure");
+    }
+    const auto& data = media->field(0);
+    const auto& uri = media->field(1);
+    for (int64_t row = 0; row < media->length(); ++row) {
+      if (media->IsNull(row)) {
+        if (retained_) throw std::invalid_argument("Retained Blob input requires a present placeholder");
+        continue;
+      }
+      if (!uri->IsNull(row) || data->IsNull(row) != retained_) {
+        throw std::invalid_argument("Managed Blob input differs from its admitted byte or retained source");
+      }
+    }
+    spool_->appendPhysical(named);
   } catch (...) {
     closed_ = true;
     throw;

@@ -1,0 +1,52 @@
+"""Run the installed SDK against the independent managed S3 SQL fixture."""
+
+import hashlib
+import io
+import os
+import sys
+import unittest
+
+from pangrova import Client, MediaRef
+
+
+class ManagedMedia(unittest.TestCase):
+    def test_selected_windows(self):
+        with Client(os.environ["PANGROVA_URL"], allow_insecure=True,
+                    username=os.environ["PANGROVA_USERNAME"], password=os.environ["PANGROVA_PASSWORD"],
+                    flight_ca_file=os.environ["PANGROVA_FLIGHT_CA"],
+                    flight_certificate_file=os.environ["PANGROVA_FLIGHT_CERT"],
+                    flight_key_file=os.environ["PANGROVA_FLIGHT_KEY"]) as client:
+            def resolve(version, row):
+                return client.media_ref(("lance_physical", "default"), "records", "payload",
+                                        version=version, row_id=row)
+
+            self.assertIsNone(resolve(3, 2))
+            empty = resolve(2, 1)
+            self.assertEqual(empty.size, 0)
+            self.assertEqual(empty.read_at(0, 0), b"")
+            self.assertEqual(resolve(1, 0).read_at(1, 2), bytes.fromhex("ff00"))
+            ref = resolve(4, 3)
+            self.assertIsInstance(ref, MediaRef)
+            expected = bytes.fromhex("41ff00") * (32 * 1024)
+            self.assertEqual(ref.size, len(expected))
+            with ref.open() as stream, ref.open() as second:
+                stream.seek(-27, io.SEEK_END)
+                self.assertEqual(stream.read(64), expected[-27:])
+                self.assertEqual(stream.read(1), b"")
+                self.assertEqual(second.tell(), 0)
+                second.seek(65529)
+                self.assertEqual(second.read(31), expected[65529:65560])
+                self.assertEqual(second.seek(-31, io.SEEK_CUR), 65529)
+                self.assertEqual(ref.read_at(29, 17), expected[29:46])
+                self.assertEqual(second.tell(), 65529)
+                stream.seek(0)
+                digest = hashlib.sha256()
+                while page := stream.read(65536):
+                    digest.update(page)
+                self.assertEqual(digest.digest(), hashlib.sha256(expected).digest())
+            print("Lance Python manifest=" + ref.manifest_sha256 + " media=" + digest.hexdigest(),
+                  "python=" + sys.version.split()[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

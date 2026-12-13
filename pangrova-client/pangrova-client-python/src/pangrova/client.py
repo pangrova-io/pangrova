@@ -16,6 +16,7 @@ from uuid import uuid4
 from urllib.parse import quote, urlencode
 from urllib.error import URLError
 
+from .media import MediaRef, resolve_media
 from ._flight import FlightBatchStream, DEFAULT_FLIGHT_MESSAGE_BYTES, MAXIMUM_FLIGHT_MESSAGE_BYTES
 from .catalog import (CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription,
                       DEFAULT_COLLECTION_LIMITS, MAX_SCHEMA_NAMES, MAX_SCHEMA_BYTES,
@@ -390,6 +391,18 @@ class Client:
     def close_sql_session(self, session_id: str) -> None:
         """Close the durable SQL session, not this SDK connection or admitted queries."""
         self._request_json("DELETE", "/v1/sql-sessions/" + canonical_id(session_id), accepted=(204,))
+
+    def media_ref(self, namespace: Sequence[str], table: str, column: str, *,
+                  version: int, row_id: int) -> MediaRef | None:
+        """Inspect a published Blob by stable row ID. SQL NULL returns None."""
+        if isinstance(namespace, (str, bytes)) or len(namespace) != 2:
+            raise ValueError("Expected a catalog and schema")
+        catalog, schema = namespace
+        for component in (schema, table, column):
+            _identifier(component)
+        if "." in schema or "." in table:
+            raise ValueError("Blob table components cannot contain dots")
+        return resolve_media(self, catalog, schema, table, column, version, row_id)
 
     def submit(self, sql: str, parameters: Sequence[object] = (), *,
                session_properties: Mapping[str, str] | None = None,

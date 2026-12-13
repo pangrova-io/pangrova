@@ -93,6 +93,17 @@ class LanceManagedBlobDeclarationTest {
                 LanceManagedBlobDeclaration.COLUMN_PREFIX + "payload", "true");
         var table = new LanceTableHandle("lance", "tenant", new SchemaTableName("db", "media"),
                 "table-id", "s3://warehouse/table.lance", columns, properties, new byte[32], 0, 1, 0);
+        assertThat(table.supportsBlobWindow("payload", 0)).isFalse();
+        var accepted = new LanceTableHandle(table.catalog(), table.tenantId(), table.table(),
+                table.tableId(), table.datasetUri(), columns, properties, table.schemaFence(), 2, 2, 3);
+        assertThat(accepted.supportsBlobWindow("payload", 2)).isTrue();
+        assertThat(accepted.supportsBlobWindow("payload", 3)).isFalse();
+        assertThat(accepted.supportsBlobWindow("id", 0)).isFalse();
+        var budget = table.sqlOriginalInputLimits().orElseThrow();
+        assertThat(budget.maximumRows()).isEqualTo(org.pangrova.protocol.catalog.LanceBlobAppendParent.MAX_ROWS);
+        assertThat(LanceManagedBlobDeclaration.sqlLimits(budget.maximumRows() - 1).maximumRows()).isOne();
+        assertThatThrownBy(() -> LanceManagedBlobDeclaration.sqlLimits(budget.maximumRows()))
+                .isInstanceOf(IllegalArgumentException.class);
         // The actual catalog's durable source-table codec retains the complete declaration.
         var durableState = LanceCatalogStore.state(table);
         var encoded = durableState.payload();

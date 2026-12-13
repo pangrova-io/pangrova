@@ -151,6 +151,28 @@ final class JdbcLanceBlobStages {
         }
     }
 
+    static LanceBlobStageEvidence.AcceptedField acceptedField(Connection connection,
+            AcceptedSourceSnapshot source) throws SQLException {
+        try (var query = connection.prepareStatement("""
+                SELECT b.inventory_bytes FROM managed_lance_blob_stages b
+                JOIN managed_source_publications p USING (fingerprint)
+                JOIN managed_source_exact_closure_seals s USING (fingerprint, invocation_id)
+                WHERE b.fingerprint=? AND p.state='ACCEPTED' AND p.published_version=?
+                    AND p.manifest_sha256=? AND b.candidate_observation_bytes IS NOT NULL
+                    AND s.response_sha256=sha256(b.retirement_bytes)
+                """)) {
+            query.setString(1, source.membershipId());
+            query.setLong(2, source.version());
+            query.setBytes(3, source.manifestSha256());
+            try (var row = query.executeQuery()) {
+                if (!row.next()) throw new IllegalArgumentException("Missing accepted Blob inventory");
+                var field = LanceBlobStageEvidence.acceptedField(source, row.getBytes(1));
+                if (row.next()) throw new IllegalStateException("Ambiguous accepted Blob inventory");
+                return field;
+            }
+        }
+    }
+
     static Optional<StageGrant> reopen(Connection c, SourcePublicationReservation reservation) throws SQLException {
         return read(c, reservation).map(Stage::issued);
     }

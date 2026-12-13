@@ -10,6 +10,8 @@ namespace pangrova::lance {
 // This is an in-process columnar bridge, not an admission or publication API.
 class LanceBlobInputProjection final {
  public:
+  // The SQL writer admits exactly one explicitly tagged, whole-object field.
+  static int managedColumn(const arrow::Schema& logical);
   LanceBlobInputProjection(std::shared_ptr<arrow::Schema> physical,
       std::shared_ptr<arrow::Schema> logical);
   arrow::Result<std::shared_ptr<arrow::RecordBatch>> bind(

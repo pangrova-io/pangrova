@@ -1112,6 +1112,47 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     /** The already-authorized original write owns this retained source cell, not a new read service. */
     @Override
+    public Optional<BlobPage> readBlobWindow(ConnectorSession session, SourceTableKey key,
+            SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window) {
+        var query = session.getQueryAuthority().orElseThrow();
+        if (!pin.equals(SnapshotPinOwner.forBlobRead(query.queryId()))
+                || !(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority stages)
+                || !snapshot.datasetUri().startsWith("s3://")) {
+            throw new IllegalArgumentException("Blob window requires its original query and managed S3 publication");
+        }
+        try (var operation = query.enterOperation()) {
+            var owner = retainedReadOwner(session, key, pin, snapshot);
+            var field = stages.retainedBlobField(key, pin, snapshot);
+            if (window.rowId() >= field.rows()) throw new IllegalArgumentException("Unknown stable Blob row");
+            // Only CREATE + APPEND inventories qualify. Prefix counts locate a candidate,
+            // then the actual Native reader independently verifies its stable row ID.
+            var budget = SplitPlanningBudget.standard();
+            var after = OptionalLong.empty();
+            long remaining = window.rowId();
+            do {
+                var page = scanPartitions(session, snapshot, after, 256, budget);
+                for (var part : page.partitions()) {
+                    if (part.physicalRows() <= 0 || part.physicalRows() > field.rows()
+                            || part.visibleRows().orElse(part.physicalRows()) != part.physicalRows()) {
+                        throw new IllegalArgumentException("Blob window requires an append-only partition");
+                    }
+                    if (remaining < part.physicalRows()) {
+                        var descriptor = blobPartition(snapshot, page, part);
+                        var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor,
+                                Math.toIntExact(remaining), window.rowId(), field.id(), window.column());
+                        var result = cell.window(session, window);
+                        requireOwner(owner.fencer(), owner.anchor(), query.queryId());
+                        return result;
+                    }
+                    remaining -= part.physicalRows();
+                }
+                after = page.nextAfter();
+            } while (after.isPresent());
+            throw new IllegalArgumentException("Stable Blob row is absent from the accepted manifest");
+        }
+    }
+
+    @Override
     public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
             SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, RetainedMediaCell requested) {
         if (snapshot.datasetUri().startsWith("oss://")) {
@@ -1175,21 +1216,27 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 throw new IllegalArgumentException("Original retained-media fragment is absent");
             }
             var partition = page.partitions().get(0);
-            var descriptor = ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
-                    .setPhysicalRows(partition.physicalRows())
-                    .setManifestSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                            .setDigest(ByteString.copyFrom(page.manifestSha256())))
-                    .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
-                            .setDigest(ByteString.copyFrom(page.schemaFingerprint())))
-                    .setAcceptedSnapshot(
-                            org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))
-                    .build();
+            var descriptor = blobPartition(snapshot, page, partition);
             var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, requested.physicalOffset(),
                     requested.stableRowId(), requested.fieldId(), requested.column(), qualified);
             var input = cell.originalInput(session, requested);
             attempt.joined();
             return input;
         }
+    }
+
+    private ScanPartitionDetail blobPartition(AcceptedSourceSnapshot snapshot,
+            org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
+            org.pangrova.connector.api.metadata.NativeDatasetScanPage.Partition partition) {
+        return ScanPartitionDetail.newBuilder().setPartitionId(partition.id())
+                .setPhysicalRows(partition.physicalRows())
+                .setManifestSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(page.manifestSha256())))
+                .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(page.schemaFingerprint())))
+                .setAcceptedSnapshot(
+                        org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))
+                .build();
     }
 
     /** Installed only by the trusted release owner of this original Coordinator catalog. */
@@ -1599,6 +1646,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 }
                 throw failure;
             }
+        }
+
+        private Optional<BlobPage> window(ConnectorSession session, BlobWindow requested) {
+            if (isNull()) return Optional.empty();
+            long total = size();
+            if (requested.length() == 0 || requested.offset() + requested.length() > total) {
+                // Return the joined descriptor so the caller can release its hold
+                // before reporting an out-of-bounds selection. No payload request.
+                return Optional.of(new BlobPage(total, ByteString.EMPTY));
+            }
+            return Optional.of(new BlobPage(total,
+                    read(session, requested.offset(), requested.length()).getData()));
         }
 
         /** One exact bounded page, consumed before requesting the next. No whole Blob collection. */

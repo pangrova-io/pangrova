@@ -2,6 +2,7 @@
 // Logical names remain metadata; they are never lookup keys inside Velox tasks.
 #include "engine/velox/plan/VeloxPlanConverter.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -109,16 +110,30 @@ RowTypePtr VeloxPlanConverter::directLogicalType(
 
 std::shared_ptr<const core::PlanNode> VeloxPlanConverter::convertRel(
     const substrait::Rel& relation, const std::vector<split::SplitConfig>& splits) {
-  // A selected source binds the original physical projection and split receipts.
-  // Lower that full scan first; the normal emit below still prunes its output.
+  // Match NativeDatasetReadPlanCodec: distinct direct read emits prune the
+  // frozen physical projection. Enhanced reads keep their own input contract.
   if (relation.has_read() && projectsDistinctNamedReadFields(relation.read()) &&
-      !selectedNamedSource(relation.read())) {
+      !relation.read().has_advanced_extension() &&
+      (!selectedNamedSource(relation.read()) ||
+       std::none_of(relation.read().base_schema().names().begin(),
+                    relation.read().base_schema().names().end(),
+                    [](const auto& name) { return name.starts_with("$pangrova$"); }))) {
     const auto& read = relation.read();
     auto base = schema::direct(relation, {});
     auto projected = schema::emit(base, read.common());
     auto logicalType = capability::canonicalPhysicalSchema(projected);
-    auto node = namedTableScan(read, capability::canonicalPhysicalSchema(base),
-        logicalType, physicalRowType(logicalType), nullptr);
+    std::shared_ptr<const core::PlanNode> node;
+    if (selectedNamedSource(read)) {
+      // Reuse the selected reader's exact per-occurrence split binding and
+      // validation. The logical output has already consumed the emit.
+      auto narrowed = read;
+      *narrowed.mutable_base_schema() = projected;
+      narrowed.mutable_common()->clear_emit();
+      node = convertReadRel(narrowed, splits);
+    } else {
+      node = namedTableScan(read, capability::canonicalPhysicalSchema(base),
+          logicalType, physicalRowType(logicalType), nullptr);
+    }
     relation_output_types_[&relation] = logicalType;
     relation_output_schemas_[&relation] = std::move(projected);
     logical_node_types_[node->id()] = std::move(logicalType);

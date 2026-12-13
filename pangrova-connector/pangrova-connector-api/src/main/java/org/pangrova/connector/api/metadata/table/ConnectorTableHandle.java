@@ -14,6 +14,16 @@ import org.pangrova.common.api.annotation.Experimental;
 @Experimental
 public interface ConnectorTableHandle {
 
+    /** Whether this exact publication can serve a logical media selection without exposing physical addresses. */
+    default boolean supportsBlobWindow(String column, long stableRowId) {
+        return false;
+    }
+
+    /** A protected INSERT requires a bounded original Arrow producer for this exact table definition. */
+    default java.util.Optional<org.pangrova.connector.api.metadata.NativeOriginalInputLimits> sqlOriginalInputLimits() {
+        return java.util.Optional.empty();
+    }
+
     /**
      * Returns a new handle pinned to the specified snapshot for time-travel queries.
      *

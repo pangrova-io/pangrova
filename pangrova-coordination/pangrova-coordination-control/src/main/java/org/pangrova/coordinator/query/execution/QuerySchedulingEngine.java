@@ -308,10 +308,20 @@ final class QuerySchedulingEngine {
                             : java.util.Optional.empty());
             session.stageImportWrite().ifPresent(permit -> requireStageTarget(permit, dmlCtx, catalogHandle,
                     metadata, connectorSession, tableHandle));
-            boolean sdkWrite = materialization.isEmpty() && originalInput.isEmpty()
+            var admittedInput = originalInput.or(() -> tableHandle.sqlOriginalInputLimits().map(limits -> {
+                if (materialization.isPresent() || observation.declaration().hasGeneratedColumns()
+                        || !observation.writePrivileges().equals(java.util.Set.of(
+                                org.pangrova.security.api.enums.Privilege.INSERT))) {
+                    throw new IllegalArgumentException("Original Arrow input requires an ordinary protected INSERT");
+                }
+                var input = new OriginalInputInsertAdmission(queryId, session.tenantId(), qualifiedName, limits);
+                input.require(session, targetTable, dmlCtx.writeMode(), dmlCtx.partitionSpec());
+                return input;
+            }));
+            boolean sdkWrite = materialization.isEmpty() && admittedInput.isEmpty()
                     && qualifiedOriginalWrite(session, dmlCtx, catalogHandle, metadata, connectorSession, tableHandle);
             if (dmlCtx.realtimeCreate().isPresent()
-                    && (sdkWrite || materialization.isPresent() || originalInput.isPresent())) {
+                    && (sdkWrite || materialization.isPresent() || admittedInput.isPresent())) {
                 throw new IllegalStateException("Original realtime CREATE requires its ordinary Native sink");
             }
             requireWriteCapability(metadata, connectorSession, tableHandle, dmlCtx, qualifiedName,
@@ -319,7 +329,7 @@ final class QuerySchedulingEngine {
             var deferredAuthority = resolveGeneratedWriteAuthority(
                     qualifiedName, metadata, tableHandle, connectorSession, dmlCtx.writeMode(), observation,
                     session.internalMaterializationExecution(), queryId,
-                    originalInput.flatMap(OriginalInputInsertAdmission::resolvedMedia)
+                    admittedInput.flatMap(OriginalInputInsertAdmission::resolvedMedia)
                             .map(media -> media.getSelection().getFieldName()));
             var reservation = writeCommitTracker.reserveWriteContext(queryId);
             if (!reservation.owner()) {
@@ -327,7 +337,7 @@ final class QuerySchedulingEngine {
                     throw new IllegalStateException(
                             "Existing write context cannot grant another materialization dispatch");
                 }
-                if (originalInput.isPresent()) {
+                if (admittedInput.isPresent()) {
                     throw new IllegalStateException(
                             "Existing write context cannot grant another original input dispatch");
                 }
@@ -344,7 +354,7 @@ final class QuerySchedulingEngine {
             }
             var admitted = allocateReservedWrite(reservation, new WriteAdmission(queryId, catalog, connectorSession,
                     metadata, tableHandle, dmlCtx, catalogHandle, deferredAuthority, allocationIntent,
-                    session.stageImportWrite(), materialization, originalInput, sdkWrite));
+                    session.stageImportWrite(), materialization, admittedInput, sdkWrite));
             LOG.info("event=write_context_auto_registered queryId={} table={} writeMode={}",
                     queryId, targetTable, dmlCtx.writeMode());
             return admitted;

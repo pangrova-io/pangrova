@@ -32,7 +32,16 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
         arguments = Map.copyOf(arguments);
     }
 
-    /** The built-in warmup reads rows; all connector procedures retain the maintenance mutation policy. */
+    /** Built-in reads never fall through to a mutating connector procedure. */
+    public boolean isBlobRead() {
+        return "read_blob".equalsIgnoreCase(procedureName);
+    }
+
+    /** Return true for built-ins that require SELECT on the exact table. */
+    public boolean readsTableData() {
+        return isWarmup() || isBlobRead();
+    }
+
     public boolean isWarmup() {
         return WARMUP_PROCEDURE_NAME.equalsIgnoreCase(procedureName);
     }
@@ -71,6 +80,19 @@ public record TableProcedureCall(String procedureName, QualifiedTableName target
         var values = statement.arguments();
         if (warmup && (values.size() < 1 || values.size() > 2)) {
             throw invalid("warmup_table requires arguments: 'schema.table' or 'schema', 'table'");
+        }
+        if ("read_blob".equalsIgnoreCase(procedure)) {
+            if (name.size() != 2 || values.size() != 6) {
+                throw invalid("read_blob requires table, column, version, stable row ID, offset and length");
+            }
+            stringArgument(values, 1);
+            for (int i = 2; i < values.size(); i++) {
+                if (!(values.get(i) instanceof Literal literal)
+                        || !(literal.value() instanceof LiteralValue.IntegerValue number)
+                        || number.value() < 0 || (i == 2 && number.value() == 0)) {
+                    throw invalid("read_blob requires an exact positive version and nonnegative integer coordinates");
+                }
+            }
         }
         String first = stringArgument(values, 0);
         QualifiedTableName target;

@@ -72,7 +72,7 @@ full Rust/C++/JNI/package requalification.
 | `LIST` and `STRUCT` | Fixture verified | Fixture verified | Rejected by pinned SDK structural encoder | V2.0 Native/Java qualification remains open; V2.1 nested writes are not enabled |
 | Arrow `MAP` | Rejected | Rejected | Rejected | Managed CREATE and write allocation reject `MAP`, including nested Maps, before publication; pinned SDK rejects `Map` |
 | Legacy blob-marked `LargeBinary` | Not qualified | Fixture verified | Not qualified | V2.0 file encoding can be produced independently; managed dataset publication rejects `blob_dataset_version` |
-| Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Upstream requires file format 2.2 or later; pinned cohort does not provide it |
+| Blob v2 (`lance.blob.v2` extension) | Not supported | Not supported | Not supported | Separate [managed S3 writes and reads](lance.md#managed-blob-v2-on-s3) use the official V2.2 SDK outside the file versions shown here |
 | Stable row IDs | Not qualified | Fixture verified | Fixture verified | The ordinary managed SDK writer allocates stable IDs for exact retained snapshots |
 | Deletion files | Not qualified | Fixture verified | Fixture verified | Bounded ordinary S3 DELETE can retain inline vectors or remove complete fragments |
 | SDK scalar/vector indexes | Not qualified | Not qualified | Not qualified | Managed publication rejects manifests with `index_section` |

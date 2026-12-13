@@ -33,6 +33,29 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class NativeDatasetReadReceiptCodecTest {
     @Test
+    void blobFieldRequiresSingletonInventoryFromExactAcceptedVersion() {
+        var intent = Sha256Digests.sha256Hex("intent");
+        var source = new AcceptedSourceSnapshot(new SourceCatalogDeployment("lake", "incarnation", 2),
+                "tenant", "table", 1, "s3://bucket/db/t", 3, "_pangrova/prepared/" + intent + ".manifest",
+                new byte[32], new byte[32], 8, "V2", intent, 1, Sha256Digests.sha256Hex("route"));
+        var inventory = org.pangrova.protocol.v2.LanceBlobStageInventory.newBuilder()
+                .setPublicationIntentSha256(com.google.protobuf.ByteString.copyFrom(HexFormat.of().parseHex(intent)))
+                .setPhysicalSchemaSha256(com.google.protobuf.ByteString.copyFrom(source.schemaSha256()))
+                .addBlobFieldIds(0).setRows(3).setVersion(3);
+        assertThat(LanceBlobStageEvidence.acceptedField(source, inventory.build().toByteArray()))
+                .isEqualTo(new LanceBlobStageEvidence.AcceptedField(0, 3));
+        for (var bad : List.of(inventory.clone().setVersion(2), inventory.clone().addBlobFieldIds(1),
+                inventory.clone().clearPhysicalSchemaSha256(), inventory.clone().clearPublicationIntentSha256())) {
+            org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                    LanceBlobStageEvidence.acceptedField(source, bad.build().toByteArray()))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        org.assertj.core.api.Assertions.assertThatThrownBy(() ->
+                new NativeDatasetReadReceiptPort.BlobWindow("payload", 0, Long.MAX_VALUE, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void canonicalPartitionCarriesOnlyOriginalSelectedReceiptAndSeparateCompleteSeal() throws Exception {
         String route = Sha256Digests.sha256Hex("route");
         String root = "s3://bucket/db/t";
@@ -131,6 +154,22 @@ class NativeDatasetReadReceiptCodecTest {
                                 AcceptedSourceSnapshotRef.newBuilder().setVersion(3)))).build();
         var physical = NativeDatasetReadPlanCodec.physicalProjection(plan);
         assertThat(physical.requireSplit(split)).containsExactly("payload", "predicate", "$pangrova$row_position");
+        var emitted = plan.toBuilder();
+        var scan = emitted.getRelationsBuilder(0).getRootBuilder().getInputBuilder()
+                .getProjectBuilder().getInputBuilder().getReadBuilder();
+        scan.getCommonBuilder().getEmitBuilder().addOutputMapping(1).addOutputMapping(0);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("payload", "predicate", "$pangrova$row_position");
+        scan.getBaseSchemaBuilder().setNames(3, "revision").setNames(4, "origin");
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("predicate", "payload");
+        scan.getCommonBuilder().getEmitBuilder().setOutputMapping(0, 0);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("payload", "predicate", "revision", "origin");
+        scan.getCommonBuilder().getEmitBuilder().setOutputMapping(0, 1);
+        scan.getFilterBuilder().getLiteralBuilder().setBoolean(true);
+        assertThat(NativeDatasetReadPlanCodec.physicalProjection(emitted.build()).requireSplit(split))
+                .containsExactly("payload", "predicate", "revision", "origin");
         // A second partition reuses the same frozen stage projection.
         var second = split.toBuilder().setFileDetail(split.getFileDetail().toBuilder()
                 .setScanPartition(split.getFileDetail().getScanPartition().toBuilder().setPartitionId(9))).build();

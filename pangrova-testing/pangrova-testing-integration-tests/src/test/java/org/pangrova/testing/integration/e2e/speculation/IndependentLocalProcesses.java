@@ -788,6 +788,35 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return new QueryResult(queryId, outcome.output());
     }
 
+    void verifyInstalledMediaClient(Path python) throws Exception {
+        var script = TestProjectPaths.findProjectRoot().resolve(
+                "pangrova-client/pangrova-client-python/acceptance/managed_blob.py").toRealPath();
+        Path log = privateFile("python-media", ".log");
+        var builder = new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString())
+                .redirectErrorStream(true).redirectOutput(log.toFile());
+        var env = builder.environment();
+        env.keySet().removeIf(name -> name.startsWith("AWS_") || name.startsWith("OSS_")
+                || name.startsWith("PANGROVA_"));
+        env.put("PANGROVA_URL", "http://127.0.0.1:" + coordinatorPort);
+        env.put("PANGROVA_USERNAME", ProcessSecurityAuthority.USER);
+        env.put("PANGROVA_PASSWORD", ProcessSecurityAuthority.PASSWORD);
+        env.put("PANGROVA_FLIGHT_CA", tls.root().toString());
+        env.put("PANGROVA_FLIGHT_CERT", clientIdentity.certificateChain().toString());
+        env.put("PANGROVA_FLIGHT_KEY", clientIdentity.privateKey().toString());
+        var process = builder.start();
+        try {
+            if (!process.waitFor(3, TimeUnit.MINUTES) || process.exitValue() != 0) {
+                throw new IllegalStateException("Installed media client failed, see " + log);
+            }
+            var receipt = Files.readAllLines(log).stream()
+                    .filter(line -> line.matches("Lance Python manifest=[0-9a-f]{64} media=[0-9a-f]{64} python=[0-9.]+"))
+                    .findFirst().orElseThrow();
+            org.slf4j.LoggerFactory.getLogger(IndependentLocalProcesses.class).info("{}", receipt);
+        } finally {
+            if (process.isAlive()) process.destroyForcibly().waitFor();
+        }
+    }
+
     java.sql.Connection openJdbc() throws java.sql.SQLException {
         var settings = new java.util.Properties();
         settings.setProperty("user", ProcessSecurityAuthority.USER);

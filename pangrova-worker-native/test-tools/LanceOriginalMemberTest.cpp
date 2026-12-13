@@ -194,6 +194,24 @@ void sdkInventoryAndTransfer() {
   auto physical = arrow::RecordBatch::Make(arrow::schema({arrow::field("column_0", arrow::int64()),
       arrow::field("column_1", computed->type())}), 1, {ids, computed});
   auto computedVector = pangrova::velox::importArrowRecordBatch(*physical, pool.get());
+  // An unbound missing value or a client-supplied URI must fail before any winner or upload.
+  auto missing = checked(arrow::MakeArrayOfNull(arrow::binary(), 1));
+  auto external = checked(arrow::MakeArrayFromScalar(arrow::StringScalar("unbound"), 1));
+  for (const auto& uri : {uris, external}) {
+    pangrova::test::TestTempDirectory producer;
+    auto writer = LanceBlobInputWriter::fromAllocation(pool, planType, inputAllocation, base,
+        {producer.path(), 2, 8ULL << 20, 16ULL << 20, 2, [] { return false; }});
+    auto value = checked(arrow::StructArray::Make({missing, uri}, children));
+    auto invalid = arrow::RecordBatch::Make(physicalSchema, 1, {ids, value});
+    auto attempted = pangrova::velox::importArrowRecordBatch(*invalid, pool.get());
+    bool rejected = false;
+    try {
+      writer->writeBatch(attempted);
+    } catch (const std::invalid_argument& error) {
+      rejected = std::string_view(error.what()).starts_with("Managed Blob input differs");
+    }
+    require(rejected, "unbound managed Blob value reached the spool");
+  }
   // Two independent Native output attempts each produce and retain a
   // complete Arrow stream under their own originally reserved root.
   FileContentDigest allocationDigest;

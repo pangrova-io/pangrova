@@ -1,5 +1,6 @@
 """Pangrova distributed SQL Python SDK."""
 
+from .media import MediaRef
 from .client import Client, Query, QueryBatchStream
 from .catalog import CatalogCollectionLimits, CatalogMetadataCursor, ExtendedColumnDescription
 from ._flight import FlightBatchStream
@@ -10,7 +11,7 @@ from .lineage import LineageColumn, LineageDataset, QueryLineage
 from .models import BranchSelection, QueryHistoryStatus, QueryStatus, ResultEndpoint
 
 __all__ = [
-    "Client", "Query", "QueryBatchStream", "FlightBatchStream", "QueryStatus",
+    "Client", "MediaRef", "Query", "QueryBatchStream", "FlightBatchStream", "QueryStatus",
     "ResultEndpoint", "BranchSelection", "ExtendedColumnDescription", "QueryHistoryStatus", "PangrovaError", "ProtocolError", "ConnectionError",
     "RequestError", "QueryError", "SqlSessionSelection", "SqlSessionRevision",
     "CatalogCollectionLimits", "CatalogMetadataCursor", "SqlArray",

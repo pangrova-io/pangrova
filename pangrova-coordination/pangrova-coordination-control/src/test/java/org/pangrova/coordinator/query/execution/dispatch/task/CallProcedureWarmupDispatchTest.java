@@ -62,6 +62,24 @@ class CallProcedureWarmupDispatchTest {
     private static final String CATALOG = "warmcat";
 
     @Test
+    void blobReadRequiresExactVersionAndIntegerCoordinatesBeforeDispatch() {
+        var procedure = Identifier.of(CATALOG, "read_blob");
+        var table = Literal.ofString("default.orders");
+        var column = Literal.ofString("payload");
+        var zero = Literal.ofInteger(0);
+        var one = Literal.ofInteger(1);
+        var call = org.pangrova.query.statement.TableProcedureCall.bind(
+                new CallStatement(procedure, List.of(table, column, one, zero, zero, one)));
+        assertThat(call.readsTableData()).isTrue();
+        assertThat(call.isBlobRead()).isTrue();
+        for (var version : List.of(zero, Literal.ofString("1"), Literal.ofNull(), Literal.ofInteger(-1))) {
+            var bad = new CallStatement(procedure, List.of(table, column, version, zero, zero, one));
+            assertThatThrownBy(() -> org.pangrova.query.statement.TableProcedureCall.bind(bad))
+                    .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+        }
+    }
+
+    @Test
     void warmupTable_isHandledByEngineExecutor_notConnector() {
         ConnectorMetadataSpy metadataSpy = new ConnectorMetadataSpy();
         CatalogRegistry registry = buildRegistry(metadataSpy);

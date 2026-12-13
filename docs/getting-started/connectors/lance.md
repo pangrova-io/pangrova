@@ -192,6 +192,84 @@ IDs even when a replacement has the same business key. An append to the
 replacement preserves these newly allocated IDs. This procedure does not
 apply to indexed datasets, vectors, managed Blobs or realtime event tables.
 
+### Managed Blob v2 on S3
+
+Declare a single logical Blob column on a managed, versioned S3 dataset.
+Both properties are required. The two fields of the struct must be named
+`data` and `uri`, in that order. Other struct columns do not acquire Blob
+semantics.
+
+```sql
+CREATE TABLE lake_lance.sales.assets (
+  id BIGINT,
+  payload STRUCT(data VARBINARY, uri VARCHAR)
+) WITH (
+  'lance.blob.managed' = 'true',
+  'lance.blob.column.payload' = 'true'
+);
+
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(101 AS BIGINT), ROW(data => X'41ff00', uri => CAST(NULL AS VARCHAR));
+```
+
+Use a plain, unpartitioned `INSERT`. The Worker sends the original Arrow
+values to the official writer. The SDK chooses placement in file format
+2.2. An empty binary value is a present object of length zero. A null
+struct is SQL NULL. A present struct with missing data or an external URI
+is rejected. A failed write does not advance the accepted version.
+
+The table holds at most 4,096 rows on this route. The Worker enforces a
+16 MiB batch limit including Arrow overhead. A statement can stage up to
+16 Arrow objects, 8 MiB each and 16 MiB in total. The existing snapshot,
+staged input and output must each meet their corresponding object and byte
+budgets. Overwrite, row mutations and schema changes are unavailable for
+this profile.
+
+#### Reading a Blob window
+
+Project ordinary columns by name to avoid fetching the media. Use
+`read_blob` for one range on a specific published version. For the first
+row of the example above, the second statement returns `/wA=` for the
+last two bytes.
+
+```sql
+SELECT id FROM lake_lance.sales.assets;
+CALL lake_lance.read_blob('sales.assets', 'payload', 1, 0, 1, 2);
+```
+
+The arguments are the schema-qualified table, column, published version,
+stable row ID, byte offset and byte count. Use integer literals. The
+append-only writer assigns stable IDs from zero in physical write order.
+A stable ID is independent of the business key. Windows may be requested
+in any order. Each call rechecks SELECT permissions, binds the requested
+snapshot and reads at most 65,536 bytes. Row filters and column masks
+prevent a raw media read. A request past the end fails without returning
+partial bytes. The procedure never accepts an object path.
+
+Use offset and count zero to inspect the descriptor without fetching
+payload bytes. A SQL NULL returns `is_null=true`, with `size_bytes` and
+`data_base64` both NULL. An empty object returns `false`, zero and an
+empty string. For a nonempty object, `size_bytes` always reports the
+whole object size and `data_base64` contains only the requested bytes.
+The fourth column, `manifest_sha256`, identifies the accepted manifest.
+Check it before combining windows from separate calls.
+
+The Python client with the Arrow extra checks that identity on every
+read. Resolving a reference fetches metadata. The stream fetches up to
+64 KiB per read and supports seeking without downloading skipped bytes.
+The client must remain open while using a reference.
+
+```python
+ref = client.media_ref(("lake_lance", "sales"), "assets", "payload",
+                       version=1, row_id=0)
+if ref is not None:
+    with ref.open() as stream:
+        stream.seek(1)
+        tail = stream.read(2)
+    assert ref.read_at(1, 2) == tail
+```
+
+
 ### Deleting rows
 
 For a published ordinary S3 table, use an unqualified BIGINT column and an integer

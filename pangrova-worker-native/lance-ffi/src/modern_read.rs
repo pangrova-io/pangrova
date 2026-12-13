@@ -393,8 +393,7 @@ impl SnapshotReadSession {
         Self::open_with(input, row_budget, metadata_budget, decoded_budget, |membership, _| Ok(membership)).await
     }
 
-    // The only alternative resolver is observe_blob_manifest below. It runs
-    // after exact path/bytes/version verification and cannot publish a session.
+    // Run the private schema resolver only after exact path, bytes and version verification.
     async fn open_with(
         input: SnapshotReadInput, row_budget: u64, metadata_budget: u64, decoded_budget: usize,
         resolve: impl FnOnce(ReadMembership, &Manifest) -> Result<ReadMembership>,
@@ -1034,17 +1033,65 @@ impl SnapshotReadSession {
         if !input.objects.is_empty() || !input.bases.is_empty() {
             return Err(invalid("Retained metadata observation requires only its root-local manifest"));
         }
-        Self::open_with(input, MAX_PARTITION_ROWS, metadata_budget, MAX_DECODED_BYTES, |original, manifest| {
-            let ReadMembership::CatalogV1 { id, schema_sha256 } = original else {
-                return Err(invalid("Retained metadata needs the catalog's original physical fence"));
-            };
-            manifest.schema.validate()?;
-            let schema = Schema::from(&manifest.schema);
-            if crate::physical_file::physical_shape_digest(&schema)? != schema_sha256 {
-                return Err(invalid("Manifest differs from its retained physical schema shape"));
+        Self::open_with(input, MAX_PARTITION_ROWS, metadata_budget, MAX_DECODED_BYTES,
+            Self::retained_schema).await
+    }
+
+    fn retained_schema(original: ReadMembership, manifest: &Manifest) -> Result<ReadMembership> {
+        let ReadMembership::CatalogV1 { id, schema_sha256 } = original else {
+            return Err(invalid("Retained metadata needs the catalog's original physical fence"));
+        };
+        manifest.schema.validate()?;
+        let schema = Schema::from(&manifest.schema);
+        if crate::physical_file::physical_shape_digest(&schema)? != schema_sha256 {
+            return Err(invalid("Manifest differs from its retained physical schema shape"));
+        }
+        Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
+    }
+
+    /// Planning and the joined reader independently verify the same exact manifest.
+    /// Only a managed S3 Blob v2 carrier can accompany ordinary projected fields.
+    /// This does not give the SQL reader an authority to open a Blob payload.
+    pub(crate) async fn open_projection(
+        input: SnapshotReadInput,
+        joined: Option<&Arc<JoinedReadTask>>,
+        s3: bool,
+        row_budget: u64,
+        metadata_budget: u64,
+        decoded_budget: usize,
+        partition_id: u64,
+        physical_rows: u64,
+    ) -> Result<PartitionReader> {
+        if !input.objects.is_empty() || !input.bases.is_empty() {
+            return Err(invalid("Partition projection requires only its original manifest"));
+        }
+        if let Some(task) = joined {
+            require_joined_read_sources(task, &input.manifest, input.objects.values())?;
+        }
+        let ReadMembership::CatalogV1 { schema_sha256, .. } = &input.membership else {
+            return Err(invalid("Partition projection requires its catalog physical fence"));
+        };
+        let physical = *schema_sha256;
+        let digest = input.manifest_sha256;
+        let session = Self::open_with(input, row_budget, metadata_budget, decoded_budget, |original, manifest| {
+            if !manifest.has_managed_blobs() {
+                return Ok(original);
             }
-            Ok(ReadMembership::CatalogV3 { id, schema_identity: SemanticSchemaIdentityV3::from_arrow(&schema) })
-        }).await
+            if !s3 || !manifest.uses_stable_row_ids() || !manifest.uses_non_reusable_field_ids()
+                || manifest.data_storage_format.lance_file_format() != lance_file::version::ConcreteFileVersion::V2_2
+                || manifest.index_section.is_some() || manifest.branch.is_some()
+                || manifest.schema.fields.iter().filter(|field| field.is_blob_v2()).count() != 1
+                || manifest.fragments.iter().any(|f| f.deletion_file.is_some() || !f.overlays.is_empty())
+            {
+                return Err(invalid("Unqualified managed Blob carrier for SQL projection"));
+            }
+            Self::retained_schema(original, manifest)
+        }).await?;
+        match &session.membership {
+            ReadMembership::CatalogV3 { schema_identity, .. } =>
+                session.partition_v3(partition_id, physical_rows, digest, *schema_identity),
+            _ => session.partition(partition_id, physical_rows, digest, physical),
+        }
     }
 
     /// Resolve the exact selected Blob descriptor's physical prerequisites

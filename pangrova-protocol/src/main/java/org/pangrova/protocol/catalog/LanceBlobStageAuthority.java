@@ -49,6 +49,14 @@ public interface LanceBlobStageAuthority extends LanceSourceDefinitions.Blob {
         return Optional.empty();
     }
 
+    /** Read the SDK-authored field only under the selected publication's actual pin. */
+    default LanceBlobStageEvidence.AcceptedField retainedBlobField(
+            org.pangrova.connector.api.metadata.SourceTableKey key,
+            org.pangrova.connector.api.index.SnapshotPinOwner owner,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot source) {
+        throw new UnsupportedOperationException("No retained Blob inventory");
+    }
+
     record StageGrant(SourcePrepareInvocation invocation, LanceBlobStageEvidence.Expected expected,
             boolean firstDispatch) {
         public StageGrant {

@@ -47,7 +47,18 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
     private final CatalogRegistry catalogRegistry;
     private final ControlledTableMaintenance maintenance;
 
+    private final java.util.function.Supplier<org.pangrova.coordinator.query.execution.QueryDispatcher> dispatcher;
+
     public CallProcedureTask(CatalogRegistry catalogRegistry, ControlledTableMaintenance maintenance) {
+        this(catalogRegistry, maintenance, () -> {
+            throw new UnsupportedOperationException("Blob reads require the protected query dispatcher");
+        });
+    }
+
+    /** Resolve the protected query dispatcher after both task registries have been assembled. */
+    public CallProcedureTask(CatalogRegistry catalogRegistry, ControlledTableMaintenance maintenance,
+            java.util.function.Supplier<org.pangrova.coordinator.query.execution.QueryDispatcher> dispatcher) {
+        this.dispatcher = java.util.Objects.requireNonNull(dispatcher, "dispatcher");
         this.catalogRegistry = catalogRegistry;
         this.maintenance = java.util.Objects.requireNonNull(maintenance, "maintenance");
     }
@@ -57,6 +68,9 @@ public final class CallProcedureTask implements MetadataTask<CallStatement> {
         var call = TableProcedureCall.bind(statement);
         LOG.info("event=call_procedure catalog={} procedure={} argCount={}",
                 call.target().catalog(), call.procedureName(), call.arguments().size());
+        if (call.isBlobRead()) {
+            return ReadBlobProcedure.execute(call, context, catalogRegistry, dispatcher.get());
+        }
         if (call.isWarmup()) {
             TableWarmupExecutor warmup = new TableWarmupExecutor(catalogRegistry);
             List<TypedRow> rows = warmup.execute(call.target(), context.session());

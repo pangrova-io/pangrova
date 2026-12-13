@@ -107,6 +107,11 @@ public final class PermissionChecker {
             throw new AccessDeniedException(
                     "Authenticated external table principal and access-control provider are required");
         }
+        if (stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.CallStatement call
+                && org.pangrova.query.statement.TableProcedureCall.bind(call).isBlobRead()
+                && (accessControl == null || user == null || context == null)) {
+            throw new AccessDeniedException("Reading a Blob requires an authenticated query");
+        }
         boolean viewMutation = stmt instanceof org.pangrova.parser.api.ast.statement.CreateViewStatement
                 || stmt instanceof org.pangrova.parser.api.ast.statement.DropViewStatement;
         if (viewMutation && (accessControl == null || user == null)) {
@@ -178,7 +183,7 @@ public final class PermissionChecker {
             AccessControl accessControl, QualifiedTableName parts) {
         boolean readOnly = stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.AnalyzeStatement
                 || (stmt instanceof org.pangrova.parser.api.ast.statement.maintenance.CallStatement call
-                && org.pangrova.query.statement.TableProcedureCall.bind(call).isWarmup());
+                && org.pangrova.query.statement.TableProcedureCall.bind(call).readsTableData());
         if (readOnly) {
             accessControl.checkCanSelectFromTable(user, parts.catalog(), parts.schema(), parts.table());
         } else {

@@ -265,21 +265,18 @@ async fn open_owned(task: &LanceCSelectedReadTask, original: OriginalObject,
     ExactObject::from_joined(source, JOINED_RANGE_BYTES).await.map_err(|error| error.to_string())
 }
 
-async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection,
+async fn open_partition(task: &LanceCSelectedReadTask, selected: Selection, provider: Provider,
     owners: &mut [LanceCJoinedReadOwner]) -> Result<JoinedPartitionReader> {
     let Selection { root, membership, version, physical_rows, partition_id, manifest,
         schema_sha256, objects, projection } = selected;
     let manifest_sha256 = manifest.sha256;
     let manifest = open_owned(task, manifest, &mut owners[0]).await?;
-    let session = SnapshotReadSession::open_joined(SnapshotReadInput {
+    let mut reader = SnapshotReadSession::open_projection(SnapshotReadInput {
         membership: ReadMembership::CatalogV1 { id: membership, schema_sha256 },
         version, manifest_sha256, manifest, dataset_root: root, bases: HashMap::new(),
         objects: HashMap::new(),
-    }, &task.task, task.row_bound, task.metadata_bytes, task.decoded_bytes)
-        .await.map_err(|error| error.to_string())?;
-    let mut reader = session.partition(partition_id, physical_rows, manifest_sha256, schema_sha256)
-        .map_err(|error| error.to_string())?;
-    drop(session);
+    }, Some(&task.task), provider == Provider::S3, task.row_bound, task.metadata_bytes,
+        task.decoded_bytes, partition_id, physical_rows).await.map_err(|error| error.to_string())?;
     let columns = projection.iter().map(String::as_str).collect::<Vec<_>>();
     reader.set_projection(&columns).map_err(|error| error.to_string())?;
     let required = reader.required_objects().map_err(|error| error.to_string())?;
@@ -342,7 +339,7 @@ unsafe fn open_original_selected_partition(
         {
             return Err("Selected callback cohort requires distinct complete object owners".into());
         }
-        let reader = task.runtime.block_on(open_partition(task, selected, owners))?;
+        let reader = task.runtime.block_on(open_partition(task, selected, provider, owners))?;
         remaining_commit_time(task.deadline)?;
         task.task.require_active().map_err(|error| error.to_string())?;
         Ok(Box::into_raw(Box::new(LanceCSelectedPartition { reader: SelectedReader::Partition(reader), task: task.task.clone(),

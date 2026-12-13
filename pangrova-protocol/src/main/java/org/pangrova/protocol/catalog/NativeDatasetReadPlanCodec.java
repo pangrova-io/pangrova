@@ -206,9 +206,9 @@ public final class NativeDatasetReadPlanCodec {
     }
 
     /**
-     * The Native TableScan reads each ReadRel's own base schema before Filter/Project/Join,
-     * not stage SQL outputs or another source's fields. The same bounded map is reconstructed
-     * by the Worker. Repeated occurrences of one table still need an explicit occurrence ID.
+     * Derive each Native TableScan's inputs from its own ReadRel, including eligible direct emits.
+     * The Worker reconstructs the same bounded map. Repeated occurrences of one table still need
+     * an explicit occurrence ID.
      */
     public static PhysicalProjection physicalProjection(Plan plan) {
         SubstraitProtocolVersion.validate(plan);
@@ -377,6 +377,18 @@ public final class NativeDatasetReadPlanCodec {
             throw new IllegalArgumentException("Final ReadRel requires an unambiguous physical source");
         }
         var fields = SubstraitRelationLayout.topLevelNames(read.getBaseSchema());
+        // Only a distinct emit on the ReadRel itself can prune the actual scan. A parent
+        // Project or a filter still needs the original inputs. Match the Velox read lowering.
+        // Retain system columns and the physical position carrier of an identity-bound read.
+        if (read.getBaseSchema().getNamesList().stream().noneMatch(name -> name.startsWith("$pangrova$"))
+                && !names.get(2).contains("$") && read.getCommon().hasEmit() && !read.hasFilter()
+                && !read.hasBestEffortFilter() && !read.hasProjection() && !read.hasAdvancedExtension()) {
+            var ordinals = SubstraitRelationLayout.outputMapping(read.getCommon(), fields.size());
+            if (!ordinals.isEmpty() && ordinals.size() < fields.size()
+                    && new HashSet<>(ordinals).size() == ordinals.size()) {
+                fields = ordinals.stream().map(fields::get).toList();
+            }
+        }
         if (sources.size() >= MAX_STAGE_SOURCES || sources.putIfAbsent(String.join(".", names),
                 ScanProjection.from(names.get(0), fields)) != null) {
             throw new IllegalArgumentException("Exact retained read requires distinct bounded scan identities");
