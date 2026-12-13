@@ -26,6 +26,7 @@ import java.security.cert.X509Certificate;
 import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /** Uses Worker-local catalog and Native ownership only after a trusted host resolves the issued role. */
 @Internal
@@ -186,6 +187,20 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         observerReplies.retainClosed(locator, issued.seal(), observed);
         requireCurrentRole(issued);
         return observed;
+    }
+
+    @Override
+    public Optional<LanceCompactionFinalJoin> reopenReply(X509Certificate caller, LanceCompactionFinalCommand locator)
+            throws IOException {
+        if (locator.role() != Role.OBSERVER) return Optional.empty();
+        var issued = resolver.requireIssued(caller, locator);
+        var assignment = issued.dispatch().lease();
+        locator.requireOriginal(assignment.role(), issued.invocation());
+        locator.requireSeal(issued.seal(), assignment);
+        requireCurrentRole(issued);
+        var result = observerReplies.reopen(locator, issued.seal());
+        requireCurrentRole(issued);
+        return result;
     }
 
     private void requireCurrentRole(Issued issued) {

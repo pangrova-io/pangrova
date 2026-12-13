@@ -12,11 +12,13 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.security.cert.X509Certificate;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.Semaphore;
 
 /** Optional private endpoint. The installed maintenance owner authenticates and resolves the original issuance. */
@@ -33,6 +35,18 @@ public final class LanceFinalizationResource {
     public interface Owner {
         LanceCompactionFinalJoin execute(X509Certificate caller, LanceCompactionFinalCommand command)
                 throws IOException;
+
+        /** Only reopens an original joined observer reply, without admitting or running a task. */
+        default Optional<LanceCompactionFinalJoin> reopenReply(X509Certificate caller,
+                LanceCompactionFinalCommand command) throws IOException {
+            return Optional.empty();
+        }
+    }
+
+    @FunctionalInterface
+    private interface Action {
+        Optional<LanceCompactionFinalJoin> read(X509Certificate caller, LanceCompactionFinalCommand command)
+                throws IOException;
     }
 
     private final Owner owner;
@@ -48,6 +62,20 @@ public final class LanceFinalizationResource {
     @POST
     public void execute(@Context HttpServletRequest request, @Context HttpServletResponse response, InputStream body)
             throws IOException {
+        serve(request, response, body, (caller, command) -> Optional.of(owner.execute(caller, command)));
+    }
+
+    /** Separate read-only action: absent evidence cannot start or reassign the original observer. */
+    @POST
+    @Path(LanceCompactionFinalCommand.REPLY_SUFFIX)
+    public void readReply(@Context HttpServletRequest request, @Context HttpServletResponse response, InputStream body)
+            throws IOException {
+        serve(request, response, body, (caller, command) -> command.role() == Role.OBSERVER
+                ? owner.reopenReply(caller, command) : Optional.empty());
+    }
+
+    private void serve(HttpServletRequest request, HttpServletResponse response, InputStream body, Action action)
+            throws IOException {
         if (!request.isSecure()
                 || !(request.getAttribute(TLS_CERTIFICATES) instanceof X509Certificate[] clients)
                 || clients.length == 0 || clients[0] == null) {
@@ -60,7 +88,12 @@ public final class LanceFinalizationResource {
         }
         try {
             var command = LanceCompactionFinalCommand.decode(body);
-            var joined = owner.execute(clients[0], command);
+            var result = action.read(clients[0], command);
+            if (result.isEmpty()) {
+                response.sendError(HttpServletResponse.SC_NOT_FOUND);
+                return;
+            }
+            var joined = result.orElseThrow();
             if (joined.outcome().role() != command.role()
                     || !joined.invocationId().equals(command.invocationId())
                     || !joined.requestSha256().equals(command.requestSha256())) {

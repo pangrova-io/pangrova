@@ -22,6 +22,7 @@ import java.util.UUID;
 public record LanceCompactionFinalCommand(int version, Role role, UUID run, String intentSha256,
         String invocationId, String requestSha256) {
     public static final String PATH = "/v1/task/maintenance/lance-finalization";
+    public static final String REPLY_SUFFIX = "/reply";
     public static final String JOINED_CODE = "LANCE_FINALIZATION_OWNER_RELEASED";
     public static final int MAX_BYTES = 4096;
     private static final int VERSION = 1;

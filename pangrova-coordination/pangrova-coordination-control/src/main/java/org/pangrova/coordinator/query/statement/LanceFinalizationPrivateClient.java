@@ -5,13 +5,16 @@ import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalReply;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target;
 
+import javax.net.ssl.SSLException;
 import javax.net.ssl.SSLSession;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.HttpURLConnection;
+import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -54,6 +57,31 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
             throw new IllegalArgumentException("Lance finalization does not use the exact originally issued endpoint");
         }
         var command = LanceCompactionFinalCommand.from(dispatch.lease().role(), issued);
+        try {
+            return exchange(dispatch, command, endpoint);
+        } catch (UnconfirmedTransport original) {
+            if (command.role() != Role.OBSERVER || clock.millis() >= dispatch.lease().deadlineEpochMs()) {
+                throw original;
+            }
+            // A read-only same-origin lookup never submits the task again.
+            URI reply = endpoint.resolve(LanceCompactionFinalCommand.PATH + LanceCompactionFinalCommand.REPLY_SUFFIX);
+            try {
+                return exchange(dispatch, command, reply);
+            } catch (IOException unavailable) {
+                original.addSuppressed(unavailable);
+                throw original;
+            }
+        }
+    }
+
+    private static final class UnconfirmedTransport extends IOException {
+        UnconfirmedTransport(IOException cause) {
+            super("Original Lance Worker dispatch outcome is unknown", cause);
+        }
+    }
+
+    private LanceFinalizationSequence.AuthenticatedReply exchange(FinalizationDispatch dispatch,
+            LanceCompactionFinalCommand command, URI endpoint) throws IOException {
         var payload = new ByteArrayOutputStream();
         command.encode().writeTo(payload);
         long remaining = dispatch.lease().deadlineEpochMs() - clock.millis();
@@ -84,9 +112,15 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
             pending.cancel(true);
             Thread.currentThread().interrupt();
             throw new IOException("Interrupted Lance Worker dispatch; original outcome is unknown", interrupted);
-        } catch (ExecutionException | TimeoutException failure) {
+        } catch (ExecutionException failure) {
             pending.cancel(true);
-            throw new IOException("Original Lance Worker dispatch outcome is unknown", failure);
+            if (failure.getCause() instanceof IOException transport && !(transport instanceof SSLException)) {
+                throw new UnconfirmedTransport(transport);
+            }
+            throw new IOException("Original Lance Worker dispatch did not return a valid response", failure);
+        } catch (TimeoutException timeout) {
+            pending.cancel(true);
+            throw new IOException("Original Lance Worker deadline elapsed before confirmation", timeout);
         }
     }
 

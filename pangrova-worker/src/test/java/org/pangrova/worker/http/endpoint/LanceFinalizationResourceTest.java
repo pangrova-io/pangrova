@@ -18,6 +18,7 @@ class LanceFinalizationResourceTest {
             throw new AssertionError("Original invocation must not be resolved without mutual TLS");
         }, 1);
         requireMutualTls(endpoint::execute);
+        requireMutualTls(endpoint::readReply);
     }
 
     @Test
