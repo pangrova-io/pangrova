@@ -20,10 +20,10 @@ import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
 import org.pangrova.connector.api.metadata.RealtimeCdcPublicationControl;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcEventAllocation;
-import org.pangrova.connector.api.metadata.SourceSchemaEvolutionIntent;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.StableRowDelete;
 import org.pangrova.connector.api.metadata.SourceScalarIndexIntent;
+import org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.SourceOfficialIndexIntent;
 import org.pangrova.connector.api.metadata.NativeWriteAllocation;
 import org.pangrova.connector.api.commit.NativeWriteFinalization;
@@ -46,7 +46,7 @@ import java.util.UUID;
 import java.util.function.Supplier;
 
 /** Tenant-scoped SQL metadata and catalog CAS after one journaled Native publication. */
-public final class LanceMetadata implements ConnectorMetadata,
+public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPublicationMetadata,
         RealtimeCdcWriteMetadata, org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization {
     private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(LanceMetadata.class);
     private final String catalog;
@@ -647,7 +647,8 @@ public final class LanceMetadata implements ConnectorMetadata,
     }
 
     /** The first private official vector/FTS operation; no public SQL capability is opened by this method. */
-    SourceSnapshot publishQualifiedOfficialIndex(ConnectorSession session, ConnectorTableHandle table,
+    @Override
+    public SourceSnapshot publishQualifiedOfficialIndex(ConnectorSession session, ConnectorTableHandle table,
             int stableFieldId, String field, String index,
             SourceOfficialIndexIntent.Specification specification, SourceOfficialIndexIntent.Budget budget,
             byte[] originalAuthorizationScope) {

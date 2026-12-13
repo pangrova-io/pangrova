@@ -31,6 +31,7 @@ import org.pangrova.connector.api.metadata.DistributedWritePublicationMetadata;
 import org.pangrova.connector.api.metadata.DistributedWriteStagingCleanup;
 import org.pangrova.connector.api.metadata.IncrementalScanCapability;
 import org.pangrova.connector.api.metadata.NativePhysicalWriteProvider;
+import org.pangrova.connector.api.metadata.OfficialIndexPublicationMetadata;
 import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
@@ -86,7 +87,7 @@ final class ConnectorInvocationScope {
             SourceProvider.class, ConnectorIndexCapabilities.class, FileSystemAccessor.class, ColumnValueReader.class,
             ColumnValueReader.RowCursor.class, SnapshotAwareMetadata.class, SnapshotPinProvider.class,
             RetainedGenerationOutput.class, ExternalSourceRegistrationService.class,
-            RealtimeCdcTableInitialization.class,
+            RealtimeCdcTableInitialization.class, OfficialIndexPublicationMetadata.class,
             NativeIndexEvaluator.class, ClusteringCapability.class, ClusteringMaintenance.class,
             CompactionMaintenanceProvider.class, CompactionMaintenance.class,
             CompactionMaintenance.PlanPageSource.class, CompactionMaintenance.PlanPageCursor.class);

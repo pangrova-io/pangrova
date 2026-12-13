@@ -75,8 +75,9 @@ record LancePublishedSchemaAlter(LanceCatalogStore store, NativeDatasetControlPl
         }
     }
 
-    private static SourceSchemaEvolutionIntent existingIntent(ConnectorSession session, NativeDatasetControlPlane control,
-            String executionId, LanceCatalogStore.Snapshot base, SourceSchemaEvolutionIntent.Change change) {
+    private static SourceSchemaEvolutionIntent existingIntent(ConnectorSession session,
+            NativeDatasetControlPlane control, String executionId, LanceCatalogStore.Snapshot base,
+            SourceSchemaEvolutionIntent.Change change) {
         if (change instanceof SourceSchemaEvolutionIntent.RenameColumn rename) {
             var next = LanceSchemaEvolutionPlan.rename(base.table(), rename.sourceName(), rename.targetName());
             var schema = LanceSchemaEvolutionPlan.targetPhysicalFingerprint(session, control, base.table(), next);
