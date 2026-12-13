@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.HashMap;
 import java.util.UUID;
 
 /** The existing maintenance run can complete only in the original accepted HEAD transaction. */
@@ -28,14 +29,18 @@ final class JdbcLanceCompactionTerminal {
     }
 
     static void requireReplay(Connection connection, LanceCompactionAuthority.FinalizationAdoption adoption,
-            SourceSnapshot accepted, SourcePrepareInvocation observer, byte[] ack) throws SQLException {
+            SourceSnapshot accepted, SourcePrepareInvocation observer, byte[] ack,
+            CompactionPublicationMetrics verifiedMetrics) throws SQLException {
         var dispatch = adoption.dispatch();
         var request = dispatch.request();
         var reservation = dispatch.reservation();
         var version = LanceCompactionAuthority.version(accepted.table().tableId(),
                 accepted.table().version(), accepted.table().revision());
         try (var query = connection.prepareStatement("""
-                SELECT 1 FROM table_control_maintenance_run r
+                SELECT r.details->>'compaction_publication_metrics_version' AS metric_version,
+                       r.details->>'compaction_publication_input_files' AS metric_input,
+                       r.details->>'compaction_publication_output_files' AS metric_output
+                FROM table_control_maintenance_run r
                   JOIN managed_source_exact_closure_seals s ON s.fingerprint=r.details->>'lance_compaction_membership'
                 WHERE r.run_id=? AND r.table_id=? AND r.state='SUCCEEDED' AND r.actor=?
                   AND r.version_before=? AND r.version_after=? AND r.details->>'maintenance_tenant'=?
@@ -60,8 +65,21 @@ final class JdbcLanceCompactionTerminal {
             query.setBytes(i, ack);
             try (var row = query.executeQuery()) {
                 if (!row.next()) throw new IllegalStateException("Original Lance maintenance terminal differs");
+                // Earlier valid publications did not store counts. Any newer metric fields must be complete and exact.
+                var fields = new HashMap<String, String>();
+                putPresent(fields, "compaction_publication_metrics_version", row.getString("metric_version"));
+                putPresent(fields, "compaction_publication_input_files", row.getString("metric_input"));
+                putPresent(fields, "compaction_publication_output_files", row.getString("metric_output"));
+                var recorded = CompactionPublicationMetrics.fromDetails(fields);
+                if (recorded.isPresent() && !recorded.orElseThrow().equals(verifiedMetrics)) {
+                    throw new IllegalStateException("Lance publication counts differ from its original receipt");
+                }
             }
         }
+    }
+
+    private static void putPresent(HashMap<String, String> fields, String key, String value) {
+        if (value != null) fields.put(key, value);
     }
 
     static void complete(Connection connection, LanceCompactionAuthority.Admission admitted,

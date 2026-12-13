@@ -616,11 +616,11 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var publication = lockedFinalPublication(connection, admission, reservation, exactScope);
         var observer = requireJoinedFinalObserver(connection, adoption, dispatch.lease().owner(), source,
                 publication.identity());
-        JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
-                observer.joined().orElseThrow());
         var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication), source,
                 reopenedLanceSettlements(connection, adoption, exactScope),
                 ((LanceCompactionFinalJoin.Observation) adoption.joined().outcome()).observed());
+        JdbcLanceCompactionTerminal.requireReplay(connection, adoption, accepted, observer.issuance(),
+                observer.joined().orElseThrow(), proof.publicationMetrics());
         requireLanceCompactionNext(base.table(), adoption.next(), proof);
         var observedManifest = proof.finalMetadata().manifest();
         var acceptedData = JdbcSourceExactClosures.accepted(connection, accepted.reference()).orElseThrow();
