@@ -8,6 +8,7 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 
 import java.security.MessageDigest;
+import java.util.ArrayDeque;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Optional;
@@ -71,22 +72,80 @@ public final class CompactionSettlementReplay {
         long expectedCount = count;
         return requireLease -> {
             Objects.requireNonNull(requireLease, "lease fence");
-            return visitor -> replay(authority, expected, expectedCount, requireLease, visitor);
+            return () -> new Cursor(plan, authority, expected, expectedCount, requireLease);
         };
     }
 
     /** The immutable commitment keeps its original page authority; each visitor supplies its own live fence. */
     @FunctionalInterface
     public interface Sealed {
-        CompactionMaintenance.SettlementSource open(Runnable requireLease);
+        BoundedSource open(Runnable requireLease);
     }
 
-    private void replay(CompactionPageAuthority authority, String expected, long expectedCount,
-            Runnable requireLease, java.util.function.Consumer<CompactionMaintenance.Settlement> visitor) {
-        Objects.requireNonNull(visitor, "settlement visitor");
-        var replay = new CompactionSettlementReplay(plan);
-        while (replay.count < expectedCount) {
-            requireLease.run();
+    /** Repeatable source: each consumer gets an independent, single-forward bounded cursor. */
+    @FunctionalInterface
+    public interface BoundedSource extends CompactionMaintenance.SettlementSource {
+        Cursor newCursor();
+
+        @Override
+        default void visit(java.util.function.Consumer<CompactionMaintenance.Settlement> visitor) {
+            Objects.requireNonNull(visitor, "settlement visitor");
+            var cursor = newCursor();
+            long ordinal = 0;
+            while (true) {
+                var settlement = cursor.next(ordinal);
+                if (settlement.isEmpty()) return;
+                visitor.accept(settlement.orElseThrow());
+                ordinal = Math.incrementExact(ordinal);
+            }
+        }
+    }
+
+    /** Retains at most one admitted metadata window and validates the digest before returning the last page. */
+    public static final class Cursor {
+        private final CompactionSettlementReplay replay;
+        private final CompactionPageAuthority authority;
+        private final String expected;
+        private final long expectedCount;
+        private final Runnable requireLease;
+        private final ArrayDeque<CompactionPageAuthority.State> window = new ArrayDeque<>();
+        private boolean failed;
+
+        private Cursor(CompactionPlan plan, CompactionPageAuthority authority, String expected, long expectedCount,
+                Runnable requireLease) {
+            this.replay = new CompactionSettlementReplay(plan);
+            this.authority = authority;
+            this.expected = expected;
+            this.expectedCount = expectedCount;
+            this.requireLease = requireLease;
+        }
+
+        /** Reads only the next ordinal; no seeking, skipped page or early terminal acknowledgement is possible. */
+        public synchronized Optional<CompactionMaintenance.Settlement> next(long ordinal) {
+            if (failed || ordinal != replay.count) {
+                throw new IllegalStateException("Compaction settlement cursor is not at the requested ordinal");
+            }
+            try {
+                requireLease.run();
+                if (replay.count == expectedCount) return Optional.empty();
+                if (window.isEmpty()) fillWindow();
+                requireLease.run();
+                var state = window.removeFirst();
+                replay.append(state);
+                if (replay.count == expectedCount && !expected.equals(replay.finish())) {
+                    throw new IllegalStateException("Compaction settlement sequence changed during publication replay");
+                }
+                requireLease.run();
+                return Optional.of(new CompactionMaintenance.Settlement(
+                        state.issued().page(), state.settled().orElseThrow()));
+            } catch (RuntimeException | Error failure) {
+                failed = true;
+                window.clear();
+                throw failure;
+            }
+        }
+
+        private void fillWindow() {
             var cursor = replay.next.orElseThrow(() ->
                     new IllegalStateException("Compaction settlement sequence ended early"));
             int requested = CompactionPageAuthority.windowPageLimit(cursor,
@@ -95,19 +154,8 @@ public final class CompactionSettlementReplay {
             if (states.isEmpty() || states.size() > requested) {
                 throw new IllegalStateException("Compaction settlement missing during publication replay");
             }
-            for (var state : states) {
-                // The durable read may outlast the current visitor's fence.
-                // Recheck after the read, including before the first format callback.
-                requireLease.run();
-                replay.append(state);
-                visitor.accept(new CompactionMaintenance.Settlement(
-                        state.issued().page(), state.settled().orElseThrow()));
-            }
+            window.addAll(states);
         }
-        if (!expected.equals(replay.finish())) {
-            throw new IllegalStateException("Compaction settlement sequence changed during publication replay");
-        }
-        requireLease.run();
     }
 
     private String finish() {

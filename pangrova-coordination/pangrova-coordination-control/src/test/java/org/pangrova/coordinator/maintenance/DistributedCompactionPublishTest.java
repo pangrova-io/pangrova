@@ -109,9 +109,45 @@ class DistributedCompactionPublishTest {
         var observed = new ArrayList<CompactionMaintenance.Settlement>();
         current.visit(observed::add);
         assertThat(observed).containsExactlyElementsOf(initial);
-        assertThat(checks.get()).isEqualTo(3); // Before reading, before the callback, and after verification.
+        assertThat(checks.get()).isEqualTo(4); // Before reading, after reading, after verification, and at exit.
         assertThatThrownBy(() -> original.visit(ignored -> {}))
                 .isInstanceOf(IllegalStateException.class).hasMessage("Original visitor expired");
+    }
+
+    @Test
+    void forwardCursorBoundsReadsAndNeverReturnsAChangedTerminalPage() {
+        var fixture = new PublishFixture();
+        var second = new CompactionPlanPage.Cursor(PLAN, 2, Optional.of("cont-1"));
+        fixture.pages.put(FIRST, new CompactionPlanPage(FIRST, List.of(group(0), group(1)), Optional.of(second)));
+        fixture.pages.put(second, new CompactionPlanPage(second, List.of(group(2), group(3)), Optional.empty()));
+        var execution = fixture.execution();
+        var replay = new CompactionSettlementReplay(PLAN);
+        replay.append(execution.advance(FIRST, fixture::requireAuthority));
+        var terminal = execution.advance(second, fixture::requireAuthority);
+        replay.append(terminal);
+        var source = replay.seal(fixture).open(fixture::requireAuthority);
+        int readsBefore = fixture.windowReads;
+
+        var cursor = source.newCursor();
+        assertThatThrownBy(() -> cursor.next(1)).hasMessageContaining("requested ordinal");
+        assertThat(fixture.windowReads).isEqualTo(readsBefore);
+        assertThat(cursor.next(0)).hasValueSatisfying(value -> assertThat(value.page().cursor()).isEqualTo(FIRST));
+        assertThat(fixture.windowReads).isEqualTo(readsBefore + 1);
+
+        var receipts = new ArrayList<>(terminal.settled().orElseThrow());
+        var old = receipts.get(0);
+        receipts.set(0, new CompactionStage.Receipt(old.identity(), hash("changed"),
+                old.receiptReference(), old.outputFiles(), old.outputBytes()));
+        fixture.records.put(second, new CompactionPageAuthority.State(terminal.issued(), Optional.of(receipts)));
+        assertThatThrownBy(() -> cursor.next(1)).hasMessageContaining("sequence changed");
+        assertThatThrownBy(() -> cursor.next(2)).hasMessageContaining("requested ordinal");
+        fixture.records.put(second, terminal);
+
+        var retry = source.newCursor();
+        assertThat(retry.next(0)).isPresent();
+        assertThat(retry.next(1)).hasValueSatisfying(value -> assertThat(value.page().cursor()).isEqualTo(second));
+        assertThat(retry.next(2)).isEmpty();
+        assertThat(fixture.windowReads).isEqualTo(readsBefore + 4);
     }
 
     @Test
