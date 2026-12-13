@@ -307,7 +307,11 @@ public final class PaimonAuthoritativeCatalogFactory {
         }
         var deployment = new SourceCatalogDeployment(table.catalog(), table.catalogIncarnationId(),
                 table.catalogRevision());
-        var descriptor = current(deployment);
+        var available = exactRecoveryDeployment(catalogs.getCatalogDescriptor(deployment.catalog()), deployment);
+        // An old catalog incarnation cannot publish through its replacement. Let HA yield and keep the original
+        // preparation intact rather than occupying a recovered slot with a deterministic lookup failure.
+        if (available.isEmpty()) return Optional.empty();
+        var descriptor = available.orElseThrow();
         var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(descriptor);
         String tenant = run.details().get("maintenance_tenant");
         if (tenant == null || tenant.isBlank() || !qualification.qualifies(binding, tenant)
@@ -353,12 +357,22 @@ public final class PaimonAuthoritativeCatalogFactory {
     private CatalogDescriptor current(SourceCatalogDeployment deployment) {
         var descriptor = catalogs.getCatalogDescriptor(deployment.catalog()).orElseThrow(
                 () -> new IllegalStateException("Authoritative Paimon catalog is unavailable"));
-        if (!"paimon".equals(descriptor.provider()) || descriptor.state() != CatalogState.ACTIVE
-                || !descriptor.incarnationId().equals(deployment.incarnation())
-                || descriptor.revision() != deployment.revision()) {
+        if (!matchesDeployment(descriptor, deployment)) {
             throw new IllegalStateException("Authoritative Paimon catalog deployment changed");
         }
         return descriptor;
+    }
+
+    static Optional<CatalogDescriptor> exactRecoveryDeployment(Optional<CatalogDescriptor> descriptor,
+            SourceCatalogDeployment deployment) {
+        return descriptor.filter(value -> matchesDeployment(value, deployment));
+    }
+
+    private static boolean matchesDeployment(CatalogDescriptor descriptor, SourceCatalogDeployment deployment) {
+        return descriptor.name().equals(deployment.catalog()) && "paimon".equals(descriptor.provider())
+                && descriptor.state() == CatalogState.ACTIVE
+                && descriptor.incarnationId().equals(deployment.incarnation())
+                && descriptor.revision() == deployment.revision();
     }
 
     private Map<String, String> resolved(CatalogDescriptor descriptor, String tenant) {
