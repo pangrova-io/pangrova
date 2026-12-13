@@ -242,7 +242,7 @@ class LanceOrdinaryPlanResultTest {
     }
 
     @Test
-    void planningJournalSealBindsTheExactWorkerAndOnlyTheOriginalReadCommand() {
+    void planningJournalSealBindsTheExactWorkerAndOnlyTheOriginalReadCommand() throws IOException {
         var original = sourceFixture();
         var command = LanceRecordedPlanningCommand.from(original.request(), original.source(), profile());
         var owner = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder().setOwnerId("coordinator")
@@ -254,6 +254,15 @@ class LanceOrdinaryPlanResultTest {
         long deadline = original.request().deadlineEpochMs();
         var seal = command.seal(attempt, deadline);
         command.requireSeal(seal, deadline);
+        var opened = LanceRecordedPlanningExchange.Opened.from(original.request(), profile(),
+                new LanceCompactionAuthority.AssignedPlanningSource(original.source(), seal));
+        var encoded = CompactionStageFrames.encode(opened, CompactionStageFrames.MAX_REPLY_BYTES);
+        var resolved = encoded.read(LanceRecordedPlanningExchange.Opened.class).reopen(command);
+        assertThat(resolved.request()).isEqualTo(original.request());
+        assertThat(resolved.seal()).isEqualTo(seal);
+        assertThat(resolved.source().orderedReceipts()).isEqualTo(original.source().orderedReceipts());
+        var otherRun = new LanceRecordedPlanningCommand(1, UUID.randomUUID(), command.originalScopeSha256());
+        assertThatThrownBy(() -> opened.reopen(otherRun)).hasMessageContaining("original authorized run");
         assertThatThrownBy(() -> command.requireSeal(seal, deadline + 1))
                 .hasMessageContaining("original task admission seal");
         var changedWorker = attempt.toBuilder()
