@@ -77,6 +77,7 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
             throw new IOException("Lance finalization context changed the original task");
         }
         var readPlan = new LanceFinalizationReadPlan(plan, original, tableRevision);
+        identity.requireOriginalTargets(readPlan);
         return new Expected(request, profile, readPlan, identity, receiptProtocol, role, originalProducer);
     }
 
@@ -97,7 +98,8 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
             }
             var admission = new LanceCompactionAuthority.Admission(request.principal(), plan(), local);
             var reservation = new SourcePublicationReservation(local.table(), identity.transactionId().toString(),
-                    identity.intentSha256(), "_pangrova/prepared/" + identity.intentSha256() + ".manifest",
+                    identity.intentSha256(),
+                    LanceCompactionAuthority.finalManifestRelativePath(identity.intentSha256()),
                     Optional.of(local.reference()), identity.scopeSha256(), receiptProtocol);
             var expected = LanceCompactionAuthority.FinalIdentity.from(reservation,
                     Instant.ofEpochSecond(0, identity.timestampEpochNanos()));

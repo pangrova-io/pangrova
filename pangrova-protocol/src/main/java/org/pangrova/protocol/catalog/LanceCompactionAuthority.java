@@ -378,12 +378,10 @@ public interface LanceCompactionAuthority {
             FinalIdentity identity, Runnable requireCurrent,
             Supplier<List<CatalogObjectMembership.ExactReceipt>> readVerified) {
         var source = readPlan.source();
-        if (!key.tenant().equals(source.tenant())
-                || !identity.transactionId().equals(readPlan.plan().run().runId())
-                || !identity.root().equals(source.datasetUri())
-                || !identity.scopeSha256().equals(source.exactRevisionScopeSha256())) {
-            throw new IllegalArgumentException("Observer metadata is outside the original accepted source");
+        if (!key.tenant().equals(source.tenant())) {
+            throw new IllegalArgumentException("Observer metadata is outside the original accepted tenant");
         }
+        identity.requireOriginalTargets(readPlan);
         return reopenFinalMetadata(key, readPlan.tableRevision(), source, identity, requireCurrent, readVerified,
                 Optional.empty(), Optional.empty());
     }
@@ -482,6 +480,19 @@ public interface LanceCompactionAuthority {
                     root + "/" + transactionRelativePath(reservation));
         }
 
+        /** Checks the exact two original target names against the immutable parent before opening storage. */
+        void requireOriginalTargets(LanceFinalizationReadPlan readPlan) {
+            var source = readPlan.source();
+            if (!readPlan.plan().run().runId().equals(transactionId)
+                    || !source.datasetUri().equals(root)
+                    || !source.exactRevisionScopeSha256().equals(scopeSha256)
+                    || timestampEpochNanos <= 0 || !Sha256Digests.isSha256Hex(intentSha256)
+                    || !manifestUri.equals(root + "/" + finalManifestRelativePath(intentSha256))
+                    || !transactionUri.equals(root + "/" + transactionRelativePath(source.version(), transactionId))) {
+                throw new IllegalArgumentException("Original Lance finalization metadata targets differ");
+            }
+        }
+
         private CatalogObjectMembership.ExactReceipt requireObject(List<CatalogObjectMembership.ExactReceipt> all,
                 String uri, Optional<CatalogObjectMembership.ExactReceipt> observed) {
             var receipt = all.stream().filter(value -> uri.equals(value.uri())).findFirst()
@@ -496,8 +507,15 @@ public interface LanceCompactionAuthority {
     }
 
     static String transactionRelativePath(SourcePublicationReservation reservation) {
-        return "_transactions/" + reservation.base().version() + "-"
-                + UUID.fromString(reservation.executionId()) + ".txn";
+        return transactionRelativePath(reservation.base().version(), UUID.fromString(reservation.executionId()));
+    }
+
+    private static String transactionRelativePath(long parentVersion, UUID run) {
+        return "_transactions/" + parentVersion + "-" + run + ".txn";
+    }
+
+    static String finalManifestRelativePath(String intentSha256) {
+        return "_pangrova/prepared/" + intentSha256 + ".manifest";
     }
 
     /** Private format metadata path, shared with the Native ordinary rewrite stage result. */

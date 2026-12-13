@@ -142,6 +142,13 @@ class LanceOrdinaryPlanResultTest {
         readOnly.requireOriginal(admitted, original.source().accepted());
         assertThat(readOnly.observationReceipts()).isEqualTo(metadata.observationReceipts());
         assertThat(reads).hasValue(1);
+        var originalId = metadata.identity();
+        var wrongParent = new LanceCompactionAuthority.FinalIdentity(originalId.transactionId(),
+                originalId.intentSha256(), originalId.timestampEpochNanos(), ROOT, SCOPE,
+                originalId.manifestUri(), ROOT + "/_transactions/other-parent.txn");
+        assertThatThrownBy(() -> LanceCompactionAuthority.reopenObservedMetadata(request.key(), readPlan, wrongParent,
+                () -> {}, () -> { throw new AssertionError("Cannot read before target validation"); }))
+                .hasMessageContaining("metadata targets differ");
         var attempt = new CompactionStage.Attempt(plan, pages.get(0).groups().get(0), UUID.randomUUID());
         var result = exact("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", 64, MANIFEST);
         var newData = exact("data/z.lance", 64, "a".repeat(64));
