@@ -15,6 +15,7 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
@@ -62,6 +63,7 @@ import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAncho
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
@@ -446,6 +448,17 @@ class JdbcLanceCompactionReservationIntegrationTest {
         return paired;
     }
 
+    private static void verifyOriginalFinalizationLocator(JdbcManagedSourceCatalog catalog,
+            LanceCompactionAuthority.FinalizationDispatch dispatch, LanceCompactionFinalWorkerLease.Target worker,
+            LanceCompactionFinalCommand locator, SourcePrepareInvocation issued) {
+        assertThat(catalog.reopenFinalization(dispatch, locator, worker.workerId(), worker.identity()).invocation())
+                .usingRecursiveComparison().isEqualTo(issued);
+        var other = new LanceCompactionFinalCommand(locator.version(), locator.role(), locator.run(),
+                locator.intentSha256(), "9".repeat(32), locator.requestSha256());
+        assertThatThrownBy(() -> catalog.reopenFinalization(dispatch, other, worker.workerId(), worker.identity()))
+                .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("original issuance");
+    }
+
     /** Tests real JDBC state with a deliberately synthetic Native response and verified provider fixture bytes. */
     private static void verifyFinalizationAdoption(DataSource source, ExecutionAnchor owner,
             LanceCompactionAuthority.Admission admission, CompactionMaintenance.SettlementSource settlements,
@@ -478,6 +491,8 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 .joinedSha256()).isEmpty();
         assertThatThrownBy(() -> catalog.reopenFinalization(produce, issued, observer.workerId(), observer.identity()))
                 .hasMessageContaining("Worker incarnation");
+        var producerLocator = LanceCompactionFinalCommand.from(produceLease.role(), issued);
+        verifyOriginalFinalizationLocator(catalog, produce, producer, producerLocator, issued);
         var producerReply = finalReply(issued, producer, new LanceCompactionFinalJoin.Frozen(
                 finalObject(metadata.manifest()), finalObject(metadata.transaction())));
         assertThat(catalog.joinFinalization(produce, producerReply, producer.workerId(), producer.identity())

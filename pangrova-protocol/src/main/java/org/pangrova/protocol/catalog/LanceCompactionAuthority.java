@@ -257,6 +257,10 @@ public interface LanceCompactionAuthority {
     FinalizationIssued reopenFinalization(FinalizationDispatch request, SourcePrepareInvocation offered,
             String registeredWorker, WorkerExecutionIdentity live);
 
+    /** Reopens the original invocation by its credential-free locator and existing live Worker identity. */
+    FinalizationIssued reopenFinalization(FinalizationDispatch request, LanceCompactionFinalCommand locator,
+            String registeredWorker, WorkerExecutionIdentity live);
+
     /** Records the exact reply from the independently authenticated original Worker, never a timeout. */
     FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
             String registeredWorker, WorkerExecutionIdentity live);

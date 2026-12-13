@@ -61,17 +61,20 @@ final class JdbcLanceFinalizationInvocations {
     static Original requireIssued(Connection connection, SourcePublicationReservation reservation,
             ExecutionAnchor owner, LanceCompactionFinalWorkerLease lease, String endpoint, byte[] digest,
             SourcePrepareInvocation offered) throws SQLException {
+        requireAssigned(offered, endpoint, digest);
+        return reopenLocated(connection, reservation, owner, lease, endpoint, digest,
+                LanceCompactionFinalCommand.from(lease.role(), offered));
+    }
+
+    /** The private caller supplies only a locator; the original invocation stays owned by the ledger. */
+    static Original reopenLocated(Connection connection, SourcePublicationReservation reservation,
+            ExecutionAnchor owner, LanceCompactionFinalWorkerLease lease, String endpoint, byte[] digest,
+            LanceCompactionFinalCommand locator) throws SQLException {
         requireOwner(reservation, owner, lease);
         var found = reopen(connection, reservation, owner, lease.role()).orElseThrow(() ->
                 new IllegalStateException("No original Lance finalization invocation to reopen"));
-        var saved = found.issuance();
-        requireAssigned(saved, endpoint, digest);
-        requireAssigned(offered, endpoint, digest);
-        if (!saved.executionId().equals(offered.executionId()) || !saved.fingerprint().equals(offered.fingerprint())
-                || !saved.invocationId().equals(offered.invocationId()) || saved.pageIndex() != offered.pageIndex()
-                || !saved.afterPath().equals(offered.afterPath())) {
-            throw new IllegalArgumentException("Lance finalization differs from its original issued invocation");
-        }
+        requireAssigned(found.issuance(), endpoint, digest);
+        locator.requireOriginal(lease.role(), found.issuance());
         if (lease.role() == LanceCompactionFinalWorkerLease.Role.PRODUCER && found.joined().isPresent()) {
             throw new IllegalStateException("The original Lance final producer has already joined");
         }

@@ -8,6 +8,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
@@ -132,8 +133,8 @@ final class CatalogLanceFinalizationResources {
         if (!(authority instanceof LanceCompactionAuthority.Provider provider)) {
             throw new IllegalStateException("Original Lance invocation authority is unavailable");
         }
-        provider.lanceCompactionAuthority().reopenFinalization(
-                original.dispatch(), original.invocation(), workerId, peer);
+        var locator = LanceCompactionFinalCommand.from(original.lease().role(), original.invocation());
+        provider.lanceCompactionAuthority().reopenFinalization(original.dispatch(), locator, workerId, peer);
     }
 
     private static LanceCompactionAuthority.StageSource reopen(Original original, ManagedSourceCatalog authority,

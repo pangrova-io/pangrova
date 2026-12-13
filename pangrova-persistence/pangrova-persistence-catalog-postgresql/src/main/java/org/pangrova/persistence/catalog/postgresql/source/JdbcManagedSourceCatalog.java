@@ -96,6 +96,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
@@ -525,6 +526,17 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         return finalizeInvocation(dispatch, (connection, prepared) ->
                 JdbcLanceFinalizationInvocations.requireIssued(connection, dispatch.reservation(), prepared.owner(),
                         dispatch.lease(), prepared.endpoint(), prepared.request(), offered));
+    }
+
+    @Override
+    public LanceCompactionAuthority.FinalizationIssued reopenFinalization(
+            LanceCompactionAuthority.FinalizationDispatch dispatch, LanceCompactionFinalCommand locator,
+            String registeredWorker, WorkerExecutionIdentity live) {
+        var lease = dispatch.lease();
+        lease.requireLocal(registeredWorker, live);
+        return finalizeInvocation(dispatch, (connection, prepared) ->
+                JdbcLanceFinalizationInvocations.reopenLocated(connection, dispatch.reservation(), prepared.owner(),
+                        lease, prepared.endpoint(), prepared.request(), locator));
     }
 
     @Override
