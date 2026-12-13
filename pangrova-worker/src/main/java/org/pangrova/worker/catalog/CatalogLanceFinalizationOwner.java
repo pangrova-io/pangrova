@@ -113,12 +113,15 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             Objects.requireNonNull(seal);
             Objects.requireNonNull(completion);
             Objects.requireNonNull(requireLiveRegistration);
-            if (stages.isEmpty() || stages.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
-                    || (completion instanceof Produce) != (dispatch.lease().role() == Role.PRODUCER)) {
-                throw new IllegalArgumentException(
-                        "Lance finalization differs from its original bounded assigned role");
-            }
+            requireBoundedRole(dispatch, stages, completion);
             stages = List.copyOf(stages);
+        }
+    }
+
+    static void requireBoundedRole(FinalizationDispatch dispatch, List<Stage> stages, Completion completion) {
+        if (stages.isEmpty() || stages.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
+                || (completion instanceof Produce) != (dispatch.lease().role() == Role.PRODUCER)) {
+            throw new IllegalArgumentException("Lance finalization differs from its original bounded assigned role");
         }
     }
 

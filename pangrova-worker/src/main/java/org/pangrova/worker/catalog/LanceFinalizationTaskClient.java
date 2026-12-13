@@ -1,7 +1,15 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
+import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceFinalizationTaskExchange;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+
+import java.io.IOException;
+import java.security.cert.X509Certificate;
+import java.util.List;
 
 import java.util.Objects;
 
@@ -10,13 +18,33 @@ import java.util.Objects;
 public final class LanceFinalizationTaskClient {
     private LanceFinalizationTaskClient() {}
 
+    @FunctionalInterface
+    public interface LocalResolver {
+        LocalRole resolve(X509Certificate coordinator, LanceCompactionFinalCommand locator) throws IOException;
+    }
+
+    /** Worker-local source/transfer inputs deliberately carry no journal seal. */
+    public record LocalRole(FinalizationDispatch dispatch, FinalIdentity identity, SourcePrepareInvocation invocation,
+            List<CatalogLanceFinalizationOwner.Stage> stages, CatalogLanceFinalizationOwner.Completion completion,
+            Runnable requireLiveRegistration) {
+        public LocalRole {
+            Objects.requireNonNull(dispatch);
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(invocation);
+            Objects.requireNonNull(completion);
+            Objects.requireNonNull(requireLiveRegistration);
+            CatalogLanceFinalizationOwner.requireBoundedRole(dispatch, stages, completion);
+            stages = List.copyOf(stages);
+        }
+    }
+
     /** The local resolver still owns source and provider access; it cannot supply the journal seal itself. */
     public static CatalogLanceFinalizationOwner.OriginalResolver bind(CompactionStageChannel channel,
-            CatalogLanceFinalizationOwner.OriginalResolver resolver) {
+            LocalResolver resolver) {
         Objects.requireNonNull(channel);
         Objects.requireNonNull(resolver);
         return (certificate, locator) -> {
-            var original = resolver.requireIssued(certificate, locator);
+            var original = resolver.resolve(certificate, locator);
             var assignment = original.dispatch().lease();
             locator.requireOriginal(assignment.role(), original.invocation());
             original.requireLiveRegistration().run();
