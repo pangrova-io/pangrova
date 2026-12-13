@@ -112,6 +112,13 @@ public final class GeneratedValueMaterializationCoordinator implements CommitLis
         return buildService.ownedBuildStatus(target);
     }
 
+    /** Resumes only the caller's current cancelled target while its original read is still retained. */
+    public int resumeOwnedBuild(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String column, Instant now) {
+        return buildService.resumeOwnedBuild(target, column, now);
+    }
+
     /** Cancels only the original subject's already-existing unfinished generated jobs. */
     public int cancelOwnedBuilds(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,

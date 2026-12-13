@@ -254,6 +254,13 @@ public final class DurableGeneratedValueBuildService {
         return store.listOwnedGeneratedValueBuilds(target);
     }
 
+    int resumeOwnedBuild(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String column, Instant now) {
+        var table = new QualifiedTableName(target.catalogName(), target.schemaName(), target.tableName());
+        return store.resumeOwnedGeneratedValueBuild(target, artifactId(sourceId(table), column), now);
+    }
+
     /** Uses the original generated artifact identity; never starts or synthesizes a job. */
     int cancelOwnedBuilds(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,

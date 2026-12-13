@@ -70,6 +70,7 @@ public final class PermissionChecker {
             return;
         }
         if (stmt instanceof org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement
                 || stmt instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement) {
             checkGeneratedBackfill(stmt, context, accessControl, user);
             return;
@@ -153,7 +154,8 @@ public final class PermissionChecker {
         }
         var table = StatementTableTargets.resolve(statement, context);
         checkReservedDynamicTableGeneration(statement, table);
-        if (statement instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement) {
+        if (statement instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement
+                || statement instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement) {
             authority.checkCanAlterTable(user, table.catalog(), table.schema(), table.table());
         } else {
             var read = authority.beginReadAuthorization(user);

@@ -83,6 +83,8 @@ public final class StatementTableTargets {
         put(map, AlterIndexStatement.class, AlterIndexStatement::tableName);
         put(map, org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement.class,
                 org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement::tableName);
+        put(map, org.pangrova.parser.api.ast.statement.BackfillColumnStatement.class,
+                org.pangrova.parser.api.ast.statement.BackfillColumnStatement::tableName);
         put(map, org.pangrova.parser.api.ast.statement.CancelBackfillStatement.class,
                 org.pangrova.parser.api.ast.statement.CancelBackfillStatement::tableName);
         put(map, SetClusteringOrderStatement.class, SetClusteringOrderStatement::tableName);

@@ -46,8 +46,10 @@ public final class StatementClassifier {
             case GRANT_TENANT, REVOKE_TENANT -> StatementCategory.TENANT;
             case CREATE_STREAM, ALTER_STREAM, DROP_STREAM, SHOW_STREAMS, DESCRIBE_STREAM -> StatementCategory.STREAM;
             case QUERY, SET_QUERY, CTE_QUERY, INCREMENTAL_READ -> StatementCategory.QUERY;
-            // These parsed operations have no execution implementation. Never fall through to a query.
-            case BACKFILL_COLUMN -> StatementCategory.UNKNOWN;
+            // Only a whole-column request can reuse the original immutable source page inventory.
+            case BACKFILL_COLUMN -> statement instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement b
+                    && b.whereClause().isEmpty() && b.batchSize().isEmpty() && b.concurrency().isEmpty()
+                    ? StatementCategory.DDL : StatementCategory.UNKNOWN;
         };
     }
 

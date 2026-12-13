@@ -870,7 +870,16 @@ has its own source snapshot and generation.
 
 ### ALTER TABLE BACKFILL COLUMN
 
-The parser recognizes this form. Manual job submission is unavailable.
+`ALTER TABLE table_name BACKFILL COLUMN column_name` resumes the current
+asynchronous generation after an explicit `CANCEL BACKFILL`. Run it as the
+original principal with ALTER and the original source and model permissions.
+Wait for in-flight work to drain. The original snapshot must still be retained.
+
+The result is `resumed_jobs = 1` for a resumed generation or `0` if the
+current generation is already queued, running, ready to publish or published.
+Completed pages remain intact. Outstanding pages keep their original inputs
+and remaining attempt budgets. Missing, failed or released generations cannot
+be resumed. A row filter, batch size or concurrency override is rejected.
 
 ### CANCEL BACKFILL
 

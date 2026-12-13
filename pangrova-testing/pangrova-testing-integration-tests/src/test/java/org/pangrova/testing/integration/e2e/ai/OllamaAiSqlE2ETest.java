@@ -305,6 +305,47 @@ class OllamaAiSqlE2ETest extends PangrovaE2ETestBase {
     }
 
     @Test
+    @DisplayName("A cancelled column resumes its existing committed generation and publishes the exact vector")
+    void backfillResumesOnlyTheOwnedCancelledPages() throws Exception {
+        String table = "resume_generated_" + java.util.UUID.randomUUID().toString().replace("-", "");
+        String qualified = "default.default." + table;
+        String status = "SHOW BACKFILL STATUS ON " + qualified;
+        String resume = "ALTER TABLE " + qualified + " BACKFILL COLUMN embedding";
+        float[] expected = directEmbedding(DOCUMENT_PREFIX + "resumed original value");
+        executeDdl("CREATE TABLE " + qualified + " (id BIGINT, content VARCHAR, embedding VECTOR("
+                + EMBEDDING_DIMENSION + ") GENERATED ALWAYS AS (AI_EMBED('" + EMBEDDING_LOGICAL_MODEL
+                + "', content)) EMBEDDING MODE ASYNC)");
+        try {
+            withArtifactDispatchStopped(() -> {
+                executeDml("INSERT INTO " + qualified + " (id, content) VALUES (1, 'resumed original value')");
+                await().atMost(Duration.ofMinutes(1)).untilAsserted(() ->
+                        assertThat(executeQuery(status)).singleElement().satisfies(row ->
+                                assertThat(row.getString("state")).isEqualTo("QUEUED")));
+                assertThat(executeQuery("CANCEL BACKFILL ON " + qualified + " COLUMN embedding"))
+                        .singleElement().satisfies(row -> assertThat(row.getInt("cancelled_jobs")).isOne());
+            });
+            var cancelled = executeQuery(status);
+            assertThat(cancelled).singleElement().satisfies(row ->
+                    assertThat(row.getString("state")).isEqualTo("CANCELLED"));
+            String snapshot = cancelled.get(0).getString("source_snapshot");
+            assertThat(executeQuery(resume)).singleElement().satisfies(row ->
+                    assertThat(row.getInt("resumed_jobs")).isOne());
+            await().atMost(Duration.ofMinutes(2)).untilAsserted(() -> {
+                var receipt = GeneratedSqlPublicationAssertions.requireColumnPublished(
+                        stateStoreDataSource(), table, "embedding");
+                assertThat(receipt.snapshot()).isEqualTo(snapshot);
+            });
+            requirePublishedStatus(qualified, snapshot);
+            assertThat(executeQuery(resume)).singleElement().satisfies(row ->
+                    assertThat(row.getInt("resumed_jobs")).isZero());
+            assertThat(executeQuery("SELECT embedding FROM " + qualified)).singleElement().satisfies(row ->
+                    assertEmbedding(row.get("embedding"), expected));
+        } finally {
+            executeDdl("DROP TABLE " + qualified);
+        }
+    }
+
+    @Test
     @DisplayName("SQL ASYNC generated values cross the real commit queue and Native artifact publication")
     void asyncGeneratedValuesFollowTheRealCommittedWriteLifecycle() throws Exception {
         String table = "async_generated_" + java.util.UUID.randomUUID().toString().replace("-", "");

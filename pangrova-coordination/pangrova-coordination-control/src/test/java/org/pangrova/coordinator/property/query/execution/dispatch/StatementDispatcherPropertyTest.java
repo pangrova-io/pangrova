@@ -198,9 +198,11 @@ class StatementDispatcherPropertyTest {
 
     @Provide
     Arbitrary<Statement> unsupportedStatements() {
-        return Arbitraries.of(new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(
-                Identifier.of("catalog", "schema", "table"), "col", Optional.empty(),
-                java.util.OptionalInt.empty(), java.util.OptionalInt.empty()));
+        return Arbitraries.of(true, false).map(batch ->
+                new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(
+                        Identifier.of("catalog", "schema", "table"), "col", Optional.empty(),
+                        batch ? java.util.OptionalInt.of(8) : java.util.OptionalInt.empty(),
+                        batch ? java.util.OptionalInt.empty() : java.util.OptionalInt.of(2)));
     }
 
     @Provide
@@ -703,6 +705,11 @@ class StatementDispatcherPropertyTest {
                 tenantStatements(),
                 streamStatements(),
                 explainStatements(),
+                qualifiedNames().flatMap(name -> Arbitraries.of(
+                        new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(name, "col",
+                                Optional.empty(), java.util.OptionalInt.empty(), java.util.OptionalInt.empty()),
+                        new org.pangrova.parser.api.ast.statement.CancelBackfillStatement(name, "col"),
+                        new org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement(name))),
                 unsupportedStatements()
         );
     }
@@ -731,6 +738,9 @@ class StatementDispatcherPropertyTest {
         if (stmt instanceof GrantTenantStatement || stmt instanceof RevokeTenantStatement
                 || stmt instanceof CreateCatalogStatement || stmt instanceof DropCatalogStatement
                 || stmt instanceof AlterCatalogStatement || stmt instanceof DescribeCatalogStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.BackfillColumnStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.CancelBackfillStatement
+                || stmt instanceof org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement
                 || stmt instanceof DescribeTableStatement) {
             assertThatThrownBy(() -> PermissionChecker.check(stmt, session, control))
                     .isInstanceOf(org.pangrova.security.api.exception.AccessDeniedException.class);

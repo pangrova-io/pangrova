@@ -370,6 +370,15 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(),
                 Instant.now().minus(Duration.ofHours(2)))).isEqualTo(1);
         assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(), Instant.now())).isZero();
+        assertThat(jobs.resumeOwnedGeneratedValueBuild(target, selectedJob.artifactId(), Instant.now())).isZero();
+        var otherActor = new GeneratedValueMaintenanceTarget(TENANT, "bob", TABLE.catalog(), TABLE.schema(),
+                TABLE.table());
+        assertThatThrownBy(() -> jobs.resumeOwnedGeneratedValueBuild(otherActor, otherJob.artifactId(), Instant.now()))
+                .isInstanceOf(org.pangrova.security.api.exception.AuthorizationDeniedException.class);
+        assertThat(jobs.resumeOwnedGeneratedValueBuild(target, otherJob.artifactId(), Instant.now())).isOne();
+        assertThat(jobs.resumeOwnedGeneratedValueBuild(target, otherJob.artifactId(), Instant.now())).isZero();
+        assertThat(jobs.cancelOwnedGeneratedValueBuilds(target, otherJob.artifactId(),
+                Instant.now().minus(Duration.ofHours(2)))).isOne();
         if (interruptedRelease) {
             recoverInterruptedSourceRelease(db, registry, jobs, otherJob.jobId());
         } else {
@@ -377,6 +386,8 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         }
         assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, otherJob.jobId()).orElseThrow().state())
                 .isEqualTo(SnapshotPinState.RELEASED);
+        assertThatThrownBy(() -> jobs.resumeOwnedGeneratedValueBuild(target, otherJob.artifactId(), Instant.now()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("original snapshot");
         var published = jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, selectedJob.jobId()).orElseThrow();
         assertThat(published.state()).isEqualTo(SnapshotPinState.PINNED);
         var owner = SnapshotPinOwner.forGeneratedValueGeneration(published.reservation().ownerDigest());
@@ -483,6 +494,12 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
         assertThat(jobs.loadAuthorizedGeneratedValueSnapshotPin(TENANT, jobId)).isEmpty();
         assertThat(journal.isDeferredWorkAcknowledged(fingerprint)).isTrue();
         verifyOwnedBackfillSql(db, registry, service, journal);
+        assertThat(jobs.cancelJob(TENANT, jobId, "model authority revoked", Instant.now())).isTrue();
+        var target = new GeneratedValueMaintenanceTarget(TENANT, "alice", TABLE.catalog(), TABLE.schema(),
+                TABLE.table());
+        assertThatThrownBy(() -> jobs.resumeOwnedGeneratedValueBuild(target, job.artifactId(), Instant.now()))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("explicitly cancelled");
+        assertThat(jobs.findJob(TENANT, jobId).orElseThrow().state()).isEqualTo(GenerationJobState.CANCELLED);
     }
 
     private static void grantGeneratedMaintenance(javax.sql.DataSource db) {
@@ -525,8 +542,16 @@ class DurableGeneratedValueBuildServiceTest extends org.pangrova.testing.testkit
                 assertThat(row.getString("state")).isEqualTo("CANCELLED"));
         assertThat(org.pangrova.query.statement.StatementClassifier.requiresLeaderRouting(cancel)).isTrue();
         assertThat(org.pangrova.query.statement.StatementClassifier.requiresDdlAudit(cancel)).isTrue();
-        assertThat(tasks).doesNotContainKey(
-                org.pangrova.parser.api.ast.statement.BackfillColumnStatement.class);
+        var resume = new org.pangrova.parser.api.ast.statement.BackfillColumnStatement(
+                table, cancel.columnName(), Optional.empty(), java.util.OptionalInt.empty(), java.util.OptionalInt.empty());
+        assertThat(org.pangrova.query.statement.StatementClassifier.requiresLeaderRouting(resume)).isTrue();
+        assertThat(org.pangrova.query.statement.StatementClassifier.requiresDdlAudit(resume)).isTrue();
+        assertThat(factory.execute(resume, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getInt("resumed_jobs")).isOne());
+        assertThat(factory.execute(resume, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getInt("resumed_jobs")).isZero());
+        assertThat(factory.execute(show, context).rows()).singleElement().satisfies(row ->
+                assertThat(row.getString("state")).isEqualTo("READY_TO_PUBLISH"));
     }
 
     private void assertFirstPinnedPage(String jobId) {

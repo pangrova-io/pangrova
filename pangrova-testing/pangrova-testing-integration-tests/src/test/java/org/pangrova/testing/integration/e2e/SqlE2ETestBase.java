@@ -2463,6 +2463,17 @@ public abstract class SqlE2ETestBase extends ContainerTestBase {
                 ModelAuthorityFixtures.artifacts().stages(stateStoreDataSource));
     }
 
+    /** Leave the authenticated commit listener running while no artifact worker can claim the new pages. */
+    protected static void withArtifactDispatchStopped(Runnable operation) {
+        java.util.Objects.requireNonNull(sharedArtifactBuildDispatcher, "Artifact dispatcher is not running");
+        stopArtifactControlLoops();
+        try {
+            operation.run();
+        } finally {
+            startArtifactControlLoops();
+        }
+    }
+
     private static void stopArtifactControlLoops() {
         if (artifactDispatchExecutor != null) {
             org.pangrova.common.concurrency.ExecutorDrain.shutdownAndAwait(artifactDispatchExecutor, 10_000);

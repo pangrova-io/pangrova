@@ -4,6 +4,7 @@ import org.pangrova.coordinator.ai.embedding.GeneratedValueMaterializationCoordi
 import org.pangrova.coordinator.query.execution.dispatch.MetadataTask;
 import org.pangrova.coordinator.query.execution.dispatch.PermissionChecker;
 import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.api.ast.statement.BackfillColumnStatement;
 import org.pangrova.parser.api.ast.statement.CancelBackfillStatement;
 import org.pangrova.parser.api.ast.statement.ShowBackfillStatusStatement;
 import org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget;
@@ -20,7 +21,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** The original authenticated generated job owner exposes status and cancellation, not job creation. */
+/** Column maintenance always operates on the original authenticated generated job. */
 public final class GeneratedValueBackfillTasks {
 
     private static final List<String> STATUS_COLUMNS = List.of("column_name", "source_snapshot", "state",
@@ -34,12 +35,14 @@ public final class GeneratedValueBackfillTasks {
         this.accessControl = Objects.requireNonNull(accessControl);
     }
 
-    /** Installs only the two existing parsed operations when an actual materialization owner is available. */
+    /** Installs maintenance statements when an actual materialization owner is available. */
     public static void register(Map<Class<? extends Statement>, MetadataTask<?>> tasks,
             GeneratedValueMaterializationCoordinator owner, AccessControl accessControl) {
         var operations = new GeneratedValueBackfillTasks(owner, accessControl);
         tasks.put(ShowBackfillStatusStatement.class,
                 (MetadataTask<ShowBackfillStatusStatement>) operations::show);
+        tasks.put(BackfillColumnStatement.class,
+                (MetadataTask<BackfillColumnStatement>) operations::backfill);
         tasks.put(CancelBackfillStatement.class,
                 (MetadataTask<CancelBackfillStatement>) operations::cancel);
     }
@@ -55,6 +58,17 @@ public final class GeneratedValueBackfillTasks {
                 .putString("updated_at", status.updatedAt().toString()).build()).toList();
         return new StatementResult(rows, STATUS_COLUMNS, null, StatementCategory.SHOW,
                 Map.of("expected_pages", PangrovaType.INTEGER, "completed_pages", PangrovaType.INTEGER));
+    }
+
+    private StatementResult backfill(BackfillColumnStatement statement, StatementExecutionContext context) {
+        if (org.pangrova.query.statement.StatementClassifier.isUnsupported(statement)) {
+            throw new IllegalArgumentException("Backfill requires the original whole-column page inventory");
+        }
+        var target = requireTarget(statement, context);
+        int resumed = owner.resumeOwnedBuild(target, statement.columnName(), Instant.now());
+        return new StatementResult(List.of(TypedRow.builder().putInt("resumed_jobs", resumed).build()),
+                List.of("resumed_jobs"), null, StatementCategory.DDL,
+                Map.of("resumed_jobs", PangrovaType.INTEGER));
     }
 
     private StatementResult cancel(CancelBackfillStatement statement, StatementExecutionContext context) {

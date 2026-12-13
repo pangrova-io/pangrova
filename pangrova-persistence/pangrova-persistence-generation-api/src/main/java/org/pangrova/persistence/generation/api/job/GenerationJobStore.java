@@ -217,6 +217,13 @@ public interface GenerationJobStore {
         throw new UnsupportedOperationException("Generated value maintenance is unavailable");
     }
 
+    /** Continues a caller-cancelled target with the same graph, source pin, fencing and attempt budget. */
+    default int resumeOwnedGeneratedValueBuild(
+            org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
+            String artifactId, Instant now) {
+        throw new UnsupportedOperationException("Generated value maintenance is unavailable");
+    }
+
     /** Cancels only the exact subject's nonterminal generated jobs after current authority is rechecked. */
     default int cancelOwnedGeneratedValueBuilds(
             org.pangrova.persistence.generation.api.generatedvalue.GeneratedValueMaintenanceTarget target,
