@@ -57,26 +57,33 @@ public final class CompactionStageChannel implements AutoCloseable {
 
     /** Only installed format clients select their compile-time private endpoint, never the request body. */
     <T> T exchange(String path, Object call, Class<T> type) {
-        if (!path.matches("/v1/internal/[a-z0-9-]+")) throw new IllegalArgumentException("Invalid stage path");
+        return exchange(path, call, type, CompactionStageFrames.MAX_REPLY_BYTES);
+    }
+
+    <T> T exchange(String path, Object call, Class<T> type, int replyLimit) {
+        if (!path.matches("/v1/internal/[a-z0-9-]+") || replyLimit <= 0
+                || replyLimit > CompactionStageFrames.MAX_REPLY_BYTES) {
+            throw new IllegalArgumentException("Invalid stage path or reply budget");
+        }
         try {
             var bytes = CompactionStageFrames.write(call, CompactionStageFrames.MAX_COMMAND_BYTES);
-            return post(endpoint.resolve(path), bytes).read(type);
+            return post(endpoint.resolve(path), bytes, replyLimit).read(type);
         } catch (IOException failure) {
             throw new IllegalStateException("Invalid compaction stage control exchange", failure);
         }
     }
 
     /** Join the bounded body before the deadline, including a peer that stops producing after headers. */
-    private CompactionStageFrames.Frame post(URI target, byte[] bytes) throws IOException {
+    private CompactionStageFrames.Frame post(URI target, byte[] bytes, int replyLimit) throws IOException {
         if (closing) throw new IllegalStateException("Stage control transport is closed");
         var request = HttpRequest.newBuilder(target).timeout(TIMEOUT).header("Content-Type", "application/json")
                 .header(ApiVersion.HEADER_NAME, Integer.toString(ApiVersion.CURRENT))
                 .header("Authorization", "Bearer " + peerCredential)
                 .POST(HttpRequest.BodyPublishers.ofByteArray(bytes)).build();
-        var buffer = new CompactionStageFrames.FrameBuffer(CompactionStageFrames.MAX_REPLY_BYTES);
+        var buffer = new CompactionStageFrames.FrameBuffer(replyLimit);
         var pending = transport.httpClient().sendAsync(request, info -> {
             if (info.statusCode() != HttpURLConnection.HTTP_OK) return HttpResponse.BodySubscribers.discarding();
-            if (info.headers().firstValueAsLong("Content-Length").orElse(-1) > CompactionStageFrames.MAX_REPLY_BYTES) {
+            if (info.headers().firstValueAsLong("Content-Length").orElse(-1) > replyLimit) {
                 throw new IllegalStateException("Stage reply exceeds control limit");
             }
             return HttpResponse.BodySubscribers.ofByteArrayConsumer(next -> next.ifPresent(chunk -> {

@@ -245,6 +245,7 @@ public final class LanceRecordedCompactionDeployment {
         routes.add(roles.lanceOrdinaryEndpoint());
         routes.add(LanceFinalizationTaskEndpoint.bind(publish::readOriginalTask));
         routes.add(LanceFinalizationTaskEndpoint.bindCatalog(publish::readOriginalCatalog));
+        routes.add(LanceFinalizationTaskEndpoint.bindSettlement(publish::readOriginalSettlement));
         return CompactionStageControlTransport.start(transport.listener(), transport.authenticateWorkers(), routes);
     }
 

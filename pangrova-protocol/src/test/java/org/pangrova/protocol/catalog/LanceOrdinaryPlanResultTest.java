@@ -113,7 +113,7 @@ class LanceOrdinaryPlanResultTest {
     }
 
     @Test
-    void finalObservationReconcilesRetainedAndGeneratedExactOriginalReceipts() {
+    void finalObservationReconcilesRetainedAndGeneratedExactOriginalReceipts() throws java.io.IOException {
         var original = sourceFixture();
         var request = original.request();
         var reference = SourceSnapshotCodec.decode(original.source().accepted(), request.catalog());
@@ -139,6 +139,21 @@ class LanceOrdinaryPlanResultTest {
                 MaintenanceStageObjectAuthority.resultReference(result), 2, 128);
         var settled = List.of(new MaintenanceStageObjectAuthority.Settled(receipt, result, List.of(newData)));
         var encoded = LanceCompactionAuthority.stageReadbackReceipts(admitted, attempt, settled.get(0));
+        var locator = new LanceCompactionFinalCommand(1, LanceCompactionFinalWorkerLease.Role.PRODUCER,
+                plan.run().runId(), intent, "1".repeat(32), MANIFEST);
+        var call = new LanceFinalizationSettlementExchange.Call(locator, 0, 0);
+        var response = new LanceFinalizationSettlementExchange.Reply(call, 1,
+                LanceFinalizationSettlementExchange.Stage.from(admitted, attempt.group(), settled.get(0)));
+        var decoded = CompactionStageFrames.encode(response, LanceFinalizationSettlementExchange.MAX_FRAME_BYTES)
+                .read(LanceFinalizationSettlementExchange.Reply.class);
+        decoded.requireOriginal(call);
+        assertThat(decoded.stage().reopen(plan))
+                .isEqualTo(new LanceFinalizationSettlementExchange.Opened(attempt, settled.get(0)));
+        assertThatThrownBy(() -> decoded.requireOriginal(new LanceFinalizationSettlementExchange.Call(locator,
+                1, 0))).isInstanceOf(java.io.IOException.class);
+        var other = new CompactionPlan(plan.run(), plan.table(), plan.source(), "0".repeat(64), plan.budget());
+        assertThatThrownBy(() -> decoded.stage().reopen(other)).isInstanceOf(java.io.IOException.class);
+
         assertThat(encoded).extracting(org.pangrova.protocol.v2.LanceReadObjectReceipt::getRelativePath)
                 .containsExactly("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", "data/z.lance");
         assertThat(metadata.observationReceipts()).extracting(

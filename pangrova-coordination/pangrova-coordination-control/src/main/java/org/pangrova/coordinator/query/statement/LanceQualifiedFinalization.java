@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispat
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalAssignment;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
+import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
@@ -68,11 +69,31 @@ public final class LanceQualifiedFinalization {
                         dispatch.lease(), invocation));
     }
 
-    /** Reads an original settlement page inside its assigned live Worker dispatch. */
-    public Optional<CompactionMaintenance.Settlement> readOriginalSettlement(IssuedCompactionStages.Peer peer,
-            LanceCompactionFinalCommand locator, long ordinal) throws IOException {
+    /** Reopens exactly one durably settled stage for the originally assigned Worker. */
+    public LanceFinalizationSettlementExchange.Reply readOriginalSettlement(IssuedCompactionStages.Peer peer,
+            LanceFinalizationSettlementExchange.Call call) throws IOException {
+        var locator = call.locator();
         var original = originalForWorker(peer, locator).scope();
-        return original.receipts().read(ordinal, () -> scopes.requireActive(locator, original));
+        Runnable requireActive = () -> scopes.requireActive(locator, original);
+        var next = original.receipts().read(call.page(), requireActive);
+        if (next.isEmpty()) return new LanceFinalizationSettlementExchange.Reply(call, 0, null);
+        var settlement = next.orElseThrow();
+        var groups = settlement.page().groups();
+        var admission = original.dispatch().admission();
+        if (call.groupIndex() >= groups.size() || settlement.receipts().size() != groups.size()
+                || !admission.plan().equals(settlement.page().cursor().plan())) {
+            throw new IllegalArgumentException("Requested group is not in the original settled page");
+        }
+        var expected = settlement.receipts().get(call.groupIndex());
+        var exact = original.authority().reopenSettledStageObjects(admission, settlement.page().cursor().ordinal(),
+                expected);
+        if (!expected.equals(exact.receipt())) {
+            throw new IllegalStateException("Reopened stage differs from its original settlement receipt");
+        }
+        var stage = LanceFinalizationSettlementExchange.Stage.from(admission, groups.get(call.groupIndex()),
+                exact);
+        requireActive.run();
+        return new LanceFinalizationSettlementExchange.Reply(call, groups.size(), stage);
     }
 
     private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,

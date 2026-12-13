@@ -1,6 +1,8 @@
 package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
@@ -12,6 +14,7 @@ import java.security.cert.X509Certificate;
 import java.util.List;
 
 import java.util.Objects;
+import java.util.Optional;
 
 /** Resolves the actual Coordinator task seal over the existing authenticated stage channel. */
 @Internal
@@ -45,6 +48,24 @@ public final class LanceFinalizationTaskClient {
                 org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened.class);
         reply.reopen(locator);
         return reply;
+    }
+
+    public record SettlementGroup(int groupsInPage, Optional<LanceFinalizationSettlementExchange.Opened> stage) {}
+
+    /** Resolves a single settled stage against the locally reopened immutable plan. */
+    public static SettlementGroup readOriginalSettlement(CompactionStageChannel channel,
+            LanceFinalizationSettlementExchange.Call call, CompactionPlan original) throws IOException {
+        if (!call.locator().run().equals(original.run().runId())) {
+            throw new IOException("Settlement request differs from the original maintenance run");
+        }
+        var reply = channel.exchange(LanceFinalizationSettlementExchange.PATH, call,
+                LanceFinalizationSettlementExchange.Reply.class, LanceFinalizationSettlementExchange.MAX_FRAME_BYTES);
+        reply.requireOriginal(call);
+        if (reply.groupsInPage() > original.budget().maxGroupsPerPage()) {
+            throw new IOException("Settlement page exceeds its original budget");
+        }
+        return new SettlementGroup(reply.groupsInPage(), reply.stage() == null
+                ? Optional.empty() : Optional.of(reply.stage().reopen(original)));
     }
 
     /** The local resolver still owns source and provider access; it cannot supply the journal seal itself. */
