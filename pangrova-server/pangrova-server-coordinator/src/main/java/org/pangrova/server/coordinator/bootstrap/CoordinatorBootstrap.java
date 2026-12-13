@@ -169,6 +169,7 @@ public final class CoordinatorBootstrap {
         this.releasePolicies = java.util.Objects.requireNonNull(releasePolicies, "releasePolicies");
         releasePolicies.externalMetadata().requireDeployment(config);
         releasePolicies.exactStage().ifPresent(stage -> stage.requireDeployment(config));
+        releasePolicies.selectedOssPartition().ifPresent(ignored -> requireSelectedOssDeployment(config));
         if ((releasePolicies.synchronousGeneratedWrites().isPresent()
                 || releasePolicies.datasetPhysicalServing().isPresent()
                 || releasePolicies.retainedRealtimeHistory().isPresent()
@@ -180,6 +181,16 @@ public final class CoordinatorBootstrap {
         if ((ordinaryWrites != null || icebergWrites != null) && !config.role().isQuery()) {
             throw new IllegalArgumentException("Original SDK writes require the Coordinator query owner");
         }
+    }
+
+    private static void requireSelectedOssDeployment(CoordinatorBootstrapConfig config) {
+        if (!config.role().isQuery() || !config.metadataEnabled() || !config.tenantEnabled()
+                || config.shuffleTlsConfig() == null
+                || config.internalAuthSecret() == null || config.internalAuthSecret().isBlank()) {
+            throw new IllegalArgumentException(
+                    "Selected OSS Dataset reads require an authenticated durable query owner");
+        }
+        config.requireAuthenticatedTenancy();
     }
 
     /** Starts configured subsystems and rolls back all owned resources if any phase fails. */
@@ -551,6 +562,7 @@ public final class CoordinatorBootstrap {
                             : compactionDeployment.paimonMow()).catalogPolicy());
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
+            releasePolicies.selectedOssPartition().ifPresent(nativeDatasetControl::installOriginalOssSelectedRead);
             releasePolicies.externalRegistrations().forEach(role -> role.install(nativeDatasetControl,
                     java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), externalRegistrationDependencies(),
                     java.time.Clock.systemUTC()));

@@ -135,12 +135,15 @@ public final class PangrovaCoordinatorMain {
         var history = release.retainedHistory();
         history.ifPresent(proof -> requireSameHistoryCoordinatorRelease(proof, synchronous, datasets));
         var generated = release.generatedSource().map(proof -> generatedSourcePolicy(proof, release));
+        var originalProofs = existingCoordinatorProofs(release);
+        var selectedOss = datasets.selectedOssPolicy(java.util.stream.Stream.concat(originalProofs.stream(),
+                release.exactStage().stream().map(TrustedExactStageRelease::verified)));
         var roles = new CoordinatorQueryReleasePolicies(
                 synchronous.map(PangrovaCoordinatorMain::synchronousPolicy), datasets.policy(synchronous),
                 history.map(proof -> retainedHistoryPolicy(proof, config.trainingDatasetSourceReadBytesPerTask())),
                 release.realtimeEvents().resolve(synchronous, datasets, history), generated,
-                release.externalRegistration().resolveRoles(release), externalMetadataRoles(release),
-                release.exactStage());
+                release.externalRegistration().resolveRoles(release),
+                externalMetadataRoles(release, originalProofs), release.exactStage(), selectedOss);
         var deployment = CoordinatorCompactionDeployments.prepare(configuration, config);
         return new CoordinatorBootstrap(config,
                 Path.of(configuration.getString(CoordinatorOptions.ADMISSION_STATE_DIRECTORY)),
@@ -171,19 +174,26 @@ public final class PangrovaCoordinatorMain {
                         accepted.acceptanceSha256(), verified.observedArtifacts().inventorySha256()));
     }
 
-    private static TrustedExternalTableMetadataRelease.Roles externalMetadataRoles(TrustedCoordinatorRelease release) {
+    private static java.util.List<TrustedReleaseEvidence.VerifiedRole> existingCoordinatorProofs(
+            TrustedCoordinatorRelease release) {
         var datasets = release.datasets();
         var events = release.realtimeEvents();
-        var original = java.util.stream.Stream.of(
+        return java.util.stream.Stream.of(
                 release.synchronous(), release.retainedHistory(), release.generatedSource(),
                 release.externalRegistration().acceptance(),
                 release.externalRegistration().oss().map(TrustedExternalLanceRegistration.OssEvidence::acceptance),
                 datasets.physicalVector(), datasets.terminalExport(),
                 datasets.computeExport(), datasets.publicMaterialized(), events.initializeS3(), events.initializeOss(),
                 events.publishS3()).flatMap(java.util.Optional::stream).toList();
+    }
+
+    private static TrustedExternalTableMetadataRelease.Roles externalMetadataRoles(TrustedCoordinatorRelease release,
+            java.util.List<TrustedReleaseEvidence.VerifiedRole> original) {
         release.exactStage().ifPresent(stage -> stage.requireSameCoordinator(original.stream()));
-        return release.externalMetadata().resolve(java.util.stream.Stream.concat(original.stream(),
-                release.exactStage().stream().map(TrustedExactStageRelease::verified)));
+        var proofs = java.util.stream.Stream.concat(original.stream(),
+                release.exactStage().stream().map(TrustedExactStageRelease::verified));
+        return release.externalMetadata().resolve(java.util.stream.Stream.concat(proofs,
+                release.datasets().selectedOssPartition().stream()));
     }
 
     private static void requireSameHistoryCoordinatorRelease(TrustedReleaseEvidence.VerifiedRole history,

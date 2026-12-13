@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.enums.ConnectorFormat;
 import org.pangrova.coordinator.feature.DatasetPhysicalServingPolicy;
+import org.pangrova.protocol.catalog.LanceOssSelectedReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -13,6 +14,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** Explicitly supplied, separately verified Dataset roles for the existing trusted deployment owner. */
 @Internal
@@ -20,12 +22,32 @@ public record TrustedDatasetRelease(
         Optional<TrustedReleaseEvidence.VerifiedRole> physicalVector,
         Optional<TrustedReleaseEvidence.VerifiedRole> terminalExport,
         Optional<TrustedReleaseEvidence.VerifiedRole> computeExport,
-        Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized,
+        Optional<TrustedReleaseEvidence.VerifiedRole> selectedOssPartition) {
     public TrustedDatasetRelease {
         Objects.requireNonNull(physicalVector);
         Objects.requireNonNull(terminalExport);
         Objects.requireNonNull(computeExport);
         Objects.requireNonNull(publicMaterialized);
+        Objects.requireNonNull(selectedOssPartition);
+    }
+
+    /** Existing Dataset release roles do not imply qualification of OSS selected partitions. */
+    public TrustedDatasetRelease(Optional<TrustedReleaseEvidence.VerifiedRole> physicalVector,
+            Optional<TrustedReleaseEvidence.VerifiedRole> terminalExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> computeExport,
+            Optional<TrustedReleaseEvidence.VerifiedRole> publicMaterialized) {
+        this(physicalVector, terminalExport, computeExport, publicMaterialized, Optional.empty());
+    }
+
+    /** Private same-release route; never contributes to the public Dataset serving policy. */
+    Optional<LanceOssSelectedReadQualification> selectedOssPolicy(
+            Stream<TrustedReleaseEvidence.VerifiedRole> otherRoles) {
+        return selectedOssPartition.map(verified -> {
+            var proof = CoordinatorBootstrap.lanceOssSelectedPartitionProof(verified);
+            otherRoles.forEach(other -> requireSameCoordinatorRelease(verified, other));
+            return proof;
+        });
     }
 
     /** Ordinary startup carries no positive release evidence. */
