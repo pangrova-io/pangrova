@@ -2,6 +2,10 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.filesystem.api.object.ObjectLocation;
+import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
@@ -78,6 +82,42 @@ public final class LanceFinalizationTaskClient {
         }
         return new SettlementGroup(reply.groupsInPage(), reply.stage() == null
                 ? Optional.empty() : Optional.of(reply.stage().reopen(original)));
+    }
+
+    /** Reopens the exact source and storage scope through the installed local catalog, not incoming JSON. */
+    @FunctionalInterface
+    public interface LocalCatalog {
+        OriginalSource open(X509Certificate coordinator, LanceFinalizationPlanContext.Expected expected)
+                throws IOException;
+    }
+
+    /** Exact Worker catalog source and its locally admitted, version-aware provider accessor. */
+    public record OriginalSource(SourceSnapshot source, ObjectStoreAccessor accessor, ObjectLocation location,
+            Runnable requireLiveRegistration) {
+        public OriginalSource {
+            Objects.requireNonNull(source);
+            Objects.requireNonNull(accessor);
+            Objects.requireNonNull(location);
+            Objects.requireNonNull(requireLiveRegistration);
+        }
+    }
+
+    /** Builds the role from original context, local source, and the assigned final-slot session. */
+    public static LocalResolver catalogOriginal(CompactionStageChannel channel, LocalCatalog local) {
+        Objects.requireNonNull(local);
+        var objects = new LanceFinalizationObjectClient(channel);
+        return (certificate, locator) -> {
+            var expected = readOriginalContext(channel, locator);
+            var source = local.open(certificate, expected);
+            var dispatch = expected.bind(source.source());
+            var current = source.requireLiveRegistration();
+            current.run();
+            CatalogLanceFinalizationOwner.Completion completion = locator.role() == Role.PRODUCER
+                    ? objects.producer(locator, dispatch, expected.identity(), source.accessor(),
+                            source.location(), current)
+                    : objects.observer(locator, dispatch, expected.identity(), current);
+            return new LocalRole(dispatch, expected.identity(), expected.role().invocation(), completion, current);
+        };
     }
 
     /** The local resolver still owns source and provider access; it cannot supply the journal seal itself. */

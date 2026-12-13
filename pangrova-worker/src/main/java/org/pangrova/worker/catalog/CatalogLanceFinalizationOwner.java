@@ -26,6 +26,7 @@ import java.time.Clock;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /** Uses Worker-local catalog and Native ownership only after a trusted host resolves the issued role. */
 @Internal
@@ -103,8 +104,8 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         }
     }
 
-    public record Observe(LanceCompactionAuthority.FinalMetadataReceipts receipts) implements Completion {
-        public Observe { Objects.requireNonNull(receipts); }
+    public record Observe(Supplier<LanceCompactionAuthority.FinalMetadataReceipts> verified) implements Completion {
+        public Observe { Objects.requireNonNull(verified); }
     }
 
     /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
@@ -181,7 +182,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
                         issued.stages(), (reader, frozen, accounting) ->
                                 writer.transfer().transfer(reader::read, frozen, accounting));
             }
-            observed = scope.observe(issued.stages(), ((Observe) issued.completion()).receipts());
+            observed = scope.observe(issued.stages(), ((Observe) issued.completion()).verified().get());
             current.run();
         } catch (UncheckedIOException failure) {
             throw failure.getCause();
