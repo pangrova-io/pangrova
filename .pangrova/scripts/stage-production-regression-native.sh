@@ -55,13 +55,8 @@ native_library="$native_stage/extracted/META-INF/native/linux/x86_64/libpangrova
 [[ -f "$native_library" ]] || { echo "Production classifier has no canonical JNI" >&2; exit 1; }
 bash "$project_root/pangrova-worker-native/bin/package-native-lib.sh" --production \
     "$native_library" >&2
-(
-    cd "$native_stage"
-    sha256sum -- cli/*.jar lib/*.jar \
-        lib/coordinator/classpath.list lib/coordinator/*.jar \
-        lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar
-) > "$native_stage/runtime.sha256"
-native_sha="$(sha256sum "$native_library" | cut -d " " -f 1)"
+native_sha="$(python3 "$project_root/deploy/docker/freeze-runtime.py" "$native_stage" true \
+    "$(basename "$native_bundle")" META-INF/native/linux/x86_64/libpangrova_native.so "$native_library")"
 bundle_sha="$(sha256sum "$native_bundle" | cut -d " " -f 1)"
 manifest_sha="$(sha256sum "$native_stage/runtime.sha256" | cut -d " " -f 1)"
 printf 'image.id=%s\nsource.commit=%s\nclassifier=linux-x86_64\nnative.sha256=%s\nbundle.sha256=%s\nmanifest.sha256=%s\n' \

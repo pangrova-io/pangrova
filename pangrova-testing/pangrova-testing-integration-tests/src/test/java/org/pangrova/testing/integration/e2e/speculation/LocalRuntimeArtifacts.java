@@ -21,7 +21,7 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
                              Optional<Path> coordinatorPlugins, Optional<Path> workerPlugins,
                              String manifestSha256, String nativeSha256) {
     private static final String ISOLATED_CANDIDATE = "pangrova.e2e.local.isolated-connector-candidate";
-    private static final List<String> CANDIDATE_CONNECTORS = List.of("iceberg", "lance", "paimon");
+    private static final List<String> PRIVATE_CONNECTORS = List.of("iceberg", "lance", "paimon");
     private static final String IMAGE_ID = "pangrova.e2e.image-id";
     private static final String IMAGE_PROVENANCE = "pangrova.e2e.local.image-provenance";
     private static final String SOURCE_COMMIT = "pangrova.e2e.local.source-commit";
@@ -35,10 +35,13 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
             case "false" -> false;
             default -> throw new IllegalStateException("Invalid local isolated connector candidate property");
         };
-        if (isolatedCandidate && (System.getProperty(IMAGE_ID) != null
-                || System.getProperty(IMAGE_PROVENANCE) != null || System.getProperty(SOURCE_COMMIT) != null)) {
+        boolean imageMode = System.getProperty(IMAGE_ID) != null
+                || System.getProperty(IMAGE_PROVENANCE) != null
+                || System.getProperty(SOURCE_COMMIT) != null;
+        if (isolatedCandidate && imageMode) {
             throw new IllegalStateException("Use a local Release stage for the isolated connector candidate");
         }
+        boolean privateRoles = imageMode || isolatedCandidate;
         Path lib = Path.of(required("pangrova.e2e.local.lib-dir")).toRealPath();
         Path nativeLibrary = Path.of(required("pangrova.e2e.local.native-lib")).toRealPath();
         if (!nativeLibrary.getFileName().toString().equals(platform.libraryFile())) {
@@ -59,17 +62,23 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         Path cli = unique(cliJars, "pangrova-client-cli-", "-exec.jar");
         if (cliJars.size() != 1) throw new IllegalStateException("CLI directory must contain only its executable");
         String manifestHash = hash(manifestPath);
+        Path bundle = unique(jars, "pangrova-native-bundle-",
+                "-" + platform.classifier() + ".jar");
+        String nativeEntry = "META-INF/native/" + platform.resourceOs() + "/"
+                + platform.resourceArch() + "/" + platform.libraryFile();
+        verifyOrigin(imageMode, lib, nativeLibrary, manifestPath, bundle, platform.classifier(),
+                nativeEntry, nativeHash, manifestHash);
         var inventory = new ArrayList<>(cliJars);
         inventory.addAll(jars);
         Path coordinator = lib.resolve("coordinator");
         Path worker = lib.resolve("worker");
         var coordinatorJars = roleJars(coordinator, inventory);
         Optional<Path> coordinatorPlugins = Optional.empty();
-        if (isolatedCandidate) coordinatorPlugins = Optional.of(rolePlugins(coordinator, inventory));
+        if (privateRoles) coordinatorPlugins = Optional.of(rolePlugins(coordinator, inventory));
         var workerJars = roleJars(worker, inventory);
         Optional<Path> workerPlugins = Optional.empty();
         List<Path> standaloneJars = List.of();
-        if (isolatedCandidate) {
+        if (privateRoles) {
             workerPlugins = Optional.of(rolePlugins(worker, inventory));
             Path standalone = lib.resolve("standalone");
             standaloneJars = roleJars(standalone, inventory);
@@ -87,17 +96,11 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
             shuffleExecutable = Optional.of(executable);
         }
         verifyManifest(inventory, manifestPath);
-        Path bundle = unique(jars, "pangrova-native-bundle-",
-                "-" + platform.classifier() + ".jar");
-        String nativeEntry = "META-INF/native/" + platform.resourceOs() + "/"
-                + platform.resourceArch() + "/" + platform.libraryFile();
-        verifyOrigin(lib, nativeLibrary, manifestPath, bundle, platform.classifier(),
-                nativeEntry, nativeHash, manifestHash);
         verifyNativeEntries(jars, bundle, nativeEntry, expected);
         Path workerBundle = unique(workerJars, "pangrova-native-bundle-",
                 "-" + platform.classifier() + ".jar");
         verifyNativeEntries(workerJars, workerBundle, nativeEntry, expected);
-        if (isolatedCandidate) {
+        if (privateRoles) {
             Path standaloneBundle = unique(standaloneJars, "pangrova-native-bundle-",
                     "-" + platform.classifier() + ".jar");
             verifyNativeEntries(standaloneJars, standaloneBundle, nativeEntry, expected);
@@ -135,15 +138,18 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         try (var children = Files.list(root)) {
             directories = children.sorted().toList();
         }
-        if (!directories.stream().map(path -> path.getFileName().toString()).toList().equals(CANDIDATE_CONNECTORS)) {
-            throw new IllegalStateException("Isolated connector candidate requires all three private plugins in " + role);
+        if (!directories.stream().map(path -> path.getFileName().toString()).toList().equals(PRIVATE_CONNECTORS)) {
+            throw new IllegalStateException("Runtime requires all three private plugins in " + role);
         }
         for (Path plugin : directories) {
             var jars = jarInventory(plugin);
             String name = plugin.getFileName().toString();
-            Path application = unique(jars, "pangrova-connector-" + name + "-", ".jar");
-            if (Files.exists(role.resolve(application.getFileName()))) {
-                throw new IllegalStateException("Isolated connector candidate is also on the host classpath: " + name);
+            String prefix = "pangrova-connector-" + name + "-";
+            unique(jars, prefix, ".jar");
+            try (var host = Files.list(role)) {
+                if (host.anyMatch(file -> file.getFileName().toString().startsWith(prefix))) {
+                    throw new IllegalStateException("Private connector also appears on the host classpath: " + name);
+                }
             }
             inventory.addAll(jars);
         }
@@ -201,12 +207,9 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         }
     }
 
-    private static void verifyOrigin(Path lib, Path nativeLibrary, Path manifest, Path bundle,
+    private static void verifyOrigin(boolean imageMode, Path lib, Path nativeLibrary, Path manifest, Path bundle,
                                      String classifier, String nativeEntry,
                                      String nativeHash, String manifestHash) throws Exception {
-        boolean imageMode = System.getProperty(IMAGE_ID) != null
-                || System.getProperty(IMAGE_PROVENANCE) != null
-                || System.getProperty(SOURCE_COMMIT) != null;
         if (!imageMode) {
             verifyReleaseCache(nativeLibrary);
             return;

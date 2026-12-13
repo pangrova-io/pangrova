@@ -550,7 +550,12 @@ class StructuralPolicyTest(unittest.TestCase):
         self.assertIn('RUN bin/pangrova-shuffle.sh --help', dockerfile.split('USER pangrova', 1)[1])
         self.assertIn('mv -- "$native_stage/lib/shuffle" "$native_stage/shuffle"', stage)
         self.assertIn('${#shuffle_jars[@]} -eq 1', stage)
-        self.assertIn('lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar', stage)
+        self.assertIn('deploy/docker/freeze-runtime.py" "$native_stage" true', stage)
+        freeze = (ROOT / 'deploy/docker/freeze-runtime.py').read_text()
+        self.assertIn('inventory.append(role_dir / "classpath.list")', freeze)
+        self.assertIn('inventory.extend(jars)', freeze)
+        self.assertIn('inventory.extend(private)', freeze)
+        self.assertIn('inventory.extend(shuffle)', freeze)
 
     def test_production_cache_uses_the_canonical_dependency_stage_and_trusted_writer(self):
         workflow = (WORKFLOWS / 'ci.yml').read_text()

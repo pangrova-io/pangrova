@@ -93,7 +93,13 @@ consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
 that every staged JNI entry matches the Release library byte for byte, so a
 stale stage fails instead of testing old code.
 
-Use a separate empty directory for the isolated connector candidate. Staging
+Published images and tagged archives use role-local plugins. Production regression
+freezes the Coordinator, Worker and Standalone classpaths and the three private
+plugin trees per role. The image digest, source revision, classifier and manifest
+must agree. The linked OSS suite freezes its separate classifier and plugin
+inventory independently. Local candidate settings cannot claim image provenance.
+
+Use a separate empty directory for a local run with isolated connectors. Staging
 copies each plugin and its dependencies into the role directory. Subsequent
 Maven builds can rewrite their outputs without changing the staged JARs.
 Create a new stage to exercise a newer build.

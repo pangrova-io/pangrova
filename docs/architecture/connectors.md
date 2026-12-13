@@ -38,17 +38,18 @@ without depending on the plugin host. `PartitionDiscoveryCache` and
 proof of a wired capability. `IndexPredicateCodec` belongs to `indexing-codec` and
 is not currently used by a production transport.
 
-Coordinator and Worker server composition roots install the bundled Iceberg,
-Paimon and Lance connector JARs as explicit runtime dependencies. Their engine
-cores host the role-scoped connector inventory but do not depend on concrete
-format providers in production. Core tests retain the necessary provider and
-test-classifier dependencies. Standalone inherits the providers from the server
-roles; separately deployed connector plugin discovery is unchanged. Distribution
-assembly checks the actual staged runtime JARs in a fresh JVM and requires the
-bundled factories to be discoverable by the role inventory for both Coordinator
-and Worker, including the two Standalone roles. This verifies service linkage
-and role admission; it does not qualify catalog operations, Native execution,
-or independent first-party plugin installations.
+Published archives and Docker images install Iceberg, Paimon and Lance
+under `lib/<role>/plugins/<provider>`. Each Coordinator, Worker and Standalone
+launcher uses its own ordered host classpath. The provider JARs and private
+dependencies load from the role's plugin directory. The assembled flat JAR
+inventory is reserved for regression tooling. The Maven development classpath
+can still exercise bundled factories.
+
+The stager verifies the server entry points, factory discovery, SDK origin
+and classloader shutdown against the installed directories. A published
+archive must identify all three private providers in its provenance and
+pass the same checks after extraction. Manual qualification builds may
+exercise individual providers.
 
 The Lance module also records its own Maven-resolved runtime closure at package
 time. To qualify an isolated candidate against the actual staged Standalone
@@ -61,10 +62,8 @@ identity, the private Jackson dependency and the exact artifact origin. The
 Worker has no managed catalog authority. Both roles verify that file, S3 and OSS
 warehouses require the standard storage binding. For each warehouse they create
 a connector, initialize the output codec and split manager, and close the
-connector in its original loader context. The
-temporary candidate is discarded. This does not change the shipped runtime
-layout, qualify a durable catalog or Native operation, or enable isolated
-first-party serving by default.
+connector in its original loader context. The temporary probe leaves the
+packaged role inventory unchanged.
 
 The Paimon module independently records its Maven runtime closure as well.
 The stager's `--qualify-isolated-paimon` option exercises separate staged
@@ -74,9 +73,8 @@ temporary local filesystem catalog; the Worker and both Standalone roles
 reopen that same declaration through the normal connector metadata SPI.
 The probe also checks artifact-owned internal format service discovery and an
 SDK-authored initial schema, shared API identity, private SDK class origin,
-restored thread context and physical classloader shutdown. This qualification
-leaves the original role manifests and bundled production admission unchanged;
-it does not qualify authoritative production publication or Native execution.
+restored thread context and physical classloader shutdown. Durable publication
+and Native execution require separate end-to-end checks.
 The Iceberg module uses the same independent role qualification with
 `--qualify-isolated-iceberg`, verifying every required staged Iceberg SDK
 artifact against the publisher checksum lock rather than the host inventory.
@@ -122,21 +120,22 @@ its persisted metadata, then closes both installed classloaders. All three
 options qualify the actual declared Java module closure, not remote
 object-store data or the full Native production path.
 
-For an explicit container qualification candidate, use the same three private
-runtime closures, role configuration templates and launcher with:
+The standard Docker build installs all three providers.
 
 ```bash
-docker buildx bake -f deploy/docker/docker-bake.hcl \
-  --set pangrova.args.ISOLATED_CONNECTOR_CANDIDATE=true \
-  --set pangrova.tags=pangrova/pangrova:isolated-candidate
+docker buildx bake -f deploy/docker/docker-bake.hcl pangrova
 ```
 
-The default build argument is `false`, leaving the bundled production image
-unchanged. The candidate's copied configuration lives in
-`/opt/pangrova/config`, and each role selects its own
-`/opt/pangrova/lib/<role>/plugins` through the existing launcher. A custom
-configuration must supply its own explicit plugin directory. The candidate
-layout does not enable unqualified production or Native capabilities.
+The image's configuration under `/opt/pangrova/config` selects
+`/opt/pangrova/lib/<role>/plugins`. The Compose and Helm defaults mount
+role configurations with the same paths. When replacing the complete role
+configuration, set `connector.plugin-directory` to that role's installation.
+For example, the Coordinator on the standard image uses the following setting.
+
+```yaml
+connector:
+  plugin-directory: /opt/pangrova/lib/coordinator/plugins
+```
 
 After installing private connectors and when verifying a relocated release,
 the packager reopens the final ordered `classpath.list` for each role in a fresh JVM.
@@ -176,8 +175,7 @@ publication with a new loader, publishes a second append, and proves both
 historical and current values and retained file metadata. The narrow shared
 contract includes the public `PaimonAcceptedRequestKind` enum used in the
 retained request signature; the Paimon implementation and its SDK stay
-private. This is an explicit qualification candidate, not a change to the
-bundled production Coordinator/Worker admission or to Native qualification.
+private. This probe checks SDK publication independently of Native execution.
 
 To qualify the original issued Worker append adapter in the same controlled
 local test JVM, supply the installed Worker plugin root as the third argument.
@@ -283,8 +281,8 @@ boundaries. Private classes resolve from the plugin JARs; only JDK platform clas
 ### 2.3 Connector plugin deployment and lifetime
 
 Both server roles read the optional `connector.plugin-directory` setting from their
-own deployment configuration. The default inventory contains the bundled factories on
-the process classpath. Each immediate child of the configured root is a plugin
+own deployment configuration. The shipped templates set this path for each role.
+A source build without a directory discovers factories on its development classpath. Each immediate child of the configured root is a plugin
 installation. Place its provider JAR and its private dependency JARs directly in
 that directory. A plugin JAR declares its factory in
 `META-INF/services/org.pangrova.connector.api.plugin.ConnectorFactory`.

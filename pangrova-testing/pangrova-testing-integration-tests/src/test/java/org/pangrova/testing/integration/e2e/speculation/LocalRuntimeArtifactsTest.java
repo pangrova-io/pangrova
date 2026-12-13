@@ -148,6 +148,14 @@ class LocalRuntimeArtifactsTest {
         assertThat(candidate.workerClasspath()).isEqualTo(defaultArtifacts.workerClasspath());
         assertThat(candidate.manifestSha256()).isEqualTo(hash(manifest));
         assertThat(candidate.nativeSha256()).isEqualTo(hash(nativeLibrary));
+
+        Path duplicate = libDirectory.resolve("worker/pangrova-connector-lance-other-version.jar");
+        writeJar(duplicate, Map.of("duplicate.txt", new byte[] {3}));
+        Files.writeString(libDirectory.resolve("worker/classpath.list"), duplicate.getFileName() + "\n",
+                java.nio.file.StandardOpenOption.APPEND);
+        refreshManifest();
+        assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("host classpath");
     }
 
     @Test
@@ -260,6 +268,14 @@ class LocalRuntimeArtifactsTest {
         assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("Missing exact local process fixture input: " + SOURCE_COMMIT);
+    }
+
+    @Test
+    void localSelectionCannotSupplyTheProductionRoleLayout() {
+        System.setProperty(IMAGE_ID, "sha256:" + "a".repeat(64));
+        System.setProperty(ISOLATED, "true");
+        assertThatThrownBy(LocalRuntimeArtifacts::fromRequiredProperties)
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("local Release stage");
     }
 
     @Test

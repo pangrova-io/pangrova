@@ -89,80 +89,8 @@ cp "${shuffle_exec[0]}" "$stage/shuffle/"
 bundle_name="$(basename "$root"/pangrova-native-bundle/target/pangrova-native-bundle-*-"$classifier".jar)"
 [[ -f "$stage/lib/$bundle_name" && -f "$stage/lib/worker/$bundle_name" ]] \
     || die "The ${classifier} classifier is absent from the staged role classpaths"
-expected_sha="$(python3 - "$stage" "$isolated_candidate" "$bundle_name" "$native_entry" "$native_library" <<'PY'
-import hashlib
-import sys
-import zipfile
-from pathlib import Path
-
-stage = Path(sys.argv[1]).resolve()
-isolated_candidate = sys.argv[2] == "true"
-bundle_name, native_entry, native_library = sys.argv[3:]
-inventory = []
-
-
-def frozen(directory):
-    return sorted(directory.glob("*.jar")) if directory.is_dir() else []
-
-
-def digest(stream):
-    sha256 = hashlib.sha256()
-    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-        sha256.update(chunk)
-    return sha256.hexdigest()
-
-
-def file_digest(path):
-    with path.open("rb") as artifact:
-        return digest(artifact)
-
-
-with zipfile.ZipFile(stage / "lib" / bundle_name) as bundle:
-    with bundle.open(native_entry) as library:
-        native_sha = digest(library)
-expected_sha = file_digest(Path(native_library))
-if native_sha != expected_sha:
-    raise SystemExit("ERROR: Staged classifier JNI differs from the Release Native library")
-
-
-cli = frozen(stage / "cli")
-if len(cli) != 1:
-    raise SystemExit("Stage must contain exactly one CLI executable")
-inventory.extend(cli)
-inventory.extend(frozen(stage / "lib"))
-roles = ("coordinator", "worker", "standalone") if isolated_candidate else ("coordinator", "worker")
-for role in roles:
-    role_dir = stage / "lib" / role
-    jars = frozen(role_dir)
-    listed = [role_dir / name for name in (role_dir / "classpath.list").read_text().split()]
-    if sorted(listed) != jars or len(set(listed)) != len(listed):
-        raise SystemExit(f"Role classpath differs from its inventory: {role}")
-    inventory.append(role_dir / "classpath.list")
-    inventory.extend(jars)
-    if isolated_candidate:
-        for plugin in sorted((role_dir / "plugins").iterdir()):
-            inventory.extend(frozen(plugin))
-inventory.extend(frozen(stage / "shuffle"))
-# Check each distinct JAR once. Role classpaths can hard-link the same archive.
-checked_jars = set()
-for path in inventory:
-    if path.suffix != ".jar":
-        continue
-    stat = path.stat()
-    identity = (stat.st_dev, stat.st_ino)
-    if identity in checked_jars:
-        continue
-    checked_jars.add(identity)
-    with zipfile.ZipFile(path) as jar:
-        if native_entry in jar.namelist():
-            with jar.open(native_entry) as library:
-                if digest(library) != expected_sha:
-                    raise SystemExit(f"ERROR: Stale canonical Native resource in {path}")
-manifest = stage / "runtime.sha256"
-manifest.write_text("".join(f"{file_digest(path)}  {path.relative_to(stage)}\n" for path in inventory))
-print(expected_sha)
-PY
-)"
+expected_sha="$(python3 deploy/docker/freeze-runtime.py "$stage" "$isolated_candidate" \
+    "$bundle_name" "$native_entry" "$native_library")"
 
 cat <<EOF
 Frozen local runtime staged in: $stage

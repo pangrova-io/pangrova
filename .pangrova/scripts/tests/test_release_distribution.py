@@ -67,6 +67,67 @@ class ReleaseDistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-SNAPSHOT"):
             release.validate_release_version(TAG, VERSION)
 
+    def test_published_roles_require_all_private_connectors_on_every_platform(self):
+        self.assertEqual(release.ISOLATABLE_CONNECTORS, release.release_connector_layout(False, ()))
+        with self.assertRaisesRegex(ValueError, "candidate packaging"):
+            release.release_connector_layout(False, ("iceberg",))
+        docker = (ROOT / "deploy/docker/Dockerfile").read_text()
+        self.assertIn("package-release.py stage-docker-roles --project . --distribution /dist", docker)
+        self.assertNotIn("ISOLATED_CONNECTOR_CANDIDATE", docker)
+        self.assertNotIn("python3 deploy/docker/stage-role-classpaths.py", docker)
+        version = TAG[1:]
+        with patch.object(sys.modules[__name__], "VERSION", version):
+            artifacts = self.aggregate_fixture(release.ISOLATABLE_CONNECTORS, mode="publish")
+            release.collect(artifacts, self.root / "published", TAG, SOURCE, 10, 2, version)
+            for platform_name in release.PLATFORMS:
+                descriptor = self.root / "published" / f"pangrova-{version}-{platform_name}.json"
+                result = json.loads(descriptor.read_text())
+                self.assertEqual(list(release.ISOLATABLE_CONNECTORS), result["isolatedConnectors"])
+                self.assertEqual(result["isolatedConnectors"],
+                                 result["verification"]["isolatedConnectorRolesVerified"])
+            descriptor = next(artifacts.glob("release-dist-*/*.json"))
+            changed = json.loads(descriptor.read_text())
+            changed["isolatedConnectors"].remove("paimon")
+            descriptor.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, "isolated connector selection differs"):
+                release.collect(artifacts, self.root / "invalid", TAG, SOURCE, 10, 2, version)
+
+    def test_runtime_manifest_commits_each_private_jar_in_role_order(self):
+        freeze = importlib.util.spec_from_file_location("freeze_runtime", ROOT / "deploy/docker/freeze-runtime.py")
+        runtime = importlib.util.module_from_spec(freeze)
+        freeze.loader.exec_module(runtime)
+        root = self.root / "stage"
+        entry = native_member("linux-x86_64")
+        raw = self.root / "library.so"
+        raw.write_bytes(b"native")
+        bundle = "runtime.jar"
+        expected = []
+
+        def jar(relative):
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with ZipFile(path, "w") as archive:
+                archive.writestr(entry if path.name == bundle else "provider", raw.read_bytes())
+            expected.append(relative)
+
+        jar("cli/main.jar")
+        jar("lib/" + bundle)
+        for role in release.ROLE_MAINS:
+            parent = "lib/" + role + "/"
+            (root / parent).mkdir()
+            (root / parent / "classpath.list").write_text("host.jar\n")
+            expected.append(parent + "classpath.list")
+            jar(parent + "host.jar")
+            for name in release.ISOLATABLE_CONNECTORS:
+                jar(parent + f"plugins/{name}/pangrova-connector-{name}-1.jar")
+        jar("shuffle/service.jar")
+        self.assertEqual(release.sha256(raw), runtime.freeze(root, True, bundle, entry, raw))
+        self.assertEqual([release.sha256(root / p) + "  " + p for p in expected],
+                         (root / "runtime.sha256").read_text().splitlines())
+        (root / "lib/worker/plugins/paimon/pangrova-connector-paimon-1.jar").unlink()
+        with self.assertRaisesRegex(SystemExit, "invalid runtime jars"):
+            runtime.freeze(root, True, bundle, entry, raw)
+
     def test_explicit_candidate_isolated_layout_uses_canonical_stage_flags(self):
         project = self.root / "project"
         library = self.root / "lib"
@@ -119,7 +180,7 @@ class ReleaseDistributionTest(unittest.TestCase):
                 (f'connector:\n  plugin-directory: "${{PANGROVA_HOME}}/lib/{role}/plugins"\n').encode()))
             self.assertNotIn(str(distribution).encode(), data)
 
-    def test_docker_candidate_stages_all_roles_and_uses_container_configuration(self):
+    def test_docker_stages_all_roles_and_uses_container_configuration(self):
         distribution = self.root / "container candidate"
         shutil.copytree(ROOT / "etc", distribution / "config")
         originals = {role: (distribution / "config" / f"{role}.yml").read_bytes()
@@ -127,13 +188,12 @@ class ReleaseDistributionTest(unittest.TestCase):
         for role in release.ROLE_MAINS:
             (distribution / "lib" / role / "plugins").mkdir(parents=True)
 
-        # The default container config copy is untouched without an explicit
-        # selection; the candidate entry point uses only the canonical stager.
+        # Applying an empty local selection must preserve the source templates.
         release.configure_isolated_connector_roles(distribution, (), configuration="config")
         for role, original in originals.items():
             self.assertEqual(original, (distribution / "config" / f"{role}.yml").read_bytes())
         project = self.root / "project"
-        args = ["package-release.py", "stage-docker-candidate", "--project", str(project),
+        args = ["package-release.py", "stage-docker-roles", "--project", str(project),
                 "--distribution", str(distribution)]
         with patch.object(sys, "argv", args), patch.object(release.subprocess, "run") as stage:
             release.main()
@@ -307,7 +367,7 @@ class ReleaseDistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "packaged role closure"):
             release.validate_distribution(distribution, bundle_name, bundle_sha)
 
-    def aggregate_fixture(self, isolated_connectors=()):
+    def aggregate_fixture(self, isolated_connectors=(), mode="candidate"):
         artifacts = self.root / "artifacts"
         for classifier in release.PLATFORMS:
             directory = artifacts / f"release-dist-{classifier}"
@@ -315,7 +375,7 @@ class ReleaseDistributionTest(unittest.TestCase):
             name = f"pangrova-{TAG[1:]}-{classifier}"
             metadata = {
                 "sourceCommit": SOURCE, "releaseTag": TAG, "mavenVersion": VERSION,
-                "releaseMode": "candidate",
+                "releaseMode": mode,
                 "classifier": classifier, "ciRunId": 10, "ciRunAttempt": 2,
                 "nativeOrigin": "same-run-ci-native" if classifier.startswith("osx-")
                 else "same-source-linux-production-build",
@@ -391,9 +451,12 @@ class ReleaseDistributionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Internal archive provenance mismatch"):
             release.collect(artifacts, self.root / "inner-mismatch", TAG, "d" * 40, 10, 2, VERSION, candidate=True)
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and platform.machine() == "x86_64",
-                         "Compiled archive fixture targets Linux x86_64")
     def test_assemble_compiled_archive_and_load_native_fixture_from_clean_extraction(self):
+        system = {"darwin": "osx", "linux": "linux"}.get(sys.platform)
+        arch = {"arm64": "aarch_64", "aarch64": "aarch_64", "x86_64": "x86_64"}.get(platform.machine())
+        classifier = f"{system}-{arch}"
+        if classifier not in release.PLATFORMS:
+            self.skipTest(f"No release classifier for {sys.platform} {platform.machine()}")
         # This exercises the real packaging entry point, JDK and dynamic loader
         # with tiny compile-time fixtures; it is not a Pangrova SQL workload.
         project = self.root / "project"
@@ -451,10 +514,10 @@ class ReleaseDistributionTest(unittest.TestCase):
         loader.write_text("""package org.pangrova.worker.jni;
 public class NativeLibraryLoader {
     public static void load() throws Exception {
-        var target = java.nio.file.Files.createTempFile("fixture-native", ".so");
+        var target = java.nio.file.Files.createTempFile("fixture-native", "LIB_SUFFIX");
         target.toFile().deleteOnExit();
         try (var input = NativeLibraryLoader.class.getClassLoader().getResourceAsStream(
-                "META-INF/native/linux/x86_64/libpangrova_native.so")) {
+                "NATIVE_ENTRY")) {
             if (input == null) throw new IllegalStateException("Missing fixture Native resource");
             java.nio.file.Files.copy(input, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         }
@@ -466,7 +529,8 @@ public class NativeLibraryLoader {
                 java.util.List.of(role), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
     }
 }
-""")
+""".replace("NATIVE_ENTRY", native_member(classifier))
+                          .replace("LIB_SUFFIX", "." + release.PLATFORMS[classifier][2]))
         sources.append(loader)
 
         # Small compile-time connector stand-ins exercise the packaging probe
@@ -574,10 +638,11 @@ public class ObjectStoreProviders {
         subprocess.run([javac, "-d", classes, *sources], check=True, timeout=60)
         native_dir = self.root / "native"
         native_dir.mkdir()
-        raw = native_dir / "libpangrova_native.so"
+        raw = native_dir / release.native_name(classifier)
         c_source = self.root / "fixture.c"
         c_source.write_text("int pangrova_fixture(void) { return 42; }\n")
-        subprocess.run(["gcc", "-shared", "-fPIC", "-o", raw, c_source], check=True, timeout=60)
+        link_mode = "-dynamiclib" if system == "osx" else "-shared"
+        subprocess.run(["cc", link_mode, "-fPIC", "-o", raw, c_source], check=True, timeout=60)
 
         def jar(path, module, main_classes=(), entries=()):
             with ZipFile(path, "w") as archive:
@@ -591,8 +656,8 @@ public class ObjectStoreProviders {
 
         bundle_dir = self.root / "bundle"
         bundle_dir.mkdir()
-        bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-linux-x86_64.jar"
-        jar(bundle, "fixture.native", entries=[(native_member("linux-x86_64"), raw)])
+        bundle = bundle_dir / f"pangrova-native-bundle-{VERSION}-{classifier}.jar"
+        jar(bundle, "fixture.native", entries=[(native_member(classifier), raw)])
         common = self.root / "common-dependency.jar"
         jar(common, "fixture.common", [role_type, factory_type, inventory_type, storage_type, policy, classloader_factory])
         filesystem_api = self.root / f"pangrova-filesystem-api-{VERSION}.jar"
@@ -650,10 +715,10 @@ public class ObjectStoreProviders {
         output = self.root / "output"
         loads = self.root / "native-loads.txt"
         with patch.dict(os.environ, {"FIXTURE_NATIVE_LOADS": str(loads)}):
-            release.assemble(project, TAG, commit, "linux-x86_64", native_dir, bundle_dir, output, 10, 2,
+            release.assemble(project, TAG, commit, classifier, native_dir, bundle_dir, output, 10, 2,
                              candidate=True)
         self.assertCountEqual(loads.read_text().splitlines(), ["worker", "standalone"])
-        name = f"pangrova-{TAG[1:]}-linux-x86_64"
+        name = f"pangrova-{TAG[1:]}-{classifier}"
         metadata = json.loads((output / (name + ".json")).read_text())
         self.assertEqual({"archiveExtracted": True, "roleEntryPointsLoaded": True, "workerNativeLoaded": True},
                          metadata["verification"])

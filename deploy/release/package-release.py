@@ -350,7 +350,7 @@ def verify_archive(archive, root_name, metadata, run_probes=True, project=None):
             if selected:
                 require_isolated_connector_roles(distribution)
                 if project is None:
-                    fail("Isolated connector candidate replay requires its same-source project")
+                    fail("Installed connector replay requires its same-source project")
             verify_runtime(distribution, selected)
             if selected:
                 subprocess.run(role_replay_command(project, distribution / "lib", selected), check=True)
@@ -369,6 +369,12 @@ def isolated_connector_selection(candidate, connectors):
     if selected and not candidate:
         fail("Explicit isolated connector layout requires candidate packaging")
     return selected
+
+
+def release_connector_layout(candidate, connectors):
+    # Manual qualification may select a subset. Published archives and images always carry every provider.
+    selected = isolated_connector_selection(candidate, connectors)
+    return selected if candidate else ISOLATABLE_CONNECTORS
 
 
 def role_stage_command(project, library, isolated_connectors):
@@ -395,7 +401,7 @@ def isolated_connector_template(role):
     # The role launcher exports its existing PANGROVA_HOME. The existing YAML
     # resolver then finds this role's own installed private plugin directory
     # at its extracted location, not a path on the packaging runner.
-    return (f'\n# Explicit isolated connector candidate\nconnector:\n'
+    return (f'\n# Role-local connector installation\nconnector:\n'
             f'  plugin-directory: "${{PANGROVA_HOME}}/lib/{role}/plugins"\n').encode("utf-8")
 
 
@@ -408,7 +414,7 @@ def configure_isolated_connector_roles(distribution, connectors, configuration="
         # These are trusted, copied release templates. Refuse a second root
         # connector configuration rather than overriding a future source setting.
         if re.search(rb'(?m)^["\']?connector(?:\.plugin-directory)?["\']?[ \t]*:', data):
-            fail(f"Isolated candidate already configures connector in {path.name}")
+            fail(f"Role already configures connector in {path.name}")
         path.write_bytes(data + (b"" if data.endswith(b"\n") else b"\n") + isolated_connector_template(role))
     require_isolated_connector_roles(distribution, configuration)
 
@@ -428,31 +434,28 @@ def write_isolated_connector_instructions(distribution, connectors):
     if not connectors:
         return
     lines = [
-        "# Isolated connector qualification candidate",
+        "# Role-local connector installation",
         "",
         "Selected private connectors: " + ", ".join(connectors) + ".",
         "",
-        "This candidate retains the flat regression inventory, but each role uses its own",
+        "The flat inventory supports regression tests. Each server role uses its own",
         "private provider installation. The copied role YAML templates already select",
         "their installed directories relative to PANGROVA_HOME exported by the launcher.",
         "If you supply your own --config, set connector.plugin-directory to the",
-        "absolute extracted path for that role instead:",
+        "absolute extracted path for that role.",
         "",
     ]
     for role in ROLE_MAINS:
         lines.append(f"- {role}: <distribution>/lib/{role}/plugins")
     lines.extend([
         "",
-        "Do not put the selected provider JARs back on the role classpath. Other bundled",
-        "connectors are unchanged. The candidate does not switch the default release layout.",
+        "Keep the selected provider JARs out of the role classpath.",
     ])
     (distribution / "ISOLATED-CONNECTORS.md").write_text("\n".join(lines) + "\n")
 
 
-def stage_docker_candidate(project, distribution):
-    # The explicit container candidate uses the same strict role stager and
-    # copied YAML templates as the extracted archive, with Docker's config path.
-    selected = isolated_connector_selection(True, ISOLATABLE_CONNECTORS)
+def stage_docker_roles(project, distribution):
+    selected = release_connector_layout(False, ())
     subprocess.run(role_stage_command(project, distribution / "lib", selected), check=True)
     configure_isolated_connector_roles(distribution, selected, configuration="config")
     write_isolated_connector_instructions(distribution, selected)
@@ -460,7 +463,7 @@ def stage_docker_candidate(project, distribution):
 
 def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, run_id, run_attempt,
              candidate=False, isolated_connectors=()):
-    isolated_connectors = isolated_connector_selection(candidate, isolated_connectors)
+    isolated_connectors = release_connector_layout(candidate, isolated_connectors)
     epoch = source_identity(project, source)
     maven_version = version(project)
     release_version = validate_release_version(tag, maven_version, candidate)
@@ -512,7 +515,7 @@ def assemble(project, tag, source, classifier, native_dir, bundle_dir, output, r
 
 def collect(artifact_root, output, tag, source, run_id, run_attempt, maven_version,
             candidate=False, isolated_connectors=()):
-    isolated_connectors = isolated_connector_selection(candidate, isolated_connectors)
+    isolated_connectors = release_connector_layout(candidate, isolated_connectors)
     release_version = validate_release_version(tag, maven_version, candidate)
     empty_output(output)
     expected_dirs = {f"release-dist-{platform}" for platform in PLATFORMS}
@@ -577,7 +580,7 @@ def main():
     preflight.add_argument("--project", type=Path, required=True)
     preflight.add_argument("--tag", required=True)
     preflight.add_argument("--candidate", action="store_true")
-    docker = commands.add_parser("stage-docker-candidate")
+    docker = commands.add_parser("stage-docker-roles")
     docker.add_argument("--project", type=Path, required=True)
     docker.add_argument("--distribution", type=Path, required=True)
     assembly = commands.add_parser("assemble")
@@ -607,8 +610,8 @@ def main():
     if args.command == "version-check":
         validate_release_version(args.tag, version(project), args.candidate)
         return
-    if args.command == "stage-docker-candidate":
-        stage_docker_candidate(project, args.distribution.resolve())
+    if args.command == "stage-docker-roles":
+        stage_docker_roles(project, args.distribution.resolve())
         return
     if args.run_id <= 0 or args.run_attempt <= 0:
         parser.error("Run ID and attempt must be positive")

@@ -38,11 +38,8 @@ while IFS= read -r -d '' destination; do
     cp "$bundle" "$destination.qualification"
     mv "$destination.qualification" "$destination"
 done < <(find "$stage/lib" -name "$name" -type f -print0)
-(
-  cd "$stage"
-  sha256sum -- cli/*.jar lib/*.jar lib/coordinator/classpath.list lib/coordinator/*.jar \
-    lib/worker/classpath.list lib/worker/*.jar shuffle/*.jar > runtime.sha256
-)
+python3 deploy/docker/freeze-runtime.py "$stage" true "$name" \
+  META-INF/native/linux/x86_64/libpangrova_native.so "$linked/libpangrova_native.so"
 run_identity=()
 if [[ -n "${GITHUB_ENV:-}" ]]; then
   printf 'PANGROVA_LINKED_STAGE=%s\n' "$stage" >> "$GITHUB_ENV"
@@ -57,6 +54,7 @@ for suite in IndependentOssMaterializedDatasetE2ETest IndependentLanceOrdinaryPu
     -pl pangrova-testing/pangrova-testing-integration-tests \
     "${run_identity[@]}" -Dpangrova.e2e.excludedGroups=none \
     -Dtest="$suite" -DfailIfNoTests=true -Dsurefire.failIfNoSpecifiedTests=true \
+    -Dpangrova.e2e.local.isolated-connector-candidate=true \
     -Dpangrova.e2e.local.lib-dir="$stage/lib" \
     -Dpangrova.e2e.local.native-lib="$linked/libpangrova_native.so" \
     -Dpangrova.e2e.local.jar-manifest="$stage/runtime.sha256" test
