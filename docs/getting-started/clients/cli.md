@@ -28,13 +28,13 @@ trusted, isolated development instance using the NOOP authenticator:
 
 ```bash
 bin/pangrova-cli.sh --host localhost --port 8080
+```
 
 `--help` (or `-h`) prints the accepted connection options and exits without connecting.
 
 Basic authentication accepts `--user` with either `--password` or `--password-env <NAME>`; the environment form keeps the secret out of the process argument list, which other local processes can read. The two password sources are mutually exclusive.
 
 Exit status: `0` on success or `--help`, `2` for an invalid invocation, and `1` for any other failure. Failures print a single `error: <reason>` line on standard error instead of a stack trace.
-```
 
 For a credential-bearing connection, use the service's real authentication
 method and TLS options below. Do not disable authentication or endpoint
@@ -74,6 +74,10 @@ verification to connect a client.
 | `--result-tls-certificate-chain <path>` / `--result-tls-private-key <path>` | — | PEM client certificate and key for result-channel mutual TLS; both and explicit result trust roots are required |
 | `--query-diagnostics-action <history/profile>` | — | Observe one exact query without recovering its receipt |
 | `--query-profile-source <current/history>` | — | Required for profile only; select actual current Coordinator or durable history |
+| `--media-action describe` / `--media-action read` | — | Resolve a versioned Blob or read a pinned byte range |
+| `--media-catalog`, `--media-schema`, `--media-table`, `--media-column` | — | Exact published cell coordinates |
+| `--media-version`, `--media-row-id` | — | Positive version and nonnegative stable row ID |
+| `--media-manifest`, `--media-offset`, `--media-length`, `--media-output` | — | Required for reads. Use the descriptor digest, zero-based byte offset, positive byte count and a new output path. |
 | `--dataset-action history-source` / `--dataset-stream <name>` | — | Discover the original commit execution ID of a retained stream |
 | `--dataset-action history-enroll` / `--dataset-history-request <path>` | — | Enroll or reopen one exact retained Dataset version |
 | `--dataset-action history-export` / `--dataset-checkpoint <token>` | — | Export one complete retained stage. Supply the same request file and a new `--dataset-output`. Omit the checkpoint for the first stage. |
@@ -301,6 +305,34 @@ file with an unconfirmed receipt); reconcile the original query rather
 than requesting its result again. An observed successful operation with
 no result set reports NO_RESULT and creates no output. Empty tabular
 results still produce a valid Arrow schema.
+
+### Read a versioned media range
+
+Use a stable row ID from a [managed Blob table](../connectors/lance.md#managed-blob-v2-on-s3).
+The descriptor request returns `absent`, `sizeBytes` and `manifestSha256`. An absent
+value means SQL NULL. An empty value has size zero. Only a present value with
+enough bytes can satisfy a read.
+
+```bash
+cell=(--media-catalog lake_lance --media-schema sales --media-table assets
+      --media-column payload --media-version 5 --media-row-id 4)
+bin/pangrova-cli.sh "${cell[@]}" --media-action describe
+```
+
+Set `MANIFEST` to the returned SHA-256 digest. For a value of at least 70,017
+bytes, read 70,000 bytes starting at offset 17. Supply the same connection,
+authentication and Flight options for both commands.
+
+```bash
+bin/pangrova-cli.sh "${cell[@]}" --media-action read --media-manifest "$MANIFEST" \
+  --media-offset 17 --media-length 70000 --media-output clip.bin
+```
+
+The CLI verifies the manifest before fetching data and checks each window
+of up to 65,536 bytes against the same descriptor. Each query has its own
+`--query-timeout`. The CLI publishes a private file only after the whole range
+has been written. It refuses an existing output path. The JSON receipt includes
+the range length in `bytes` and the output digest in `sha256`.
 
 ### Authorized FILE observations
 

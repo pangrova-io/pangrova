@@ -441,7 +441,7 @@ public final class CatalogMetadataClient {
         return parts.stream().map(CatalogMetadataClient::identifier).collect(Collectors.joining("."));
     }
 
-    private static String identifier(String value) {
+    static String identifier(String value) {
         if (value == null || value.isEmpty() || value.codePoints().anyMatch(point -> Character.isISOControl(point)
                 || point >= Character.MIN_SURROGATE && point <= Character.MAX_SURROGATE)) {
             throw new IllegalArgumentException("Metadata identifier requires exact nonempty logical text");
@@ -450,8 +450,13 @@ public final class CatalogMetadataClient {
     }
 
     private <T> CatalogMetadataCursor<T> open(CatalogMetadataPlan<T> plan, QueryObservation observation) {
+        return open(plan, observation, Map.of());
+    }
+
+    <T> CatalogMetadataCursor<T> open(CatalogMetadataPlan<T> plan, QueryObservation observation,
+            Map<String, String> session) {
         observation.checkActive();
-        QueryExecution query = client.beginQuery(plan.sql(), Map.of());
+        QueryExecution query = client.beginQuery(plan.sql(), session);
         ResultCursor result = null;
         boolean failedTerminal = false;
         try {

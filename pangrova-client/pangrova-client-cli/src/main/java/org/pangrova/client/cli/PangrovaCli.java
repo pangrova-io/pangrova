@@ -97,6 +97,9 @@ public final class PangrovaCli {
         out.println("Server discovery: --server-action info");
         out.println("Catalog metadata: --catalog-action list|schemas|tables --catalog-name --schema-name");
         out.println("Batch: --file --parameters-file --output --execution-receipt");
+        out.println("Media: --media-action describe|read --media-catalog NAME --media-schema NAME");
+        out.println("  --media-table NAME --media-column NAME --media-version N --media-row-id N");
+        out.println("  read --media-manifest SHA256 --media-offset N --media-length N --media-output FILE");
         out.println("History: --dataset-action history-source --dataset-stream NAME");
         out.println("  history-enroll|history-export --dataset-history-request FILE");
         out.println("  history-export --dataset-output FILE [--dataset-checkpoint TOKEN]");
@@ -125,6 +128,14 @@ public final class PangrovaCli {
         }
         if (parsed.execution instanceof StageRun stage) {
             runStageCommand(parsed, stage.command(), out);
+            return;
+        }
+        if (parsed.execution instanceof MediaRun media) {
+            try (var client = createClient(parsed)) {
+                writeReceipt(media.command().execute(client, parsed.queryTimeout), "Media", out);
+            } catch (IOException failure) {
+                throw new java.io.UncheckedIOException("Media export failed", failure);
+            }
             return;
         }
         if (parsed.execution instanceof HistoryRun history) {
@@ -377,6 +388,8 @@ public final class PangrovaCli {
             }
             return new ServerInfoRun();
         }
+        var media = MediaCommand.parse(params);
+        if (media != null) return new MediaRun(media);
         var job = QueryJobCommand.parse(params, defaults);
         if (job != null) return new QueryJobRun(job);
         var file = FileOperationCommand.parse(params);
@@ -590,6 +603,7 @@ public final class PangrovaCli {
         allowed.addAll(LineageCommand.OPTIONS);
         allowed.addAll(StageImportCommand.OPTIONS);
         allowed.addAll(DatasetMetadataCommand.OPTIONS);
+        allowed.addAll(MediaCommand.OPTIONS);
         allowed.addAll(DatasetHistoryCommand.OPTIONS);
         allowed.addAll(DatasetExportCommand.OPTIONS);
         allowed.addAll(QueryDiagnosticsCommand.OPTIONS);
@@ -676,7 +690,7 @@ public final class PangrovaCli {
 
     /** Each invocation owns exactly one execution mode. */
     sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
-            DatasetRun, DatasetExportRun, HistoryRun, DiagnosticsRun, LineageRun, CatalogRun, ServerInfoRun {}
+            DatasetRun, DatasetExportRun, HistoryRun, MediaRun, DiagnosticsRun, LineageRun, CatalogRun, ServerInfoRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -703,6 +717,8 @@ public final class PangrovaCli {
             java.util.Objects.requireNonNull(invocation, "FILE command");
         }
     }
+
+    record MediaRun(MediaCommand command) implements CliRun {}
 
     record HistoryRun(DatasetHistoryCommand command) implements CliRun {}
 

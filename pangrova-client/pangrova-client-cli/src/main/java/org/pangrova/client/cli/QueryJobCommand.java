@@ -248,7 +248,7 @@ sealed interface QueryJobCommand {
         private Map<String, Object> consumeStream(PangrovaRestClient client, LocalReceiptStore store,
                 QueryJobReceipt.Evidence evidence, QueryExecution query, QueryObservation observation,
                 QueryStatusResponse ready) throws IOException {
-            try (var file = new ArrowResultFile(output)) {
+            try (var file = new PrivateResultFile(output)) {
                 var claimed = evidence.claim(output, file.draftPath());
                 observation.checkActive();
                 store.persist(claimed.encode());

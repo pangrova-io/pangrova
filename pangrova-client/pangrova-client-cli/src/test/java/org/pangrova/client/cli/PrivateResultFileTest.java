@@ -20,13 +20,13 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-class ArrowResultFileTest {
+class PrivateResultFileTest {
     @Test
     void forcedOutputDigestAndNoReplacePublicationAreExact(@TempDir Path directory) throws Exception {
         Path output = directory.resolve("result.arrow");
         byte[] bytes = "ordinary result output".getBytes(StandardCharsets.UTF_8);
         Path draft;
-        try (var writer = new ArrowResultFile(output)) {
+        try (var writer = new PrivateResultFile(output)) {
             draft = writer.draftPath();
             ByteBuffer source = ByteBuffer.wrap(bytes);
             while (source.hasRemaining()) writer.write(source);
@@ -45,7 +45,7 @@ class ArrowResultFileTest {
     void aNewLocalNameAppearingBeforePublicationIsNeverReplaced(@TempDir Path directory) throws Exception {
         Path output = directory.resolve("result.arrow");
         Path draft;
-        try (var writer = new ArrowResultFile(output)) {
+        try (var writer = new PrivateResultFile(output)) {
             draft = writer.draftPath();
             var source = ByteBuffer.wrap("prepared output".getBytes(StandardCharsets.UTF_8));
             while (source.hasRemaining()) writer.write(source);

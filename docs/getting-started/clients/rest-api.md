@@ -772,6 +772,33 @@ authorized observations, not a frozen cross-page snapshot or access grants;
 progress may legitimately advance between page reads. A verified source is
 not a published job, and the response never authorizes reading media bytes.
 
+## Java SDK versioned Blob reads
+
+Use an open `PangrovaRestClient` with the required result transport credentials.
+The last two coordinates are the exact table version and stable row ID.
+Resolution uses the catalog's `read_blob` procedure and fetches only a descriptor.
+
+```java
+var value = client.mediaRef("lake_lance", "sales", "assets", "payload", 5, 4,
+        java.util.Map.of(), java.time.Duration.ofSeconds(30));
+if (value.isPresent() && value.get().size() >= 3) {
+    var media = value.get();
+    byte[] selected = media.readAt(1, 2);
+    try (var channel = media.open()) {
+        channel.position(media.size() - 3);
+        var tail = java.nio.ByteBuffer.allocate(3);
+        while (tail.hasRemaining() && channel.read(tail) != -1) {}
+    }
+}
+```
+
+An empty optional denotes SQL NULL. A present empty Blob reports zero bytes.
+Each range checks the manifest SHA-256 and size. Offsets start at zero.
+A single `readAt` accepts up to 65,536 bytes. Each channel has an independent
+position, borrows the same client and fetches at most one window per read.
+Session properties are captured at resolution. The timeout applies separately
+to each descriptor or range query. See [managed Blob storage](../connectors/lance.md#managed-blob-v2-on-s3).
+
 ## Java SDK streaming FILE reads
 
 Close each FILE scope after use. Closing its owning REST client seals new

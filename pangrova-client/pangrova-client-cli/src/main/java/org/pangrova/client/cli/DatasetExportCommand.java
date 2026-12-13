@@ -64,7 +64,7 @@ record DatasetExportCommand(DatasetVersionId id, Path output, Long start, Long s
             range = new DatasetRangeRequest(status, start, stop, columns.isEmpty() ? status.columns() : columns);
         }
         List<String> projection = range == null ? status.columns() : range.columns();
-        try (var file = new ArrowResultFile(output)) {
+        try (var file = new PrivateResultFile(output)) {
             long rows = range == null ? datasets.exportSnapshotArrowIpc(status, file, timeout)
                     : datasets.exportLogicalRangeArrowIpc(range, file, timeout);
             var integrity = file.seal();

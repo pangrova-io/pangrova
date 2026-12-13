@@ -126,7 +126,9 @@ if (value.isPresent() && value.get().size() >= 3) {
 ```
 
 Offsets start at zero. Each read accesses up to 65,536 bytes and verifies
-the size and manifest identity. Use independent read-only channels for
+the size and manifest identity. The driver captures session properties at
+resolution and shares the [HTTP window reader](./rest-api.md#java-sdk-versioned-blob-reads)
+with a 30-minute observation budget per query. Use independent read-only channels for
 separate positions. Keep the connection open until all reads finish.
 See [managed Blob storage](../connectors/lance.md#managed-blob-v2-on-s3)
 for the required table properties and permissions.

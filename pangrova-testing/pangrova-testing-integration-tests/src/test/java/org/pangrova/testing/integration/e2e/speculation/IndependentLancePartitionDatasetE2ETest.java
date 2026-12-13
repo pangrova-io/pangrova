@@ -231,11 +231,11 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 4);
                 requireKeys(processes, "", 101L, 205L, 303L, 404L);
                 requireBlobWindows(processes, db, java.util.HexFormat.of().parseHex(packed));
-                String python = System.getProperty("pangrova.e2e.media.python");
-                if (python != null) processes.verifyInstalledMediaClient(java.nio.file.Path.of(python));
                 requireKeys(processes, " FOR VERSION AS OF 1", 101L);
                 requireBlobCopy(processes, db, insert, java.util.HexFormat.of().parseHex(packed));
-                requireJdbcMedia(processes, java.util.HexFormat.of().parseHex(packed));
+                var original = java.util.HexFormat.of().parseHex(packed);
+                String jdbcManifest = requireJdbcMedia(processes, original);
+                ClientMediaWindows.verify(processes, db, CATALOG, oracle, original, jdbcManifest);
                 try (var s3 = client(endpoint)) {
                     PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
                 }
@@ -323,7 +323,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void requireJdbcMedia(IndependentLocalProcesses processes, byte[] original) throws Exception {
+    private static String requireJdbcMedia(IndependentLocalProcesses processes, byte[] original) throws Exception {
         try (var connection = processes.openJdbc()) {
             var client = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
             assertThat(client.mediaRef(CATALOG, "default", "records", "payload", 3, 2)).isEmpty();
@@ -358,6 +358,7 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
             assertThat(actual).isEqualTo(org.pangrova.common.crypto.Sha256Digests.sha256Hex(expected));
             org.slf4j.LoggerFactory.getLogger(IndependentLancePartitionDatasetE2ETest.class)
                     .info("Lance JDBC manifest={} media={}", ref.manifestSha256(), actual);
+            return ref.manifestSha256();
         }
     }
 

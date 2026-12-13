@@ -12,8 +12,8 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.UUID;
 
-/** Private one-pass Arrow result output; publishes only a forced, complete file without replacing another name. */
-final class ArrowResultFile implements WritableByteChannel {
+/** Private one-pass result output; publishes only a forced, complete file without replacing another name. */
+final class PrivateResultFile implements WritableByteChannel {
     private final Path output;
     private final Path draft;
     private final FileChannel channel;
@@ -21,7 +21,7 @@ final class ArrowResultFile implements WritableByteChannel {
     private long bytes;
     private boolean sealed;
 
-    ArrowResultFile(Path output) throws IOException {
+    PrivateResultFile(Path output) throws IOException {
         this.output = LocalReceiptStore.absoluteFile(output);
         Path directory = LocalReceiptStore.parent(this.output);
         if (LocalReceiptStore.exists(this.output)) throw new IOException("Query result output must be a new file");
@@ -64,7 +64,7 @@ final class ArrowResultFile implements WritableByteChannel {
 
     Integrity seal() throws IOException {
         channel.force(true);
-        if (bytes <= 0 || channel.size() != bytes) throw new IOException("Incomplete Arrow result output");
+        if (bytes <= 0 || channel.size() != bytes) throw new IOException("Incomplete result output");
         channel.close();
         String sha256 = HexFormat.of().formatHex(digest.digest());
         sealed = true;
@@ -72,7 +72,7 @@ final class ArrowResultFile implements WritableByteChannel {
     }
 
     void publish() throws IOException {
-        if (!sealed) throw new IOException("Arrow result must be sealed before publication");
+        if (!sealed) throw new IOException("result must be sealed before publication");
         // The complete private inode is already forced. Hard-link creation is atomic and never replaces a name.
         Files.createLink(output, draft);
         LocalReceiptStore.requirePrivate(output);

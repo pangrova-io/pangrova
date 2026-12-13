@@ -43,7 +43,7 @@ sealed interface DatasetHistoryCommand {
     record Export(Enrollment enrollment, Path output, Optional<DatasetPhysicalCheckpoint> start)
             implements DatasetHistoryCommand {
         @Override public Receipt execute(DatasetClient client, Duration timeout) throws IOException {
-            try (var file = new ArrowResultFile(output)) {
+            try (var file = new PrivateResultFile(output)) {
                 var history = enrollment.execute(client, timeout);
                 var candidate = client.exportHistoryStageArrowIpc(history, start, file, timeout);
                 var next = client.nextHistoryStage(history, candidate.checkpoint(), timeout);

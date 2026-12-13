@@ -44,7 +44,14 @@ class ManagedMedia(unittest.TestCase):
                 while page := stream.read(65536):
                     digest.update(page)
                 self.assertEqual(digest.digest(), hashlib.sha256(expected).digest())
-            print("Lance Python manifest=" + ref.manifest_sha256 + " media=" + digest.hexdigest(),
+            copied = resolve(5, 4)
+            self.assertEqual(copied.size, len(expected) - 29)
+            copied_digest = hashlib.sha256()
+            with copied.open() as stream:
+                while page := stream.read(65536):
+                    copied_digest.update(page)
+            self.assertEqual(copied_digest.digest(), hashlib.sha256(expected[17:-12]).digest())
+            print("Lance Python manifest=" + copied.manifest_sha256 + " media=" + copied_digest.hexdigest(),
                   "python=" + sys.version.split()[0])
 
 

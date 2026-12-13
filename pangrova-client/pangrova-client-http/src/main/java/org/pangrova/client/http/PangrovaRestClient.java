@@ -164,6 +164,12 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
         return postNonIdempotent("/v1/query/submit", request, SubmitQueryResponse.class, selection, idempotencyKey);
     }
 
+    /** Resolve a versioned Blob by stable row id. The observation budget applies to each window. */
+    public Optional<MediaRef> mediaRef(String catalog, String schema, String table, String column,
+            long version, long rowId, Map<String, String> session, Duration timeout) {
+        return MediaRef.resolve(this, catalog, schema, table, column, version, rowId, session, timeout);
+    }
+
     /** Native connector-neutral catalog metadata through this client's existing query/result owner. */
     public CatalogMetadataClient catalogMetadata() {
         return new CatalogMetadataClient(this);
