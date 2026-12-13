@@ -41,31 +41,45 @@ public final class NativeDatasetReadPlanCodec {
     private static final int MAX_PROJECTION = 256;
     private static final int MAX_COLUMN_BYTES = 8192;
 
+    private enum Mode { ORDINARY, OSS_BLOB, OSS_SELECTED }
+
     private NativeDatasetReadPlanCodec() {}
 
     /** The Worker receives one accepted manifest only; physical requirements come from the SDK. */
     public static AcceptedSourceSnapshot requireRequest(DatasetPlanPartitionReadRequest request) {
-        return requireRequest(request, false);
+        return requireRequest(request, Mode.ORDINARY);
     }
 
     /** Only the private original OSS Blob manifest planning owner uses this branch. */
     @org.pangrova.common.api.annotation.Internal
     public static AcceptedSourceSnapshot requireQualifiedOssBlobRequest(DatasetPlanPartitionReadRequest request) {
-        return requireRequest(request, true);
+        return requireRequest(request, Mode.OSS_BLOB);
+    }
+
+    /** Validation for independently admitted OSS partition metadata, never a Blob field projection. */
+    @org.pangrova.common.api.annotation.Internal
+    public static AcceptedSourceSnapshot requireQualifiedOssSelectedRequest(DatasetPlanPartitionReadRequest request) {
+        return requireRequest(request, Mode.OSS_SELECTED);
     }
 
     private static AcceptedSourceSnapshot requireRequest(
-            DatasetPlanPartitionReadRequest request, boolean qualifiedOss) {
+            DatasetPlanPartitionReadRequest request, Mode mode) {
         if (!request.getUnknownFields().asMap().isEmpty() || !request.hasManifestPartition()
                 || request.getDeadlineEpochMs() <= 0 || request.getMetadataBudgetBytes() <= 0
                 || request.getMetadataBudgetBytes() > MAX_METADATA_BYTES) {
             throw new IllegalArgumentException("Invalid bounded retained partition planning request");
         }
-        if (request.hasOriginalOssSelectedOwner() || qualifiedOss != request.hasOriginalOssBlobOwner()
-                || (qualifiedOss && !request.hasBlobFieldId())) {
-            throw new IllegalArgumentException("Original OSS metadata read requires its exact Blob read owner");
+        if ((mode == Mode.OSS_SELECTED) != request.hasOriginalOssSelectedOwner()
+                || (mode == Mode.OSS_BLOB) != request.hasOriginalOssBlobOwner()
+                || (mode == Mode.OSS_BLOB && !request.hasBlobFieldId())
+                || (mode == Mode.OSS_SELECTED && (request.hasBlobFieldId()
+                        || request.getSecurity().getPrincipal().isBlank()))) {
+            throw new IllegalArgumentException("Original OSS metadata requires its exact independent read owner");
         }
-        if (qualifiedOss) {
+        if (mode == Mode.OSS_SELECTED) {
+            LanceOssSelectedReadQualification.requireOriginalOwner(request.getOriginalOssSelectedOwner());
+        }
+        if (mode == Mode.OSS_BLOB) {
             var owner = request.getOriginalOssBlobOwner();
             if (!owner.getUnknownFields().asMap().isEmpty() || owner.getExecutionId().isBlank()
                     || owner.getControlEpoch() <= 0 || !owner.hasExecutionOwner()
@@ -89,7 +103,7 @@ public final class NativeDatasetReadPlanCodec {
         var source = SourceSnapshotCodec.decode(partition.getAcceptedSnapshot(), request.getCatalog());
         var original = NativeDatasetReadReceiptCodec.decodeOriginalSelection(partition);
         if (!request.getSecurity().getTenantId().equals(source.tenant())
-                || !source.datasetUri().startsWith(qualifiedOss ? "oss://" : "s3://") || !original.objects().isEmpty()
+                || !source.datasetUri().startsWith(mode == Mode.ORDINARY ? "s3://" : "oss://") || !original.objects().isEmpty()
                 || partition.getExactReadReceipts().getPhysicalProjectionCount() != 0
                 || source.manifestSize() > request.getMetadataBudgetBytes()) {
             throw new IllegalArgumentException("Read plan requires its exact original manifest-only selection");
@@ -454,6 +468,16 @@ public final class NativeDatasetReadPlanCodec {
         return requirements(source, result);
     }
 
+    /** Confirm the returned official requirements preserve the exact owned OSS partition and projection. */
+    @org.pangrova.common.api.annotation.Internal
+    public static Requirements decodeQualifiedOssSelected(DatasetPlanPartitionReadRequest request,
+            RuntimeCommandResponse response) {
+        var source = requireQualifiedOssSelectedRequest(request);
+        var result = joinedResult(request, response);
+        if (result.hasBlobField()) throw new IllegalArgumentException("Unexpected Blob field in selected partition");
+        return requirements(source, result);
+    }
+
     /** The joined semantic identity and carrier set belong to this one frozen manifest and field. */
     public static final class BlobFieldAdmission {
         private final ScanPartitionDetail manifest;
@@ -494,7 +518,7 @@ public final class NativeDatasetReadPlanCodec {
     private static BlobFieldAdmission decodeBlobField(DatasetPlanPartitionReadRequest request,
             RuntimeCommandResponse response, boolean qualifiedOss) {
         if (!request.hasBlobFieldId()) throw new IllegalArgumentException("Expected a retained media field selector");
-        var source = requireRequest(request, qualifiedOss);
+        var source = requireRequest(request, qualifiedOss ? Mode.OSS_BLOB : Mode.ORDINARY);
         var result = joinedResult(request, response);
         var field = result.getBlobField();
         if (!result.hasBlobField() || !field.getUnknownFields().asMap().isEmpty() || !field.hasFieldId()

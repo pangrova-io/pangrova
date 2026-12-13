@@ -955,7 +955,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             AcceptedSourceSnapshot snapshot, ScanPartitionDetail partition, int rowOffset, long stableRowId,
             int fieldId, WorkerInfo qualifiedWorker) {
         return openRetainedBlobCell(session, key, pin, snapshot, partition, rowOffset, stableRowId,
-                fieldId, "", Optional.of(currentOssBlobWorker(qualifiedWorker)));
+                fieldId, "", Optional.of(currentOriginalReadWorker(qualifiedWorker)));
     }
 
     private BlobCell openRetainedBlobCell(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
@@ -987,7 +987,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var planField = fieldBuilder.build();
             if (oss) NativeDatasetReadPlanCodec.requireQualifiedOssBlobRequest(planField);
             else NativeDatasetReadPlanCodec.requireRequest(planField);
-            var target = originalOssWorker.map(worker -> workerEndpoint(currentOssBlobWorker(worker)))
+            var target = originalOssWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
                     .orElseGet(this::endpoint);
             var fieldResponse = client.call(target, command(
                     RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, planField),
@@ -1008,7 +1008,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             if (oss) NativeLanceBlobCodec.requireQualifiedOssRequest(request);
             else NativeLanceBlobCodec.requireRequest(request);
             // Keep exactly the originally enrolled process throughout manifest and descriptor reads.
-            originalOssWorker.ifPresent(this::currentOssBlobWorker);
+            originalOssWorker.ifPresent(this::currentOriginalReadWorker);
             var response = client.call(oss ? target : endpoint(),
                     command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_PLAN, request), context.deadline());
             var plan = response.getPayload().unpack(LanceBlobPlanResult.class);
@@ -1017,7 +1017,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             // Hydration independently reselects the same durable immutable payload. The
             // descriptor is not a license to fetch the latest object at that path.
             if (!plan.getIsNull()) NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan, exact);
-            originalOssWorker.ifPresent(this::currentOssBlobWorker);
+            originalOssWorker.ifPresent(this::currentOriginalReadWorker);
             return new BlobCell(key, pin, snapshot, selection, plan, context.security(), query.queryId(),
                     originalOssWorker);
         } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
@@ -1027,12 +1027,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     WorkerInfo currentOriginalOssBlobReadWorker() {
         var release = Objects.requireNonNull(originalOssBlobReader.get()).orElseThrow();
-        var current = currentOssBlobWorker(release.worker());
+        var current = currentOriginalReadWorker(release.worker());
         release.qualification().requireInventory(current.capabilityInventory());
         return current;
     }
 
-    private WorkerInfo currentOssBlobWorker(WorkerInfo original) {
+    private WorkerInfo currentOriginalReadWorker(WorkerInfo original) {
         if (original.workerExecutionIdentity() == null) {
             throw new NativeDatasetWorkerUnavailableException();
         }
@@ -1133,6 +1133,123 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
     }
 
+    /** Discover immutable partitions after the original Dataset hold, on the same qualified Worker. */
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.connector.api.metadata.NativeDatasetScanPage scanQualifiedOssSelectedPartitions(
+            ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
+            OptionalLong after, int pageSize, SplitPlanningBudget budget,
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualification, WorkerInfo plannedWorker) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var worker = currentOriginalReadWorker(plannedWorker);
+        if (!qualification.supports(snapshot, catalogBinding(), worker.workerExecutionIdentity(),
+                worker.capabilityInventory())) {
+            throw new IllegalStateException("Worker lacks the independent OSS Dataset partition qualification");
+        }
+        try (var operation = query.enterOperation()) {
+            var context = selectedOssReadOwner(session, key, pin, snapshot);
+            return scanOriginalOssSelectedManifest(snapshot, after, pageSize, budget, query.queryId(), context, worker);
+        }
+    }
+
+    /** Resolve the page projection on the same original manifest Worker before hydrating its exact receipts. */
+    @org.pangrova.common.api.annotation.Internal
+    public ScanPartitionDetail planQualifiedOssSelectedPartition(ConnectorSession session, SourceTableKey key,
+            SnapshotPinOwner pin, ScanPartitionDetail partition, AcceptedSourceSnapshot snapshot,
+            List<String> projection, ReadPlanningLimits limits,
+            org.pangrova.protocol.catalog.LanceOssSelectedReadQualification qualification, WorkerInfo plannedWorker) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var worker = currentOriginalReadWorker(plannedWorker);
+        var binding = catalogBinding();
+        if (!qualification.supports(snapshot, binding, worker.workerExecutionIdentity(), worker.capabilityInventory())) {
+            throw new IllegalStateException("Worker lacks the independent OSS Dataset partition qualification");
+        }
+        try (var operation = query.enterOperation()) {
+            var context = selectedOssReadOwner(session, key, pin, snapshot);
+            long deadline = Math.min(limits.deadlineEpochMs(), context.deadline());
+            var bounded = new ReadPlanningLimits(deadline, limits.metadataBytes());
+            bounded.requireCurrent();
+            var manifestOnly = new Requirements(SourceRetentionIdentity.from(snapshot), partition.getPartitionId(),
+                    partition.getPhysicalRows(), List.of());
+            var original = hydratePartitionReadReceipts(session, partition, snapshot, manifestOnly);
+            var request = DatasetPlanPartitionReadRequest.newBuilder().setCatalog(binding)
+                    .setSecurity(context.security()).setManifestPartition(original).addAllPhysicalProjection(projection)
+                    .setDeadlineEpochMs(deadline).setMetadataBudgetBytes(bounded.metadataBytes())
+                    .setOriginalOssSelectedOwner(selectedOssOwner(query.queryId(), context, worker)).build();
+            NativeDatasetReadPlanCodec.requireQualifiedOssSelectedRequest(request);
+            var endpoint = workerEndpoint(currentOriginalReadWorker(worker));
+            var response = client.call(endpoint,
+                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ, request), deadline);
+            var selected = NativeDatasetReadPlanCodec.decodeQualifiedOssSelected(request, response);
+            bounded.requireCurrent();
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            var hydrated = hydratePartitionReadReceipts(session, partition, snapshot, selected);
+            NativeDatasetReadPlanCodec.requireSameCompleteSeal(original, hydrated);
+            bounded.requireCurrent();
+            requireOwner(context.fencer(), context.anchor(), query.queryId());
+            currentOriginalReadWorker(worker);
+            return NativeDatasetReadPlanCodec.freezeProjection(hydrated, request.getPhysicalProjectionList());
+        }
+    }
+
+    private static org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner selectedOssOwner(
+            String execution, RetainedReadOwner owner, WorkerInfo worker) {
+        return org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner.newBuilder()
+                .setExecutionId(execution).setExecutionOwner(owner.owner()).setControlEpoch(owner.epoch())
+                .setWorkerId(worker.workerId()).setWorker(worker.workerExecutionIdentity().toProto()).build();
+    }
+
+    private RetainedReadOwner selectedOssReadOwner(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+            AcceptedSourceSnapshot snapshot) {
+        var query = session.getQueryAuthority().orElseThrow();
+        var security = security(session);
+        if (query.isClosed() || !security.getTenantId().equals(snapshot.tenant())
+                || !key.tenant().equals(snapshot.tenant())) {
+            throw new IllegalArgumentException("Original OSS partition metadata differs from its Dataset owner");
+        }
+        var held = sourceCatalog.validateRetainedSnapshot(key, SourceRetentionIdentity.from(snapshot),
+                pin.requireTrainingDataset());
+        return readOwner(query.queryId(), security, snapshot, held);
+    }
+
+    private org.pangrova.connector.api.metadata.NativeDatasetScanPage scanOriginalOssSelectedManifest(
+            AcceptedSourceSnapshot snapshot, OptionalLong after, int pageSize, SplitPlanningBudget budget,
+            String execution, RetainedReadOwner original, WorkerInfo qualified) {
+        budget.check(0);
+        var binding = catalogBinding();
+        var closure = readReceiptAuthority.orElseThrow().acceptedExactClosure(snapshot).orElseThrow();
+        int grant = budget.encodedMetadata().reserve(Math.toIntExact(NativeRetainedManifestScan.MAX_METADATA_BYTES));
+        boolean entered = false;
+        try {
+            if (grant < snapshot.manifestSize()) {
+                throw new IllegalArgumentException("Original retained manifest exceeds its metadata reservation");
+            }
+            long deadline = Math.min(original.deadline(), scanDeadline(budget));
+            var request = DatasetScanPartitionsRequest.newBuilder().setCatalog(binding)
+                    .setSecurity(original.security()).setDatasetUri(snapshot.datasetUri())
+                    .setVersion(snapshot.version())
+                    .setPhysicalSchemaSha256(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                            .setDigest(ByteString.copyFrom(snapshot.schemaSha256())))
+                    .setAcceptedSnapshot(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, binding))
+                    .setPageSize(pageSize).setHasCursor(after.isPresent()).setDeadlineEpochMs(deadline)
+                    .setOriginalOssSelectedOwner(selectedOssOwner(execution, original, qualified));
+            after.ifPresent(request::setAfterPartitionId);
+            NativeRetainedManifestScan.attachQualifiedOssSelected(request, snapshot, closure, grant);
+            var scan = request.build();
+            entered = true;
+            var response = client.call(workerEndpoint(currentOriginalReadWorker(qualified)),
+                    command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan), deadline);
+            long consumed = NativeRetainedManifestScan.requireResult(scan, response);
+            var page = NativeDatasetScanPages.decode(response, binding, snapshot, after, pageSize);
+            requireOwner(original.fencer(), original.anchor(), execution);
+            currentOriginalReadWorker(qualified);
+            budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
+            budget.check(0);
+            return page;
+        } finally {
+            if (!entered) budget.encodedMetadata().refund(grant);
+        }
+    }
+
     private org.pangrova.connector.api.metadata.NativeDatasetScanPage scanOriginalOssBlobManifest(
             AcceptedSourceSnapshot snapshot, OptionalLong after, SplitPlanningBudget budget,
             String execution, RetainedReadOwner original, WorkerInfo qualified) {
@@ -1156,17 +1273,17 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     .setOriginalOssBlobOwner(org.pangrova.protocol.v2.LanceOssBlobManifestOwner.newBuilder()
                             .setExecutionId(execution).setExecutionOwner(original.owner())
                             .setControlEpoch(original.epoch())
-                            .setTarget(ossBlobTarget(currentOssBlobWorker(qualified))));
+                            .setTarget(ossBlobTarget(currentOriginalReadWorker(qualified))));
             after.ifPresent(request::setAfterPartitionId);
             NativeRetainedManifestScan.attachQualifiedOssBlob(request, snapshot, closure, grant);
             var scan = request.build();
             entered = true;
-            var response = client.call(workerEndpoint(currentOssBlobWorker(qualified)),
+            var response = client.call(workerEndpoint(currentOriginalReadWorker(qualified)),
                     command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan), deadline);
             long consumed = NativeRetainedManifestScan.requireResult(scan, response);
             var page = NativeDatasetScanPages.decode(response, binding, snapshot, after, 1);
             requireOwner(original.fencer(), original.anchor(), execution);
-            currentOssBlobWorker(qualified);
+            currentOriginalReadWorker(qualified);
             budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
             budget.check(0);
             return page;
@@ -1329,14 +1446,14 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 boolean oss = originalOssWorker.isPresent();
                 if (oss) NativeLanceBlobCodec.requireQualifiedOssRequest(request);
                 else NativeLanceBlobCodec.requireRequest(request);
-                var target = originalOssWorker.map(worker -> workerEndpoint(currentOssBlobWorker(worker)))
+                var target = originalOssWorker.map(worker -> workerEndpoint(currentOriginalReadWorker(worker)))
                         .orElseGet(WorkerNativeDatasetControl.this::endpoint);
                 var response = client.call(target,
                         command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_LANCE_BLOB_READ, request), context.deadline());
                 var result = response.getPayload().unpack(LanceBlobReadResult.class);
                 if (oss) NativeLanceBlobCodec.requireQualifiedOssResult(request, result);
                 else NativeLanceBlobCodec.requireResult(request, result);
-                originalOssWorker.ifPresent(WorkerNativeDatasetControl.this::currentOssBlobWorker);
+                originalOssWorker.ifPresent(WorkerNativeDatasetControl.this::currentOriginalReadWorker);
                 requireOwner(context.fencer(), context.anchor(), query.queryId());
                 return result;
             } catch (com.google.protobuf.InvalidProtocolBufferException malformed) {
@@ -1648,13 +1765,18 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         } else {
             held = sourceCatalog.validateRetainedSnapshot(key, identity, pin);
         }
+        return readOwner(query.queryId(), security, snapshot, held);
+    }
+
+    private RetainedReadOwner readOwner(String queryId, SecurityContext security, AcceptedSourceSnapshot snapshot,
+            org.pangrova.connector.api.metadata.SourceSnapshot held) {
         if (!org.pangrova.protocol.source.SourceSnapshotCodec.encode(held.reference(), catalogBinding())
                 .equals(org.pangrova.protocol.source.SourceSnapshotCodec.encode(snapshot, catalogBinding()))) {
             throw new IllegalStateException("Snapshot differs from its actual durable hold");
         }
         var fencer = Objects.requireNonNull(dependencies.fencer().get(), "Retained read requires durable ownership");
-        var anchor = fencer.currentAnchor(query.queryId());
-        requireOwner(fencer, anchor, query.queryId());
+        var anchor = fencer.currentAnchor(queryId);
+        requireOwner(fencer, anchor, queryId);
         long deadline = Math.min(deadline(), anchor.expiresAt().toEpochMilli());
         long epoch = dependencies.controlEpoch().getAsLong();
         if (epoch <= 0 || deadline <= System.currentTimeMillis()) {

@@ -37,6 +37,19 @@ public record LanceOssSelectedReadQualification(Set<String> cohorts, String acce
         return validated;
     }
 
+    /** Validate the immutable transport identity before local release and owner checks. */
+    static void requireOriginalOwner(org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner owner) {
+        var execution = owner.getExecutionOwner();
+        if (!owner.getUnknownFields().asMap().isEmpty() || owner.getExecutionId().isBlank()
+                || owner.getControlEpoch() <= 0 || owner.getWorkerId().isBlank() || !owner.hasWorker()
+                || !owner.hasExecutionOwner() || !execution.getUnknownFields().asMap().isEmpty()
+                || execution.getOwnerId().isBlank() || execution.getOwnerIncarnation().isBlank()
+                || execution.getFencingToken() <= 0) {
+            throw new IllegalArgumentException("Original OSS partition metadata requires its bounded read owner");
+        }
+        WorkerExecutionIdentity.from(owner.getWorker());
+    }
+
     /** Worker placement must match the observed Native inventory, not just advertise the same format. */
     public boolean supports(AcceptedSourceSnapshot source, CatalogExecutionBinding catalog,
             WorkerExecutionIdentity worker, CapabilityInventory actual) {

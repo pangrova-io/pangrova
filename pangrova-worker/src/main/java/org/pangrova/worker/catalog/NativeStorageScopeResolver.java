@@ -110,10 +110,35 @@ final class NativeStorageScopeResolver {
     static ObjectStoreExecutionBinding originalOssBlobRead(CatalogExecutionBinding catalog, String tenant,
             String datasetUri, com.google.protobuf.ByteString acceptedScope,
             com.google.protobuf.ByteString requestSha256, Map<String, String> raw, Map<String, String> resolved) {
+        var route = originalOssReadRoute(catalog, tenant, datasetUri, acceptedScope, requestSha256, raw, resolved);
+        return route.storage().toBuilder().setQualifiedLanceOssBlobRead(org.pangrova.protocol.v2.QualifiedLanceOssBlobRead
+                .newBuilder().setServerSideEncryption(route.encryption()).setKmsKeyId(route.kmsKeyId())
+                .setScopeSha256(acceptedScope).setRequestSha256(requestSha256)).build();
+    }
+
+    /** Materialize only an already admitted original read scope; never project an OSS writer or Blob role. */
+    static ObjectStoreExecutionBinding originalOssSelectedRead(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, com.google.protobuf.ByteString acceptedScope, com.google.protobuf.ByteString digest,
+            boolean metadataRequest, Map<String, String> raw, Map<String, String> resolved) {
+        var route = originalOssReadRoute(catalog, tenant, datasetUri, acceptedScope, digest, raw, resolved);
+        var owner = org.pangrova.protocol.v2.QualifiedLanceOssSelectedRead.newBuilder()
+                .setScopeSha256(acceptedScope).setServerSideEncryption(route.encryption())
+                .setKmsKeyId(route.kmsKeyId());
+        if (metadataRequest) owner.setMetadataRequestSha256(digest);
+        else owner.setTaskSha256(digest);
+        return route.storage().toBuilder().setQualifiedLanceOssSelectedRead(owner).build();
+    }
+
+    private record OriginalOssReadRoute(ObjectStoreExecutionBinding storage,
+            org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption encryption, String kmsKeyId) {}
+
+    private static OriginalOssReadRoute originalOssReadRoute(CatalogExecutionBinding catalog, String tenant,
+            String datasetUri, com.google.protobuf.ByteString acceptedScope, com.google.protobuf.ByteString digest,
+            Map<String, String> raw, Map<String, String> resolved) {
         var options = CatalogStorageRoutingContract.originalOssEncryptionOptions(raw);
         CatalogStorageRoutingContract.validateResolved(catalog.getConnectorProvider(), raw, resolved);
         if (!options.equals(CatalogStorageRoutingContract.originalOssEncryptionOptions(resolved))
-                || acceptedScope.size() != 32 || requestSha256.size() != 32) {
+                || acceptedScope.size() != 32 || digest.size() != 32) {
             throw new IllegalArgumentException("Original retained OSS catalog scope differs from its declaration");
         }
         var storage = createOssCandidate(catalog, tenant, resolved);
@@ -125,13 +150,11 @@ final class NativeStorageScopeResolver {
                 Map.of(), options);
         if (!java.security.MessageDigest.isEqual(acceptedScope.toByteArray(),
                 java.util.HexFormat.of().parseHex(route.revisionScopeSha256()))) {
-            throw new IllegalArgumentException("Original OSS Blob read differs from its accepted exact scope");
+            throw new IllegalArgumentException("Original retained OSS read differs from its accepted exact scope");
         }
-        var mode = org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption.valueOf(
-                options.get("sse-type"));
-        return storage.toBuilder().setQualifiedLanceOssBlobRead(org.pangrova.protocol.v2.QualifiedLanceOssBlobRead
-                .newBuilder().setServerSideEncryption(mode).setKmsKeyId(options.get("sse-kms-key-id"))
-                .setScopeSha256(acceptedScope).setRequestSha256(requestSha256)).build();
+        return new OriginalOssReadRoute(storage,
+                org.pangrova.protocol.v2.OrdinaryOssWritePolicy.ServerSideEncryption.valueOf(options.get("sse-type")),
+                options.get("sse-kms-key-id"));
     }
 
     /** Project the original private Blob CREATE from its own live catalog declaration. */

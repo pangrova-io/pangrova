@@ -714,6 +714,28 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         }
     }
 
+    /** Private read-only lease; the independently qualified control supplies the original admission digest. */
+    @Internal
+    public CatalogControlLease leaseQualifiedOssSelectedMetadata(
+            org.pangrova.protocol.v2.AcceptedSourceSnapshotRef accepted, SecurityContext security,
+            com.google.protobuf.ByteString metadataRequestSha256) {
+        if (!accepted.hasCatalog() || !accepted.getDatasetUri().startsWith("oss://")
+                || !accepted.getTenantId().equals(security.getTenantId()) || security.getPrincipal().isBlank()) {
+            throw new IllegalArgumentException("Original accepted OSS selected read authority is incomplete");
+        }
+        var lease = catalogs.acquirePrivateDeclaration(accepted.getCatalog(), security.getTenantId());
+        try {
+            var declaration = lease.declaration();
+            var storage = NativeStorageScopeResolver.originalOssSelectedRead(accepted.getCatalog(),
+                    security.getTenantId(), accepted.getDatasetUri(), accepted.getExactRevisionScopeSha256(),
+                    metadataRequestSha256, true, declaration.declaration().properties(), declaration.resolved());
+            return new CatalogControlLease(lease::close, storage);
+        } catch (RuntimeException | Error failure) {
+            lease.close();
+            throw failure;
+        }
+    }
+
     /** Original private Blob lifecycle projection after the existing Worker control verifies its owner. */
     @Internal
     public CatalogControlLease leaseOriginalOssBlobStage(

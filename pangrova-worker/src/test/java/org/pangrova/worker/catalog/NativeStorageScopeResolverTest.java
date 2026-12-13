@@ -161,6 +161,22 @@ class NativeStorageScopeResolverTest {
             assertEquals(request, read.getRequestSha256());
             assertEquals(encryption, read.getServerSideEncryption().name());
             assertEquals(key, read.getKmsKeyId());
+            var selected = NativeStorageScopeResolver.originalOssSelectedRead(
+                    CATALOG, "tenant-a", dataset, scope, request, true, raw, resolved);
+            assertTrue(selected.hasOss());
+            assertFalse(selected.hasQualifiedLanceOssBlobRead());
+            assertFalse(selected.hasOrdinaryOssWritePolicy());
+            var metadata = selected.getQualifiedLanceOssSelectedRead();
+            assertTrue(metadata.hasMetadataRequestSha256());
+            assertFalse(metadata.hasTaskSha256());
+            assertEquals(request, metadata.getMetadataRequestSha256());
+            assertEquals(scope, metadata.getScopeSha256());
+            assertEquals(encryption, metadata.getServerSideEncryption().name());
+            assertEquals(key, metadata.getKmsKeyId());
+            var task = NativeStorageScopeResolver.originalOssSelectedRead(
+                    CATALOG, "tenant-a", dataset, scope, request, false, raw, resolved).getQualifiedLanceOssSelectedRead();
+            assertTrue(task.hasTaskSha256());
+            assertFalse(task.hasMetadataRequestSha256());
         }
     }
 

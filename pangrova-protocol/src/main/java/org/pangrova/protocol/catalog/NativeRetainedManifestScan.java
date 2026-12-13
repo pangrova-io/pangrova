@@ -94,21 +94,14 @@ public final class NativeRetainedManifestScan {
             NativeLanceBlobCodec.requireOssTarget(owner.getTarget());
         }
         if (mode == Mode.OSS_SELECTED) {
-            var owner = request.getOriginalOssSelectedOwner();
-            var execution = owner.getExecutionOwner();
             if (original.exactRevisionScopeSha256().isEmpty() || request.getDeadlineEpochMs() <= 0
                     || request.getPageSize() < 1 || request.getPageSize() > 256
                     || request.getAfterPartitionId() < 0
                     || request.getAfterPartitionId() >= NativeDatasetReadReceiptPort.PARTITION_ID_LIMIT
-                    || (!request.getHasCursor() && request.getAfterPartitionId() != 0)
-                    || !owner.getUnknownFields().asMap().isEmpty() || owner.getExecutionId().isBlank()
-                    || owner.getControlEpoch() <= 0 || owner.getWorkerId().isBlank() || !owner.hasWorker()
-                    || !owner.hasExecutionOwner() || !execution.getUnknownFields().asMap().isEmpty()
-                    || execution.getOwnerId().isBlank() || execution.getOwnerIncarnation().isBlank()
-                    || execution.getFencingToken() <= 0) {
+                    || (!request.getHasCursor() && request.getAfterPartitionId() != 0)) {
                 throw new IllegalArgumentException("Original OSS partition scan requires one bounded owned page");
             }
-            org.pangrova.protocol.execution.identity.WorkerExecutionIdentity.from(owner.getWorker());
+            LanceOssSelectedReadQualification.requireOriginalOwner(request.getOriginalOssSelectedOwner());
         }
         if (request.getIncludeOriginalFields() && (qualifiedOss
                 || original.exactRevisionScopeSha256().isEmpty() || !original.datasetUri().startsWith("s3://")

@@ -79,6 +79,7 @@ public final class NativeDatasetControlService implements AutoCloseable {
     private final NativeOfficialIndexControl officialIndex;
     private final NativeOfficialIndexReadControl officialRead;
     private final NativeOssBlobReadControl ossBlobRead;
+    private final NativeLanceOssSelectedPlanningControl ossSelectedPlanning;
     private final NativeScalarIndexReadControl scalarRead;
     private final NativeRealtimeEventControl realtimeEvents;
     private final NativeRealtimeHistoryControl realtimeHistory;
@@ -160,6 +161,18 @@ public final class NativeDatasetControlService implements AutoCloseable {
             NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex,
             NativeOfficialIndexReadControl officialRead, NativeOssBlobReadControl ossBlobRead,
             NativeRealtimeHistoryControl realtimeHistory) {
+        this(tasks, catalogs, nativeAllocationListener, ordinaryPublication, scalarIndex, scalarRead,
+                realtimeEvents, officialIndex, officialRead, ossBlobRead, realtimeHistory, null);
+    }
+
+    /** Optional same-release OSS Dataset metadata, independent of the held Blob role. */
+    public NativeDatasetControlService(TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener nativeAllocationListener, OrdinaryPublicationControl ordinaryPublication,
+            NativeScalarIndexControl scalarIndex, NativeScalarIndexReadControl scalarRead,
+            NativeRealtimeEventControl realtimeEvents, NativeOfficialIndexControl officialIndex,
+            NativeOfficialIndexReadControl officialRead, NativeOssBlobReadControl ossBlobRead,
+            NativeRealtimeHistoryControl realtimeHistory, NativeLanceOssSelectedPlanningControl ossSelectedPlanning) {
+        this.ossSelectedPlanning = ossSelectedPlanning;
         this.realtimeHistory = realtimeHistory;
         this.ossBlobRead = ossBlobRead;
         this.officialRead = officialRead;
@@ -184,6 +197,13 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         "Native dataset control body exceeds metadata limits");
             }
             RuntimeCommand command = parse(bytes);
+            if (NativeLanceOssSelectedPlanningControl.isOriginal(command)) {
+                if (ossSelectedPlanning == null) {
+                    throw new IllegalStateException("No qualified original OSS Dataset metadata owner");
+                }
+                return ossSelectedPlanning.execute(command, catalogs, (lease, memory, deadline) ->
+                        executeJoined(command, lease, memory, deadline));
+            }
             if (NativeOssBlobReadControl.isOriginal(command)) {
                 if (ossBlobRead == null) throw new IllegalStateException("No qualified original OSS Blob read");
                 return ossBlobRead.execute(command, catalogs, (lease, memory, deadline) ->
@@ -552,7 +572,9 @@ public final class NativeDatasetControlService implements AutoCloseable {
                         result);
                 case RUNTIME_COMMAND_TYPE_DATASET_PLAN_PARTITION_READ -> {
                     var request = command.getPayload().unpack(DatasetPlanPartitionReadRequest.class);
-                    if (request.hasOriginalOssBlobOwner()) {
+                    if (request.hasOriginalOssSelectedOwner()) {
+                        NativeDatasetReadPlanCodec.decodeQualifiedOssSelected(request, result);
+                    } else if (request.hasOriginalOssBlobOwner()) {
                         NativeDatasetReadPlanCodec.decodeQualifiedOssBlobField(request, result);
                     } else if (request.hasBlobFieldId()) {
                         NativeDatasetReadPlanCodec.decodeBlobField(request, result);

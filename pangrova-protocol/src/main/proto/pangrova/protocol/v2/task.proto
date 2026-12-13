@@ -274,6 +274,18 @@ message ObjectStoreExecutionBinding {
   QualifiedLanceRealtimeHistoryRead qualified_lance_realtime_history_read = 11;
   // Worker-local only; binds the existing signed Paimon logical READ role to its original task and route.
   QualifiedPaimonOssLogicalRead qualified_paimon_oss_logical_read = 12;
+  // Worker-local only. Original retained Dataset read; never a Blob or write grant.
+  QualifiedLanceOssSelectedRead qualified_lance_oss_selected_read = 13;
+}
+
+message QualifiedLanceOssSelectedRead {
+  oneof original_admission {
+    bytes task_sha256 = 1;
+    bytes metadata_request_sha256 = 2;
+  }
+  bytes scope_sha256 = 3;
+  OrdinaryOssWritePolicy.ServerSideEncryption server_side_encryption = 4;
+  string kms_key_id = 5;
 }
 
 message QualifiedPaimonOssLogicalRead {

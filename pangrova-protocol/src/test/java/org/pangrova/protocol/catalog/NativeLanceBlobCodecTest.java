@@ -356,6 +356,21 @@ class NativeLanceBlobCodecTest {
                         .setExpectedSizeBytes(6)).build();
         var reply = RuntimeCommandResponse.newBuilder().setSuccess(true)
                 .setPayload(com.google.protobuf.Any.pack(observations)).build();
+        var selected = selectField.toBuilder().clearBlobFieldId().clearOriginalOssBlobOwner()
+                .addPhysicalProjection("id").setOriginalOssSelectedOwner(
+                        org.pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner.newBuilder()
+                                .setExecutionId("query").setExecutionOwner(owner).setControlEpoch(1)
+                                .setWorkerId(target.getWorkerId()).setWorker(target.getWorker())).build();
+        var selectedReply = reply.toBuilder().setPayload(com.google.protobuf.Any.pack(observations.toBuilder()
+                .clearBlobField().addPhysicalProjection("id").build())).build();
+        var selectedRequirements = NativeDatasetReadPlanCodec.decodeQualifiedOssSelected(selected, selectedReply);
+        assertThat(selectedRequirements.partitionId()).isEqualTo(4);
+        assertThat(selectedRequirements.objects()).containsExactly(
+                new NativeDatasetReadReceiptPort.ObjectRequirement("data/descriptor.lance", 6));
+        assertThatThrownBy(() -> NativeDatasetReadPlanCodec.requireRequest(selected))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> NativeDatasetReadPlanCodec.decodeQualifiedOssSelected(selected, reply))
+                .isInstanceOf(IllegalArgumentException.class);
         var admission = NativeDatasetReadPlanCodec.decodeQualifiedOssBlobField(selectField, reply);
         var selection = NativeLanceBlobCodec.bindQualifiedOssBlob(snapshot, catalog, admission, 2, 55, exact);
         assertThat(selection.getManifest().getRevision().getProvider())
