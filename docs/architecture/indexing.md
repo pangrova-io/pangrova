@@ -112,8 +112,10 @@ typed IVF_FLAT L2 and UTF-8 BM25 requests against an exact accepted snapshot.
 The connector's original publication owner still requires independently
 qualified build and observation workers. The trusted embedded Coordinator uses
 the existing query journal and requires unfiltered SELECT on the original
-column and ALTER on the original table before invoking the plugin. This does
-not register a public SQL capability or make an unqualified index queryable.
+column and ALTER on the original table before invoking the plugin. The
+private ranked-plan compiler can add a score to a single, untransformed
+projection of that exact snapshot. It does not issue a read pin, dispatch a
+Worker or register a public SQL capability.
 
 The Coordinator is a control plane. It resolves metadata, chooses a canonical
 Native capability, pins a source snapshot, creates durable work pages and

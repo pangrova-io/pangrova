@@ -289,6 +289,31 @@ final class QueryPipelineExecutor {
                 plan.serializeAuthorizedStageGraph(compiler, 0));
     }
 
+    org.pangrova.protocol.execution.BoundExecutionPlan compileAuthorizedOfficialRankedRead(
+            String sql, QuerySession session, QualifiedTableName table, ConnectorReadSelection selected,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
+            org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
+        var owner = session.queryAuthority().orElseThrow();
+        try (var operation = owner.enterOperation()) {
+            if (!owner.queryId().equals(session.queryId()) || !accepted.tenant().equals(session.tenantId())) {
+                throw new IllegalArgumentException("Official ranked snapshot differs from the authenticated owner");
+            }
+            var connectorSession = SessionContextConverter.toConnectorSession(
+                    session, table.catalog(), table.schema());
+            var descriptor = catalogRegistry.queryCatalog(table.catalog(), connectorSession).handle()
+                    .getDescriptor();
+            var deployment = new SourceCatalogDeployment(
+                    descriptor.name(), descriptor.incarnationId(), descriptor.revision());
+            if (!accepted.deployment().equals(deployment)) {
+                throw new IllegalArgumentException("Official ranked snapshot differs from the admitted catalog");
+            }
+            var relation = compileSelectedAuthorizedRelation(sql, session, Map.of(table, selected),
+                    Map.of());
+            var bound = org.pangrova.coordinator.indexing.ddl.OfficialRankedReadPlan.bind(relation, accepted, intent);
+            return new org.pangrova.protocol.execution.BoundExecutionPlan(bound.toByteArray(), java.util.List.of());
+        }
+    }
+
     private static void requireExactSources(PlannedQuery plan,
             Map<QualifiedTableName, ConnectorReadSelection> declared) {
         var found = new java.util.HashSet<QualifiedTableName>();

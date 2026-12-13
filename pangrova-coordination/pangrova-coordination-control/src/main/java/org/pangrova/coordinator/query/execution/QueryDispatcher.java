@@ -207,6 +207,16 @@ public class QueryDispatcher implements org.pangrova.query.lifecycle.QueryExecut
                 session, selections, metadataOnlyDeployments);
     }
 
+    /** Compiles only the trusted original ranked declaration; does not grant a read pin or dispatch work. */
+    @org.pangrova.common.api.annotation.Internal
+    public org.pangrova.protocol.execution.BoundExecutionPlan compileAuthorizedOfficialRankedRead(
+            String sql, QuerySession session, org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+            org.pangrova.connector.api.metadata.table.ConnectorReadSelection selected,
+            org.pangrova.connector.api.metadata.AcceptedSourceSnapshot accepted,
+            org.pangrova.protocol.v2.LanceOfficialIndexReadIntent intent) {
+        return pipelineExecutor.compileAuthorizedOfficialRankedRead(sql, session, table, selected, accepted, intent);
+    }
+
     /** Compiles and schedules a parsed DML statement under the admitted authority. */
     public CompletionStage<DispatchResult> startDmlStatement(
             QueryStateMachine sm, org.pangrova.parser.api.ast.Statement stmt, QuerySession session) {
