@@ -74,6 +74,11 @@ class LanceCompactionFinalPublicationTest {
 
     private static LanceCompactionAuthority.FinalPublication publication(Instant timestamp, AtomicInteger gates,
             List<CatalogObjectMembership.ExactReceipt> available) {
+        return publication(reservation(), timestamp, gates, available);
+    }
+
+    static LanceCompactionAuthority.FinalPublication publication(SourcePublicationReservation reservation,
+            Instant timestamp, AtomicInteger gates, List<CatalogObjectMembership.ExactReceipt> available) {
         var session = (MaintenanceStageObjectAuthority.Session) Proxy.newProxyInstance(
                 MaintenanceStageObjectAuthority.Session.class.getClassLoader(),
                 new Class<?>[] {MaintenanceStageObjectAuthority.Session.class}, (proxy, method, args) ->
@@ -85,7 +90,7 @@ class LanceCompactionFinalPublicationTest {
                             case "verifiedOutputs" -> available;
                             default -> throw new AssertionError("Must only reopen verified outputs: " + method);
                         });
-        return new LanceCompactionAuthority.FinalPublication(reservation(), timestamp, session, List::of);
+        return new LanceCompactionAuthority.FinalPublication(reservation, timestamp, session, List::of);
     }
 
     private static SourcePublicationReservation reservation() {

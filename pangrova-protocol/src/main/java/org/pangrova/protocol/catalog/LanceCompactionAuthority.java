@@ -207,13 +207,41 @@ public interface LanceCompactionAuthority {
             var manifest = identity.requireObject(verified, identity.manifestUri(), observedManifest);
             var transaction = identity.requireObject(verified, identity.transactionUri(), observedTransaction);
             objects.requireActive();
-            return new FinalMetadataReceipts(identity, manifest, transaction);
+            return new FinalMetadataReceipts(reservation, identity, manifest, transaction);
         }
     }
 
     /** Evidence of the two existing receipt slots; not a confirmation that catalog CAS has run. */
-    record FinalMetadataReceipts(FinalIdentity identity, CatalogObjectMembership.ExactReceipt manifest,
-            CatalogObjectMembership.ExactReceipt transaction) {}
+    final class FinalMetadataReceipts {
+        private final SourcePublicationReservation reservation;
+        private final FinalIdentity identity;
+        private final CatalogObjectMembership.ExactReceipt manifest;
+        private final CatalogObjectMembership.ExactReceipt transaction;
+
+        private FinalMetadataReceipts(SourcePublicationReservation reservation, FinalIdentity identity,
+                CatalogObjectMembership.ExactReceipt manifest, CatalogObjectMembership.ExactReceipt transaction) {
+            this.reservation = reservation;
+            this.identity = identity;
+            this.manifest = manifest;
+            this.transaction = transaction;
+        }
+
+        public FinalIdentity identity() { return identity; }
+        public CatalogObjectMembership.ExactReceipt manifest() { return manifest; }
+        public CatalogObjectMembership.ExactReceipt transaction() { return transaction; }
+
+        void requireOriginal(Admission admission, AcceptedSourceSnapshotRef original) {
+            var expected = admission.source();
+            if (!reservation.base().key().equals(expected.table().key())
+                    || reservation.base().revision() != expected.table().revision()
+                    || !identity.transactionId().equals(admission.plan().run().runId())
+                    || !original.equals(SourceSnapshotCodec.encode(expected.reference(), original.getCatalog()))
+                    || !original.equals(SourceSnapshotCodec.encode(
+                            reservation.baseSnapshot().orElseThrow(), original.getCatalog()))) {
+                throw new IllegalArgumentException("Final metadata belongs to another original maintenance run");
+            }
+        }
+    }
 
     /** Nonsecret immutable values the native producer and the independent observer must share. */
     record FinalIdentity(UUID transactionId, String intentSha256, long timestampEpochNanos, String root,

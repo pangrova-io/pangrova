@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -411,6 +412,7 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
   require(lance_ffi_ordinary_rewrite_prepare_final(finalizer.get(), intent.data(), attempt.data(),
       static_cast<uint64_t>(timestamp)) != 0, "Incomplete original settlement cannot prepare metadata");
   size_t staged_receipts = 0;
+  std::map<std::string, uint64_t> expected_generated;
   for (size_t ordinal = 0; ordinal < groups; ++ordinal) {
     auto producer = open();
     LanceCOrdinaryRewriteGroup group{};
@@ -437,6 +439,11 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
         offset += extent;
       }
       wire.push_back(settled_receipt(output, oss));
+      if (member > 0) {
+        const std::string path(reinterpret_cast<const char*>(output.path), output.path_len);
+        require(path.starts_with("data/") && expected_generated.emplace(path, output.bytes).second,
+            "A generated physical object must have one original settled receipt");
+      }
     }
     require(lance_ffi_ordinary_rewrite_close(producer.release()) == 0 && std::filesystem::is_empty(spill),
         "Original producer must retire before independent readback");
@@ -500,14 +507,31 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
       final_objects[0].sha256) && std::equal(std::begin(observed.transaction_sha256),
       std::end(observed.transaction_sha256), final_objects[1].sha256),
       "Independent SDK observation changed the original metadata receipts");
+  require(observed.generated == expected_generated.size() && observed.retained < count,
+      "Independent observer returned a different bounded object roster");
   for (uint32_t generated = 0; generated < 2; ++generated) {
+    std::string previous;
     for (size_t index = 0; index < (generated == 0 ? observed.retained : observed.generated); ++index) {
       LanceCOrdinaryRewriteMember member{};
       require(lance_ffi_ordinary_rewrite_observed_member(observer.get(), generated, index, &member) == 0 &&
           member.path_len > 0 && member.path_len <= sizeof(member.path) && member.bytes > 0,
           "Independent SDK observation has an incomplete object member");
+      const std::string path(reinterpret_cast<const char*>(member.path), member.path_len);
+      require(path.starts_with("data/") && path > previous,
+          "Independent SDK observation must return unique original relative data paths in order");
+      previous = path;
+      const auto expected = expected_generated.find(path);
+      if (generated) {
+        require(expected != expected_generated.end() && expected->second == member.bytes,
+            "Independently observed output does not match the original settled stage receipt");
+        expected_generated.erase(expected);
+      } else {
+        require(expected == expected_generated.end(),
+            "Independently observed retained objects must not name a new stage output");
+      }
     }
   }
+  require(expected_generated.empty(), "Independent SDK observation omitted an original settled data object");
   require(lance_ffi_ordinary_rewrite_close(observer.release()) == 0 &&
       closed.load() == (4 + groups) * count + 2 * staged_receipts + 2,
       "Independent observer must join all retained and final metadata callbacks");

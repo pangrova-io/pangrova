@@ -79,18 +79,7 @@ public final class LanceCompactionVerifiedClosure {
             throw new IllegalArgumentException("Final SDK observation requires all original settled groups");
         }
         var retained = new HashMap<String, ExactReceipt>();
-        var accepted = original.accepted();
-        if (!accepted.getDatasetUri().equals(base.datasetUri()) || accepted.getVersion() != base.version()
-                || !accepted.getMembershipId().equals(base.membershipId())
-                || !accepted.getTableId().equals(base.tableId()) || !accepted.getTenantId().equals(base.tenant())
-                || !HexFormat.of().formatHex(accepted.getExactRevisionScopeSha256().toByteArray())
-                        .equals(base.exactRevisionScopeSha256())
-                || !accepted.getManifestSha256().getDigest()
-                        .equals(com.google.protobuf.ByteString.copyFrom(base.manifestSha256()))
-                || !accepted.getPhysicalSchemaSha256().getDigest()
-                        .equals(com.google.protobuf.ByteString.copyFrom(base.schemaSha256()))) {
-            throw new IllegalArgumentException("Retained memberships differ from the original admitted source");
-        }
+        metadata.requireOriginal(admission, original.accepted());
         var scope = new CatalogObjectMembership.Scope(identity.scopeSha256(), identity.root());
         for (var wire : original.orderedReceipts().subList(1, original.orderedReceipts().size())) {
             put(retained, NativeDatasetReadReceiptCodec.decodeObject(base.datasetUri(), wire), scope);

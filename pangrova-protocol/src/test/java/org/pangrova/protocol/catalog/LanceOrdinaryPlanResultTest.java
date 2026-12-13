@@ -27,6 +27,7 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -121,10 +122,11 @@ class LanceOrdinaryPlanResultTest {
         var intent = "7".repeat(64);
         var reservation = new SourcePublicationReservation(state, request.run().runId().toString(), intent,
                 "_pangrova/prepared/" + intent + ".manifest", Optional.of(reference), SCOPE);
-        var identity = LanceCompactionAuthority.FinalIdentity.from(reservation, Instant.ofEpochSecond(1_700_000_000));
         var manifest = exact(reservation.manifestRelativePath(), 512, "8".repeat(64));
         var transaction = exact(LanceCompactionAuthority.transactionRelativePath(reservation), 64, "9".repeat(64));
-        var metadata = new LanceCompactionAuthority.FinalMetadataReceipts(identity, manifest, transaction);
+        var time = Instant.ofEpochSecond(1_700_000_000);
+        var metadata = LanceCompactionFinalPublicationTest.publication(reservation, time, new AtomicInteger(),
+                List.of(manifest, transaction)).verifyMetadata(manifest, transaction);
         var attempt = new CompactionStage.Attempt(plan, pages.get(0).groups().get(0), UUID.randomUUID());
         var result = exact("_pangrova/maintenance/" + attempt.attemptId() + ".rewrite", 64, MANIFEST);
         var newData = exact("data/z.lance", 64, "a".repeat(64));
@@ -137,6 +139,15 @@ class LanceOrdinaryPlanResultTest {
                 manifest.sha256(), transaction.sha256(), List.of(retained), List.of(generated));
         var resolved = LanceCompactionVerifiedClosure.reconcile(admitted, metadata, original.source(), settled, proof);
         assertThat(resolved.members()).containsExactly(exact("data/b.lance", 569, "e".repeat(64)), newData);
+        var stale = new SourceTableState(request.key(), reference.tableId(), ROOT, 1, 4, 4, 21,
+                reference.schemaSha256(), new byte[]{1});
+        var oldReservation = new SourcePublicationReservation(stale, request.run().runId().toString(), intent,
+                reservation.manifestRelativePath(), Optional.of(reference), SCOPE);
+        var staleMetadata = LanceCompactionFinalPublicationTest.publication(oldReservation, time, new AtomicInteger(),
+                List.of(manifest, transaction)).verifyMetadata(manifest, transaction);
+        assertThatThrownBy(() -> LanceCompactionVerifiedClosure.reconcile(
+                admitted, staleMetadata, original.source(), settled, proof))
+                .hasMessageContaining("another original maintenance run");
         assertThatThrownBy(() -> LanceCompactionVerifiedClosure.reconcile(
                 admitted, metadata, original.source(), List.of(), proof)).hasMessageContaining("all original");
         var wrongDomain = new LanceCompactionVerifiedClosure.Observed(5, 21, 1, MANIFEST, SCHEMA,
