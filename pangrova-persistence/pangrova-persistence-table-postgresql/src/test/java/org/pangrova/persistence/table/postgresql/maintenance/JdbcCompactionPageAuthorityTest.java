@@ -95,6 +95,34 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     }
 
     @Test
+    void preparationSealsOnlyAfterItsExactDurablePredecessor() {
+        verifyPreparedPrefix(dataSource);
+    }
+
+    static void verifyPreparedPrefix(DataSource dataSource) {
+        var authority = new JdbcCompactionPageAuthority(dataSource);
+        var cursor = createPage(dataSource).cursor();
+        var plan = cursor.plan();
+        var next = new CompactionPlanPage.Cursor(plan, 1, Optional.of("exact-next"));
+        var scope = new CompactionPlan.Scope("b".repeat(64), "c".repeat(64), OptionalInt.empty());
+        var group0 = new CompactionPlan.Group(0, scope, "d".repeat(64), "inventory-0", 1, 10, 10);
+        var group1 = new CompactionPlan.Group(1, scope, "e".repeat(64), "inventory-1", 1, 10, 10);
+        var first = new CompactionPlanPage(cursor, List.of(group0), Optional.of(next));
+        var last = new CompactionPlanPage(next, List.of(group1), Optional.empty());
+        var preparation = authority.planPreparation(plan).orElseThrow();
+        assertThrows(TableControlException.class, () -> preparation.append(last));
+        preparation.append(first);
+        var reopened = new JdbcCompactionPageAuthority(dataSource).planPreparation(plan).orElseThrow();
+        assertThrows(TableControlException.class, () -> reopened.append(new CompactionPlanPage(
+                new CompactionPlanPage.Cursor(plan, 1, Optional.of("different-next")), List.of(group1),
+                Optional.empty())));
+        reopened.append(last);
+        assertTrue(reopened.sealed());
+        assertEquals(last, reopened.page(next));
+        reopened.append(last);
+    }
+
+    @Test
     void terminalRunRetiresOnlyUnissuedPreparedMetadata() throws Exception {
         verifyPreparedRetirement(dataSource);
     }

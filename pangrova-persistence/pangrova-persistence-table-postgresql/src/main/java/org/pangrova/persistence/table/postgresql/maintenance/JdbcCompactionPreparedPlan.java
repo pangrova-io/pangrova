@@ -30,6 +30,15 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
             INSERT INTO compaction_prepared_plan_pages
                 (run_id,page_ordinal,plan_admission_sha256,page_content,terminal) VALUES (?,?,?,?,?)
             """;
+    private static final String LOAD_TAIL = """
+            SELECT page_content::text,page_ordinal FROM (
+                (SELECT page_content,page_ordinal FROM compaction_prepared_plan_pages
+                 WHERE run_id=? ORDER BY page_ordinal DESC LIMIT 1)
+                UNION ALL
+                (SELECT page_content,page_ordinal FROM compaction_pages
+                 WHERE run_id=? ORDER BY page_ordinal DESC LIMIT 1)
+            ) tail ORDER BY page_ordinal DESC
+            """;
     private final DataSource dataSource;
     private final CompactionPlan plan;
 
@@ -53,6 +62,7 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
                 requireSamePage(page, previous.orElseThrow());
                 return null;
             }
+            requireExtension(page.cursor(), loadTail(conn, plan.run().runId()));
             try (var statement = conn.prepareStatement(INSERT_PAGE)) {
                 statement.setObject(1, plan.run().runId());
                 statement.setLong(2, page.cursor().ordinal());
@@ -172,6 +182,35 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
                 return Optional.of(result);
             }
         }
+    }
+
+    // Each side reads only its newest row. An issued page may already have
+    // consumed the matching prepared row, so both stores count as one chain.
+    private static Optional<CompactionPlanPage> loadTail(Connection conn, UUID runId) throws SQLException {
+        try (var statement = conn.prepareStatement(LOAD_TAIL)) {
+            statement.setObject(1, runId);
+            statement.setObject(2, runId);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) return Optional.empty();
+                var page = CompactionPlanPageCodec.fromJson(rows.getString(1));
+                long ordinal = rows.getLong(2);
+                if (ordinal != page.cursor().ordinal() || (rows.next() && rows.getLong(2) == ordinal)) {
+                    throw TableControlException.staleWrite("Original compaction preparation has a conflicting tail");
+                }
+                return Optional.of(page);
+            }
+        }
+    }
+
+    static void requireExtension(CompactionPlanPage.Cursor requested, Optional<CompactionPlanPage> tail) {
+        if (tail.isEmpty()) {
+            if (requested.equals(CompactionPlanPage.Cursor.start(requested.plan()))) return;
+        } else {
+            var before = tail.orElseThrow();
+            if (requested.plan().equals(before.cursor().plan())
+                    && before.next().filter(requested::equals).isPresent()) return;
+        }
+        throw TableControlException.staleWrite("Compaction preparation must extend its exact durable cursor chain");
     }
 
     private static void lockRun(Connection conn, UUID runId) throws SQLException {
