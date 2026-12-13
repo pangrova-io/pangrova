@@ -216,6 +216,28 @@ class LanceOrdinaryPlanResultTest {
                 .hasMessageContaining("original recorded source and grant");
     }
 
+    @Test
+    void boundedPlanningLocatorCarriesOnlyTheOriginalRunAndScope() throws IOException {
+        var fixture = sourceFixture();
+        var request = fixture.request();
+        var profile = profile();
+        var command = LanceRecordedPlanningCommand.from(request, fixture.source(), profile);
+        var bytes = new ByteArrayOutputStream();
+        command.encode().writeTo(bytes);
+        var decoded = LanceRecordedPlanningCommand.decode(new ByteArrayInputStream(bytes.toByteArray()));
+        assertThat(decoded).isEqualTo(command);
+        assertThat(CompactionStageFrames.value(command).properties()).extracting(java.util.Map.Entry::getKey)
+                .containsExactlyInAnyOrder("version", "run", "originalScopeSha256");
+        decoded.requireOriginal(request, fixture.source(), profile);
+        var changed = new CompactionPlanningRequest(request.run(), request.key(), request.table(), request.budget(),
+                request.catalog(), request.security(), request.deadlineEpochMs() + 1);
+        assertThatThrownBy(() -> decoded.requireOriginal(changed, fixture.source(), profile))
+                .hasMessageContaining("original authorized run");
+        assertThatThrownBy(() -> LanceRecordedPlanningCommand.decode(
+                new ByteArrayInputStream(new byte[LanceRecordedPlanningCommand.MAX_BYTES + 1])))
+                .isInstanceOf(IOException.class).hasMessageContaining("exceeds its bound");
+    }
+
     private static LanceOrdinaryRewriteGroup.Profile profile() {
         return new LanceOrdinaryRewriteGroup.Profile(64, 8 * MIB, 8 * MIB, 4, 2, MIB, 0, 2, MIB, MIB,
                 64, 64, 8 * MIB, Float.floatToRawIntBits(0.1F));

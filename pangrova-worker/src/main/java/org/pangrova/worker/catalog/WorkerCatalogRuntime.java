@@ -562,6 +562,19 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
         return new CatalogLancePlanningResources(catalogs, plugins, authorities);
     }
 
+    /** Constructs an independently authorized original planning route without enabling it by default. */
+    @Internal
+    public CatalogLanceRecordedPlanningOwner lanceRecordedPlanningOwner(
+            java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration, String,
+                    org.pangrova.connector.api.metadata.ManagedSourceCatalog> authorities,
+            org.pangrova.worker.resource.memory.NodeMemoryPool memory,
+            org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator,
+            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner,
+            CatalogLanceRecordedPlanningOwner.OriginalResolver resolver) {
+        return new CatalogLanceRecordedPlanningOwner(lancePlanningResources(authorities), memory, arbitrator,
+                owner, resolver);
+    }
+
     /** Constructs only an explicitly owned finalization route; ordinary discovery never advertises it. */
     @Internal
     public CatalogLanceFinalizationOwner lanceFinalizationOwner(

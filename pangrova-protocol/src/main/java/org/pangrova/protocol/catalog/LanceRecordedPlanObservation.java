@@ -22,7 +22,7 @@ public record LanceRecordedPlanObservation(int version, String scopeSha256, Lanc
     static LanceRecordedPlanObservation from(CompactionPlanningRequest request,
             LanceCompactionAuthority.StageSource original, LanceOrdinaryRewriteGroup.Profile profile,
             LanceOrdinaryPlanResult result) {
-        return new LanceRecordedPlanObservation(VERSION, digest(request, original, profile), result);
+        return new LanceRecordedPlanObservation(VERSION, scopeDigest(request, original, profile), result);
     }
 
     /** Serialize only bounded SDK group facts. Deployment credentials and original provider receipts stay private. */
@@ -41,13 +41,13 @@ public record LanceRecordedPlanObservation(int version, String scopeSha256, Lanc
     /** Rebuild the original checked pages against the Coordinator's independently retained source and role profile. */
     public LanceOrdinaryPlanResult.Prepared requireOriginal(CompactionPlanningRequest request,
             LanceCompactionAuthority.StageSource original, LanceOrdinaryRewriteGroup.Profile profile) {
-        if (!Sha256Digests.equalSha256(scopeSha256, digest(request, original, profile))) {
+        if (!Sha256Digests.equalSha256(scopeSha256, scopeDigest(request, original, profile))) {
             throw new IllegalArgumentException("Lance Worker plan differs from its original recorded source and grant");
         }
         return sdk.prepare(request, original, profile);
     }
 
-    private static String digest(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource original,
+    static String scopeDigest(CompactionPlanningRequest request, LanceCompactionAuthority.StageSource original,
             LanceOrdinaryRewriteGroup.Profile profile) {
         var out = Sha256Digests.sha256();
         var run = request.run();

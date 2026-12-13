@@ -47,6 +47,7 @@ public final class WorkerHttpServer {
     private final ServerConnector copyTaskTlsConnector;
     private final ResourceConfig endpointConfig;
     private boolean originalLanceFinalizationInstalled;
+    private boolean originalLancePlanningInstalled;
     private final TaskResource taskResource;
     private final org.pangrova.worker.dataset.NativeDatasetControlService datasetControl;
     private final org.pangrova.worker.copy.CopyStageLeases copyStageLeases;
@@ -235,6 +236,17 @@ public final class WorkerHttpServer {
         }
         endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
         originalLanceFinalizationInstalled = true;
+    }
+
+    /** Installs the independently authorized read-only planning route on the existing private listener. */
+    @org.pangrova.common.api.annotation.Internal
+    public synchronized void installOriginalLancePlanning(
+            org.pangrova.worker.http.endpoint.LanceRecordedPlanningResource endpoint) {
+        if (!server.isStopped() || copyTaskTlsConnector == null || originalLancePlanningInstalled) {
+            throw new IllegalStateException("Lance planning requires an unstarted private Worker listener");
+        }
+        endpointConfig.register(checkNotNull(endpoint, "endpoint must not be null"));
+        originalLancePlanningInstalled = true;
     }
 
     /** Starts the worker HTTP server and its connectors. */

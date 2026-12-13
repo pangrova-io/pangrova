@@ -6,6 +6,7 @@ import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.coordinator.query.statement.LanceQualifiedFinalization;
+import org.pangrova.coordinator.query.statement.LanceRecordedPlanningClient;
 import org.pangrova.coordinator.query.statement.WorkerCompactionPlanningLease;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
@@ -30,6 +31,24 @@ public final class LanceCompactionPlanningArtifact {
         LanceOrdinaryPlanResult.Prepared prepare(CompactionPlanningRequest request,
                 LanceCompactionAuthority.StageSource retained, LanceOrdinaryRewriteGroup.Profile profile,
                 Runnable requireOwned) throws IOException;
+    }
+
+    /** Resolves only the independently qualified planner already bound to this original admission. */
+    @FunctionalInterface
+    public interface OriginalPlannerSource {
+        LanceRecordedPlanningClient.OriginalPlanner requireOriginal(CompactionPlanningRequest request);
+    }
+
+    /** Connects the recorded format SPI to the original enrolled Native Worker over the existing private channel. */
+    public static WorkerPlanner registeredWorker(LanceRecordedPlanningClient remote, OriginalPlannerSource planners) {
+        Objects.requireNonNull(remote);
+        Objects.requireNonNull(planners);
+        return (request, retained, profile, fence) -> {
+            fence.run();
+            var result = remote.prepare(planners.requireOriginal(request), request, retained, profile);
+            fence.run();
+            return result;
+        };
     }
 
     /** Fetches only the original fenced owner and bounded role grants; must not renew or create an execution. */
@@ -72,10 +91,12 @@ public final class LanceCompactionPlanningArtifact {
             var retained = authority.openPlanningSource(admission);
             var actual = prepare(request, retained, profile, current);
             actual.requireOriginal(request, authority.openPlanningSource(admission));
-            var publishing = finalization.originalPublisher(authority,
-                    () -> inventory.acquireService(declaration.provider(), LanceCompactionCatalogFormat.class)
-                            .orElseThrow(() -> new IllegalStateException("Original Lance publication role missing")),
-                    request, original, profile, grants.original(request), current);
+            boolean empty = actual.pages().size() == 1 && actual.pages().get(0).groups().isEmpty();
+            var publishing = empty ? Optional.<WorkerCompactionPlanningLease.PublicationInvoker>empty()
+                    : Optional.of(finalization.originalPublisher(authority,
+                            () -> inventory.acquireService(declaration.provider(), LanceCompactionCatalogFormat.class)
+                                    .orElseThrow(() -> new IllegalStateException("Original Lance publisher missing")),
+                            request, original, profile, grants.original(request), current));
             WorkerCompactionPlanningLease.NoRewriteInvoker complete = (plan, page, fence) -> {
                 fence.run();
                 actual.requireNoRewrite(plan, page);
@@ -104,7 +125,7 @@ public final class LanceCompactionPlanningArtifact {
             var service = inventory.acquireService(declaration.provider(), LanceRecordedCompactionPlanningFormat.class)
                     .orElseThrow(() -> new IllegalStateException("Original Lance recorded planner is not installed"));
             return WorkerCompactionPlanningLease.open(service, request, planning, resolved,
-                    Optional.of(publishing), Optional.of(complete), Optional.empty(), current);
+                    publishing, Optional.of(complete), Optional.empty(), current);
         };
     }
 

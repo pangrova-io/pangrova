@@ -17,6 +17,23 @@ class LanceFinalizationResourceTest {
         var endpoint = new LanceFinalizationResource((caller, command) -> {
             throw new AssertionError("Original invocation must not be resolved without mutual TLS");
         }, 1);
+        requireMutualTls(endpoint::execute);
+    }
+
+    @Test
+    void recordedPlannerRequiresMutualTlsBeforeReadingItsLocator() throws Exception {
+        var endpoint = new LanceRecordedPlanningResource((caller, locator) -> {
+            throw new AssertionError("Original planning must not be resolved without mutual TLS");
+        }, 1);
+        requireMutualTls(endpoint::prepare);
+    }
+
+    @FunctionalInterface
+    private interface PrivateRequest {
+        void send(HttpServletRequest request, HttpServletResponse response, InputStream body) throws Exception;
+    }
+
+    private static void requireMutualTls(PrivateRequest endpoint) throws Exception {
         var unread = new InputStream() {
             @Override public int read() { throw new AssertionError("Request body must not be read"); }
         };
@@ -32,7 +49,7 @@ class LanceFinalizationResourceTest {
                 status.set((Integer) args[0]);
                 return null;
             });
-            endpoint.execute(request, response, unread);
+            endpoint.send(request, response, unread);
             assertThat(status.get()).isEqualTo(HttpServletResponse.SC_FORBIDDEN);
         }
     }
