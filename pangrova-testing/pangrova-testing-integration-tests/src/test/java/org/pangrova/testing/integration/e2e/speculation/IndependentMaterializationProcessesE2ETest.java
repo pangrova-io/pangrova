@@ -51,6 +51,8 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 processes.command("INSERT INTO " + SOURCE + " VALUES (42), (42), (57)", GRPC_TLS);
                 processes.restartQueryCoordinator();
                 assertThat(assertPublished(processes, DYNAMIC, "FULL", null)).isEqualTo(empty);
+                assertThat(processes.query("SHOW DYNAMIC TABLES", GRPC_TLS).output())
+                        .contains(DYNAMIC, "SUSPENDED", "PT10S", empty.toString());
                 processes.query("ALTER DYNAMIC TABLE " + DYNAMIC + " RESUME", GRPC_TLS);
                 Awaitility.await("leader settles the durable scheduled refresh").atMost(Duration.ofSeconds(75))
                         .untilAsserted(() -> assertScheduledPublication(processes, empty));
@@ -68,7 +70,8 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
             throws SQLException {
         try (var connection = processes.metadataDataSource().getConnection();
                 var statement = connection.prepareStatement("""
-                        SELECT a.execution_anchor, s.consecutive_failures, s.target_lag_ms
+                        SELECT a.execution_anchor, s.consecutive_failures, s.target_lag_ms,
+                               s.last_success_at, g.published_at, s.next_due_at
                         FROM materialization.schedules s
                         JOIN materialization.objects o USING (tenant_id, object_name)
                         JOIN materialization.generations g ON g.generation_id = o.published_generation_id
@@ -86,7 +89,12 @@ class IndependentMaterializationProcessesE2ETest extends ContainerTestBase {
                 assertThat(result.getString(1)).startsWith("mat-refresh-");
                 assertThat(result.getInt(2)).isZero();
                 assertThat(result.getLong(3)).isEqualTo(10_000L);
-                LOG.info("event=scheduled_materialization_verified queryId={}", result.getString(1));
+                var published = result.getTimestamp("published_at").toInstant();
+                var due = result.getTimestamp("next_due_at").toInstant();
+                assertThat(result.getTimestamp("last_success_at").toInstant()).isEqualTo(published);
+                assertThat(due).isEqualTo(published.plusSeconds(10));
+                LOG.info("event=scheduled_materialization_verified queryId={} published={} due={}",
+                        result.getString(1), published, due);
                 assertThat(result.next()).isFalse();
             }
         }
