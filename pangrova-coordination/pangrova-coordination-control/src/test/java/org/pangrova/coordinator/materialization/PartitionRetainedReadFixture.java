@@ -146,8 +146,19 @@ final class PartitionRetainedReadFixture {
                     pins.get(RetainedReadRole.BASE_PHYSICAL), pins.get(RetainedReadRole.BEFORE));
 
             var included = files(input.base(), input.baseSnapshot());
-            if (input.changed()) input.added().forEach(file -> included.add(file.path().toString()));
             var excluded = input.changed() ? new ArrayList<String>() : files(input.source(), input.target());
+            if (input.changed()) {
+                // The NULL partition is replaced. Its all-null base file cannot pass the pushed IS NOT NULL.
+                var scan = input.base().newScan().useSnapshot(input.baseSnapshot())
+                        .filter(org.apache.iceberg.expressions.Expressions.notNull("g"));
+                try (var candidates = scan.planFiles()) {
+                    excluded.addAll(included);
+                    for (var task : candidates) excluded.remove(task.file().path().toString());
+                }
+                assertThat(excluded).hasSize(1);
+                included.removeAll(excluded);
+                input.added().forEach(file -> included.add(file.path().toString()));
+            }
             var laterSource = rawFile(input.source(), 1000, "future", 999);
             input.source().newAppend().appendFile(laterSource).commit();
             requireFullFenceRejectsRange(fixture, input, pins.get(RetainedReadRole.TARGET));

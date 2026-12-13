@@ -228,8 +228,12 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
             var destination = candidate();
             var descriptor = new CatalogDescriptor(LAKE, CatalogType.CONNECTOR, "iceberg", CatalogState.ACTIVE,
                     properties, "", Set.of(TENANT));
-            var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(db)),
-                    new PostgresCatalogDeploymentRepository(db),
+            // Only the materialization journal is held at V231 for the retirement upgrade.
+            // Current catalog registrations require the independently migrated storage contract.
+            var catalogDb = runtime == MaterializationRuntimeQualification.KERNEL_RETAINED_EXECUTION_FAILURE_UPGRADE
+                    ? MigratedPostgres.create() : db;
+            var registry = new CatalogRegistry(new PostgresTableStoreFactory().create(Optional.of(catalogDb)),
+                    new PostgresCatalogDeploymentRepository(catalogDb),
                     d -> new ConnectorCatalogHandle(d, new IcebergConnector(d.name(),
                             RetainedMaterializationCatalogFixture.open(properties))), null, null);
             var metadata = new CatalogMetadata(registry, null, null, null);
@@ -268,13 +272,13 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var provider = setup.provider();
         var repository = setup.repository();
         var store = setup.admissions();
-        var journal = setup.journal();
         long epoch = setup.epoch();
         if (runtime.kernelRetained()) {
             KernelRetainedFullAllocationFixture.exercise(fixture, provider, repository, store, access,
                     sourceTable, baseTable.schema(), epoch, runtime);
             return;
         }
+        var journal = new JdbcWriteCommitJournal(fixture.db());
         var principal = new Principal(USER);
         var object = new MaterializationId(new TenantId(TENANT),
                 SuspendedPublicationFixture.objectName(runtime));
@@ -440,7 +444,7 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
     private record AdmissionFixtureSetup(Table source, Table base, List<DataFile> initialFiles,
             DynamicRbacAccessControl access, IcebergMaterializationSourceProvider provider,
             JdbcMaterializationRepository repository, JdbcMaterializationPlanAdmissions admissions,
-            JdbcWriteCommitJournal journal, long epoch) {
+            long epoch) {
         private AdmissionFixtureSetup {
             initialFiles = List.copyOf(initialFiles);
         }
@@ -480,11 +484,10 @@ class AffectedKeyInsertReadFenceIntegrationTest extends ContainerTestBase {
         var provider = new IcebergMaterializationSourceProvider(LAKE, fixture.sdk());
         var repository = new JdbcMaterializationRepository(fixture.db());
         var store = new JdbcMaterializationPlanAdmissions(fixture.db());
-        var journal = new JdbcWriteCommitJournal(fixture.db());
         var lease = new JdbcDistributedLease(fixture.db()).tryAcquire("coordinator_leader", "fixture-owner",
                 Duration.ofMinutes(20)).orElseThrow();
         return new AdmissionFixtureSetup(sourceTable, baseTable, initialFiles, access, provider,
-                repository, store, journal, lease.epoch());
+                repository, store, lease.epoch());
     }
 
     private static void admitConcurrently(DataSource db, JdbcMaterializationPlanAdmissions store,
