@@ -478,11 +478,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startMaintenanceOnly();
     }
 
-    void restartWithPhysicalVectorAcceptance(String source, String connector, String manifest, String plan,
+    void restartWithPhysicalVectorAcceptance(String source, String cohort, String manifest, String plan,
             List<Long> verified) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();
         var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
-        datasetReleaseArguments = PhysicalVectorAcceptance.arguments(workspace, artifacts, source, connector,
+        datasetReleaseArguments = PhysicalVectorAcceptance.arguments(workspace, artifacts, source, cohort,
                 manifest, plan, verified, inventory);
         physicalDatasetQualification = false;
         restartQueryCoordinator();
@@ -804,9 +804,9 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "Lance Python manifest=[0-9a-f]{64} media=[0-9a-f]{64} python=[0-9.]+");
     }
 
-    void verifyInstalledPhysicalClient(Path python, String manifest, String plan) throws Exception {
+    void verifyInstalledPhysicalClient(Path python, String manifest, String plan, int rows) throws Exception {
         verifyInstalledClient(python, "physical_dataset.py",
-                "Dataset Python manifest=" + manifest + " plan=" + plan + " members=[0-9]+ rows=6 torch=.+");
+                "Dataset Python manifest=" + manifest + " plan=" + plan + " members=[0-9]+ rows=" + rows + " torch=.+");
     }
 
     private void verifyInstalledClient(Path python, String program, String evidence) throws Exception {

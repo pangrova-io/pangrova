@@ -369,7 +369,7 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         var owner = new JdbcExecutionAnchorStore(db).tryAcquire(execution, "node", "process",
                 Duration.ofMinutes(10)).orElseThrow();
         byte[] binding = output(declaration, metadata, writeMode, scope);
-        var target = new QualifiedTableName("lake", "db", "docs");
+        var target = new QualifiedTableName(deployment.catalog(), "db", "docs");
         var auth = DeferredAuthorizationScopeCodec.encodeWriteReceipt(new DeferredAuthorizationScope(
                 List.of(new DeferredAuthorizationScope.TablePermission(target, Set.of(), Privilege.INSERT,
                         AuthorizedReadMode.NONE, DeferredAuthorizationScope.PolicySnapshot.empty())),
@@ -398,9 +398,10 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
         Fixture record(DataSource db, List<byte[]> winners, String tenant, String principal) {
             String execution = owner.executionId();
             long base = metadata.currentSnapshot() == null ? -1 : metadata.currentSnapshot().snapshotId();
+            String catalog = declaration.deployment().catalog();
             var fingerprint = WriteCommitFingerprint.compute(new WriteCommitFingerprint.Intent(execution, tenant,
-                    "lake", "db.docs", writeMode, base, binding, principal, auth, null), winners);
-            var entry = new WriteCommitEntry(execution, "lake", "db.docs", WriteCommitState.PENDING,
+                    catalog, "db.docs", writeMode, base, binding, principal, auth, null), winners);
+            var entry = new WriteCommitEntry(execution, catalog, "db.docs", WriteCommitState.PENDING,
                     System.currentTimeMillis(), winners, writeMode, fingerprint, tenant, principal, auth, base,
                     binding, fingerprint, owner.ownerId(), owner.ownerIncarnation(), owner.fencingToken(),
                     null, null, null);

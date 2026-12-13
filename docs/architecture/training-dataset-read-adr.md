@@ -761,4 +761,11 @@ vector, including empty sources. V312 qualifies staging uniqueness by occurrence
 real locator domain, key and revision. The ordinary scalar member format and commitment do not change.
 The existing bounded member index and application-confirmed checkpoint select exactly one original
 occurrence; the real Native whole-object or selected partition path forms its result task under the
-original retained read lease. This is a private qualification path, not a public capability promotion.
+original retained read lease.
+
+A public reader must additionally find a signed grant for the complete format set. Combining the
+two grants `ICEBERG:LANCE` and `LANCE:PAIMON` cannot authorize a three-source read that needs
+`ICEBERG:LANCE:PAIMON`. The client must also see the physical capability on the published version.
+For example, if the selected Iceberg and Paimon snapshots each contribute the value `7`, the reader
+receives both occurrences even if their table names and projected columns match. Use the member
+identity and confirmed position to track progress. Deduplicating by the projected value loses data.

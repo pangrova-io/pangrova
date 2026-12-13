@@ -744,6 +744,9 @@ public class IcebergJdbcPublicationIntegrationTest {
                 List.of(b.fragment()));
         upload(second, b, original, stores, spool);
         var two = write(second, metadata.metadataFileLocation(), stores, spool);
+        var accepted = inventory(second, original);
+        historicalRows(second, accepted, stores, spool, one.publishedVersion(), 7L);
+        rows(second, accepted, stores, spool, 7L, 9L);
         return new SqlSnapshots(one.publishedVersion(), two.publishedVersion(),
                 java.net.URI.create(a.file().location()).getRawPath().substring(1),
                 java.net.URI.create(b.file().location()).getRawPath().substring(1));
@@ -1002,7 +1005,7 @@ public class IcebergJdbcPublicationIntegrationTest {
                 var metadata = ((HasTableOperations) table).operations().current();
                 assertThat(metadata.metadataFileLocation()).isEqualTo(uri);
                 assertThat(metadata.currentSnapshot()).isNull();
-                assertThat(pointer(db)).isEqualTo(uri);
+                assertThat(pointer(db, fixture.declaration().deployment().catalog())).isEqualTo(uri);
                 return new Staged(metadata, io.freeze());
             } catch (SQLException failure) {
                 throw new IOException(failure);
@@ -1057,12 +1060,21 @@ public class IcebergJdbcPublicationIntegrationTest {
     }
 
     private static String pointer(DataSource db) throws SQLException {
+        return pointer(db, "lake");
+    }
+
+    private static String pointer(DataSource db, String catalog) throws SQLException {
         try (var c = db.getConnection(); var read = c.prepareStatement("""
-                SELECT metadata_location FROM iceberg_tables WHERE catalog_name='lake'
+                SELECT metadata_location FROM iceberg_tables WHERE catalog_name=?
                 AND table_namespace='db' AND table_name='docs' AND iceberg_type='TABLE'
-                """); var row = read.executeQuery()) {
-            if (!row.next()) throw new IllegalStateException("SDK table is missing");
-            return row.getString(1);
+                """)) {
+            read.setString(1, catalog);
+            try (var row = read.executeQuery()) {
+                if (!row.next()) throw new IllegalStateException("SDK table is missing");
+                String pointer = row.getString(1);
+                assertThat(row.next()).isFalse();
+                return pointer;
+            }
         }
     }
 

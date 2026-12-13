@@ -26,11 +26,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 final class PhysicalVectorAcceptance {
     private PhysicalVectorAcceptance() {}
 
-    static List<String> arguments(Path root, LocalRuntimeArtifacts artifacts, String source, String connector,
+    static List<String> arguments(Path root, LocalRuntimeArtifacts artifacts, String source, String cohort,
             String manifest, String plan, List<Long> verified, byte[] inventory) throws Exception {
         var mapper = JsonMapperFactory.shared();
         var role = TrustedReleaseRole.DATASET_PHYSICAL_VECTOR;
-        var cohort = "iceberg".equals(connector) ? "ICEBERG:LANCE" : "LANCE:PAIMON";
         var report = Files.write(root.resolve("private-replay.json"), mapper.writeValueAsBytes(Map.of(
                 "manifest", manifest, "plan", plan, "rows", verified, "cohort", cohort,
                 "roles", artifacts.manifestSha256())));

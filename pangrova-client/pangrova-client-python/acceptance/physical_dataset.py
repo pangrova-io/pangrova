@@ -61,11 +61,13 @@ class PublicSnapshot(unittest.TestCase):
     def test_restart_before_commit(self):
         manifest = snapshot()
         self.assertIsNotNone(manifest.physical_read)
+        extra = len(manifest.source_versions) - 2
+        self.assertIn(extra, (0, 1))
         with TemporaryDirectory() as directory:
             database = Path(directory) / "consumer.db"
             dispatcher = PhysicalDatasetDispatch(database, manifest, SCHEMA, WORKERS)
             with closing(sqlite3.connect(database)) as sql:
-                sql.execute("CREATE TABLE observations(id INTEGER PRIMARY KEY, rank INTEGER, member TEXT)")
+                sql.execute("CREATE TABLE observations(id INTEGER, rank INTEGER, member TEXT, PRIMARY KEY(member,id))")
                 for _ in range(16):
                     if not dispatcher.discover_page(connect, limit=1):
                         break
@@ -87,7 +89,7 @@ class PublicSnapshot(unittest.TestCase):
                 run(0, "one")
                 committed = sql.execute("SELECT token FROM dispatch_members ORDER BY ordinal").fetchall()
                 self.assertNotEqual(committed, before)
-                self.assertEqual(len(committed), 3)
+                self.assertEqual(len(committed), 3 + extra)
                 # The old consumer has selected its checkpoint when it requests a fresh connection.
                 # Cut over before the Flight read to prove even a reused rank cannot commit it.
                 def cutover():
@@ -104,7 +106,7 @@ class PublicSnapshot(unittest.TestCase):
                 self.assertTrue(dispatcher.complete())
                 rows = sql.execute("""SELECT id FROM observations o JOIN dispatch_members d
                                       ON d.member=o.member AND d.worker=o.rank ORDER BY id""").fetchall()
-                self.assertEqual([row[0] for row in rows], EXPECTED)
+                self.assertEqual([row[0] for row in rows], [7] * extra + EXPECTED)
                 self.assertEqual(sql.execute("SELECT count(DISTINCT rank) FROM observations").fetchone(), (3,))
             print("Dataset Python manifest=" + manifest.manifest_sha256 + " plan=" + manifest.physical_read.plan_sha256,
                   "members=" + str(len(before)), "rows=" + str(len(rows)), "torch=" + version("torch"),

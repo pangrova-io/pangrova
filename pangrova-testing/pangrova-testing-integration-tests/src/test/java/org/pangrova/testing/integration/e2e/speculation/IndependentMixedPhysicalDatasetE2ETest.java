@@ -39,6 +39,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
     private static final ResultProtocol FLIGHT = ResultProtocol.GRPC_TLS;
     private static final String WHOLE_SOURCE = "lake.db.docs";
+    private static final String ARCHIVE = "ice_archive.db.docs";
     private static final String PARTITION_SOURCE = "lance_physical.default.records";
     private static final String DATASET = "spec_catalog.default.mixed_physical_dataset";
     private static final String API = "/v1/training-datasets/spec_catalog/default/mixed_physical_dataset/versions/1";
@@ -46,21 +47,28 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
     private static final String PAGE = API + "/qualification/physical-page";
     private static final int MAX_MEMBERS = 16;
     private static final int MAX_PAGES_PER_MEMBER = 16;
-    private static final List<Long> EXPECTED = List.of(7L, 101L, 102L, 103L, 104L, 105L);
+    private static final List<Long> LANCE_ROWS = List.of(101L, 102L, 103L, 104L, 105L);
 
     @TempDir Path drafts;
 
     @Test
     void exactIcebergAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
-        qualify("iceberg");
+        qualify(Map.of("lake", "iceberg"));
     }
 
     @Test
     void exactPaimonAppendAndLanceMembersReopenAcrossIndependentNativeProcesses() throws Exception {
-        qualify("paimon");
+        qualify(Map.of("lake", "paimon"));
     }
 
-    private void qualify(String connector) throws Exception {
+    @Test
+    void threeFormatSnapshotRetainsEqualValuesFromSeparateCatalogs() throws Exception {
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"));
+    }
+
+    private void qualify(Map<String, String> wholeCatalogs) throws Exception {
+        var expected = new ArrayList<>(LANCE_ROWS);
+        wholeCatalogs.forEach((name, format) -> expected.add(7L));
         var firstTarget = new AtomicReference<URI>();
         var secondTarget = new AtomicReference<URI>();
         try (var objects = MinioContainer.create().withExposedPorts(9000)
@@ -80,7 +88,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                         v.status(BucketVersioningStatus.ENABLED)));
             }
             try {
-                processes.allowCatalog("lake", "db");
+                wholeCatalogs.keySet().forEach(name -> processes.allowCatalog(name, "db"));
                 processes.allowCatalog("lance_physical", "default");
                 processes.enablePhysicalDatasetQualification();
                 var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
@@ -96,9 +104,12 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 processes.enrollOrdinaryWorkers();
                 processes.createSourceCatalog();
                 var db = processes.metadataDataSource();
-                String whole = Long.toString(publishWholeSource(processes, db, connector, endpoint, credentials));
-                String partition = Long.toString(publishLanceSource(processes, db, endpoint));
-                var snapshots = Map.of(WHOLE_SOURCE, whole, PARTITION_SOURCE, partition);
+                var snapshots = new java.util.TreeMap<String, String>();
+                for (var item : new java.util.TreeMap<>(wholeCatalogs).entrySet()) {
+                    long version = publishWholeSource(processes, db, item.getKey(), item.getValue(), endpoint, credentials);
+                    snapshots.put(item.getKey() + ".db.docs", Long.toString(version));
+                }
+                snapshots.put(PARTITION_SOURCE, Long.toString(publishLanceSource(processes, db, endpoint)));
                 observeReads.set(true);
                 processes.restartWorker("local-worker-1");
                 publishDataset(processes, snapshots);
@@ -117,7 +128,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 // The original process is absent during replay and all remaining pages.
                 var verified = new ArrayList<Long>();
                 processes.stopAndRestartFirstWorker(() -> verified.addAll(resume(processes, reopened, manifest,
-                        snapshots, connector, allocated, first, original, relays)));
+                        snapshots, wholeCatalogs, expected, allocated, first, original, relays)));
                 assertThat(assertMetadata(reopened, snapshots)).isEqualTo(manifest);
                 assertSealed(db, manifest, allocated);
                 String observationLog = processes.coordinatorLog();
@@ -128,15 +139,21 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 }
                 if (source != null) {
                     String plan = allocated.get(0).planSha256();
-                    processes.restartWithPhysicalVectorAcceptance(source, connector, manifest, plan, verified);
+                    var formats = new java.util.TreeSet<String>();
+                    formats.add("LANCE");
+                    wholeCatalogs.values().forEach(format -> formats.add(format.toUpperCase(java.util.Locale.ROOT)));
+                    processes.restartWithPhysicalVectorAcceptance(source, String.join(":", formats),
+                            manifest, plan, verified);
                     PhysicalVectorAcceptance.verify(processes, manifest, plan, allocated.stream()
-                            .map(DatasetPhysicalSplitPlan.Checkpoint::token).toList(), EXPECTED);
-                    if (python != null) processes.verifyInstalledPhysicalClient(Path.of(python), manifest, plan);
+                            .map(DatasetPhysicalSplitPlan.Checkpoint::token).toList(), expected);
+                    if (python != null) {
+                        processes.verifyInstalledPhysicalClient(Path.of(python), manifest, plan, expected.size());
+                    }
                     assertSealed(db, manifest, allocated);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
-                org.awaitility.Awaitility.await("periodic observer sees both current source heads")
-                        .atMost(Duration.ofSeconds(90)).untilAsserted(() -> assertObservationState(db));
+                org.awaitility.Awaitility.await("periodic observer sees all current source heads")
+                        .atMost(Duration.ofSeconds(90)).untilAsserted(() -> assertObservationState(db, snapshots.keySet()));
                 assertThat(observationLog).doesNotContain("event=table_version_observation_failed",
                         "event=table_version_observation_catalog_failed");
             } catch (Exception | Error failure) {
@@ -147,18 +164,19 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         }
     }
 
-    private static void assertObservationState(DataSource db) throws Exception {
+    private static void assertObservationState(DataSource db, Set<String> sources) throws Exception {
         long head = acceptedLanceVersion(db);
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT catalog_name, observation_tenant, state, version_token, format_table_uuid, table_id
+                SELECT catalog_name, observation_tenant, state, version_token, format_table_uuid, table_id,
+                       schema_name, table_name
                 FROM table_control_registry r
                 JOIN table_control_version_observation o USING (table_id, version_token)
                 WHERE o.source='PERIODIC' AND (catalog_name, schema_name, table_name) IN
-                    (('lake','db','docs'), ('lance_physical','default','records'))
+                    (('lake','db','docs'), ('ice_archive','db','docs'), ('lance_physical','default','records'))
                 """); var rows = query.executeQuery()) {
             var catalogs = new ArrayList<String>();
             while (rows.next()) {
-                catalogs.add(rows.getString(1));
+                catalogs.add(rows.getString(1) + "." + rows.getString(7) + "." + rows.getString(8));
                 org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
                         .info("Periodic Dataset source={} tableId={} token={}",
                                 rows.getString(1), rows.getString(6), rows.getString(4));
@@ -169,11 +187,11 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                     assertThat(rows.getString(4)).startsWith(rows.getString(5) + ":" + head + ":");
                 }
             }
-            assertThat(catalogs).containsExactlyInAnyOrder("lake", "lance_physical");
+            assertThat(catalogs).containsExactlyInAnyOrderElementsOf(sources);
         }
     }
 
-    private long publishWholeSource(IndependentLocalProcesses processes, DataSource db, String connector,
+    private long publishWholeSource(IndependentLocalProcesses processes, DataSource db, String name, String connector,
             URI endpoint, StaticCredentialsProvider credentials) throws Exception {
         String configuration;
         if ("iceberg".equals(connector)) {
@@ -189,8 +207,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         } else {
             configuration = "'connector'='paimon','metastore'='pangrova',";
         }
-        processes.command("CREATE CATALOG lake WITH (" + configuration + storage("warehouse", endpoint) + ")", FLIGHT);
-        var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor("lake").orElseThrow();
+        String warehouse = "lake".equals(name) ? "warehouse" : name;
+        processes.command("CREATE CATALOG " + name + " WITH (" + configuration + storage(warehouse, endpoint)
+                + ")", FLIGHT);
+        var deployed = new PostgresCatalogDeploymentRepository(db).getCatalogDescriptor(name).orElseThrow();
         var catalog = deployed.sourceDeclaration();
         if ("iceberg".equals(connector)) {
             var history = IcebergJdbcPublicationIntegrationTest.publishForSql(db, catalog,
@@ -241,10 +261,13 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
 
     private static void publishDataset(IndependentLocalProcesses processes, Map<String, String> snapshots)
             throws Exception {
+        var sources = snapshots.containsKey(ARCHIVE)
+                ? List.of(WHOLE_SOURCE, ARCHIVE, PARTITION_SOURCE) : List.of(WHOLE_SOURCE, PARTITION_SOURCE);
         String definition = JsonMapperFactory.shared().writeValueAsString(Map.of(
                 "source_snapshots", snapshots,
-                "source_query", "SELECT id FROM " + WHOLE_SOURCE + " UNION ALL SELECT id FROM " + PARTITION_SOURCE,
-                "schema", Map.of("id", "BIGINT"), "lineage", List.of(WHOLE_SOURCE, PARTITION_SOURCE),
+                "source_query", sources.stream().map(source -> "SELECT id FROM " + source)
+                        .collect(java.util.stream.Collectors.joining(" UNION ALL ")),
+                "schema", Map.of("id", "BIGINT"), "lineage", sources,
                 "retention_until_epoch_ms", Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli(),
                 "read_strategy", "SNAPSHOT"));
         processes.query("CREATE TRAINING DATASET " + DATASET + " VERSION 1 AS '"
@@ -325,7 +348,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
     }
 
     private static List<Long> resume(IndependentLocalProcesses processes, IndependentDatasetSnapshotE2ETest.Api api,
-            String manifest, Map<String, String> snapshots, String connector,
+            String manifest, Map<String, String> snapshots, Map<String, String> wholeCatalogs, List<Long> expected,
             List<DatasetPhysicalSplitPlan.Checkpoint> allocated, IndependentPhysicalDatasetE2ETest.ObservedPage first,
             DataSplit original, List<ProcessWorkerHttpRelay> relays) throws Exception {
         assertThat(discoverMembers(api, manifest)).isEqualTo(allocated);
@@ -349,10 +372,12 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             }
             assertThat(cursor.exhausted()).isTrue();
         }
-        assertThat(values).containsExactlyInAnyOrderElementsOf(EXPECTED);
-        assertThat(sourceRows.keySet()).isEqualTo(Set.of(connector, "lance"));
-        assertThat(sourceRows.get(connector)).containsExactly(7L);
-        assertThat(sourceRows.get("lance")).containsExactlyInAnyOrder(101L, 102L, 103L, 104L, 105L);
+        assertThat(values).containsExactlyInAnyOrderElementsOf(expected);
+        var formats = new java.util.HashSet<>(wholeCatalogs.values());
+        formats.add("lance");
+        assertThat(sourceRows.keySet()).isEqualTo(formats);
+        wholeCatalogs.values().forEach(format -> assertThat(sourceRows.get(format)).containsExactly(7L));
+        assertThat(sourceRows.get("lance")).containsExactlyInAnyOrderElementsOf(LANCE_ROWS);
         return List.copyOf(values);
     }
 
