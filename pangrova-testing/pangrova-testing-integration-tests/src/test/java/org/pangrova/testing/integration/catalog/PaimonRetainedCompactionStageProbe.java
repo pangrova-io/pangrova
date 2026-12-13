@@ -14,6 +14,7 @@ import org.pangrova.coordinator.query.statement.CompactionPlanPreparation;
 import org.pangrova.server.coordinator.bootstrap.PaimonPreparedRecoveryProcess;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionAuthority;
+import org.pangrova.persistence.catalog.postgresql.source.JdbcPaimonCompactionRecoveryRetirement;
 import org.pangrova.persistence.coordination.postgresql.lease.JdbcDistributedLease;
 import org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionAnchorStore;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
@@ -29,6 +30,7 @@ import org.pangrova.persistence.query.postgresql.state.JdbcQueryStateJournal;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcCompactionPageAuthority;
 import org.pangrova.persistence.table.postgresql.maintenance.JdbcTableControlMaintenanceStore;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
+import org.pangrova.protocol.catalog.PaimonCompactionPreparationPhase;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.task.CanonicalExecutionDrainReports;
@@ -40,6 +42,7 @@ import org.pangrova.protocol.v2.WorkerExecutionIdentity;
 import org.pangrova.query.api.journal.JournalEventContext;
 import org.pangrova.query.api.journal.TaskStateEvent;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
+import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.connector.paimon.PaimonWorkerCompactionResources;
 import org.pangrova.worker.maintenance.WorkerCompactionTaskBackend;
 
@@ -87,11 +90,13 @@ final class PaimonRetainedCompactionStageProbe {
 
     record Issued(CompactionPageAuthority.Issued page, TaskRequest request, TaskStateEvent event) {}
 
-    static PaimonRetainedPublication execute(DataSource db, PaimonCompactionAuthority authority,
+    enum Completion { PUBLISH, ABANDON_BEFORE_METADATA, ABANDON_WITH_REPLACEMENT }
+
+    static Optional<PaimonRetainedPublication> execute(DataSource db, PaimonCompactionAuthority authority,
             PaimonCompactionAuthority.Recorded recorded, ObjectLocation location,
             Supplier<ObjectStoreAccessorProvider> stores, Path drafts, PaimonIndependentCompactionWorker worker,
             CompactionPlan.Budget budget, ExecutionAnchor execution, LeaseEntry maintenanceLease,
-            Issuer issuer) throws Exception {
+            Completion completion, Issuer issuer) throws Exception {
         var admitted = recorded.admission();
         var root = admitted.publication().root();
         assertThat(location.revisionScopeSha256()).isEqualTo(root.scope().namespaceId());
@@ -165,6 +170,12 @@ final class PaimonRetainedCompactionStageProbe {
             assertThatThrownBy(() -> planner.publish(plan, ignored -> {}, () -> {}))
                     .hasMessageContaining("incomplete or has no physical rewrite");
             assertThat(authority.published(recorded)).isEmpty();
+            if (completion != Completion.PUBLISH) {
+                assertThat(worker).isNotNull();
+                retireUnsubmittedPreparation(db, authority, recorded, execution, maintenanceLease,
+                        completion == Completion.ABANDON_WITH_REPLACEMENT);
+                return Optional.empty();
+            }
             CompactionMaintenance.Publication publication;
             if (worker == null) {
                 publication = planner.publish(plan, settlements, () -> {});
@@ -194,7 +205,7 @@ final class PaimonRetainedCompactionStageProbe {
                     new CompactionMaintenance.Publication(publication.inputFilesReplaced(),
                             publication.outputFilesPublished(), true));
             assertThat(coordinatorOpens).hasValue(beforeReplay);
-            return authority.published(recorded).orElseThrow();
+            return Optional.of(authority.published(recorded).orElseThrow());
         } finally {
             connector.shutdown();
         }
@@ -387,6 +398,56 @@ final class PaimonRetainedCompactionStageProbe {
                 .isInstanceOf(RuntimeException.class);
         return new SettledStage(new CompactionMaintenance.Settlement(page, List.of(receipt)),
                 expected.attempt(), expected.catalog());
+    }
+
+    private static void retireUnsubmittedPreparation(DataSource db, PaimonCompactionAuthority authority,
+            PaimonCompactionAuthority.Recorded recorded, ExecutionAnchor original, LeaseEntry originalLease,
+            boolean replace) {
+        var run = recorded.admission().run();
+        var retention = new JdbcPaimonCompactionRecoveryRetirement(db);
+        var anchors = new JdbcExecutionAnchorStore(db);
+        var leases = new JdbcDistributedLease(db);
+        var history = new JdbcTableControlMaintenanceStore(db);
+        var ttl = Duration.ofMinutes(2);
+        var preparation = authority.prepare(recorded, new PaimonSdkCatalogFormat());
+        assertThat(preparation.restore()).isEmpty();
+        preparation.begin();
+        assertThat(retention.observePreparation(run.runId()))
+                .isEqualTo(PaimonCompactionPreparationPhase.ABANDONED_START);
+        assertThat(anchors.yield(original)).isTrue();
+        assertThat(leases.release(originalLease.leaseKey(), originalLease.holderId(), originalLease.epoch())).isTrue();
+        var first = anchors.claimExpired("successor", "successor-boot", ttl, 256).stream()
+                .filter(claim -> claim.executionId().equals(original.executionId())).findFirst().orElseThrow();
+        assertThat(anchors.releaseDrainedQuery(first, false)).isFalse();
+        confirmAbandoned(retention, leases, first, originalLease.leaseKey(), ttl);
+        var terminal = history.findRun(run.runId()).orElseThrow();
+        assertThat(terminal.state()).isEqualTo(MaintenanceRunState.FAILED);
+        assertThat(terminal.details()).containsEntry("compaction_recovery", "RETIRED_BEFORE_METADATA_SUBMISSION");
+        var releasing = first;
+        if (replace) {
+            assertThat(anchors.yield(first)).isTrue();
+            releasing = new JdbcExecutionAnchorStore(db).claimExpired("replacement", "replacement-boot", ttl, 256)
+                    .stream().filter(claim -> claim.executionId().equals(original.executionId()))
+                    .findFirst().orElseThrow();
+            assertThat(anchors.releaseDrainedQuery(first, false)).isFalse();
+            assertThat(anchors.releaseDrainedQuery(releasing, false)).isFalse();
+            confirmAbandoned(retention, leases, releasing, originalLease.leaseKey(), ttl);
+            assertThat(history.findRun(run.runId())).contains(terminal);
+        }
+        // The confirmed execution can release after the table lease is already gone.
+        assertThat(anchors.releaseDrainedQuery(releasing, false)).isTrue();
+        assertThat(anchors.isQueryRetired(original.executionId())).isTrue();
+        assertThat(authority.published(recorded)).isEmpty();
+    }
+
+    private static void confirmAbandoned(JdbcPaimonCompactionRecoveryRetirement retirement, JdbcDistributedLease leases,
+            ExecutionAnchor claim, String key, Duration ttl) {
+        var lease = leases.tryAcquire(key, claim.ownerId() + ":proof", ttl).orElseThrow();
+        try {
+            assertThat(retirement.confirmAbandonedPreparation(claim, lease.holderId(), lease.epoch())).isTrue();
+        } finally {
+            assertThat(leases.release(key, lease.holderId(), lease.epoch())).isTrue();
+        }
     }
 
     /** Actual independently issued Worker proof is retained before a different real Coordinator claims recovery. */

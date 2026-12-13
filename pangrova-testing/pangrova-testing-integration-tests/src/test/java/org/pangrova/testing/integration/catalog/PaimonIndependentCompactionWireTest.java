@@ -30,6 +30,19 @@ class PaimonIndependentCompactionWireTest {
         exerciseOss(createWorkerRecoveryDatabase(), directory, multiplePartitions);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @Timeout(240)
+    void unsubmittedMetadataRetiresWithoutPublishing(boolean replace) throws Exception {
+        exerciseS3Unsubmitted(createWorkerRecoveryDatabase(), directory, replace);
+    }
+
+    static void exerciseS3Unsubmitted(DataSource db, Path directory, boolean replace) throws Exception {
+        exerciseS3(db, directory, true, replace
+                ? PaimonRetainedCompactionStageProbe.Completion.ABANDON_WITH_REPLACEMENT
+                : PaimonRetainedCompactionStageProbe.Completion.ABANDON_BEFORE_METADATA);
+    }
+
     private static DataSource createWorkerRecoveryDatabase() throws Exception {
         // The distributed role's retirement check observes the canonical shuffle schema, whose
         // independently owned migrations share the control chain's fixed public identities.
@@ -37,6 +50,11 @@ class PaimonIndependentCompactionWireTest {
     }
 
     static void exerciseS3(DataSource db, Path directory, boolean multiplePartitions) throws Exception {
+        exerciseS3(db, directory, multiplePartitions, PaimonRetainedCompactionStageProbe.Completion.PUBLISH);
+    }
+
+    private static void exerciseS3(DataSource db, Path directory, boolean multiplePartitions,
+            PaimonRetainedCompactionStageProbe.Completion completion) throws Exception {
         PaimonCatalogAuthorityIntegrationTest.installSecurity(db);
         S3SdkWireFixture.exercise(directory, "session-test", fixture -> {
             var storage = new S3FormatSdkWireIntegrationTest.OfficialS3(fixture);
@@ -44,7 +62,7 @@ class PaimonIndependentCompactionWireTest {
             Path workerTrust = directory.resolve("s3-wire-trust.jks");
             fixture.wire().writeTrustStore(workerTrust, "test-fixture".toCharArray());
             PaimonSdkSessionTests.exerciseCompactionAdmission(db, coordinator, storage, fixture.wire().endpoint(),
-                    "us-west-1", workerTrust, () -> {}, multiplePartitions);
+                    "us-west-1", workerTrust, () -> {}, multiplePartitions, completion);
         });
     }
 

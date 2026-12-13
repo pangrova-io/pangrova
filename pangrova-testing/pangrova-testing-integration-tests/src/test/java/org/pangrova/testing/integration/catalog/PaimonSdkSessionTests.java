@@ -246,6 +246,13 @@ final class PaimonSdkSessionTests {
     static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
             String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication,
             boolean multiplePartitions) throws Exception {
+        exerciseCompactionAdmission(db, scratch, objects, endpoint, region, workerTrustMaterial, afterFirstPublication,
+                multiplePartitions, PaimonRetainedCompactionStageProbe.Completion.PUBLISH);
+    }
+
+    static void exerciseCompactionAdmission(DataSource db, Path scratch, PaimonSdkStorageProbe objects,
+            String endpoint, String region, Path workerTrustMaterial, Runnable afterFirstPublication,
+            boolean multiplePartitions, PaimonRetainedCompactionStageProbe.Completion completion) throws Exception {
         var provider = objects.storageType();
         String warehouse = provider.name().toLowerCase(java.util.Locale.ROOT) + "://session-test/wh";
         String uri = warehouse + "/db/docs";
@@ -310,7 +317,8 @@ final class PaimonSdkSessionTests {
         afterFirstPublication.run();
         inspectCompaction(db, declaration, new PaimonAcceptedRequest(retained, frozen,
                 PaimonAcceptedRequestKind.APPEND), objects, seed,
-                resumed, schema, location, drafts, new CompactionFixture(workerTrustMaterial, multiplePartitions));
+                resumed, schema, location, drafts,
+                new CompactionFixture(workerTrustMaterial, multiplePartitions, completion));
     }
 
     private static UUID currentRevision(DataSource db, UUID tableId) throws Exception {
@@ -324,7 +332,8 @@ final class PaimonSdkSessionTests {
         }
     }
 
-    private record CompactionFixture(Path workerTrustMaterial, boolean multiplePartitions) {}
+    private record CompactionFixture(Path workerTrustMaterial, boolean multiplePartitions,
+            PaimonRetainedCompactionStageProbe.Completion completion) {}
 
     private static void inspectCompaction(DataSource db, SourceCatalogDeclaration declaration,
             PaimonAcceptedRequest original, PaimonSdkStorageProbe objects, PaimonInitialSchema seed,
@@ -333,6 +342,7 @@ final class PaimonSdkSessionTests {
             throws Exception {
         var workerTrustMaterial = fixture.workerTrustMaterial();
         boolean multiplePartitions = fixture.multiplePartitions();
+        var completion = fixture.completion();
         var retained = original.accepted();
         var root = retained.root();
         var version = PaimonCompactionAuthority.version(retained).token();
@@ -470,9 +480,14 @@ final class PaimonSdkSessionTests {
         var latest = servingLatest.select(key, OptionalLong.empty()).orElseThrow();
         var stageLease = leaseStore.tryAcquire(leaseKey, "stage-owner", Duration.ofMinutes(5)).orElseThrow();
         try {
-            var compacted = compactPublished(db, new PublishedCompactionInput(declaration, table,
+            var outcome = compactPublished(db, new PublishedCompactionInput(declaration, table,
                     latest.publication(), objects, location, drafts, workerTrustMaterial, budget,
-                    expectedGroups, minimum), stageLease);
+                    expectedGroups, minimum), stageLease, completion);
+            if (completion != PaimonRetainedCompactionStageProbe.Completion.PUBLISH) {
+                assertThat(outcome).isEmpty();
+                return;
+            }
+            var compacted = outcome.orElseThrow();
             var publishedCompact = compacted.publication();
             var originalStage = compacted.recorded();
             var authority = new JdbcPaimonCompactionAuthority(db, root.deployment());
@@ -608,6 +623,12 @@ final class PaimonSdkSessionTests {
     /** Reuse the actual persisted run, original exact pages, and real independent SDK Worker. */
     static Compacted compactPublished(DataSource db, PublishedCompactionInput input, LeaseEntry stageLease)
             throws Exception {
+        return compactPublished(db, input, stageLease, PaimonRetainedCompactionStageProbe.Completion.PUBLISH)
+                .orElseThrow();
+    }
+
+    private static Optional<Compacted> compactPublished(DataSource db, PublishedCompactionInput input,
+            LeaseEntry stageLease, PaimonRetainedCompactionStageProbe.Completion completion) throws Exception {
         var declaration = input.declaration();
         var table = input.table();
         var root = input.source().root();
@@ -649,13 +670,14 @@ final class PaimonSdkSessionTests {
         var originalStage = authority.admit(key, "alice", context);
         int before = objects.puts();
         var workerDirectory = drafts.resolveSibling("worker");
-        PaimonRetainedPublication publishedCompact;
+        Optional<PaimonRetainedPublication> outcome;
         try (var worker = workerTrustMaterial == null ? null
                 : PaimonIndependentCompactionWorker.start(db, workerDirectory, workerTrustMaterial,
                         objects.storageType(), workingSet)) {
             if (worker != null) registerCompactionWorker(db, worker.endpoint());
-            publishedCompact = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
-                location, objects::provider, drafts, worker, budget, anchor, stageLease, (page, endpoint) -> {
+            outcome = PaimonRetainedCompactionStageProbe.execute(db, authority, originalStage,
+                location, objects::provider, drafts, worker, budget, anchor, stageLease, completion,
+                (page, endpoint) -> {
                     var issued = new JdbcCompactionPageAuthority(db).issue(page).issued();
                     var work = new CompactionStageCodec.Work(binding,
                             root.schema(), root.table(), page.cursor().ordinal(), issued.attempts().get(0));
@@ -690,6 +712,12 @@ final class PaimonSdkSessionTests {
         assertThat(objects.puts()).isGreaterThan(before);
         assertProducedCompactionFiles(db, originalStage, expectedGroups);
         var serving = new JdbcPaimonServingCatalog(db, root.deployment());
+        if (outcome.isEmpty()) {
+            assertThat(completion).isNotEqualTo(PaimonRetainedCompactionStageProbe.Completion.PUBLISH);
+            assertThat(serving.select(key, OptionalLong.empty()).orElseThrow()).isEqualTo(latest);
+            return Optional.empty();
+        }
+        var publishedCompact = outcome.orElseThrow();
         assertThat(serving.select(key, OptionalLong.empty()).orElseThrow().publication()).isEqualTo(publishedCompact);
         assertThat(publishedCompact.snapshot()).isEqualTo(latest.publication().snapshot() + 1);
         assertThat(serving.select(key, OptionalLong.of(latest.publication().snapshot())).orElseThrow())
@@ -701,7 +729,7 @@ final class PaimonSdkSessionTests {
         var publishedCounts = CompactionPublicationMetrics.fromDetails(terminal.details()).orElseThrow();
         assertThat(publishedCounts.outputFilesPublished()).isEqualTo(expectedGroups);
         assertThat(publishedCounts.inputFilesReplaced()).isEqualTo((long) filesPerGroup * expectedGroups);
-        return new Compacted(publishedCompact, originalStage);
+        return Optional.of(new Compacted(publishedCompact, originalStage));
     }
 
     private static void assertProducedCompactionFiles(DataSource db, PaimonCompactionAuthority.Recorded originalStage,
