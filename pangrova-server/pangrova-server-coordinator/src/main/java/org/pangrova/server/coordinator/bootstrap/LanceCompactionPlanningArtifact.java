@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceOrdinaryPlanResult;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceRecordedCompactionPlanningFormat;
 
 import java.io.IOException;
@@ -74,16 +75,19 @@ public final class LanceCompactionPlanningArtifact {
     private final Map<String, String> resolved;
     private final LanceQualifiedFinalization finalization;
     private final WorkerPlanner nativePlanner;
+    private final LanceRecordedPlanningRuns originalRuns;
     private final GrantSource grants;
 
     /** Composes only the installed original catalog and authenticated Worker planning routes. */
     public LanceCompactionPlanningArtifact(ConnectorServiceAccess inventory, Map<String, String> resolved,
-            LanceQualifiedFinalization finalization, WorkerPlanner nativePlanner, GrantSource grants) {
+            LanceQualifiedFinalization finalization, WorkerPlanner nativePlanner, GrantSource grants,
+            LanceRecordedPlanningRuns originalRuns) {
         this.inventory = Objects.requireNonNull(inventory);
         this.resolved = Map.copyOf(resolved);
         this.finalization = Objects.requireNonNull(finalization);
         this.nativePlanner = Objects.requireNonNull(nativePlanner);
         this.grants = Objects.requireNonNull(grants);
+        this.originalRuns = Objects.requireNonNull(originalRuns);
     }
 
     /** The already qualified original catalog role retains the same source for planning and either terminal state. */
@@ -102,7 +106,12 @@ public final class LanceCompactionPlanningArtifact {
             var original = catalog.snapshot(catalog.load(request.key()).orElseThrow());
             var admission = new LanceCompactionAuthority.PlanningAdmission(request, original);
             var retained = authority.openPlanningSource(admission);
-            var actual = prepare(request, retained, profile, current);
+            var locator = LanceRecordedPlanningCommand.from(request, retained, profile);
+            LanceOrdinaryPlanResult.Prepared actual;
+            try (var ignored = originalRuns.hold(locator,
+                    () -> new LanceRecordedPlanningSourceEndpoint.Assignment(authority, admission, profile), current)) {
+                actual = prepare(request, retained, profile, current);
+            }
             actual.requireOriginal(request, authority.openPlanningSource(admission));
             boolean empty = actual.pages().size() == 1 && actual.pages().get(0).groups().isEmpty();
             var publishing = empty ? Optional.<WorkerCompactionPlanningLease.PublicationInvoker>empty()

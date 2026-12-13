@@ -19,7 +19,17 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
         WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns,
         Duration leaseTtl, StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> preparedRecovery,
         java.util.List<IcebergCompactionQualification> ordinaryIceberg,
-        java.util.List<PaimonMowCompactionQualification> paimonMow) {
+        java.util.List<PaimonMowCompactionQualification> paimonMow,
+        Optional<LanceRecordedPlanningRuns> lancePlanning) {
+
+    public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
+            WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
+            StageControlFactory stageControl, Optional<PreparedRecoveryPolicy> recovery,
+            java.util.List<IcebergCompactionQualification> ordinaryIceberg,
+            java.util.List<PaimonMowCompactionQualification> paimonMow) {
+        this(policy, grants, maxActiveRuns, leaseTtl, stageControl, recovery, ordinaryIceberg, paimonMow,
+                Optional.empty());
+    }
 
     public CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy policy,
             WorkerCompactionAdmissionSelector.QualifiedGrantPolicy grants, int maxActiveRuns, Duration leaseTtl,
@@ -48,6 +58,7 @@ public record CoordinatorCompactionDeployment(WorkerCompactionRunHost.Policy pol
         Objects.requireNonNull(leaseTtl, "maintenance lease ttl");
         Objects.requireNonNull(stageControl, "qualified stage control");
         Objects.requireNonNull(preparedRecovery, "prepared publication recovery qualification");
+        Objects.requireNonNull(lancePlanning, "independently qualified Lance recorded planning role");
         if (maxActiveRuns <= 0 || leaseTtl.isNegative() || leaseTtl.isZero()) {
             throw new IllegalArgumentException("Qualified compaction requires bounded run ownership");
         }

@@ -24,6 +24,13 @@ public final class CoordinatorStageServices {
                 org.pangrova.protocol.catalog.LanceCompactionStageExchange.Call.class, operations::execute);
     }
 
+    /** Reverse lookup for the explicitly installed Lance planner on the same authenticated stage listener. */
+    public CompactionStageControlTransport.Endpoint<
+            org.pangrova.protocol.catalog.LanceRecordedPlanningCommand> lanceRecordedPlanningEndpoint() {
+        var runs = require(LanceRecordedPlanningRuns.class);
+        return LanceRecordedPlanningSourceEndpoint.bind(runs::requireOriginal);
+    }
+
     /** Resolve only an explicitly installed host role; an absent role cannot open a listener. */
     public <T> T require(Class<T> type) {
         return type.cast(Optional.ofNullable(roles.get(type)).orElseThrow(

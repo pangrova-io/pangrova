@@ -200,6 +200,7 @@ final class QueryBootstrap {
         requireWorkerCompactionAvailable();
         config.requireAuthenticatedTenancy();
         var roles = new java.util.HashMap<Class<?>, java.util.function.Supplier<?>>();
+        deployment.lancePlanning().ifPresent(runs -> roles.put(LanceRecordedPlanningRuns.class, () -> runs));
         factory.ifPresent(paimon -> roles.put(PaimonWorkerStageOperations.class,
                 () -> paimonStageOperations(paimon)));
         if (iceberg.isPresent()) {
