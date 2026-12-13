@@ -58,6 +58,7 @@ class LanceOutputHandleCodecTest {
         assertThat(decoded.table().columns().stream().map(column -> column.metadata().parameterizedType()).toList())
                 .containsExactlyElementsOf(types);
         assertThat(decoded.nativeWriteAllocation().orElseThrow().writeId()).isEqualTo("write-1");
+        assertThat(decoded.nativeWriteFileFormat()).isEqualTo("lance");
         assertThatThrownBy(() -> codec.deserialize(2, bytes)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> codec.deserialize(1, java.util.Arrays.copyOf(bytes, bytes.length - 1)))
                 .isInstanceOf(IllegalArgumentException.class);

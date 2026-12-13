@@ -798,9 +798,7 @@ final class QuerySchedulingEngine {
         if (state == null) {
             throw new IllegalStateException("Distributed write output handle is not registered: " + queryId);
         }
-        var physical = state.outputHandle().nativePhysicalWriteAllocation();
-        if (physical.isPresent()) return physical.orElseThrow().policy().options().get("file.format");
-        return state.outputHandle().nativeWriteAllocation().isPresent() ? "lance" : "parquet";
+        return state.outputHandle().nativeWriteFileFormat();
     }
 
     // ── Task completion ──

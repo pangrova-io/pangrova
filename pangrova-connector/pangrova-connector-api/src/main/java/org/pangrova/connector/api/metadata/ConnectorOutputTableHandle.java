@@ -66,6 +66,21 @@ public interface ConnectorOutputTableHandle {
         return Optional.empty();
     }
 
+    /**
+     * Physical writer selector for the original output allocation. A connector using a Native
+     * dataset allocation must declare its file format; legacy PageSink writes retain Parquet.
+     */
+    default String nativeWriteFileFormat() {
+        var physical = nativePhysicalWriteAllocation();
+        if (physical.isPresent()) {
+            return physical.orElseThrow().policy().options().get("file.format");
+        }
+        if (nativeWriteAllocation().isPresent()) {
+            throw new IllegalStateException("Native dataset write requires its connector's file format");
+        }
+        return "parquet";
+    }
+
     /** Explicit Native physical schema contract; never inferred from ordinary column names. */
     default NativeDatasetSchemaProfile nativeDatasetSchemaProfile() {
         return NativeDatasetSchemaProfile.STANDARD;

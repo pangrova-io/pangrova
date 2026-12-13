@@ -141,6 +141,7 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
     @Override public Optional<TableIdentity> tableIdentity() { return table.tableIdentity(); }
     @Override public OptionalLong writeBaseSnapshotId() { return OptionalLong.of(table.version()); }
     @Override public Optional<NativeWriteAllocation> nativeWriteAllocation() { return Optional.of(allocation); }
+    @Override public String nativeWriteFileFormat() { return "lance"; }
 
     @Override public Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> acceptedWriteBaseSnapshot() {
         return Optional.ofNullable(acceptedBase);
