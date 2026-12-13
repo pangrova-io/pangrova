@@ -60,6 +60,9 @@ security:
 ```
 
 Shuffle data access goes through the filesystem provider's versioned namespace.
+The standalone Shuffle JAR includes the S3 runtime. For multi-object cleanup,
+the provider sends the `Content-MD5` checksum of the `DeleteObjects` XML body.
+The service verifies stored objects separately using SHA-256.
 The deployed S3 cohort must support single-attempt conditional creation with a
 server-verified SHA-256, exact-version metadata, and paged version and
 delete-marker enumeration. A lost write acknowledgement is ambiguous: the

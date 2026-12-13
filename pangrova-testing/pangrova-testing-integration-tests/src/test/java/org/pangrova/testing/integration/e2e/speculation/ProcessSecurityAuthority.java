@@ -43,7 +43,9 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     static final String PASSWORD = "spéc:process-password";
     static final String TENANT = "spec-process-tenant";
     // Migrations own fixed schemas (materialization, cdc, ...), so isolation is a whole database.
-    private final String schema = "spec_" + UUID.randomUUID().toString().replace("-", "");
+    // The external Shuffle service references public.execution_anchor and public.execution_read_window.
+    // Keep the production schema in the isolated database for every process and its JDBC relay.
+    private final String database = "spec_" + UUID.randomUUID().toString().replace("-", "");
     private final boolean isolatedServer;
     private final Network network;
     private PostgreSQLContainer<?> ownedPostgres;
@@ -118,13 +120,13 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     String hostJdbcUrl() {
-        String url = postgres().getJdbcUrl().replaceFirst("/[^/?]+(?=\\?|$)", "/" + schema);
-        return url + (url.contains("?") ? "&" : "?") + "currentSchema=" + schema;
+        String url = postgres().getJdbcUrl().replaceFirst("/[^/?]+(?=\\?|$)", "/" + database);
+        return url + (url.contains("?") ? "&" : "?") + "currentSchema=public";
     }
     String processJdbcUrl() {
         String url = "jdbc:postgresql://host.testcontainers.internal:" + postgres().getMappedPort(5432)
-                + "/" + schema;
-        return url + "?currentSchema=" + schema;
+                + "/" + database;
+        return url + "?currentSchema=public";
     }
     int postgresPort() { return postgres().getMappedPort(5432); }
 
@@ -132,15 +134,12 @@ final class ProcessSecurityAuthority implements AutoCloseable {
         var postgres = postgres();
         try (var connection = DriverManager.getConnection(postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
              var statement = connection.createStatement()) {
-            statement.execute("CREATE DATABASE " + schema);
+            statement.execute("CREATE DATABASE " + database);
             storageCreated = true;
         }
         dataSource.setURL(hostJdbcUrl());
         dataSource.setUser(postgres.getUsername());
         dataSource.setPassword(postgres.getPassword());
-        try (var connection = dataSource.getConnection(); var statement = connection.createStatement()) {
-            statement.execute("CREATE SCHEMA " + schema);
-        }
         SchemaMigrationRunner.migrate(dataSource);
         initializePermissions();
     }
@@ -180,13 +179,13 @@ final class ProcessSecurityAuthority implements AutoCloseable {
     }
 
     @Override public void close() throws Exception {
-        try (AutoCloseable database = this::stopOwnedPostgres; AutoCloseable directory = ldap::stop) {
+        try (AutoCloseable postgresOwner = this::stopOwnedPostgres; AutoCloseable directory = ldap::stop) {
             if (storageCreated && !isolatedServer) {
                 var postgres = postgres();
                 try (var connection = DriverManager.getConnection(
                         postgres.getJdbcUrl(), postgres.getUsername(), postgres.getPassword());
                      var statement = connection.createStatement()) {
-                    statement.execute("DROP DATABASE " + schema + " WITH (FORCE)");
+                    statement.execute("DROP DATABASE " + database + " WITH (FORCE)");
                     storageCreated = false;
                 }
             }
