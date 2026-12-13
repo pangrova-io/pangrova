@@ -58,7 +58,7 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
     public void append(CompactionPlanPage page) {
         requirePlan(page.cursor());
         transaction(conn -> {
-            lockRun(conn, plan.run());
+            requireOriginalRunningRun(conn, plan.run());
             var previous = loadAny(conn, page.cursor());
             if (previous.isPresent()) {
                 requireSamePage(page, previous.orElseThrow());
@@ -215,7 +215,9 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
         throw TableControlException.staleWrite("Compaction preparation must extend its exact durable cursor chain");
     }
 
-    private static void lockRun(Connection conn, ConnectorMaintenanceRun original) throws SQLException {
+    /** Shared exact run admission under the row lock used by all page writes. */
+    static void requireOriginalRunningRun(Connection conn, ConnectorMaintenanceRun original)
+            throws SQLException {
         try (var lock = conn.prepareStatement("""
                 SELECT table_id,operation,state,version_before,details->>'lease_holder' AS holder,
                        details->>'lease_epoch' AS epoch
@@ -230,7 +232,7 @@ final class JdbcCompactionPreparedPlan implements CompactionPageAuthority.PlanPr
                                 .filter(MaintenanceOperation::isCompaction).isEmpty()
                         || !matchesAdmittedLease(original, rows.getString("holder"), rows.getString("epoch"))) {
                     throw TableControlException.staleWrite(
-                            "Compaction preparation requires its original running table, source and lease admission");
+                            "Compaction page requires its original running table, source and lease admission");
                 }
             }
         }

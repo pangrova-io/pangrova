@@ -6,7 +6,6 @@ import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.compaction.codec.CompactionPlanPageCodec;
 import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.persistence.jdbc.operation.JdbcOperations;
-import org.pangrova.table.api.enums.MaintenanceRunState;
 import org.pangrova.table.api.exception.TableControlException;
 import org.pangrova.table.api.maintenance.CompactionPageAuthority;
 
@@ -95,10 +94,6 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
             WHERE run_id=? AND page_ordinal=? AND settled_at IS NULL
             """;
 
-    private static final String VERIFY_RUN_RUNNING = """
-            SELECT state FROM table_control_maintenance_run WHERE run_id=? FOR UPDATE
-            """;
-
     private final DataSource dataSource;
 
     public JdbcCompactionPageAuthority(DataSource dataSource) {
@@ -174,7 +169,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                requireRunningRun(conn, runId);
+                JdbcCompactionPreparedPlan.requireOriginalRunningRun(conn, page.cursor().plan().run());
                 var previous = loadState(conn, runId, pageOrdinal);
                 if (previous.isPresent()) {
                     State state = previous.orElseThrow();
@@ -219,7 +214,7 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             try {
-                requireRunningRun(conn, runId);
+                JdbcCompactionPreparedPlan.requireOriginalRunningRun(conn, page.cursor().plan().run());
                 State current = loadState(conn, runId, pageOrdinal).orElseThrow(() ->
                         TableControlException.staleWrite("Compaction page has not been issued"));
                 if (!current.issued().equals(issued)) {
@@ -248,21 +243,6 @@ public final class JdbcCompactionPageAuthority implements CompactionPageAuthorit
         } catch (SQLException failure) {
             throw new TableControlException("Failed to settle compaction page run=" + runId
                     + " page=" + pageOrdinal, failure);
-        }
-    }
-
-    private static void requireRunningRun(Connection conn, UUID runId) throws SQLException {
-        try (PreparedStatement ps = conn.prepareStatement(VERIFY_RUN_RUNNING)) {
-            ps.setObject(1, runId);
-            try (ResultSet rs = ps.executeQuery()) {
-                if (!rs.next()) {
-                    throw TableControlException.staleWrite("Compaction run not found: " + runId);
-                }
-                if (!MaintenanceRunState.RUNNING.name().equals(rs.getString("state"))) {
-                    throw TableControlException.staleWrite(
-                            "Compaction page requires a running maintenance lease: " + runId);
-                }
-            }
         }
     }
 

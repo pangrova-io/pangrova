@@ -150,6 +150,42 @@ class JdbcCompactionPageAuthorityTest extends ContainerTestBase {
     }
 
     @Test
+    void exactRunAdmissionIsRecheckedBeforeIssuanceAndSettlement() throws Exception {
+        verifyPageWriteAdmission(dataSource);
+    }
+
+    static void verifyPageWriteAdmission(DataSource source) throws SQLException {
+        var page = createPage(source, ConnectorMaintenanceRun.admission("tenant", "holder", 1L));
+        var plan = page.cursor().plan();
+        var run = plan.run();
+        var store = new JdbcCompactionPageAuthority(source);
+        var different = new ConnectorMaintenanceRun(run.tableId(), run.runId(), run.holder(),
+                run.epoch() + 1, run.versionBefore());
+        var invalid = new CompactionPlan(different, plan.table(), plan.source(), plan.fingerprint(), plan.budget());
+        assertThrows(TableControlException.class, () -> store.issue(
+                new CompactionPlanPage(CompactionPlanPage.Cursor.start(invalid), List.of(), Optional.empty())));
+        var issued = store.issue(page);
+        updateAdmittedEpoch(source, run.runId(), "2");
+        assertThrows(TableControlException.class, () -> store.issue(page));
+        assertThrows(TableControlException.class, () -> store.settleAfterDrains(issued.issued(), List.of()));
+        assertTrue(store.load(page.cursor()).orElseThrow().settled().isEmpty());
+        updateAdmittedEpoch(source, run.runId(), "1");
+        assertEquals(Optional.of(List.of()), store.settleAfterDrains(issued.issued(), List.of()).settled());
+    }
+
+    private static void updateAdmittedEpoch(DataSource source, UUID run, String epoch) throws SQLException {
+        try (var connection = source.getConnection();
+                var statement = connection.prepareStatement("""
+                        UPDATE table_control_maintenance_run
+                        SET details=jsonb_set(details,'{lease_epoch}',to_jsonb(?::text)) WHERE run_id=?
+                        """)) {
+            statement.setString(1, epoch);
+            statement.setObject(2, run);
+            assertEquals(1, statement.executeUpdate());
+        }
+    }
+
+    @Test
     void terminalRunRetiresOnlyUnissuedPreparedMetadata() throws Exception {
         verifyPreparedRetirement(dataSource);
     }
