@@ -412,13 +412,12 @@ affected-key membership. Nonempty membership consumes exact target and base
 snapshot scans; empty membership consumes only the original base, but all three
 physical holds still require positive drain and release. Ordinary immutable
 snapshot fences cannot be substituted with an append-range reading the same
-upper snapshot. Real Native/cloud execution and typed APPEND interval
-admission remain separately unqualified.
+upper snapshot. Cloud execution requires separate qualification.
 Row filters or column masks remain excluded until affected keys can be proven
 under the same policy transformations. Affected-key and CDC remain unregistered.
 
 V228 extends the original retained execution to single-source Iceberg
-`APPEND_ONLY` only in the private control-plane qualification. Source TARGET
+`APPEND_ONLY`. Source TARGET
 and BEFORE are both actual held SDK identities; the BASE_PHYSICAL member is
 the previous published output snapshot. The protected definition must still
 be a replay-safe projection/filter of that exact source, checked by the
@@ -438,9 +437,18 @@ an older data sequence and must not silently disappear. Missing intervening
 history, changed definition/policy/schema, mismatched physical identity or
 unqualified scope rejects the refresh rather than binding a later snapshot.
 The same original three-member enrollment, positive execution drain and SDK
-release receipts are required before releasing the base reader. No public
-Native incremental dispatch or real multi-Worker/cloud execution is qualified
-by these local SDK/PostgreSQL fixtures.
+release receipts are required before releasing the base reader.
+
+For an explicit incremental refresh, first publish the FULL base. Use
+`ALTER DYNAMIC TABLE catalog_name.schema_name.table_name SET REFRESH_MODE = INCREMENTAL INCREMENTAL_STRATEGY = APPEND_ONLY`
+or select `PARTITION_REPLACE` for an eligible identity partition. After the
+source advances, run `ALTER DYNAMIC TABLE catalog_name.schema_name.table_name REFRESH`.
+The schema check and the protected INSERT resolve the quoted logical base
+in the UNION ALL branches under the admitted publication. The planner keeps
+the logical identity for authorization and the physical generation for the
+scan. It preserves duplicate rows, aliases and set-level ordering and limits.
+The local packaged SQL checks cover a single Worker with PostgreSQL and
+Iceberg. Multi-Worker and cloud deployments require separate qualification.
 
 The elected Coordinator's existing materialization maintenance loop also
 processes original V204-positive retained-read releases. Each generation GC

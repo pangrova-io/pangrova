@@ -183,7 +183,10 @@ final class QueryPipelineExecutor {
     PlannedQuery compileCtasSource(String sql, QuerySession session) {
         var compiler = securityPolicyApplier.getCompiler().forSession(
                 SessionContextConverter.toConnectorSession(session), session.publicationRevision());
-        return securityPolicyApplier.applyPolicies(compiler.compileForPolicyApplication(sql).toPlannedQuery(), session);
+        // Bind quoted generations and every set operand by relation identity, as for protected reads.
+        var source = TimeTravelSqlClauses.extract(sql);
+        return securityPolicyApplier.applyPolicies(
+                compiler.compileForPolicyApplication(source).toPlannedQuery(), session);
     }
 
     /** Compiles reusable read intent through the current authenticated query authority. */

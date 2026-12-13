@@ -4,6 +4,7 @@ import org.pangrova.parser.api.ast.CteQuery;
 import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.JoinClause;
 import org.pangrova.parser.api.ast.Query;
+import org.pangrova.parser.api.ast.SetQuery;
 import org.pangrova.parser.api.ast.Statement;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.planner.mv.DynamicTableRewriter;
@@ -144,6 +145,11 @@ public final class DynamicTableSqlRewriter {
                             join.condition(), join.usingColumns())).toList(),
                     query.where(), query.groupBy(), query.having(), query.qualify(), query.windowDefinitions(),
                     query.orderBy(), query.rerankBy(), query.limit(), query.offset());
+        }
+        if (statement instanceof SetQuery set) {
+            return new SetQuery(set.queries().stream()
+                    .map(query -> (Query) replaceCandidates(query, replacements)).toList(),
+                    set.operators(), set.orderBy(), set.limit(), set.offset());
         }
         if (statement instanceof CteQuery cte) {
             return new CteQuery(cte.recursive(), cte.ctes(), replaceCandidates(cte.body(), replacements));
@@ -306,8 +312,11 @@ public final class DynamicTableSqlRewriter {
         if (ast instanceof Query query) {
             return collectTableRefs(query);
         }
+        if (ast instanceof SetQuery set) {
+            return set.queries().stream().flatMap(query -> collectTableRefs(query).stream()).toList();
+        }
         if (ast instanceof CteQuery cte) {
-            return collectCteTableRefs(cte);
+            return extractTableRefs(cte.body());
         }
         return List.of();
     }
@@ -318,13 +327,6 @@ public final class DynamicTableSqlRewriter {
             refs.add(join.right());
         }
         return refs;
-    }
-
-    private List<TableRef> collectCteTableRefs(CteQuery cte) {
-        if (cte.body() instanceof Query query) {
-            return collectTableRefs(query);
-        }
-        return List.of();
     }
 
     private static String replaceTableRef(String sql, Identifier id, String newName) {

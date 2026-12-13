@@ -62,6 +62,8 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
                             observed.set(current);
                         });
                 processes.query("ALTER DYNAMIC TABLE " + LOGICAL + " SUSPEND", FLIGHT);
+                assertThat(ProcessMaterializationOracle.assertPublished(processes, LOGICAL, "FULL",
+                        null, 17L, 23L)).isEqualTo(observed.get().id().value());
                 await("positive release of both original FULL role owners").pollInterval(Duration.ofSeconds(2))
                         .atMost(Duration.ofMinutes(2)).untilAsserted(() -> {
                             assertThat(released(db, initial.producingAttempt())).isTrue();
@@ -106,6 +108,8 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
                 assertThat(result.baseGeneration()).contains(base.id());
                 assertThat(rows(processes, logical)).containsExactly(17L, 17L, 19L, 23L);
                 requireOriginalInterval(db, result, base);
+                assertThat(ProcessMaterializationOracle.assertPublished(processes, logical, kind.name(),
+                        base.id().value(), 17L, 17L, 19L, 23L)).isEqualTo(result.id().value());
                 await("release of each original interval role owner").atMost(Duration.ofMinutes(2))
                         .untilAsserted(() -> assertThat(released(db, result.producingAttempt())).isTrue());
             } catch (Exception | Error failure) {
@@ -151,7 +155,18 @@ class IndependentContinuousQueryRetainedFullE2ETest extends ContainerTestBase {
 
     private static boolean released(DataSource db, AttemptId attempt) throws Exception {
         try (var c = db.getConnection(); var q = c.prepareStatement(
-                "SELECT count(*) FROM materialization.retained_read_release_completions WHERE attempt_id=?")) {
+                """
+                SELECT count(*)
+                FROM materialization.retained_read_release_completions c
+                WHERE c.attempt_id = ? AND NOT EXISTS (
+                    SELECT 1 FROM materialization.retained_read_holds h
+                    LEFT JOIN materialization.retained_read_releases r
+                      ON r.attempt_id = h.attempt_id AND r.role = h.role
+                    WHERE h.attempt_id = c.attempt_id AND
+                          (r.state IS DISTINCT FROM 'RELEASED' OR r.confirmed_at IS NULL
+                           OR r.terminal_event_id IS DISTINCT FROM c.terminal_event_id)
+                )
+                """)) {
             q.setObject(1, attempt.value());
             try (var rows = q.executeQuery()) {
                 return rows.next() && rows.getLong(1) == 1;
