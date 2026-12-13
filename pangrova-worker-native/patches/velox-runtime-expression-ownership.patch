@@ -1,0 +1,119 @@
+diff --git a/velox/expression/SpecialFormRegistry.h b/velox/expression/SpecialFormRegistry.h
+index 167d379..3032d17 100644
+--- a/velox/expression/SpecialFormRegistry.h
++++ b/velox/expression/SpecialFormRegistry.h
+@@ -19,0 +20 @@
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -23 +24 @@ using RegistryType =
+-    std::unordered_map<std::string, std::unique_ptr<FunctionCallToSpecialForm>>;
++    std::unordered_map<std::string, std::shared_ptr<FunctionCallToSpecialForm>>;
+@@ -45,0 +47,2 @@ class SpecialFormRegistry {
++  RegistryType entriesSnapshot() const;
++
+diff --git a/velox/expression/SpecialFormRegistry.cpp b/velox/expression/SpecialFormRegistry.cpp
+index dbfeb4b..7e7e535 100644
+--- a/velox/expression/SpecialFormRegistry.cpp
++++ b/velox/expression/SpecialFormRegistry.cpp
+@@ -17,0 +18 @@
++#include <utility>
+@@ -33,3 +34,13 @@ void SpecialFormRegistry::registerFunctionCallToSpecialForm(
+-  registry_.withWLock([&](auto& map) {
+-    map[sanitizedName] = std::move(functionCallToSpecialForm);
+-  });
++  std::shared_ptr<FunctionCallToSpecialForm> incoming(std::move(functionCallToSpecialForm));
++  std::shared_ptr<FunctionCallToSpecialForm> retired;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    registry_.withWLock([&](auto& map) {
++      const auto found = map.find(sanitizedName);
++      if (found == map.end()) {
++        map.emplace(sanitizedName, incoming);
++      } else {
++        retired = std::exchange(found->second, incoming);
++      }
++    });
++  }
+@@ -39 +50,5 @@ void SpecialFormRegistry::unregisterAllFunctionCallToSpecialForm() {
+-  registry_.withWLock([&](auto& map) { map.clear(); });
++  RegistryType retired;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    registry_.withWLock([&](auto& map) { retired.swap(map); });
++  }
+@@ -65,0 +81,4 @@ std::vector<std::string> SpecialFormRegistry::getSpecialFormNames() const {
++RegistryType SpecialFormRegistry::entriesSnapshot() const {
++  return registry_.withRLock([](const auto& map) { return map; });
++}
++
+diff --git a/velox/expression/VectorFunction.cpp b/velox/expression/VectorFunction.cpp
+index 08cf3c5..d6abd93 100644
+--- a/velox/expression/VectorFunction.cpp
++++ b/velox/expression/VectorFunction.cpp
+@@ -16,0 +17,2 @@
++#include "velox/expression/FunctionRegistryMutation.h"
++#include "velox/expression/FunctionRegistrySnapshot.h"
+@@ -29,7 +31,4 @@ std::optional<TResult> applyToVectorFunctionEntry(
+-  return vectorFunctionFactories().withRLock(
+-      [&](auto& functions) -> std::optional<TResult> {
+-        auto it = functions.find(sanitizedName);
+-        if (it == functions.end()) {
+-          return std::nullopt;
+-        }
+-        return applyFunc(sanitizedName, it->second);
++  auto owned = vectorFunctionFactories().withRLock(
++      [&](const auto& functions) -> std::optional<VectorFunctionEntry> {
++        const auto it = functions.find(sanitizedName);
++        return it == functions.end() ? std::nullopt : std::make_optional(it->second);
+@@ -36,0 +36,6 @@ std::optional<TResult> applyToVectorFunctionEntry(
++  // Function factories may invoke user initialization. Never retain the map
++  // read lock across that invocation, including for ordinary stock callers.
++  if (!owned) {
++    return std::nullopt;
++  }
++  return applyFunc(sanitizedName, *owned);
+@@ -193,0 +199,3 @@ getVectorFunctionWithMetadata(
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    return registry->vectorFunction(name, inputTypes, constantInputs, config);
++  }
+@@ -224 +232,2 @@ bool registerStatefulVectorFunction(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -226,6 +235,19 @@ bool registerStatefulVectorFunction(
+-
+-  if (overwrite) {
+-    vectorFunctionFactories().withWLock([&](auto& functionMap) {
+-      // Insert/overwrite.
+-      functionMap[sanitizedName] = {
+-          std::move(signatures), std::move(factory), std::move(metadata)};
++  VectorFunctionEntry incoming{
++      std::move(signatures), std::move(factory), std::move(metadata),
++      std::move(registrationOwner)};
++  std::optional<VectorFunctionEntry> retired;
++  bool registered = false;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    vectorFunctionFactories().withWLock([&](auto& map) {
++      const auto found = map.find(sanitizedName);
++      if (found == map.end()) {
++        // Copy the outer owner: allocation failure must not destroy the last
++        // user factory reference while either registry lock is held.
++        map.emplace(sanitizedName, incoming);
++        registered = true;
++      } else if (overwrite) {
++        retired.emplace(std::move(found->second));
++        found->second = std::move(incoming);
++        registered = true;
++      }
+@@ -233 +254,0 @@ bool registerStatefulVectorFunction(
+-    return true;
+@@ -235,7 +256,2 @@ bool registerStatefulVectorFunction(
+-
+-  return vectorFunctionFactories().withWLock([&](auto& functionMap) {
+-    auto [iterator, inserted] = functionMap.insert(
+-        {sanitizedName,
+-         {std::move(signatures), std::move(factory), std::move(metadata)}});
+-    return inserted;
+-  });
++  // Retired and rejected factories are released after mutation and map locks.
++  return registered;

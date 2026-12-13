@@ -1,0 +1,27 @@
+diff --git a/velox/functions/prestosql/types/UuidType.h b/velox/functions/prestosql/types/UuidType.h
+index c6bd305..0d62255 100644
+--- a/velox/functions/prestosql/types/UuidType.h
++++ b/velox/functions/prestosql/types/UuidType.h
+@@ -28 +28 @@ class UuidType final : public HugeintType {
+-  UuidType() = default;
++  constexpr UuidType() : HugeintType{ProvideCustomComparison{}} {}
+@@ -35,0 +36,12 @@ class UuidType final : public HugeintType {
++  // Match the unsigned comparisons implemented by UUID scalar functions.
++  // Sorting and aggregate selection must use the same ordering of all 128 bits.
++  int32_t compare(const int128_t& left, const int128_t& right) const override {
++    const auto a = static_cast<uint128_t>(left);
++    const auto b = static_cast<uint128_t>(right);
++    return a < b ? -1 : a > b ? 1 : 0;
++  }
++
++  uint64_t hash(const int128_t& value) const override {
++    return folly::hasher<int128_t>()(value);
++  }
++
+diff --git a/velox/functions/prestosql/types/UuidRegistration.cpp b/velox/functions/prestosql/types/UuidRegistration.cpp
+index 39797ee..820e77c 100644
+--- a/velox/functions/prestosql/types/UuidRegistration.cpp
++++ b/velox/functions/prestosql/types/UuidRegistration.cpp
+@@ -46,0 +47,2 @@ struct UuidParser<TypeKind::VARBINARY> {
++    VELOX_USER_CHECK_EQ(
++        uuidValue.size(), 16, "UUID requires exactly 16 binary bytes");

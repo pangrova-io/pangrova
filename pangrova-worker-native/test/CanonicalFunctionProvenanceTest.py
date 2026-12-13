@@ -1,6 +1,8 @@
 """Verify the actual SDK archive cohort through the production CMake admission gate."""
 
 import argparse
+import hashlib
+import json
 from contextlib import contextmanager
 from pathlib import Path
 import re
@@ -15,10 +17,63 @@ OPTIONS = None
 
 
 class CanonicalFunctionProvenanceTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        scratch = tempfile.TemporaryDirectory(prefix="pangrova-velox-input-")
+        cls.addClassCleanup(scratch.cleanup)
+        cls.patch = Path(scratch.name) / "sdk.patch"
+        subprocess.run([OPTIONS.python, str(ROOT / "bin/materialize-velox-patch.py"), str(cls.patch)],
+                       capture_output=True, text=True, check=True, timeout=60)
+
+    def test_invalid_series_is_rejected_before_publication(self):
+        for fault in ("missing", "extra", "linked", "corrupt", "reordered", "duplicate", "omitted", "wrong-base"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                patches = root / "patches"
+                patches.mkdir()
+                for file in (ROOT / "patches").glob("velox-runtime*"):
+                    shutil.copyfile(file, patches / file.name)
+                script = root / "bin/materialize-velox-patch.py"
+                script.parent.mkdir()
+                shutil.copyfile(ROOT / "bin" / script.name, script)
+                manifest = patches / "velox-runtime.json"
+                spec = json.loads(manifest.read_bytes())
+                parts = spec["parts"]
+                first = patches / f"velox-runtime-{parts[0]['id']}.patch"
+                if fault == "missing":
+                    first.unlink()
+                elif fault == "extra":
+                    shutil.copyfile(first, patches / "velox-runtime-unknown.patch")
+                elif fault == "linked":
+                    first.unlink()
+                    first.symlink_to(ROOT / "patches" / first.name)
+                elif fault == "corrupt":
+                    first.write_bytes(first.read_bytes() + b"\n")
+                elif fault == "reordered":
+                    parts[0], parts[1] = parts[1], parts[0]
+                elif fault == "duplicate":
+                    parts.append(parts[0])
+                elif fault == "omitted":
+                    parts.pop()
+                else:
+                    spec["commit"] = "0" * 40
+                # Even a re-pinned manifest cannot silently change the reviewed SDK input.
+                manifest.write_text(json.dumps(spec), encoding="utf-8")
+                digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                pin = "VELOX_RUNTIME_MANIFEST_SHA256="
+                versions = (ROOT / "dependency-versions.txt").read_text(encoding="utf-8")
+                (root / "dependency-versions.txt").write_text(
+                    re.sub(pin + "[0-9a-f]{64}", pin + digest, versions), encoding="utf-8")
+                output = root / "sdk.patch"
+                output.write_bytes(b"existing")
+                result = subprocess.run([OPTIONS.python, str(script), str(output)], capture_output=True, timeout=60)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(output.read_bytes(), b"existing")
+
     @contextmanager
     def source_checkout(self):
         """Use real pinned Git objects, checking out only the patch's owned files."""
-        patch = (ROOT / "patches/velox-function-metadata-snapshot.patch").read_text(encoding="utf-8")
+        patch = self.patch.read_text(encoding="utf-8")
         paths = re.findall(r"^\+\+\+ b/(.+)$", patch, re.MULTILINE)
         self.assertTrue(paths)
         with tempfile.TemporaryDirectory(prefix="pangrova-source-patch-") as directory:
@@ -44,25 +99,33 @@ class CanonicalFunctionProvenanceTest(unittest.TestCase):
             verified = self.source_action(source, "verify")
             self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
 
-    def test_complete_prior_source_checkpoint_upgrades_without_dropping_changes(self):
+    def test_reviewed_checkpoints_upgrade_to_the_same_source(self):
         with self.source_checkout() as source:
-            applied = self.source_action(source, "apply")
-            self.assertEqual(applied.returncode, 0, applied.stdout + applied.stderr)
             script = (ROOT / "bin/apply-velox-patches.sh").read_text(encoding="utf-8")
-            upgrade = re.search(r"cat <<'PANGROVA_PRIOR_UPGRADE'\n(.*?)\nPANGROVA_PRIOR_UPGRADE", script, re.DOTALL)
-            self.assertIsNotNone(upgrade)
-            subprocess.run(["git", "-C", str(source), "apply", "--unidiff-zero", "--reverse", "-"],
-                           input=upgrade.group(1) + "\n", capture_output=True,
-                           text=True, check=True, timeout=60)
-            subprocess.run(
-                ["git", "-C", str(source), "apply", "--unidiff-zero", "--reverse",
-                 "--include=velox/connectors/hive/storage_adapters/s3fs/*",
-                 str(ROOT / "patches/velox-function-metadata-snapshot.patch")],
-                capture_output=True, text=True, check=True, timeout=60)
-            upgraded = self.source_action(source, "apply")
-            self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
-            verified = self.source_action(source, "verify")
-            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+            for name in ("base", "patched", "prior", "previous", "before_s3_stats"):
+                with self.subTest(checkpoint=name):
+                    if name in ("prior", "previous"):
+                        marker = f"PANGROVA_{name.upper()}_UPGRADE"
+                        upgrade = re.search(rf"cat <<'{marker}'\n(.*?)\n{marker}", script, re.DOTALL)
+                        self.assertIsNotNone(upgrade)
+                        subprocess.run(["git", "-C", str(source), "apply", "--unidiff-zero", "--reverse", "-"],
+                                       input=upgrade.group(1) + "\n", capture_output=True,
+                                       text=True, check=True, timeout=60)
+                    if name not in ("base", "patched"):
+                        subprocess.run(
+                            ["git", "-C", str(source), "apply", "--unidiff-zero", "--reverse",
+                             "--include=velox/connectors/hive/storage_adapters/s3fs/*", str(self.patch)],
+                            capture_output=True, text=True, check=True, timeout=60)
+                    for action in ("apply", "verify"):
+                        result = self.source_action(source, action)
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_executable_mode_drift_is_rejected(self):
+        with self.source_checkout() as source:
+            (source / "scripts/setup-macos.sh").chmod(0o644)
+            rejected = self.source_action(source, "apply")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("unreviewed drift", rejected.stderr)
 
     def test_unreviewed_source_drift_is_rejected(self):
         with self.source_checkout() as source:
@@ -86,7 +149,7 @@ class CanonicalFunctionProvenanceTest(unittest.TestCase):
             include = OPTIONS.include
             if corrupt_header:
                 include = root / "include"
-                patch = (ROOT / "patches/velox-function-metadata-snapshot.patch").read_text(encoding="utf-8")
+                patch = self.patch.read_text(encoding="utf-8")
                 headers = re.findall(r"^\+\+\+ b/(.*\.h)$", patch, re.MULTILINE)
                 self.assertTrue(headers, "Actual SDK patch declares no selected public headers")
                 for header in headers:

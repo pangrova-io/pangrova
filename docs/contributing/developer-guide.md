@@ -73,6 +73,17 @@ build verifies and links the libc++ installed with the selected compiler.
 
 For process startup follow the [configured standalone quickstart](../getting-started/quickstart.md).
 
+The Velox source changes live in `pangrova-worker-native/patches/velox-runtime.json`
+and its ordered patch files. The manifest pins the upstream commit and records
+ownership, prerequisites, tests and removal conditions. QueryConfig declarations
+serve both exchange and function binding. Edit each source in its owning patch.
+Update the part digest and the manifest and combined SHA-256 values in
+`dependency-versions.txt` together. The regular, ASan and Docker builds assemble
+the same bytes in the build directory. To check the series before building, run
+`python3 pangrova-worker-native/bin/materialize-velox-patch.py /tmp/velox-review.patch`.
+When patch bytes or generator inputs change, rebuild the archive and verify
+its linked identity with `CanonicalFunctionProvenanceTest.py`.
+
 ### 1.3 Matching AddressSanitizer Dependencies
 
 ASan must use one compiler and a matching instrumented dependency cohort. Using

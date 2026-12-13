@@ -58,7 +58,8 @@ COPY pangrova-worker-native/bin/apply-velox-patches.sh /workspace/pangrova-worke
 COPY pangrova-worker-native/bin/record-function-provenance.sh /workspace/pangrova-worker-native/bin/record-function-provenance.sh
 COPY pangrova-worker-native/cmake/dependency-checks/re2/ /workspace/pangrova-worker-native/cmake/dependency-checks/re2/
 COPY pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp /workspace/pangrova-worker-native/tools/function-contracts/FunctionGenerationIdentity.cpp
-COPY pangrova-worker-native/patches/velox-function-metadata-snapshot.patch /workspace/pangrova-worker-native/patches/velox-function-metadata-snapshot.patch
+COPY pangrova-worker-native/bin/materialize-velox-patch.py /workspace/pangrova-worker-native/bin/
+COPY pangrova-worker-native/patches/velox-runtime.json pangrova-worker-native/patches/velox-runtime-*.patch /workspace/pangrova-worker-native/patches/
 COPY pangrova-protocol/tools/function-contracts/generate_execution_selection.py /workspace/pangrova-protocol/tools/function-contracts/generate_execution_selection.py
 COPY pangrova-protocol/tools/function-contracts/execution_selection.py /workspace/pangrova-protocol/tools/function-contracts/execution_selection.py
 COPY pangrova-protocol/tools/function-contracts/generate_special_type_programs.py /workspace/pangrova-protocol/tools/function-contracts/generate_special_type_programs.py

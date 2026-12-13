@@ -1,0 +1,612 @@
+diff --git a/velox/expression/ExprCompiler.cpp b/velox/expression/ExprCompiler.cpp
+index 9a8e96f..17b58ae 100644
+--- a/velox/expression/ExprCompiler.cpp
++++ b/velox/expression/ExprCompiler.cpp
+@@ -17,0 +18 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
+@@ -192,0 +194,4 @@ ExprPtr getSpecialForm(
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    return registry->constructSpecial(
++        name, type, std::move(compiledChildren), trackCpuUsage, config);
++  }
+@@ -287,0 +293,4 @@ ExprPtr compileCall(
++  if (const auto& registry = ctx.queryCtx->queryConfig().functionRegistrySnapshot()) {
++    return registry->compileCall(call->name(), resultType, std::move(inputs),
++        trackCpuUsage, ctx.queryCtx->queryConfig(), ctx.pool);
++  }
+diff --git a/velox/expression/FunctionCallToSpecialForm.cpp b/velox/expression/FunctionCallToSpecialForm.cpp
+index c23fbd8..da125d2 100644
+--- a/velox/expression/FunctionCallToSpecialForm.cpp
++++ b/velox/expression/FunctionCallToSpecialForm.cpp
+@@ -19,0 +20,4 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
++#include "ExecutionSelection.h"
++
++#include <stdexcept>
+@@ -22,0 +27,28 @@ namespace facebook::velox::exec {
++namespace {
++struct NativeSpecialTypes {
++  std::string_view kind(const TypePtr& type) const {
++    VELOX_CHECK_NOT_NULL(type);
++    return type->kindName();
++  }
++  bool equal(const TypePtr& left, const TypePtr& right) const {
++    VELOX_CHECK_NOT_NULL(left);
++    VELOX_CHECK_NOT_NULL(right);
++    return *left == *right;
++  }
++  TypePtr booleanType() const { return BOOLEAN(); }
++  TypePtr row(const std::vector<TypePtr>& children) const {
++    return ROW(std::vector<std::string>(children.size(), ""), children);
++  }
++};
++} // namespace
++
++TypePtr FunctionCallToSpecialForm::resolveDeclaredType(
++    const std::vector<TypePtr>& arguments, const TypePtr& declaredTarget) const {
++  try {
++    return pangrova::contract::generated::evaluateSpecialType(
++        typeProgram(), arguments, declaredTarget, NativeSpecialTypes{});
++  } catch (const std::invalid_argument& error) {
++    VELOX_USER_FAIL("{}", error.what());
++  }
++}
++
+@@ -51,0 +84,4 @@ ExprPtr constructSpecialForm(
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    return registry->constructSpecial(
++        functionName, type, std::move(compiledChildren), trackCpuUsage, config);
++  }
+diff --git a/velox/exec/Aggregate.cpp b/velox/exec/Aggregate.cpp
+index c48cfe4..ab59a62 100644
+--- a/velox/exec/Aggregate.cpp
++++ b/velox/exec/Aggregate.cpp
+@@ -17,0 +18,2 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -19,0 +22 @@
++#include <optional>
+@@ -66 +69,2 @@ AggregateRegistrationResult registerAggregateFunction(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -69,2 +73,4 @@ AggregateRegistrationResult registerAggregateFunction(
+-
+-  if (overwrite) {
++  AggregateFunctionEntry incoming{signatures, factory, metadata, registrationOwner};
++  std::optional<AggregateFunctionEntry> retired;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
+@@ -72,2 +78,9 @@ AggregateRegistrationResult registerAggregateFunction(
+-      aggregationFunctionMap[sanitizedName] = {
+-          signatures, std::move(factory), metadata};
++      const auto found = aggregationFunctionMap.find(sanitizedName);
++      if (found == aggregationFunctionMap.end()) {
++        aggregationFunctionMap.emplace(sanitizedName, incoming);
++        registered.mainFunction = true;
++      } else if (overwrite) {
++        retired.emplace(std::move(found->second));
++        found->second = std::move(incoming);
++        registered.mainFunction = true;
++      }
+@@ -75,9 +87,0 @@ AggregateRegistrationResult registerAggregateFunction(
+-    registered.mainFunction = true;
+-  } else {
+-    auto inserted =
+-        aggregateFunctions().withWLock([&](auto& aggregationFunctionMap) {
+-          auto [_, inserted_2] = aggregationFunctionMap.insert(
+-              {sanitizedName, {signatures, factory, metadata}});
+-          return inserted_2;
+-        });
+-    registered.mainFunction = inserted;
+@@ -89 +93 @@ AggregateRegistrationResult registerAggregateFunction(
+-    registerAggregateWindowFunction(sanitizedName);
++    registerAggregateWindowFunction(sanitizedName, registrationOwner);
+@@ -99 +103 @@ AggregateRegistrationResult registerAggregateFunction(
+-            name, signatures, companionMetadata, overwrite);
++            name, signatures, companionMetadata, overwrite, registrationOwner);
+@@ -102 +106 @@ AggregateRegistrationResult registerAggregateFunction(
+-            name, signatures, companionMetadata, overwrite);
++            name, signatures, companionMetadata, overwrite, registrationOwner);
+@@ -105 +109 @@ AggregateRegistrationResult registerAggregateFunction(
+-            name, signatures, overwrite);
++            name, signatures, overwrite, registrationOwner);
+@@ -108 +112 @@ AggregateRegistrationResult registerAggregateFunction(
+-            name, signatures, companionMetadata, overwrite);
++            name, signatures, companionMetadata, overwrite, registrationOwner);
+@@ -297,0 +302,6 @@ std::unique_ptr<Aggregate> Aggregate::create(
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    const auto entry = registry->aggregate(name);
++    VELOX_USER_CHECK_NOT_NULL(entry,
++        "Aggregate not present in owned registry snapshot: {}", name);
++    return entry->factory(step, argTypes, resultType, config);
++  }
+diff --git a/velox/exec/WindowFunction.cpp b/velox/exec/WindowFunction.cpp
+index 3c2d31c..a6e9569 100644
+--- a/velox/exec/WindowFunction.cpp
++++ b/velox/exec/WindowFunction.cpp
+@@ -17,0 +18,2 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -45 +47,2 @@ bool registerWindowFunction(
+-    WindowFunctionFactory factory) {
++    WindowFunctionFactory factory,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -47,2 +50,15 @@ bool registerWindowFunction(
+-  windowFunctions()[sanitizedName] = {
+-      std::move(signatures), std::move(factory), std::move(metadata)};
++  WindowFunctionEntry incoming{
++      std::move(signatures), std::move(factory), std::move(metadata),
++      std::move(registrationOwner)};
++  std::optional<WindowFunctionEntry> retired;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    auto& functions = windowFunctions();
++    const auto found = functions.find(sanitizedName);
++    if (found == functions.end()) {
++      functions.emplace(sanitizedName, incoming);
++    } else {
++      retired.emplace(std::move(found->second));
++      found->second = std::move(incoming);
++    }
++  }
+@@ -51,0 +68,11 @@ bool registerWindowFunction(
++WindowFunction::Metadata getWindowFunctionMetadata(
++    const std::string& name, const core::QueryConfig& config) {
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    const auto entry = registry->window(name);
++    VELOX_USER_CHECK_NOT_NULL(entry,
++        "Window not present in owned registry snapshot: {}", name);
++    return entry->metadata;
++  }
++  return getWindowFunctionMetadata(name);
++}
++
+@@ -124,2 +151,11 @@ std::unique_ptr<WindowFunction> WindowFunction::create(
+-  // Lookup the function in the new registry first.
+-  if (auto func = getWindowFunctionEntry(name)) {
++  const auto owner = config.functionRegistrySnapshot();
++  auto ownedEntry = owner ? owner->window(name) : nullptr;
++  std::optional<const WindowFunctionEntry*> entry;
++  if (owner) {
++    VELOX_USER_CHECK_NOT_NULL(ownedEntry,
++        "Window not present in owned registry snapshot: {}", name);
++    entry = ownedEntry.get();
++  } else {
++    entry = getWindowFunctionEntry(name);
++  }
++  if (auto func = entry) {
+diff --git a/velox/exec/WindowFunction.h b/velox/exec/WindowFunction.h
+index 7f997df..c4c1ee2 100644
+--- a/velox/exec/WindowFunction.h
++++ b/velox/exec/WindowFunction.h
+@@ -16,0 +17 @@
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -175 +176,2 @@ bool registerWindowFunction(
+-    WindowFunctionFactory factory);
++    WindowFunctionFactory factory,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+@@ -202,0 +205 @@ struct WindowFunctionEntry {
++  std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr;
+@@ -206,0 +210,2 @@ WindowFunction::Metadata getWindowFunctionMetadata(const std::string& name);
++WindowFunction::Metadata getWindowFunctionMetadata(
++    const std::string& name, const core::QueryConfig& config);
+diff --git a/velox/exec/Window.cpp b/velox/exec/Window.cpp
+index f910752..04b2d3c 100644
+--- a/velox/exec/Window.cpp
++++ b/velox/exec/Window.cpp
+@@ -245 +245,2 @@ bool Window::supportRowsStreaming() {
+-        exec::getWindowFunctionMetadata(functionName);
++        exec::getWindowFunctionMetadata(
++            functionName, operatorCtx_->driverCtx()->queryConfig());
+diff --git a/velox/expression/CMakeLists.txt b/velox/expression/CMakeLists.txt
+index 5983d14..4c8e176 100644
+--- a/velox/expression/CMakeLists.txt
++++ b/velox/expression/CMakeLists.txt
+@@ -55,0 +56,2 @@ velox_add_library(
++  FunctionRegistrySnapshot.cpp
++  FunctionRegistryIdentity.cpp
+@@ -105,0 +108,3 @@ velox_add_library(
++  FunctionRegistryMutation.h
++  FunctionRegistrySnapshot.h
++  FunctionRegistryIdentity.h
+@@ -138,0 +144,47 @@ endif()
++
++# Pangrova's selection is generated from the same generic declaration as Java.
++# The pinned patch cannot silently compile a second handwritten selector.
++set(PANGROVA_FUNCTION_SELECTION_TOOLS "" CACHE PATH "Canonical contract generator directory")
++set(PANGROVA_FUNCTION_SELECTION_DECLARATION "" CACHE FILEPATH "Canonical execution-selection declaration")
++set(PANGROVA_FUNCTION_SDK_PATCH_FILE "" CACHE FILEPATH "Canonical reviewed SDK source patch")
++if(NOT EXISTS "${PANGROVA_FUNCTION_SDK_PATCH_FILE}" OR IS_DIRECTORY "${PANGROVA_FUNCTION_SDK_PATCH_FILE}")
++  message(FATAL_ERROR "The owned function registry requires its actual canonical SDK patch input")
++endif()
++file(SHA256 "${PANGROVA_FUNCTION_SDK_PATCH_FILE}" pangrova_sdk_patch_sha256)
++set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PANGROVA_FUNCTION_SDK_PATCH_FILE}")
++if(NOT EXISTS "${PANGROVA_FUNCTION_SELECTION_TOOLS}/generate_execution_selection.py"
++   OR NOT EXISTS "${PANGROVA_FUNCTION_SELECTION_TOOLS}/execution_selection.py"
++   OR NOT EXISTS "${PANGROVA_FUNCTION_SELECTION_DECLARATION}")
++  message(FATAL_ERROR "The owned function registry requires the canonical selection generator/declaration")
++endif()
++find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
++set(pangrova_selection_dir "${PROJECT_BINARY_DIR}/pangrova-function-contracts")
++set(pangrova_selection_header "${pangrova_selection_dir}/ExecutionSelection.h")
++add_custom_command(
++  OUTPUT "${pangrova_selection_header}"
++  COMMAND "${Python3_EXECUTABLE}"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/generate_execution_selection.py"
++    --declaration "${PANGROVA_FUNCTION_SELECTION_DECLARATION}"
++    --cpp-output "${pangrova_selection_header}"
++  DEPENDS "${PANGROVA_FUNCTION_SELECTION_TOOLS}/generate_execution_selection.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/execution_selection.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/generate_special_type_programs.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/contract_generation_inputs.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/special_type_programs.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/registration_catalog.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/scalar_implementations.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/registered_signature.py"
++    "${PANGROVA_FUNCTION_SELECTION_TOOLS}/type_formula.py"
++    "${PANGROVA_FUNCTION_SELECTION_DECLARATION}"
++  VERBATIM)
++add_custom_target(pangrova_function_selection DEPENDS "${pangrova_selection_header}")
++if(VELOX_MONO_LIBRARY)
++  set(pangrova_expression_target velox)
++else()
++  set(pangrova_expression_target velox_expression)
++endif()
++set_property(SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/FunctionRegistryIdentity.cpp"
++  TARGET_DIRECTORY "${pangrova_expression_target}" APPEND PROPERTY COMPILE_DEFINITIONS
++  "PANGROVA_FUNCTION_SDK_PATCH_SHA256=\"${pangrova_sdk_patch_sha256}\"")
++add_dependencies(${pangrova_expression_target} pangrova_function_selection)
++target_include_directories(${pangrova_expression_target} PRIVATE "${pangrova_selection_dir}")
+diff --git a/velox/exec/CMakeLists.txt b/velox/exec/CMakeLists.txt
+index 3a5bec7..41b70e6 100644
+--- a/velox/exec/CMakeLists.txt
++++ b/velox/exec/CMakeLists.txt
+@@ -20,0 +21,2 @@ velox_add_library(
++  FunctionRegistrySnapshot.cpp
++  FunctionRegistrySnapshotBindings.cpp
+diff --git a/velox/expression/FunctionRegistrySnapshot.h b/velox/expression/FunctionRegistrySnapshot.h
+new file mode 100644
+index 0000000..9e18aaf
+--- /dev/null
++++ b/velox/expression/FunctionRegistrySnapshot.h
+@@ -0,0 +1,104 @@
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <optional>
++#include <string>
++#include <string_view>
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
++#include "velox/expression/SimpleFunctionRegistry.h"
++#include "velox/expression/FunctionSignature.h"
++#include "velox/expression/SpecialFormRegistry.h"
++#include "velox/expression/VectorFunction.h"
++
++namespace facebook::velox::exec {
++struct AggregateFunctionEntry;
++struct WindowFunctionEntry;
++
++class FunctionRegistrySnapshot final {
++ public:
++  struct ScalarEntry {
++    uint32_t implementationFamily;
++    uint32_t implementationPriority;
++    FunctionSignaturePtr signature;
++    std::shared_ptr<FunctionCallToSpecialForm> special;
++    std::shared_ptr<const VectorFunctionEntry> vector;
++    std::shared_ptr<const FunctionEntry> simple;
++    uint32_t family() const { return implementationFamily; }
++    uint32_t priority() const { return implementationPriority; }
++  };
++  struct BoundScalar {
++    ScalarEntry implementation;
++    TypePtr resultType;
++  };
++  struct BoundAggregate {
++    std::shared_ptr<const AggregateFunctionEntry> implementation;
++    AggregateFunctionSignaturePtr signature;
++    TypePtr resultType;
++    TypePtr intermediateType;
++  };
++  struct BoundWindow {
++    std::shared_ptr<const WindowFunctionEntry> implementation;
++    FunctionSignaturePtr signature;
++    TypePtr resultType;
++  };
++  using Scalars = std::unordered_map<std::string, std::vector<ScalarEntry>>;
++  using Vectors = std::unordered_map<std::string,
++      std::shared_ptr<const VectorFunctionEntry>>;
++  using Aggregates = std::unordered_map<std::string,
++      std::shared_ptr<const AggregateFunctionEntry>>;
++  using Windows = std::unordered_map<std::string,
++      std::shared_ptr<const WindowFunctionEntry>>;
++
++  FunctionRegistrySnapshot(Scalars scalars, Vectors vectors,
++      Aggregates aggregates, Windows windows)
++      : scalars_(std::move(scalars)), vectors_(std::move(vectors)),
++        aggregates_(std::move(aggregates)), windows_(std::move(windows)) {}
++
++  static std::shared_ptr<const FunctionRegistrySnapshot> capture();
++  const Scalars& scalars() const { return scalars_; }
++  const Vectors& vectors() const { return vectors_; }
++  const Aggregates& aggregates() const { return aggregates_; }
++  const Windows& windows() const { return windows_; }
++
++  std::optional<BoundScalar> bindScalar(
++      const std::string& name, const std::vector<TypePtr>& arguments,
++      const TypePtr& declaredTarget = nullptr) const;
++  std::optional<BoundAggregate> bindAggregate(
++      const std::string& name, const std::vector<TypePtr>& arguments) const;
++  std::optional<BoundWindow> bindWindow(
++      const std::string& name, const std::vector<TypePtr>& arguments) const;
++
++  ExprPtr compileCall(
++      const std::string& name, const TypePtr& result,
++      std::vector<ExprPtr> inputs, bool trackCpuUsage,
++      const core::QueryConfig& config, memory::MemoryPool* pool) const;
++  std::optional<std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
++  vectorFunction(const std::string& name, const std::vector<TypePtr>& arguments,
++      const std::vector<VectorPtr>& constants, const core::QueryConfig& config) const;
++  static std::string_view executionSelectionContractSha256();
++
++  ExprPtr constructSpecial(
++      const std::string& name, const TypePtr& result,
++      std::vector<ExprPtr>&& inputs, bool trackCpuUsage,
++      const core::QueryConfig& config) const;
++
++  // Reads an exact registered companion entry. It does not perform scalar
++  // overload selection, synthesize a signature, or instantiate its factory.
++  std::shared_ptr<const VectorFunctionEntry> vectorCompanion(
++      const std::string& name) const;
++  std::shared_ptr<const AggregateFunctionEntry> aggregate(
++      const std::string& name) const;
++  std::shared_ptr<const WindowFunctionEntry> window(
++      const std::string& name) const;
++
++ private:
++  const Scalars scalars_;
++  const Vectors vectors_;
++  const Aggregates aggregates_;
++  const Windows windows_;
++};
++}  // namespace facebook::velox::exec
+diff --git a/velox/expression/FunctionRegistryMutation.h b/velox/expression/FunctionRegistryMutation.h
+new file mode 100644
+index 0000000..559a593
+--- /dev/null
++++ b/velox/expression/FunctionRegistryMutation.h
+@@ -0,0 +1,20 @@
++#pragma once
++#include <mutex>
++#include <memory>
++
++namespace facebook::velox::exec {
++/// Exact process-local entry ownership. It is neither a digest nor authority.
++struct FunctionRegistrationOwner final {};
++
++/// Removes exact owned vector/aggregate/window entries without clearing names
++/// belonging to another incarnation or a later lawful registration.
++void unregisterOwnedFunctionEntries(
++    const std::shared_ptr<const FunctionRegistrationOwner>& owner);
++/// Short registry entry publication/capture transaction. Retired factory
++/// owners must be released after this lock and each registry map lock.
++/// This must never be held while invoking a function factory or user callback.
++inline std::recursive_mutex& functionRegistryMutationMutex() {
++  static std::recursive_mutex mutex;
++  return mutex;
++}
++} // namespace facebook::velox::exec
+diff --git a/velox/expression/FunctionRegistrySnapshot.cpp b/velox/expression/FunctionRegistrySnapshot.cpp
+new file mode 100644
+index 0000000..c9d2bcc
+--- /dev/null
++++ b/velox/expression/FunctionRegistrySnapshot.cpp
+@@ -0,0 +1,145 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
++#include <algorithm>
++#include "ExecutionSelection.h"
++#include "velox/expression/ConstantExpr.h"
++#include "velox/expression/SignatureBinder.h"
++
++namespace facebook::velox::exec {
++namespace {
++std::optional<FunctionRegistrySnapshot::BoundScalar> bindEntry(
++    const FunctionRegistrySnapshot::ScalarEntry& entry,
++    const std::vector<TypePtr>& arguments, const TypePtr& declaredTarget) {
++  if (entry.special) {
++    // A registered special form is authoritative. A type error is not a
++    // non-match and must never fall through to another implementation.
++    return FunctionRegistrySnapshot::BoundScalar{
++        entry, entry.special->resolveDeclaredType(arguments, declaredTarget)};
++  }
++  SignatureBinder binder(*entry.signature, arguments);
++  if (!binder.tryBind()) {
++    return std::nullopt;
++  }
++  auto result = binder.tryResolveReturnType();
++  VELOX_CHECK_NOT_NULL(result);
++  if (entry.simple) {
++    const auto& metadata = entry.simple->getMetadata();
++    const auto count = std::min(arguments.size(), metadata.argPhysicalTypes().size());
++    for (size_t i = 0; i < count; ++i) {
++      if (!simpleFunctionPhysicalTypeMatches(arguments[i], metadata.argPhysicalTypes()[i])) {
++        return std::nullopt;
++      }
++    }
++    if (!simpleFunctionPhysicalTypeMatches(result, metadata.resultPhysicalType())) {
++      return std::nullopt;
++    }
++  }
++  return FunctionRegistrySnapshot::BoundScalar{entry, std::move(result)};
++}
++std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata> instantiateVector(
++    const std::string& name, const VectorFunctionEntry& entry,
++    const std::vector<TypePtr>& types, const std::vector<VectorPtr>& constants,
++    const core::QueryConfig& config) {
++  VELOX_CHECK(constants.empty() || constants.size() == types.size());
++  std::vector<VectorFunctionArg> arguments;
++  for (size_t i = 0; i < types.size(); ++i) {
++    arguments.push_back({types[i], constants.empty() ? nullptr : constants[i]});
++  }
++  auto function = entry.factory(sanitizeName(name), arguments, config);
++  VELOX_CHECK_NOT_NULL(function, "Selected function factory returned null: {}", name);
++  return {std::move(function), entry.metadata};
++}
++} // namespace
++
++std::string_view FunctionRegistrySnapshot::executionSelectionContractSha256() {
++  return pangrova::contract::generated::executionSelectionSha256;
++}
++
++std::optional<std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
++FunctionRegistrySnapshot::vectorFunction(
++    const std::string& name, const std::vector<TypePtr>& arguments,
++    const std::vector<VectorPtr>& constants, const core::QueryConfig& config) const {
++  const auto selected = bindScalar(name, arguments);
++  if (!selected || !selected->implementation.vector) {
++    return std::nullopt;
++  }
++  return instantiateVector(name, *selected->implementation.vector, arguments, constants, config);
++}
++
++std::optional<FunctionRegistrySnapshot::BoundScalar>
++FunctionRegistrySnapshot::bindScalar(
++    const std::string& name, const std::vector<TypePtr>& arguments,
++    const TypePtr& declaredTarget) const {
++  const auto found = scalars_.find(sanitizeName(name));
++  if (found == scalars_.end()) {
++    return std::nullopt;
++  }
++  return pangrova::contract::generated::selectExecution<BoundScalar>(
++      std::span<const ScalarEntry>(found->second),
++      [&](const ScalarEntry& entry) { return bindEntry(entry, arguments, declaredTarget); });
++}
++
++ExprPtr FunctionRegistrySnapshot::constructSpecial(
++    const std::string& name, const TypePtr& result, std::vector<ExprPtr>&& inputs,
++    bool trackCpuUsage, const core::QueryConfig& config) const {
++  const auto found = scalars_.find(sanitizeName(name));
++  if (found == scalars_.end() || found->second.empty() || !found->second.front().special) {
++    return nullptr;
++  }
++  std::vector<TypePtr> types;
++  for (const auto& input : inputs) types.push_back(input->type());
++  const auto resolved = found->second.front().special->resolveDeclaredType(types, result);
++  VELOX_USER_CHECK(result->equivalent(*resolved),
++      "Special form declared result differs from its owned type program: {}", name);
++  return found->second.front().special->constructSpecialForm(
++      result, std::move(inputs), trackCpuUsage, config);
++}
++
++ExprPtr FunctionRegistrySnapshot::compileCall(
++    const std::string& name, const TypePtr& result, std::vector<ExprPtr> inputs,
++    bool trackCpuUsage, const core::QueryConfig& config, memory::MemoryPool* pool) const {
++  std::vector<TypePtr> types;
++  std::vector<VectorPtr> constants;
++  for (const auto& input : inputs) {
++    types.push_back(input->type());
++    constants.push_back(input->isConstant()
++        ? dynamic_cast<const ConstantExpr&>(*input).value() : nullptr);
++  }
++  auto bound = bindScalar(name, types, result);
++  VELOX_USER_CHECK(bound.has_value(),
++      "Function not present in the owned registry snapshot: {}", name);
++  VELOX_USER_CHECK(result->equivalent(*bound->resultType),
++      "Selected implementation return type differs for {}: {} vs {}",
++      name, bound->resultType->toString(), result->toString());
++  const auto& implementation = bound->implementation;
++  if (implementation.special) {
++    return implementation.special->constructSpecialForm(
++        result, std::move(inputs), trackCpuUsage, config);
++  }
++  std::shared_ptr<VectorFunction> function;
++  VectorFunctionMetadata metadata;
++  if (implementation.vector) {
++    auto selected = instantiateVector(name, *implementation.vector, types, constants, config);
++    function = std::move(selected.first);
++    metadata = selected.second;
++  } else {
++    SimpleFunctionRegistry::ResolvedSimpleFunction selected(
++        implementation.simple, bound->resultType);
++    function = selected.createFunction()->createVectorFunction(types, constants, config, pool);
++    metadata = selected.metadata();
++  }
++  VELOX_CHECK_NOT_NULL(function, "Selected function factory returned null: {}", name);
++  return std::make_shared<Expr>(result, std::move(inputs), std::move(function),
++      metadata, sanitizeName(name), trackCpuUsage);
++}
++
++std::shared_ptr<const AggregateFunctionEntry>
++FunctionRegistrySnapshot::aggregate(const std::string& name) const {
++  const auto found = aggregates_.find(sanitizeName(name));
++  return found == aggregates_.end() ? nullptr : found->second;
++}
++std::shared_ptr<const WindowFunctionEntry>
++FunctionRegistrySnapshot::window(const std::string& name) const {
++  const auto found = windows_.find(sanitizeName(name));
++  return found == windows_.end() ? nullptr : found->second;
++}
++} // namespace facebook::velox::exec
+diff --git a/velox/exec/FunctionRegistrySnapshot.cpp b/velox/exec/FunctionRegistrySnapshot.cpp
+new file mode 100644
+index 0000000..2250fe6
+--- /dev/null
++++ b/velox/exec/FunctionRegistrySnapshot.cpp
+@@ -0,0 +1,52 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
++
++#include "velox/exec/Aggregate.h"
++#include "velox/exec/WindowFunction.h"
++#include "velox/expression/FunctionRegistryMutation.h"
++
++#include <mutex>
++#include <utility>
++
++namespace facebook::velox::exec {
++
++std::shared_ptr<const FunctionRegistrySnapshot> FunctionRegistrySnapshot::capture() {
++  std::lock_guard mutation(functionRegistryMutationMutex());
++  Scalars scalars;
++  for (const auto& [name, special] : specialFormRegistry().entriesSnapshot()) {
++    scalars[name].push_back(ScalarEntry{1, 0, nullptr, special, nullptr, nullptr});
++  }
++  Vectors vectors;
++  vectorFunctionFactories().withRLock([&](const auto& map) {
++    for (const auto& [name, entry] : map) {
++      auto owned = std::make_shared<const VectorFunctionEntry>(entry);
++      // A real signature-less companion still owns its factory and metadata.
++      // Scalar entries and companion access retain the same allocation.
++      vectors.emplace(name, owned);
++      for (const auto& signature : owned->signatures) {
++        scalars[name].push_back(ScalarEntry{2, 0, signature, nullptr, owned, nullptr});
++      }
++    }
++  });
++  for (const auto& [name, entries] : simpleFunctions().entriesSnapshot()) {
++    for (const auto& entry : entries) {
++      const auto& metadata = entry->getMetadata();
++      scalars[name].push_back(ScalarEntry{
++          3, metadata.priority(), metadata.signature(), nullptr, nullptr, entry});
++    }
++  }
++  Aggregates aggregates;
++  aggregateFunctions().withRLock([&](const auto& map) {
++    for (const auto& [name, entry] : map) {
++      aggregates.emplace(name, std::make_shared<const AggregateFunctionEntry>(entry));
++    }
++  });
++  Windows windows;
++  for (const auto& [name, entry] : windowFunctions()) {
++    windows.emplace(name, std::make_shared<const WindowFunctionEntry>(entry));
++  }
++  return std::make_shared<const FunctionRegistrySnapshot>(
++      std::move(scalars), std::move(vectors),
++      std::move(aggregates), std::move(windows));
++}
++
++}  // namespace facebook::velox::exec

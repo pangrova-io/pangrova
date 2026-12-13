@@ -1,0 +1,531 @@
+diff --git a/velox/functions/FunctionRegistry.cpp b/velox/functions/FunctionRegistry.cpp
+index a76b738..d86a543 100644
+--- a/velox/functions/FunctionRegistry.cpp
++++ b/velox/functions/FunctionRegistry.cpp
+@@ -26,0 +27 @@
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -89,2 +90,6 @@ void clearFunctionRegistry() {
+-  exec::vectorFunctionFactories().withWLock(
+-      [](auto& functionMap) { functionMap.clear(); });
++  std::unordered_map<std::string, exec::VectorFunctionEntry> retired;
++  {
++    std::lock_guard mutation(exec::functionRegistryMutationMutex());
++    exec::vectorFunctionFactories().withWLock(
++        [&](auto& functionMap) { retired.swap(functionMap); });
++  }
+@@ -264,2 +269,6 @@ void removeFunction(const std::string& functionName) {
+-  exec::vectorFunctionFactories().withWLock(
+-      [&](auto& functionMap) { functionMap.erase(functionName); });
++  std::unordered_map<std::string, exec::VectorFunctionEntry>::node_type retired;
++  {
++    std::lock_guard mutation(exec::functionRegistryMutationMutex());
++    exec::vectorFunctionFactories().withWLock(
++        [&](auto& functionMap) { retired = functionMap.extract(functionName); });
++  }
+diff --git a/velox/exec/Aggregate.h b/velox/exec/Aggregate.h
+index d38f91b..5b10a60 100644
+--- a/velox/exec/Aggregate.h
++++ b/velox/exec/Aggregate.h
+@@ -24,0 +25 @@
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -561 +562,2 @@ AggregateRegistrationResult registerAggregateFunction(
+-    bool overwrite);
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+@@ -598,0 +601 @@ struct AggregateFunctionEntry {
++  std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr;
+diff --git a/velox/exec/AggregateCompanionAdapter.cpp b/velox/exec/AggregateCompanionAdapter.cpp
+index 9aab4fb..ea7d56a 100644
+--- a/velox/exec/AggregateCompanionAdapter.cpp
++++ b/velox/exec/AggregateCompanionAdapter.cpp
+@@ -22,0 +23 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
+@@ -25,0 +27,31 @@ namespace facebook::velox::exec {
++namespace {
++std::shared_ptr<const AggregateFunctionEntry> companionAggregate(
++    const std::string& name, const core::QueryConfig& config) {
++  if (const auto& owner = config.functionRegistrySnapshot()) {
++    return owner->aggregate(name);
++  }
++  return aggregateFunctions().withRLock(
++      [&](const auto& entries) -> std::shared_ptr<const AggregateFunctionEntry> {
++        const auto found = entries.find(sanitizeName(name));
++        return found == entries.end() ? nullptr
++            : std::make_shared<const AggregateFunctionEntry>(found->second);
++      });
++}
++
++TypePtr companionResult(const std::string& name,
++    const std::vector<TypePtr>& arguments, const core::QueryConfig& config,
++    bool vector) {
++  if (const auto& owner = config.functionRegistrySnapshot()) {
++    if (vector) {
++      const auto binding = owner->bindScalar(name, arguments);
++      VELOX_USER_CHECK(binding.has_value(), "Extract companion signature absent from owned registry: {}", name);
++      return binding->resultType;
++    }
++    const auto binding = owner->bindAggregate(name, arguments);
++    VELOX_USER_CHECK(binding.has_value(), "Aggregate companion signature absent from owned registry: {}", name);
++    return binding->resultType;
++  }
++  return vector ? resolveVectorFunction(name, arguments) : resolveResultType(name, arguments);
++}
++} // namespace
++
+@@ -253 +285,2 @@ bool CompanionFunctionsRegistrar::registerPartialFunction(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -269 +302 @@ bool CompanionFunctionsRegistrar::registerPartialFunction(
+-               if (auto func = getAggregateFunctionEntry(name)) {
++               if (auto func = companionAggregate(name, config)) {
+@@ -286 +319 @@ bool CompanionFunctionsRegistrar::registerPartialFunction(
+-             overwrite)
++             overwrite, registrationOwner)
+@@ -294 +327,2 @@ bool CompanionFunctionsRegistrar::registerMergeFunction(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -310 +344 @@ bool CompanionFunctionsRegistrar::registerMergeFunction(
+-               if (auto func = getAggregateFunctionEntry(name)) {
++               if (auto func = companionAggregate(name, config)) {
+@@ -328 +362 @@ bool CompanionFunctionsRegistrar::registerMergeFunction(
+-             overwrite)
++             overwrite, registrationOwner)
+@@ -338 +372,2 @@ bool registerMergeExtractFunctionInternal(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -357 +392 @@ bool registerMergeExtractFunctionInternal(
+-                     resolveResultType(mergeExtractFunctionName, argTypes);
++                     companionResult(mergeExtractFunctionName, argTypes, config, false);
+@@ -367 +402 @@ bool registerMergeExtractFunctionInternal(
+-               if (auto func = getAggregateFunctionEntry(name)) {
++               if (auto func = companionAggregate(name, config)) {
+@@ -385 +420 @@ bool registerMergeExtractFunctionInternal(
+-             overwrite)
++             overwrite, registrationOwner)
+@@ -393 +428,2 @@ bool CompanionFunctionsRegistrar::registerMergeExtractFunctionWithSuffix(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -412 +448 @@ bool CompanionFunctionsRegistrar::registerMergeExtractFunctionWithSuffix(
+-        overwrite);
++        overwrite, registrationOwner);
+@@ -421 +457,2 @@ bool CompanionFunctionsRegistrar::registerMergeExtractFunction(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -425 +462 @@ bool CompanionFunctionsRegistrar::registerMergeExtractFunction(
+-        name, signatures, metadata, overwrite);
++        name, signatures, metadata, overwrite, registrationOwner);
+@@ -441 +478 @@ bool CompanionFunctionsRegistrar::registerMergeExtractFunction(
+-      overwrite);
++      overwrite, registrationOwner);
+@@ -458 +495 @@ VectorFunctionFactory getVectorFunctionFactory(
+-    auto resultType = resolveVectorFunction(name, argTypes);
++    auto resultType = companionResult(name, argTypes, config, true);
+@@ -466 +503 @@ VectorFunctionFactory getVectorFunctionFactory(
+-    if (auto func = getAggregateFunctionEntry(originalName)) {
++    if (auto func = companionAggregate(originalName, config)) {
+@@ -481 +518,2 @@ bool CompanionFunctionsRegistrar::registerExtractFunctionWithSuffix(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -501 +539 @@ bool CompanionFunctionsRegistrar::registerExtractFunctionWithSuffix(
+-        overwrite);
++        overwrite, registrationOwner);
+@@ -509 +547,2 @@ bool CompanionFunctionsRegistrar::registerExtractFunction(
+-    bool overwrite) {
++    bool overwrite,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -513 +552 @@ bool CompanionFunctionsRegistrar::registerExtractFunction(
+-        originalName, signatures, overwrite);
++        originalName, signatures, overwrite, registrationOwner);
+@@ -531 +570 @@ bool CompanionFunctionsRegistrar::registerExtractFunction(
+-      overwrite);
++      overwrite, registrationOwner);
+diff --git a/velox/exec/AggregateCompanionAdapter.h b/velox/exec/AggregateCompanionAdapter.h
+index fc0a590..2251ee3 100644
+--- a/velox/exec/AggregateCompanionAdapter.h
++++ b/velox/exec/AggregateCompanionAdapter.h
+@@ -195 +195,2 @@ class CompanionFunctionsRegistrar {
+-      bool overwrite = false);
++      bool overwrite = false,
++      std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+@@ -205 +206,2 @@ class CompanionFunctionsRegistrar {
+-      bool overwrite = false);
++      bool overwrite = false,
++      std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+@@ -219 +221,2 @@ class CompanionFunctionsRegistrar {
+-      bool overwrite = false);
++      bool overwrite = false,
++      std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+@@ -235 +238,2 @@ class CompanionFunctionsRegistrar {
+-      bool overwrite = false);
++      bool overwrite = false,
++      std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+@@ -244 +248,2 @@ class CompanionFunctionsRegistrar {
+-      bool overwrite);
++      bool overwrite,
++      std::shared_ptr<const FunctionRegistrationOwner> registrationOwner);
+@@ -250 +255,2 @@ class CompanionFunctionsRegistrar {
+-      bool overwrite);
++      bool overwrite,
++      std::shared_ptr<const FunctionRegistrationOwner> registrationOwner);
+diff --git a/velox/exec/AggregateWindow.cpp b/velox/exec/AggregateWindow.cpp
+index 6c90a4f..97f6e93 100644
+--- a/velox/exec/AggregateWindow.cpp
++++ b/velox/exec/AggregateWindow.cpp
+@@ -405 +405,2 @@ class AggregateWindowFunction : public exec::WindowFunction {
+-void registerAggregateWindowFunction(const std::string& name) {
++void registerAggregateWindowFunction(const std::string& name,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner) {
+@@ -435 +436 @@ void registerAggregateWindowFunction(const std::string& name) {
+-        });
++        }, std::move(registrationOwner));
+diff --git a/velox/exec/AggregateWindow.h b/velox/exec/AggregateWindow.h
+index 09bb55f..c325254 100644
+--- a/velox/exec/AggregateWindow.h
++++ b/velox/exec/AggregateWindow.h
+@@ -17,0 +18 @@
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -21 +22,2 @@ namespace facebook::velox::exec {
+-void registerAggregateWindowFunction(const std::string& name);
++void registerAggregateWindowFunction(const std::string& name,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+diff --git a/velox/exec/FunctionRegistrySnapshotBindings.cpp b/velox/exec/FunctionRegistrySnapshotBindings.cpp
+new file mode 100644
+index 0000000..dc4991a
+--- /dev/null
++++ b/velox/exec/FunctionRegistrySnapshotBindings.cpp
+@@ -0,0 +1,91 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
++
++#include "velox/exec/Aggregate.h"
++#include "velox/exec/WindowFunction.h"
++#include "velox/expression/SignatureBinder.h"
++#include "velox/expression/FunctionRegistryMutation.h"
++
++#include <utility>
++#include <mutex>
++#include <type_traits>
++
++namespace facebook::velox::exec {
++
++namespace {
++template <typename Map, typename Entry>
++void retireOwnedEntries(Map& entries,
++    const std::shared_ptr<const FunctionRegistrationOwner>& owner,
++    std::vector<Entry>& retired) {
++  static_assert(std::is_nothrow_move_constructible_v<Entry>);
++  for (auto entry = entries.begin(); entry != entries.end();) {
++    if (entry->second.registrationOwner != owner) {
++      ++entry;
++      continue;
++    }
++    retired.push_back(std::move(entry->second));
++    entry = entries.erase(entry);
++  }
++}
++} // namespace
++
++void unregisterOwnedFunctionEntries(
++    const std::shared_ptr<const FunctionRegistrationOwner>& owner) {
++  VELOX_CHECK_NOT_NULL(owner);
++  // Outer retirement owners outlive the global mutation and all map locks.
++  std::vector<VectorFunctionEntry> vectors;
++  std::vector<AggregateFunctionEntry> aggregates;
++  std::vector<WindowFunctionEntry> windows;
++  {
++    std::lock_guard mutation(functionRegistryMutationMutex());
++    // Complete every allocation before moving the first published entry.
++    vectorFunctionFactories().withRLock([&](const auto& map) { vectors.reserve(map.size()); });
++    aggregateFunctions().withRLock([&](const auto& map) { aggregates.reserve(map.size()); });
++    windows.reserve(windowFunctions().size());
++    vectorFunctionFactories().withWLock([&](auto& map) { retireOwnedEntries(map, owner, vectors); });
++    aggregateFunctions().withWLock([&](auto& map) { retireOwnedEntries(map, owner, aggregates); });
++    retireOwnedEntries(windowFunctions(), owner, windows);
++  }
++}
++
++std::optional<FunctionRegistrySnapshot::BoundAggregate>
++FunctionRegistrySnapshot::bindAggregate(
++    const std::string& name, const std::vector<TypePtr>& arguments) const {
++  const auto implementation = aggregate(name);
++  if (!implementation) return std::nullopt;
++  for (const auto& signature : implementation->signatures) {
++    SignatureBinder binder(*signature, arguments);
++    if (!binder.tryBind()) continue;
++    auto result = binder.tryResolveReturnType();
++    auto intermediate = binder.tryResolveType(signature->intermediateType());
++    // Binding succeeded: unresolved output/state is an error in this entry,
++    // not permission to search a later overload by the desired output.
++    VELOX_CHECK_NOT_NULL(result);
++    VELOX_CHECK_NOT_NULL(intermediate);
++    return BoundAggregate{implementation, signature,
++        std::move(result), std::move(intermediate)};
++  }
++  return std::nullopt;
++}
++
++std::optional<FunctionRegistrySnapshot::BoundWindow>
++FunctionRegistrySnapshot::bindWindow(
++    const std::string& name, const std::vector<TypePtr>& arguments) const {
++  const auto implementation = window(name);
++  if (!implementation) return std::nullopt;
++  for (const auto& signature : implementation->signatures) {
++    SignatureBinder binder(*signature, arguments);
++    if (!binder.tryBind()) continue;
++    auto result = binder.tryResolveReturnType();
++    VELOX_CHECK_NOT_NULL(result);
++    return BoundWindow{implementation, signature, std::move(result)};
++  }
++  return std::nullopt;
++}
++
++std::shared_ptr<const VectorFunctionEntry>
++FunctionRegistrySnapshot::vectorCompanion(const std::string& name) const {
++  const auto found = vectors_.find(sanitizeName(name));
++  return found == vectors_.end() ? nullptr : found->second;
++}
++
++}  // namespace facebook::velox::exec
+diff --git a/velox/expression/CastExpr.cpp b/velox/expression/CastExpr.cpp
+index 1fa4dd7..ae84976 100644
+--- a/velox/expression/CastExpr.cpp
++++ b/velox/expression/CastExpr.cpp
+@@ -1158,8 +1158 @@ ExprPtr CastCallToSpecialForm::constructSpecialForm(
+-  const auto inputKind = compiledChildren[0]->type()->kind();
+-  if (type->kind() == TypeKind::VARBINARY &&
+-      (inputKind == TypeKind::TINYINT || inputKind == TypeKind::SMALLINT ||
+-       inputKind == TypeKind::INTEGER || inputKind == TypeKind::BIGINT)) {
+-    VELOX_UNSUPPORTED(
+-        "Cannot cast {} to VARBINARY.",
+-        compiledChildren[0]->type()->toString());
+-  }
++  resolveDeclaredType({compiledChildren[0]->type()}, type);
+diff --git a/velox/expression/CastExpr.h b/velox/expression/CastExpr.h
+index 9a08cea..426f8fa 100644
+--- a/velox/expression/CastExpr.h
++++ b/velox/expression/CastExpr.h
+@@ -332,0 +333 @@ class CastCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "DECLARED_TARGET_CHECKED"; }
+@@ -343,0 +345 @@ class TryCastCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "DECLARED_TARGET"; }
+diff --git a/velox/expression/CoalesceExpr.cpp b/velox/expression/CoalesceExpr.cpp
+index 4f7023a..6534182 100644
+--- a/velox/expression/CoalesceExpr.cpp
++++ b/velox/expression/CoalesceExpr.cpp
+@@ -71,2 +71 @@ TypePtr resolveTypeInt(const std::vector<TypePtr>& argTypes) {
+-  std::vector<TypePtr> coercions;
+-  return resolveTypeInt(argTypes, false, coercions);
++  return CoalesceCallToSpecialForm().resolveDeclaredType(argTypes);
+@@ -147 +146 @@ TypePtr CoalesceCallToSpecialForm::resolveType(
+-  return resolveTypeInt(argTypes);
++  return resolveDeclaredType(argTypes);
+diff --git a/velox/expression/CoalesceExpr.h b/velox/expression/CoalesceExpr.h
+index 8afbcdf..7331a29 100644
+--- a/velox/expression/CoalesceExpr.h
++++ b/velox/expression/CoalesceExpr.h
+@@ -44,0 +45 @@ class CoalesceCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "EXACT_SEQUENCE"; }
+diff --git a/velox/expression/ConjunctExpr.cpp b/velox/expression/ConjunctExpr.cpp
+index 1dd98b4..c680ccd 100644
+--- a/velox/expression/ConjunctExpr.cpp
++++ b/velox/expression/ConjunctExpr.cpp
+@@ -396,15 +396 @@ TypePtr ConjunctExpr::resolveType(const std::vector<TypePtr>& argTypes) {
+-  VELOX_CHECK_GT(
+-      argTypes.size(),
+-      0,
+-      "Conjunct expressions expect at least one argument, received: {}",
+-      argTypes.size());
+-
+-  for (const auto& argType : argTypes) {
+-    VELOX_CHECK(
+-        argType->kind() == TypeKind::BOOLEAN ||
+-            argType->kind() == TypeKind::UNKNOWN,
+-        "Conjunct expressions expect BOOLEAN or UNKNOWN arguments, received: {}",
+-        argType->toString());
+-  }
+-
+-  return BOOLEAN();
++  return ConjunctCallToSpecialForm(true).resolveDeclaredType(argTypes);
+@@ -415 +401 @@ TypePtr ConjunctCallToSpecialForm::resolveType(
+-  return ConjunctExpr::resolveType(argTypes);
++  return resolveDeclaredType(argTypes);
+diff --git a/velox/expression/ConjunctExpr.h b/velox/expression/ConjunctExpr.h
+index ba3135f..0002bcd 100644
+--- a/velox/expression/ConjunctExpr.h
++++ b/velox/expression/ConjunctExpr.h
+@@ -112,0 +113 @@ class ConjunctCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "BOOLEAN_SEQUENCE"; }
+diff --git a/velox/expression/FunctionCallToSpecialForm.h b/velox/expression/FunctionCallToSpecialForm.h
+index 9da39b7..9c2d146 100644
+--- a/velox/expression/FunctionCallToSpecialForm.h
++++ b/velox/expression/FunctionCallToSpecialForm.h
+@@ -21,0 +22,2 @@
++#include <string_view>
++
+@@ -26,0 +29,11 @@ class FunctionCallToSpecialForm {
++  /// Structural contract owned by this exact registered special-form entry.
++  /// Empty means the custom entry is diagnostic-only in a canonical catalogue.
++  virtual std::string_view typeProgram() const { return {}; }
++
++  /// An actual signature-less registered execution companion, when required.
++  virtual std::string_view vectorCompanion() const { return {}; }
++
++  /// Evaluates the sole generated program without expressions or factories.
++  TypePtr resolveDeclaredType(const std::vector<TypePtr>& arguments,
++      const TypePtr& declaredTarget = nullptr) const;
++
+diff --git a/velox/expression/RowConstructor.cpp b/velox/expression/RowConstructor.cpp
+index 323acac..afab5d7 100644
+--- a/velox/expression/RowConstructor.cpp
++++ b/velox/expression/RowConstructor.cpp
+@@ -17,0 +18 @@
++#include "velox/expression/FunctionRegistrySnapshot.h"
+@@ -25,2 +26,5 @@ TypePtr RowConstructorCallToSpecialForm::resolveType(
+-  std::vector<std::string> names(argTypes.size(), "");
+-  return ROW(std::move(names), folly::copy(argTypes));
++  return resolveDeclaredType(argTypes);
++}
++
++std::string_view RowConstructorCallToSpecialForm::vectorCompanion() const {
++  return expression::kRowConstructor;
+@@ -34,12 +38,10 @@ ExprPtr RowConstructorCallToSpecialForm::constructSpecialForm(
+-  auto [function, metadata] = vectorFunctionFactories().withRLock(
+-      [&config](auto& functionMap) -> std::pair<
+-                                       std::shared_ptr<VectorFunction>,
+-                                       VectorFunctionMetadata> {
+-        auto functionIterator = functionMap.find(expression::kRowConstructor);
+-        if (functionIterator != functionMap.end()) {
+-          return {
+-              functionIterator->second.factory(
+-                  expression::kRowConstructor, {}, config),
+-              functionIterator->second.metadata};
+-        } else {
+-          VELOX_FAIL(
++  std::shared_ptr<const VectorFunctionEntry> companion;
++  if (const auto& registry = config.functionRegistrySnapshot()) {
++    companion = registry->vectorCompanion(expression::kRowConstructor);
++    VELOX_USER_CHECK_NOT_NULL(companion,
++        "ROW companion is not present in the owned registry snapshot");
++  } else {
++    companion = vectorFunctionFactories().withRLock(
++        [](const auto& functionMap) -> std::shared_ptr<const VectorFunctionEntry> {
++          const auto found = functionMap.find(expression::kRowConstructor);
++          VELOX_CHECK(found != functionMap.end(),
+@@ -47,2 +49,5 @@ ExprPtr RowConstructorCallToSpecialForm::constructSpecialForm(
+-        }
+-      });
++          return std::make_shared<const VectorFunctionEntry>(found->second);
++        });
++  }
++  auto function = companion->factory(expression::kRowConstructor, {}, config);
++  VELOX_CHECK_NOT_NULL(function, "Selected ROW companion factory returned null");
+@@ -54 +59 @@ ExprPtr RowConstructorCallToSpecialForm::constructSpecialForm(
+-      metadata,
++      companion->metadata,
+diff --git a/velox/expression/RowConstructor.h b/velox/expression/RowConstructor.h
+index dd84d26..0d8bce6 100644
+--- a/velox/expression/RowConstructor.h
++++ b/velox/expression/RowConstructor.h
+@@ -23,0 +24,2 @@ class RowConstructorCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "ROW_CHILDREN"; }
++  std::string_view vectorCompanion() const override;
+diff --git a/velox/expression/SwitchExpr.cpp b/velox/expression/SwitchExpr.cpp
+index 500ea7c..c57b144 100644
+--- a/velox/expression/SwitchExpr.cpp
++++ b/velox/expression/SwitchExpr.cpp
+@@ -35,2 +35 @@ TypePtr resolveTypeInt(const std::vector<TypePtr>& argTypes) {
+-  std::vector<TypePtr> coercions;
+-  return resolveTypeInt(argTypes, false, coercions);
++  return SwitchCallToSpecialForm().resolveDeclaredType(argTypes);
+@@ -312 +311 @@ TypePtr SwitchCallToSpecialForm::resolveType(
+-  return resolveTypeInt(argTypes);
++  return resolveDeclaredType(argTypes);
+@@ -333,5 +332 @@ TypePtr IfCallToSpecialForm::resolveType(const std::vector<TypePtr>& argTypes) {
+-  VELOX_CHECK(
+-      argTypes.size() == 2 || argTypes.size() == 3,
+-      "An IF statement must have 2 or 3 clauses: 'if', 'then', and optional 'else'.");
+-
+-  return resolveTypeInt(argTypes);
++  return resolveDeclaredType(argTypes);
+diff --git a/velox/expression/SwitchExpr.h b/velox/expression/SwitchExpr.h
+index 15ac6ca..c06be0a 100644
+--- a/velox/expression/SwitchExpr.h
++++ b/velox/expression/SwitchExpr.h
+@@ -69,0 +70 @@ class SwitchCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "CONDITIONAL_PAIRS"; }
+@@ -88,0 +90 @@ class IfCallToSpecialForm : public SwitchCallToSpecialForm {
++  std::string_view typeProgram() const override { return "OPTIONAL_CONDITIONAL"; }
+diff --git a/velox/expression/TryExpr.cpp b/velox/expression/TryExpr.cpp
+index 174947c..7350def 100644
+--- a/velox/expression/TryExpr.cpp
++++ b/velox/expression/TryExpr.cpp
+@@ -171,6 +171 @@ TypePtr TryCallToSpecialForm::resolveType(
+-  VELOX_CHECK_EQ(
+-      argTypes.size(),
+-      1,
+-      "TRY expressions expect exactly 1 argument, received: {}",
+-      argTypes.size());
+-  return argTypes[0];
++  return resolveDeclaredType(argTypes);
+diff --git a/velox/expression/TryExpr.h b/velox/expression/TryExpr.h
+index d248f9d..a1f6c07 100644
+--- a/velox/expression/TryExpr.h
++++ b/velox/expression/TryExpr.h
+@@ -60,0 +61 @@ class TryCallToSpecialForm : public FunctionCallToSpecialForm {
++  std::string_view typeProgram() const override { return "EXACT_IDENTITY"; }
+diff --git a/velox/expression/VectorFunction.h b/velox/expression/VectorFunction.h
+index cbe2139..7d38050 100644
+--- a/velox/expression/VectorFunction.h
++++ b/velox/expression/VectorFunction.h
+@@ -24,0 +25 @@
++#include "velox/expression/FunctionRegistryMutation.h"
+@@ -260,0 +262 @@ struct VectorFunctionEntry {
++  std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr;
+@@ -295 +297,2 @@ bool registerStatefulVectorFunction(
+-    bool overwrite = true);
++    bool overwrite = true,
++    std::shared_ptr<const FunctionRegistrationOwner> registrationOwner = nullptr);
+diff --git a/velox/expression/FunctionRegistryIdentity.cpp b/velox/expression/FunctionRegistryIdentity.cpp
+new file mode 100644
+index 0000000..584687f
+--- /dev/null
++++ b/velox/expression/FunctionRegistryIdentity.cpp
+@@ -0,0 +1,16 @@
++#include "velox/expression/FunctionRegistryIdentity.h"
++#include "ExecutionSelection.h"
++
++#ifndef PANGROVA_FUNCTION_SDK_PATCH_SHA256
++#error "The actual SDK build must supply its canonical patch identity"
++#endif
++
++namespace facebook::velox::exec {
++std::string_view functionContractGenerationSha256() {
++  return pangrova::contract::generated::executionSelectionInputSha256;
++}
++
++std::string_view functionContractSdkPatchSha256() {
++  return PANGROVA_FUNCTION_SDK_PATCH_SHA256;
++}
++} // namespace facebook::velox::exec
+diff --git a/velox/expression/FunctionRegistryIdentity.h b/velox/expression/FunctionRegistryIdentity.h
+new file mode 100644
+index 0000000..27ca5c8
+--- /dev/null
++++ b/velox/expression/FunctionRegistryIdentity.h
+@@ -0,0 +1,11 @@
++#pragma once
++
++#include <string_view>
++
++namespace facebook::velox::exec {
++// Compiled from the same actual generated input as the execution selector.
++// No registry entry, function factory or execution value is accessed.
++std::string_view functionContractGenerationSha256();
++// Read from the compiled SDK object, not from a source-side proof file.
++std::string_view functionContractSdkPatchSha256();
++} // namespace facebook::velox::exec

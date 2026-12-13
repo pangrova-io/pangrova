@@ -1,0 +1,41 @@
+diff --git a/velox/exec/PartitionedOutput.cpp b/velox/exec/PartitionedOutput.cpp
+index ba4e23d..2b6b2f2 100644
+--- a/velox/exec/PartitionedOutput.cpp
++++ b/velox/exec/PartitionedOutput.cpp
+@@ -89 +88,0 @@ BlockingReason Destination::advance(
+-    VELOX_CHECK_EQ(serde_->kind(), "Presto");
+@@ -235,0 +235,2 @@ PartitionedOutput::PartitionedOutput(
++          ctx->queryConfig(),
++          planNode->id(),
+@@ -331 +331,0 @@ void PartitionedOutput::estimateRowSizes() {
+-    VELOX_CHECK_EQ(serde_->kind(), "Presto");
+diff --git a/velox/vector/VectorStream.h b/velox/vector/VectorStream.h
+index 7da701b..f6bca6e 100644
+--- a/velox/vector/VectorStream.h
++++ b/velox/vector/VectorStream.h
+@@ -212,0 +213 @@ class VectorSerde {
++    kArrowBatch,
+@@ -359,0 +361,12 @@ class VectorSerde {
++/// Immutable query-owned option bindings for actual serialization operators.
++/// Implementations must be thread-safe and return independent options on every
++/// invocation. Missing or incompatible node bindings must throw.
++class VectorSerdeOptionsFactory {
++ public:
++  virtual ~VectorSerdeOptionsFactory() = default;
++
++  virtual std::unique_ptr<VectorSerde::Options> create(
++      const std::string& kind,
++      const std::string& planNodeId) const = 0;
++};
++
+diff --git a/velox/vector/VectorStream.cpp b/velox/vector/VectorStream.cpp
+index b257436..9674307 100644
+--- a/velox/vector/VectorStream.cpp
++++ b/velox/vector/VectorStream.cpp
+@@ -104,0 +105,2 @@ std::string VectorSerde::kindName(Kind kind) {
++    case Kind::kArrowBatch:
++      return "ArrowBatch";
+@@ -114 +116,2 @@ VectorSerde::Kind VectorSerde::kindByName(const std::string& kindName) {
+-      {"UnsafeRow", Kind::kUnsafeRow}};
++      {"UnsafeRow", Kind::kUnsafeRow},
++      {"ArrowBatch", Kind::kArrowBatch}};

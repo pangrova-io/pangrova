@@ -1,0 +1,64 @@
+diff --git a/CMake/resolve_dependency_modules/duckdb.cmake b/CMake/resolve_dependency_modules/duckdb.cmake
+index bd3fbd7..3a2b866 100644
+--- a/CMake/resolve_dependency_modules/duckdb.cmake
++++ b/CMake/resolve_dependency_modules/duckdb.cmake
+@@ -56,3 +56,11 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-non-virtual-dtor")
+-# Clang17 requires this. See issue #13215.
+-if("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER 17.0.0)
+-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-template-arg-list-after-template-kw")
++# Only add this diagnostic option when the actual compiler supports it.
++# Unknown -Wno options can otherwise be accepted by a probe with a warning.
++if("${CMAKE_CXX_COMPILER_ID}" MATCHES "Clang")
++  include(CheckCXXCompilerFlag)
++  check_cxx_compiler_flag(
++    "-Werror=unknown-warning-option -Wno-missing-template-arg-list-after-template-kw"
++    VELOX_DUCKDB_HAS_TEMPLATE_ARGUMENT_DIAGNOSTIC
++  )
++  if(VELOX_DUCKDB_HAS_TEMPLATE_ARGUMENT_DIAGNOSTIC)
++    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-missing-template-arg-list-after-template-kw")
++  endif()
+diff --git a/scripts/setup-macos.sh b/scripts/setup-macos.sh
+index aded94e..c910e8d 100755
+--- a/scripts/setup-macos.sh
++++ b/scripts/setup-macos.sh
+@@ -138,0 +139,24 @@ function install_adapters {
++function cxx_supports_diagnostic_option {
++  local compiler="$1"
++  local option="$2"
++  if ! command -v "$compiler" >/dev/null; then
++    echo "C++ compiler is unavailable: $compiler" >&2
++    return 2
++  fi
++  if ! printf 'int main() { return 0; }\n' | "$compiler" -x c++ -fsyntax-only - >/dev/null; then
++    echo "C++ compiler cannot compile the option probe: $compiler" >&2
++    return 2
++  fi
++  if printf 'int main() { return 0; }\n' | "$compiler" -x c++ -fsyntax-only \
++      -Werror=unknown-warning-option "$option" - >/dev/null 2>&1; then
++    return 0
++  else
++    local status=$?
++    if [[ "$status" != 1 ]]; then
++      echo "C++ compiler option probe failed with status $status: $compiler" >&2
++      return 2
++    fi
++    return 1
++  fi
++}
++
+@@ -140,4 +164,5 @@ function install_duckdb_clang {
+-  clang_major_version=$(echo | clang -dM -E - | grep __clang_major__ | awk '{print $3}')
+-  # Clang17 requires this. See issue #13215.
+-  if [ "${clang_major_version}" -ge 17 ]; then
+-    EXTRA_PKG_CXXFLAGS=" -Wno-missing-template-arg-list-after-template-kw" install_duckdb
++  local compiler="${CXX:-c++}"
++  local option="-Wno-missing-template-arg-list-after-template-kw"
++  local extra_flags="${EXTRA_PKG_CXXFLAGS:-}"
++  if cxx_supports_diagnostic_option "$compiler" "$option"; then
++    extra_flags+=" $option"
+@@ -145 +170,2 @@ function install_duckdb_clang {
+-    install_duckdb
++    local status=$?
++    [[ "$status" == 1 ]] || return "$status"
+@@ -146,0 +173 @@ function install_duckdb_clang {
++  CXX="$compiler" EXTRA_PKG_CXXFLAGS="$extra_flags" install_duckdb
