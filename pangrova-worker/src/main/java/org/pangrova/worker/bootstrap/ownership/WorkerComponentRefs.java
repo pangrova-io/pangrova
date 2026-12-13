@@ -159,6 +159,7 @@ public final class WorkerComponentRefs {
         publicationTransport = reporter.ordinaryPublicationTransport();
         eventProof = reporter.realtimeEventProof();
         officialIndexProof = reporter.officialIndexProof();
+        scalarIndexProof = reporter.scalarIndexProof();
     }
 
     public java.util.Optional<OrdinaryPublicationControl.Transport> ordinaryPublicationTransport() {
@@ -274,12 +275,36 @@ public final class WorkerComponentRefs {
         officialIndexQualifications = java.util.Map.copyOf(qualifications);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification>
+            scalarIndexQualification = java.util.Optional.empty();
+    private java.util.Optional<org.pangrova.worker.dataset.NativeScalarIndexControl.OriginalProof>
+            scalarIndexProof = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.worker.dataset.NativeScalarIndexControl.OriginalProof> scalarIndexProof() {
+        return scalarIndexProof;
+    }
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification>
+            scalarIndexQualification() {
+        return scalarIndexQualification;
+    }
+
+    /** Installs only one signed scalar publication role for the original process. */
+    public void installScalarIndexQualification(
+            org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification role) {
+        if (scalarIndexQualification.isPresent()) {
+            throw new IllegalStateException("Original scalar index role is already installed");
+        }
+        scalarIndexQualification = java.util.Optional.of(role);
+    }
+
     /** Prove the signed roles against the actual immutable inventory before registration. */
     public void requireOfficialIndexInventory() {
-        if (officialIndexQualifications.isEmpty()) return;
+        if (officialIndexQualifications.isEmpty() && scalarIndexQualification.isEmpty()) return;
         var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                 nativeCapabilityInventory());
         officialIndexQualifications.values().forEach(role -> role.requireInventory(actual));
+        scalarIndexQualification.ifPresent(role -> role.requireInventory(actual));
     }
 
     /** Stops both original status reporting and its private publication transport. */
@@ -288,6 +313,7 @@ public final class WorkerComponentRefs {
         publicationTransport = java.util.Optional.empty();
         eventProof = java.util.Optional.empty();
         officialIndexProof = java.util.Optional.empty();
+        scalarIndexProof = java.util.Optional.empty();
         closeStatusReporter.run();
         closeStatusReporter = null;
     }

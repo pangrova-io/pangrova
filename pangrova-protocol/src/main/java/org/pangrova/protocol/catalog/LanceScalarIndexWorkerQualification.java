@@ -1,0 +1,47 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.v2.CapabilityInventory;
+import org.pangrova.protocol.v2.RuntimeCommandType;
+
+import java.util.Objects;
+
+/** One independently accepted original S3 B-tree role, bound to a Native capability inventory. */
+@Internal
+public record LanceScalarIndexWorkerQualification(LanceIndexQualificationRole role,
+        String acceptanceEvidenceSha256, String nativeInventorySha256) {
+    public LanceScalarIndexWorkerQualification {
+        Objects.requireNonNull(role);
+        if ((role != LanceIndexQualificationRole.BUILD && role != LanceIndexQualificationRole.INDEPENDENT_OBSERVE)
+                || !Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
+                || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
+            throw new IllegalArgumentException("Expected a signed original scalar publication role");
+        }
+    }
+
+    /** Checks the current process inventory before the private control can start. */
+    public void requireInventory(CapabilityInventory actual) {
+        CapabilityInventoryCodec.validate(actual);
+        if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())
+                || !Sha256Digests.equalSha256(nativeInventorySha256, Sha256Digests.sha256Hex(actual.toByteArray()))) {
+            throw new IllegalStateException("Scalar index acceptance belongs to another registered Native release");
+        }
+    }
+
+    /** A producer may not observe its own work; an observer never builds, uploads or retires it. */
+    public void requireCommand(RuntimeCommandType command) {
+        boolean allowed = switch (command) {
+            case RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX, RUNTIME_COMMAND_TYPE_PUT_LANCE_SCALAR_INDEX_MEMBER,
+                    RUNTIME_COMMAND_TYPE_RETIRE_LANCE_SCALAR_INDEX -> role == LanceIndexQualificationRole.BUILD;
+            case RUNTIME_COMMAND_TYPE_OBSERVE_LANCE_SCALAR_INDEX -> {
+                yield role == LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
+            }
+            default -> false;
+        };
+        if (!allowed) throw new IllegalStateException("Original scalar command requires its separate Worker role");
+    }
+}

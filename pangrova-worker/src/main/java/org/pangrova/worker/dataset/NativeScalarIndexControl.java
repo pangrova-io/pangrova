@@ -47,19 +47,36 @@ public final class NativeScalarIndexControl implements AutoCloseable {
     private final WorkerCatalogRuntime catalogs;
     private final AllocationListener allocation;
     private final OriginalProof authority;
+    private final java.util.function.Consumer<RuntimeCommandType> requireRole;
     private Active active;
     private Held unconfirmedObservation;
     private Retirement retired;
 
-    /** The host must install this with the original durable authority and independently qualified Worker. */
+    /** Production startup binds an explicit role and the observed Native process inventory. */
     public NativeScalarIndexControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
-            AllocationListener allocation, OriginalProof authority) {
+            AllocationListener allocation, OriginalProof authority,
+            org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification qualification,
+            org.pangrova.protocol.v2.CapabilityInventory actual) {
+        this(workerId, tasks, catalogs, allocation, authority, qualifiedCommands(qualification, actual));
+    }
+
+    private static java.util.function.Consumer<RuntimeCommandType> qualifiedCommands(
+            org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification qualification,
+            org.pangrova.protocol.v2.CapabilityInventory actual) {
+        qualification.requireInventory(actual);
+        return qualification::requireCommand;
+    }
+
+    private NativeScalarIndexControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
+            AllocationListener allocation, OriginalProof authority,
+            java.util.function.Consumer<RuntimeCommandType> requireRole) {
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Worker identity required");
         this.workerId = workerId;
         this.taskAuthority = new NativeDatasetTaskAuthority(tasks);
         this.catalogs = Objects.requireNonNull(catalogs);
         this.allocation = Objects.requireNonNull(allocation);
         this.authority = Objects.requireNonNull(authority);
+        this.requireRole = Objects.requireNonNull(requireRole);
     }
 
     static boolean isCommand(RuntimeCommandType type) {
@@ -78,6 +95,7 @@ public final class NativeScalarIndexControl implements AutoCloseable {
                 || !command.getPayload().getUnknownFields().asMap().isEmpty()) {
             throw new IllegalArgumentException("Original scalar command must have its canonical local-free envelope");
         }
+        requireRole.accept(command.getCommandType());
         if (unconfirmedObservation != null) throw new IllegalStateException("Independent scalar drain is unconfirmed");
         return switch (command.getCommandType()) {
             case RUNTIME_COMMAND_TYPE_PREPARE_LANCE_SCALAR_INDEX -> prepare(command,

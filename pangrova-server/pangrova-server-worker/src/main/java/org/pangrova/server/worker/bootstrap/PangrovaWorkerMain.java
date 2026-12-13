@@ -178,6 +178,7 @@ public final class PangrovaWorkerMain {
         var realtimeHistory = realtimeHistoryAcceptance.map(PangrovaWorkerMain::realtimeHistoryQualification);
         var ossBlobRead = ossBlobReadAcceptance.map(PangrovaWorkerMain::ossBlobReadQualification);
         var officialQualifications = officialIndex.qualifications();
+        var scalarQualification = officialIndex.scalarQualification();
         var proofs = java.util.stream.Stream.concat(
                 java.util.stream.Stream.of(realtimeHistoryAcceptance, ossBlobReadAcceptance,
                                 paimonOssLogicalReadAcceptance, exactStageAcceptance, selectedOssAcceptance,
@@ -198,6 +199,7 @@ public final class PangrovaWorkerMain {
         exactStage.ifPresent(bootstrap::installQualifiedExactStagePreparation);
         selectedOss.ifPresent(bootstrap::installQualifiedOriginalOssSelectedRead);
         if (!officialQualifications.isEmpty()) bootstrap.installQualifiedOfficialIndex(officialQualifications);
+        scalarQualification.ifPresent(bootstrap::installQualifiedScalarIndex);
     }
 
     /** Optional same-release catalog installations that never activate from defaults. */

@@ -276,9 +276,17 @@ public final class WorkerHttpBootstrap {
                 new org.pangrova.worker.dataset.NativeRealtimeEventControl(config.workerId(), refs.taskManager(),
                         catalogs, memory, proof)).orElse(null);
         org.pangrova.worker.dataset.NativeRealtimeHistoryControl history = null;
+        org.pangrova.worker.dataset.NativeScalarIndexControl scalarIndex = null;
         org.pangrova.worker.dataset.NativeOfficialIndexControl officialIndex = null;
         org.pangrova.worker.dataset.NativeOfficialIndexReadControl officialRead = null;
         try {
+            if (refs.scalarIndexQualification().isPresent()) {
+                var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                        refs.nativeCapabilityInventory());
+                scalarIndex = new org.pangrova.worker.dataset.NativeScalarIndexControl(config.workerId(),
+                        refs.taskManager(), catalogs, memory, refs.scalarIndexProof().orElseThrow(),
+                        refs.scalarIndexQualification().orElseThrow(), actual);
+            }
             var build = refs.officialIndexQualification(
                     LanceIndexQualificationRole.BUILD);
             var observe = refs.officialIndexQualification(
@@ -319,10 +327,10 @@ public final class WorkerHttpBootstrap {
                             config.workerId(), refs.taskManager(), qualification,
                             org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                     refs.nativeCapabilityInventory()))).orElse(null);
-            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, null, null,
+            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, scalarIndex, null,
                     realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss);
         } catch (RuntimeException | Error failure) {
-            closeAfterFailure(failure, history, officialRead, officialIndex, realtime, ordinary);
+            closeAfterFailure(failure, history, officialRead, officialIndex, scalarIndex, realtime, ordinary);
             throw failure;
         }
     }

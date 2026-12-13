@@ -61,8 +61,13 @@ public final class ScalarIndexNativeWorkerFixture implements AutoCloseable {
     void start(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
             RemoteTaskStatusReporter reporter, String secret, boolean qualifiedRead) {
         var memory = NativeRuntime.activeAllocationListener();
+        var actual = NativeCapabilityLoader.loadInventory().inventory();
+        var role = qualifiedRead ? org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole.BUILD
+                : org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
+        var scalarQualification = new org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification(
+                role, "a".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()));
         var scalar = new NativeScalarIndexControl(workerId, tasks, catalogs, memory,
-                reporter.scalarIndexProof().orElseThrow());
+                reporter.scalarIndexProof().orElseThrow(), scalarQualification, actual);
         var read = qualifiedRead ? new NativeScalarIndexReadControl(workerId, tasks, catalogs, memory) : null;
         service = new NativeDatasetControlService(tasks, catalogs, memory, null, scalar, read);
         serve(secret);

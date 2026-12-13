@@ -3,23 +3,33 @@ package org.pangrova.server.worker.bootstrap;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
+import org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Stream;
 
 /** Independent signed exact profiles for the original S3 official index Worker roles. */
 @Internal
 public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.VerifiedRole> build,
         Optional<TrustedReleaseEvidence.VerifiedRole> observe,
-        Optional<TrustedReleaseEvidence.VerifiedRole> read) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> read,
+        Optional<TrustedReleaseEvidence.VerifiedRole> scalar) {
+    public TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.VerifiedRole> build,
+            Optional<TrustedReleaseEvidence.VerifiedRole> observe,
+            Optional<TrustedReleaseEvidence.VerifiedRole> read) {
+        this(build, observe, read, Optional.empty());
+    }
+
     public TrustedOfficialIndexWorkerRelease {
         Objects.requireNonNull(build);
         Objects.requireNonNull(observe);
         Objects.requireNonNull(read);
+        Objects.requireNonNull(scalar);
     }
 
     /** Ordinary startup never supplies an official index qualification. */
@@ -28,7 +38,23 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
     }
 
     List<TrustedReleaseEvidence.VerifiedRole> proofs() {
-        return Stream.of(build, observe, read).flatMap(Optional::stream).toList();
+        return Stream.of(build, observe, read, scalar).flatMap(Optional::stream).toList();
+    }
+
+    Optional<LanceScalarIndexWorkerQualification> scalarQualification() {
+        return scalar.map(proof -> {
+            var acceptance = proof.acceptance();
+            var role = switch (acceptance.role()) {
+                case OFFICIAL_SCALAR_INDEX_BUILD -> LanceIndexQualificationRole.BUILD;
+                case OFFICIAL_SCALAR_INDEX_INDEPENDENT_OBSERVE -> LanceIndexQualificationRole.INDEPENDENT_OBSERVE;
+                default -> throw new IllegalArgumentException("Expected an independent scalar Worker role");
+            };
+            if (!acceptance.cohorts().equals(Set.of("LANCE15:S3:STABLE_ID:BTREE"))) {
+                throw new IllegalArgumentException("Expected the original exact S3 B-tree cohort");
+            }
+            return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
+                    proof.observedArtifacts().inventorySha256());
+        });
     }
 
     List<LanceOfficialIndexQualification> qualifications() {
