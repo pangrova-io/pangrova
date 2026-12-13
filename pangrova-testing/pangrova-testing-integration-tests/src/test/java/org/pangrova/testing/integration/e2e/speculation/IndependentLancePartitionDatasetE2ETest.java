@@ -237,7 +237,8 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 requireKeys(processes, " FOR VERSION AS OF " + (before + 5), 551L);
                 var rejected = processes.executeSql("UPDATE " + SOURCE + " SET score = 99 WHERE id = 551", FLIGHT);
                 assertThat(rejected.exitCode()).isNotZero();
-                assertThat(processes.coordinatorLog()).contains("A whole-table write cannot preserve stable row identity");
+                assertThat(processes.coordinatorLog())
+                        .contains("A whole-table write cannot preserve stable row identity");
                 assertThat(acceptedVersion(db)).isEqualTo(before + 7);
                 processes.command("INSERT OVERWRITE " + SOURCE + " VALUES (101, 90, 9)", FLIGHT);
                 assertThat(acceptedVersion(db)).isEqualTo(before + 8);

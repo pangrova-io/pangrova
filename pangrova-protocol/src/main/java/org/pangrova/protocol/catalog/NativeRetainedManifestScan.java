@@ -207,7 +207,7 @@ public final class NativeRetainedManifestScan {
         long count = selected.getVisibleRows();
         var ids = selected.getStableRowIdsList();
         if (!request.hasRetainedManifest() || !selected.getUnknownFields().asMap().isEmpty()
-                || count < ids.size() || count > 4096
+                || count < ids.size() || count > NativeDatasetMutationCodec.MAX_PHYSICAL_ROWS
                 || (request.getDeleteSelection().getAllVisible() && ids.size() != count)) {
             throw new IllegalArgumentException("Stable row selection differs from its bounded visible population");
         }

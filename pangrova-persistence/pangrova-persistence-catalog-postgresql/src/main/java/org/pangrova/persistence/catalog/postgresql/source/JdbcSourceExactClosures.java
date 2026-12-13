@@ -145,7 +145,8 @@ final class JdbcSourceExactClosures {
         JdbcSourcePreparationInvocations.requireJoinedResponse(connection, original.issuance(), joinedCandidateSha256);
         if (inheritance.isEmpty()) {
             if (reservation.baseSnapshot().isPresent()) {
-                var parent = JdbcLanceOrdinaryFinalSlots.appendParent(connection, reservation.baseSnapshot().orElseThrow());
+                var parent = JdbcLanceOrdinaryFinalSlots.appendParent(
+                        connection, reservation.baseSnapshot().orElseThrow());
                 if (!original.publication().baseManifest().equals(Optional.of(parent.manifest()))) {
                     throw new IllegalStateException("Ordinary replacement differs from the accepted manifest");
                 }
