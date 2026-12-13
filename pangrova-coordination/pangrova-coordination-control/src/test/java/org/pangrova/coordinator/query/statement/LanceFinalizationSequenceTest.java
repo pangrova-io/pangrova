@@ -142,7 +142,16 @@ class LanceFinalizationSequenceTest {
                     .read(LanceFinalizationCatalogExchange.Resolved.class);
             var expected = decoded.reopen(locator);
             assertThat(expected.identity()).isEqualTo(identity);
-            assertThat(expected.bind(fixture.snapshot)).isEqualTo(dispatch);
+            expected.requireLocalSource(fixture.snapshot);
+            assertThat(expected.plan()).isEqualTo(dispatch.admission().plan());
+            var row = fixture.snapshot.table();
+            assertThat(expected.readPlan().tableRevision()).isEqualTo(row.revision());
+            var differentGeneration = new SourceTableState(row.key(), row.tableId(), row.datasetUri(),
+                    row.generation() + 1, row.revision(), row.version(), row.rows(), row.schemaSha256(), row.payload());
+            assertThatThrownBy(() -> expected.requireLocalSource(
+                    new SourceSnapshot(differentGeneration, fixture.snapshot.reference())))
+                    .hasMessageContaining("original accepted source");
+            assertThat(expected.role().assignment()).isEqualTo(dispatch.lease());
             if (role == Role.OBSERVER) {
                 var plan = wire.plan();
                 var wrongProducer = new LanceFinalizationPlanContext(plan.plan(), plan.key(), plan.security(),

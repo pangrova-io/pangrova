@@ -6,6 +6,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
@@ -37,22 +38,17 @@ final class CatalogLanceFinalizationResources {
     record Original(CompactionPlanningRequest request, LanceFinalizationReadPlan readPlan,
             LanceCompactionFinalWorkerLease lease, LanceOrdinaryRewriteGroup.Profile profile,
             LanceCompactionAuthority.FinalIdentity identity, SourcePrepareInvocation invocation, TaskAttemptId issued) {
-        static Original from(LanceCompactionAuthority.FinalizationDispatch dispatch,
-                LanceCompactionAuthority.FinalIdentity identity, SourcePrepareInvocation invocation,
-                TaskAttemptId issued) {
-            var request = dispatch.request();
-            var admission = dispatch.admission();
-            var lease = dispatch.lease();
-            var plan = admission.plan();
+        static Original from(LanceFinalizationPlanContext.Expected context, TaskAttemptId issued) {
+            var request = context.request();
+            var identity = context.identity();
+            var invocation = context.role().invocation();
+            var lease = context.role().assignment();
+            var plan = context.plan();
             if (!request.run().equals(plan.run()) || !request.table().equals(plan.table())
                     || !request.budget().equals(plan.budget())
-                    || !request.key().equals(admission.source().table().key())
-                    || !request.principal().equals(admission.principal())
                     || !identity.transactionId().equals(request.run().runId())
                     || !invocation.executionId().equals(identity.transactionId().toString())
                     || !invocation.fingerprint().equals(identity.intentSha256())
-                    || !dispatch.reservation().fingerprint().equals(identity.intentSha256())
-                    || !dispatch.privateEndpoint().toASCIIString().equals(invocation.workerEndpoint())
                     || !invocation.executionId().equals(issued.getQueryOrJobId())
                     || !issued.hasExecutionOwner() || !issued.hasWorkerExecutionIdentity()
                     || !issued.getWorkerExecutionIdentity().equals(lease.target().identity().toProto())
@@ -62,7 +58,7 @@ final class CatalogLanceFinalizationResources {
                     || !issued.getExecutionOwner().getOwnerIncarnation().equals(lease.owner().ownerIncarnation())) {
                 throw new IllegalArgumentException("Finalization changed the original recorded maintenance request");
             }
-            return new Original(request, LanceFinalizationReadPlan.from(admission), lease, dispatch.profile(),
+            return new Original(request, context.readPlan(), lease, context.profile(),
                     identity, invocation, issued);
         }
     }

@@ -2,13 +2,12 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionStage;
-import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
-import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
+import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
@@ -114,26 +113,24 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     }
 
     /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
-    public record Issued(FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
-            SourcePrepareInvocation invocation, TaskAdmissionSealRequest seal, StageFeed stages,
+    public record Issued(LanceFinalizationPlanContext.Expected context,
+            TaskAdmissionSealRequest seal, StageFeed stages,
             Completion completion, Supplier<LanceCompactionAuthority.StageSource> originalSource,
             Runnable requireLiveRegistration, Runnable requireDurable) {
         public Issued {
-            Objects.requireNonNull(dispatch);
-            Objects.requireNonNull(identity);
-            Objects.requireNonNull(invocation);
+            Objects.requireNonNull(context);
             Objects.requireNonNull(seal);
             Objects.requireNonNull(completion);
             Objects.requireNonNull(originalSource);
             Objects.requireNonNull(requireLiveRegistration);
             Objects.requireNonNull(requireDurable);
             Objects.requireNonNull(stages);
-            requireRole(dispatch, completion);
+            requireRole(context.role().assignment().role(), completion);
         }
     }
 
-    static void requireRole(FinalizationDispatch dispatch, Completion completion) {
-        if ((completion instanceof Produce) != (dispatch.lease().role() == Role.PRODUCER)) {
+    static void requireRole(Role role, Completion completion) {
+        if ((completion instanceof Produce) != (role == Role.PRODUCER)) {
             throw new IllegalArgumentException("Lance finalization differs from its original bounded assigned role");
         }
     }
@@ -162,13 +159,13 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     public LanceCompactionFinalJoin execute(X509Certificate caller, LanceCompactionFinalCommand locator)
             throws IOException {
         var issued = resolver.requireIssued(caller, locator);
-        var dispatch = issued.dispatch();
-        locator.requireOriginal(dispatch.lease().role(), issued.invocation());
-        locator.requireSeal(issued.seal(), dispatch.lease());
-        var original = CatalogLanceFinalizationResources.Original.from(dispatch, issued.identity(),
-                issued.invocation(), issued.seal().getAttempt());
+        var context = issued.context();
+        var assignment = context.role().assignment();
+        locator.requireOriginal(assignment.role(), context.role().invocation());
+        locator.requireSeal(issued.seal(), assignment);
+        var original = CatalogLanceFinalizationResources.Original.from(context, issued.seal().getAttempt());
         issued.requireLiveRegistration().run();
-        if (dispatch.lease().role() == Role.OBSERVER) {
+        if (assignment.role() == Role.OBSERVER) {
             var prior = observerReplies.reopen(locator, issued.seal());
             if (prior.isPresent()) {
                 requireCurrentRole(issued);
@@ -208,8 +205,8 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             throws IOException {
         if (locator.role() != Role.OBSERVER) return Optional.empty();
         var issued = resolver.requireIssued(caller, locator);
-        var assignment = issued.dispatch().lease();
-        locator.requireOriginal(assignment.role(), issued.invocation());
+        var assignment = issued.context().role().assignment();
+        locator.requireOriginal(assignment.role(), issued.context().role().invocation());
         locator.requireSeal(issued.seal(), assignment);
         requireCurrentRole(issued);
         var result = observerReplies.reopen(locator, issued.seal());
@@ -220,7 +217,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     private void requireCurrentRole(Issued issued) {
         issued.requireLiveRegistration().run();
         var current = tasks.currentAdmissionOwner();
-        var assignment = issued.dispatch().lease();
+        var assignment = issued.context().role().assignment();
         assignment.requireLocal(workerId, current.workerExecutionIdentity());
         current.verifyCurrentOwner(issued.seal().getAttempt());
         tasks.verifyAdmissionDeadline(issued.seal().getDeadlineEpochMs());

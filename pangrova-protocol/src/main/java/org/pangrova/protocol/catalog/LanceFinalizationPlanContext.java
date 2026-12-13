@@ -12,8 +12,6 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.SecurityContext;
 
 import java.io.IOException;
-import java.net.URI;
-import java.time.Instant;
 import java.util.Arrays;
 import java.util.Objects;
 import java.util.Optional;
@@ -82,7 +80,7 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
         return new Expected(request, profile, readPlan, identity, receiptProtocol, role, originalProducer);
     }
 
-    /** Reconstitutes an exact dispatch from the Worker catalog, not from an incoming table-state payload. */
+    /** Read-only task context; local provider resolution must still verify the original source. */
     public record Expected(CompactionPlanningRequest request, LanceOrdinaryRewriteGroup.Profile profile,
             LanceFinalizationReadPlan readPlan, LanceCompactionAuthority.FinalIdentity identity,
             int receiptProtocol, LanceFinalizationCatalogExchange.RoleInput role,
@@ -90,26 +88,15 @@ public record LanceFinalizationPlanContext(CompactionPlan plan, SourceTableKey k
         public CompactionPlan plan() { return readPlan.plan(); }
         public AcceptedSourceSnapshot source() { return readPlan.source(); }
 
-        /** Rebuilds a dispatch only from the exact independently reopened source. */
-        public LanceCompactionAuthority.FinalizationDispatch bind(SourceSnapshot local) {
+        /** Ensures the installed Worker catalog still exposes the exact accepted source, never a newer revision. */
+        public void requireLocalSource(SourceSnapshot local) {
             var catalog = request.catalog();
-            if (!request.key().equals(local.table().key()) || local.table().revision() != readPlan.tableRevision()
+            if (!LanceCompactionAuthority.Admission.isExactAcceptedSource(local)
+                    || !request.key().equals(local.table().key())
+                    || local.table().revision() != readPlan.tableRevision()
                     || !canonical(source(), catalog).equals(canonical(local.reference(), catalog))) {
                 throw new IllegalArgumentException("Local Lance catalog no longer has the original accepted source");
             }
-            var admission = new LanceCompactionAuthority.Admission(request.principal(), plan(), local);
-            var reservation = new SourcePublicationReservation(local.table(), identity.transactionId().toString(),
-                    identity.intentSha256(),
-                    LanceCompactionAuthority.finalManifestRelativePath(identity.intentSha256()),
-                    Optional.of(local.reference()), identity.scopeSha256(), receiptProtocol);
-            var expected = LanceCompactionAuthority.FinalIdentity.from(reservation,
-                    Instant.ofEpochSecond(0, identity.timestampEpochNanos()));
-            if (!identity.equals(expected)) {
-                throw new IllegalArgumentException("Original Lance finalization metadata targets differ");
-            }
-            return new LanceCompactionAuthority.FinalizationDispatch(admission, reservation, request, profile,
-                    role.assignment(), URI.create(role.invocation().workerEndpoint()),
-                    Optional.ofNullable(originalProducer));
         }
 
         private static AcceptedSourceSnapshotRef canonical(AcceptedSourceSnapshot source,
