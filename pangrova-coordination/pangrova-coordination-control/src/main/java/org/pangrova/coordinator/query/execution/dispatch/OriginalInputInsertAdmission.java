@@ -5,6 +5,8 @@ import org.pangrova.connector.api.metadata.NativeOriginalInputLimits;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobSlice;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.MediaSelection;
 import org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput;
 
 import java.util.Objects;
@@ -14,7 +16,7 @@ import java.util.Optional;
 @Internal
 public record OriginalInputInsertAdmission(String executionId, String tenantId,
         QualifiedTableName target, NativeOriginalInputLimits limits,
-        Optional<RetainedMediaCell> mediaCell, Optional<OriginalArrowRetainedMediaInput> resolvedMedia) {
+        Optional<MediaSelection> mediaCell, Optional<OriginalArrowRetainedMediaInput> resolvedMedia) {
     public OriginalInputInsertAdmission(String executionId, String tenantId,
             QualifiedTableName target, NativeOriginalInputLimits limits) {
         this(executionId, tenantId, target, limits, Optional.empty(), Optional.empty());
@@ -22,7 +24,7 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
 
     /** An explicit private cell request still requires the actual current host SELECT and hold. */
     public OriginalInputInsertAdmission(String executionId, String tenantId,
-            QualifiedTableName target, NativeOriginalInputLimits limits, RetainedMediaCell mediaCell) {
+            QualifiedTableName target, NativeOriginalInputLimits limits, MediaSelection mediaCell) {
         this(executionId, tenantId, target, limits, Optional.of(mediaCell), Optional.empty());
     }
     public OriginalInputInsertAdmission {
@@ -42,7 +44,14 @@ public record OriginalInputInsertAdmission(String executionId, String tenantId,
             var actual = new RetainedMediaCell(selected.getFieldName(), selected.getPartitionId(),
                     selected.getPhysicalOffset(), selected.getStableRowId(), selected.getFieldId(),
                     input.getRangeOffset(), input.getRangeLength());
-            if (!mediaCell.equals(Optional.of(actual)) || !actual.column().equals(input.getDestinationColumn())
+            var requested = mediaCell.orElseThrow(() -> new IllegalArgumentException("Missing media selection"));
+            boolean matches = requested instanceof BlobSlice slice
+                    ? slice.version() == selected.getAcceptedSnapshot().getVersion()
+                            && slice.column().equals(actual.column()) && slice.stableRowId() == actual.stableRowId()
+                            && slice.rangeOffset() == actual.rangeOffset()
+                            && slice.rangeLength() == actual.rangeLength()
+                    : requested.equals(actual);
+            if (!matches || !actual.column().equals(input.getDestinationColumn())
                     || !executionId.equals(input.getExecutionId())
                     || !tenantId.equals(selected.getAcceptedSnapshot().getTenantId())) {
                 throw new IllegalArgumentException("Resolved media differs from the admitted cell or write owner");

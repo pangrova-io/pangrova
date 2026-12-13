@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[test]
-#[ignore = "Requires the four exact revisions exported by managedBlobSqlPreservesNullAndEmptyAcrossAppend"]
+#[ignore = "Requires the five exact revisions exported by managedBlobSqlPreservesNullAndEmptyAcrossAppend"]
 fn sql_blob_preserves_presence_and_value() {
     let root = PathBuf::from(std::env::var_os("PANGROVA_LANCE_BLOB_ORACLE_ROOT").unwrap());
     tokio::runtime::Builder::new_multi_thread()
@@ -15,7 +15,7 @@ fn sql_blob_preserves_presence_and_value() {
         .build()
         .unwrap()
         .block_on(async {
-            for version in 1..=4 {
+            for version in 1..=5 {
                 let dir = root.join(version.to_string());
                 let dataset = Arc::new(Dataset::open(dir.to_str().unwrap()).await.unwrap());
                 assert_eq!(dataset.manifest().version, version);
@@ -40,7 +40,7 @@ fn sql_blob_preserves_presence_and_value() {
                 if version >= 3 {
                     assert!(cells[2].is_none());
                 }
-                if version == 4 {
+                if version >= 4 {
                     let packed = cells[3].take().unwrap();
                     let expected = [65, 255, 0].repeat(32 * 1024);
                     assert_eq!(packed.size(), expected.len() as u64);
@@ -49,6 +49,14 @@ fn sql_blob_preserves_presence_and_value() {
                         assert_eq!(actual.as_ref(), &expected[range.start as usize..range.end as usize]);
                     }
                     packed.close().await.unwrap();
+                    if version == 5 {
+                        let copied = cells[4].take().unwrap();
+                        let slice = &expected[17..expected.len() - 12];
+                        assert_eq!(copied.size(), slice.len() as u64);
+                        let actual = copied.read_range(0..copied.size()).await.unwrap();
+                        assert_eq!(actual.as_ref(), slice);
+                        copied.close().await.unwrap();
+                    }
                 }
                 println!("Lance Blob SDK version={version} authenticated_rows={indices:?}");
             }

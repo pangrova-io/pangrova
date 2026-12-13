@@ -1110,7 +1110,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 .setWorker(worker.workerExecutionIdentity().toProto()).build();
     }
 
-    /** The already-authorized original write owns this retained source cell, not a new read service. */
+    /** Obtain only one selected media window under the current read query. */
     @Override
     public Optional<BlobPage> readBlobWindow(ConnectorSession session, SourceTableKey key,
             SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, BlobWindow window) {
@@ -1122,39 +1122,45 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         }
         try (var operation = query.enterOperation()) {
             var owner = retainedReadOwner(session, key, pin, snapshot);
-            var field = stages.retainedBlobField(key, pin, snapshot);
-            if (window.rowId() >= field.rows()) throw new IllegalArgumentException("Unknown stable Blob row");
-            // Only CREATE + APPEND inventories qualify. Prefix counts locate a candidate,
-            // then the actual Native reader independently verifies its stable row ID.
-            var budget = SplitPlanningBudget.standard();
-            var after = OptionalLong.empty();
-            long remaining = window.rowId();
-            do {
-                var page = scanPartitions(session, snapshot, after, 256, budget);
-                for (var part : page.partitions()) {
-                    if (part.physicalRows() <= 0 || part.physicalRows() > field.rows()
-                            || part.visibleRows().orElse(part.physicalRows()) != part.physicalRows()) {
-                        throw new IllegalArgumentException("Blob window requires an append-only partition");
-                    }
-                    if (remaining < part.physicalRows()) {
-                        var descriptor = blobPartition(snapshot, page, part);
-                        var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor,
-                                Math.toIntExact(remaining), window.rowId(), field.id(), window.column());
-                        var result = cell.window(session, window);
-                        requireOwner(owner.fencer(), owner.anchor(), query.queryId());
-                        return result;
-                    }
-                    remaining -= part.physicalRows();
-                }
-                after = page.nextAfter();
-            } while (after.isPresent());
-            throw new IllegalArgumentException("Stable Blob row is absent from the accepted manifest");
+            var cell = locateBlob(session, key, pin, snapshot, stages, window.rowId(), window.column());
+            var result = cell.window(session, window);
+            requireOwner(owner.fencer(), owner.anchor(), query.queryId());
+            return result;
         }
+    }
+
+    private BlobCell locateBlob(ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin,
+            AcceptedSourceSnapshot snapshot, org.pangrova.protocol.catalog.LanceBlobStageAuthority stages,
+            long stableRowId, String column) {
+        var field = stages.retainedBlobField(key, pin, snapshot);
+        if (stableRowId >= field.rows()) throw new IllegalArgumentException("Unknown stable Blob row");
+        // Only CREATE + APPEND inventories qualify. Prefix counts locate a candidate,
+        // then the actual Native reader independently verifies its stable row ID.
+        var budget = SplitPlanningBudget.standard();
+        var after = OptionalLong.empty();
+        long remaining = stableRowId;
+        do {
+            var page = scanPartitions(session, snapshot, after, 256, budget);
+            for (var part : page.partitions()) {
+                if (part.physicalRows() <= 0 || part.physicalRows() > field.rows()
+                        || part.visibleRows().orElse(part.physicalRows()) != part.physicalRows()) {
+                    throw new IllegalArgumentException("Blob window requires an append-only partition");
+                }
+                if (remaining < part.physicalRows()) {
+                    var descriptor = blobPartition(snapshot, page, part);
+                    return openRetainedBlobCell(session, key, pin, snapshot, descriptor,
+                            Math.toIntExact(remaining), stableRowId, field.id(), column);
+                }
+                remaining -= part.physicalRows();
+            }
+            after = page.nextAfter();
+        } while (after.isPresent());
+        throw new IllegalArgumentException("Stable Blob row is absent from the accepted manifest");
     }
 
     @Override
     public org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
-            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, RetainedMediaCell requested) {
+            SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot, MediaSelection requested) {
         if (snapshot.datasetUri().startsWith("oss://")) {
             throw new IllegalArgumentException("Original OSS held media requires its independent read owner");
         }
@@ -1196,7 +1202,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput resolveOriginalRetainedMedia(
             ConnectorSession session, SourceTableKey key, SnapshotPinOwner pin, AcceptedSourceSnapshot snapshot,
-            RetainedMediaCell requested, Optional<WorkerInfo> qualified) {
+            MediaSelection selection, Optional<WorkerInfo> qualified) {
         var query = session.getQueryAuthority().orElseThrow();
         var execution = query.queryId();
         if (!SnapshotPinOwner.forOriginalRetainedMedia(execution).equals(pin)) {
@@ -1206,6 +1212,22 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                 var attempt = dependencies.beginOriginalMedia(query, key, snapshot.deployment(),
                         SourceRetentionIdentity.from(snapshot), readReceiptAuthority.orElseThrow())) {
             var context = retainedReadOwner(session, key, pin, snapshot);
+            if (selection instanceof BlobSlice slice) {
+                if (qualified.isPresent() || slice.version() != snapshot.version()
+                        || !(sourceCatalog instanceof org.pangrova.protocol.catalog.LanceBlobStageAuthority stages)) {
+                    throw new IllegalArgumentException("BLOB_SLICE requires the current managed S3 publication");
+                }
+                var cell = locateBlob(session, key, pin, snapshot, stages, slice.stableRowId(), slice.column());
+                if (!cell.canCopy(slice)) {
+                    // All descriptor operations have joined. No write or payload request was issued.
+                    attempt.joined();
+                    throw new IllegalArgumentException("BLOB_SLICE requires a managed object and exact range");
+                }
+                var input = cell.originalInput(session, slice);
+                attempt.joined();
+                return input;
+            }
+            var requested = (RetainedMediaCell) selection;
             var after = requested.partitionId() == 0 ? OptionalLong.empty()
                     : OptionalLong.of(requested.partitionId() - 1);
             var budget = SplitPlanningBudget.standard();
@@ -1552,18 +1574,20 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             return plan.getBlobDescriptor().getLength();
         }
 
+        private boolean canCopy(MediaSelection requested) {
+            return !isNull() && requested.column().equals(plan.getFieldName())
+                    && plan.getBlobDescriptor().getPlacement()
+                            == org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
+                    && requested.rangeOffset() <= size() && requested.rangeLength() <= size() - requested.rangeOffset();
+        }
+
         private org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput originalInput(
-                ConnectorSession session, RetainedMediaCell requested) {
+                ConnectorSession session, MediaSelection requested) {
             var query = session.getQueryAuthority().orElseThrow();
             try (var ignored = query.enterOperation()) {
                 var context = retainedReadOwner(session, key, pin, snapshot);
-                if (isNull() || !executionId.equals(query.queryId())
-                        || !context.security().equals(originalPrincipal)
-                        || !requested.column().equals(plan.getFieldName())
-                        || plan.getBlobDescriptor().getPlacement()
-                        != org.pangrova.protocol.v2.LanceBlobPlacement.LANCE_BLOB_PLACEMENT_MANAGED
-                        || requested.rangeOffset() > size()
-                        || requested.rangeLength() > size() - requested.rangeOffset()) {
+                if (!executionId.equals(query.queryId()) || !context.security().equals(originalPrincipal)
+                        || !canCopy(requested)) {
                     throw new IllegalArgumentException("Retained media differs from its authorized logical cell");
                 }
                 var payload = NativeLanceBlobCodec.hydratePayload(snapshot, selection, plan,

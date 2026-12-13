@@ -40,16 +40,55 @@ final class PublishedLanceSchemaOracle {
         assertThat(added.get(2)).isGreaterThan(java.util.Collections.max(original));
     }
 
+    static void verifyOriginalMediaHold(DataSource db, String parent, String execution) throws Exception {
+        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT released_at FROM managed_source_retained_snapshot_pins
+                WHERE fingerprint=? AND owner_namespace=? AND owner_generation=? AND owner_attempt=?
+                """)) {
+            query.setString(1, parent);
+            query.setString(2, owner.indexId());
+            query.setInt(3, owner.generation());
+            query.setString(4, owner.attemptId());
+            try (var row = query.executeQuery()) {
+                assertThat(row.next()).isTrue();
+                assertThat(row.getTimestamp(1)).isNotNull();
+                assertThat(row.next()).isFalse();
+            }
+        }
+        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
+        var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
+                .decode(entry.authorizationScope());
+        assertThat(scope.permissions()).anyMatch(permission ->
+                permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
+                && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
+                && permission.columns().equals(java.util.Set.of("payload")));
+    }
+
     static void verifyBlob(DataSource database, String catalog, S3Client s3, Path parent) throws Exception {
         String destination = System.getenv("PANGROVA_LANCE_BLOB_ORACLE_ROOT");
         var output = destination == null ? parent : Files.createDirectory(Path.of(destination));
-        for (long version = 1; version <= 4; version++) {
+        for (long version = 1; version <= 5; version++) {
             copySnapshot(database, catalog, version, s3, Files.createDirectory(output.resolve(Long.toString(version))));
         }
-        verifyTransactions(database, catalog, 1, 4, s3);
+        verifyTransactions(database, catalog, 1, 5, s3);
+        try (var connection = database.getConnection(); var query = connection.prepareStatement("""
+                SELECT parent.fingerprint,child.execution_id FROM managed_source_publications parent
+                JOIN managed_source_publications child USING(catalog_name,schema_name,table_name)
+                WHERE parent.catalog_name=? AND parent.schema_name='default' AND parent.table_name='records'
+                    AND parent.published_version=4 AND child.published_version=5
+                    AND parent.state='ACCEPTED' AND child.state='ACCEPTED'
+                """)) {
+            query.setString(1, catalog);
+            try (var rows = query.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                verifyOriginalMediaHold(database, rows.getString(1), rows.getString(2));
+                assertThat(rows.next()).isFalse();
+            }
+        }
     }
 
-    static void requireNoUnacceptedBlobStage(DataSource database, String catalog) throws Exception {
+    static void requireNoUnacceptedBlobStage(DataSource database, String catalog, int last) throws Exception {
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 SELECT p.state,p.published_version,p.row_count,
                     (SELECT count(*) FROM managed_lance_blob_stage_members m
@@ -60,12 +99,12 @@ final class PublishedLanceSchemaOracle {
                 """)) {
             query.setString(1, catalog);
             try (var rows = query.executeQuery()) {
-                for (long version = 1; version <= 4; version++) {
+                for (long version = 1; version <= last; version++) {
                     assertThat(rows.next()).isTrue();
                     assertThat(rows.getString("state")).isEqualTo("ACCEPTED");
                     assertThat(rows.getLong("published_version")).isEqualTo(version);
                     assertThat(rows.getLong("row_count")).isEqualTo(version);
-                    if (version == 4) assertThat(rows.getLong("media")).isPositive();
+                    if (version >= 4) assertThat(rows.getLong("media")).isPositive();
                     else assertThat(rows.getLong("media")).isZero();
                 }
                 assertThat(rows.next()).isFalse();

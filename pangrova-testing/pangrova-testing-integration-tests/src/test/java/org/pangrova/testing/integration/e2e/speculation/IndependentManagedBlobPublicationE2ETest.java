@@ -130,7 +130,7 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
         assertThat(copiedData).isGreaterThan(currentData);
         verifyInheritedMembers(db, initial.fingerprint(), appended.fingerprint(), originalData);
         verifyInheritedMembers(db, appended.fingerprint(), referenced.fingerprint(), currentData);
-        verifyOriginalMediaHold(db, appended.fingerprint(), referenced.executionId());
+        PublishedLanceSchemaOracle.verifyOriginalMediaHold(db, appended.fingerprint(), referenced.executionId());
     }
 
     private static long verifyPublication(DataSource db, ManagedBlobQualificationMain.Receipt receipt, S3Client s3,
@@ -229,31 +229,6 @@ class IndependentManagedBlobPublicationE2ETest extends ContainerTestBase {
                 assertThat(row.next()).isFalse();
             }
         }
-    }
-
-    private static void verifyOriginalMediaHold(DataSource db, String parent, String execution) throws Exception {
-        var owner = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(execution);
-        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT released_at FROM managed_source_retained_snapshot_pins
-                WHERE fingerprint=? AND owner_namespace=? AND owner_generation=? AND owner_attempt=?
-                """)) {
-            query.setString(1, parent);
-            query.setString(2, owner.indexId());
-            query.setInt(3, owner.generation());
-            query.setString(4, owner.attemptId());
-            try (var row = query.executeQuery()) {
-                assertThat(row.next()).isTrue();
-                assertThat(row.getTimestamp(1)).isNotNull();
-                assertThat(row.next()).isFalse();
-            }
-        }
-        var entry = OriginalBlobAdmissionEvidence.read(db, execution);
-        var scope = org.pangrova.security.codec.authorization.DeferredAuthorizationScopeCodec
-                .decode(entry.authorizationScope());
-        assertThat(scope.permissions()).anyMatch(permission ->
-                permission.readMode() == org.pangrova.security.api.enums.AuthorizedReadMode.RAW_READ
-                && permission.privilege() == org.pangrova.security.api.enums.Privilege.SELECT
-                && permission.columns().equals(Set.of("payload")));
     }
 
     private static void verifyRead(DataSource db, ManagedBlobQualificationMain.Receipt receipt, int row)

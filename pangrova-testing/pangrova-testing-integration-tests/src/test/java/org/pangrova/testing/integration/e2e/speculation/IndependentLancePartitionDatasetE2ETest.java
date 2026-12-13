@@ -222,21 +222,22 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                 processes.command(insert + "CAST(404 AS BIGINT), ROW(data => X'" + packed
                         + "', uri => CAST(NULL AS VARCHAR))", FLIGHT);
                 assertThat(acceptedVersion(db)).isEqualTo(4);
-                try (var s3 = client(endpoint)) {
-                    PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
-                }
                 for (var uri : List.of("CAST(NULL AS VARCHAR)", "CAST('unbound' AS VARCHAR)")) {
                     var rejected = processes.executeSql(insert + "CAST(409 AS BIGINT), "
                             + "ROW(data => CAST(NULL AS VARBINARY), uri => " + uri + ")", FLIGHT);
                     assertThat(rejected.exitCode()).isNotZero();
                     assertThat(acceptedVersion(db)).isEqualTo(4);
                 }
-                PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG);
+                PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 4);
                 requireKeys(processes, "", 101L, 205L, 303L, 404L);
                 requireBlobWindows(processes, db, java.util.HexFormat.of().parseHex(packed));
                 String python = System.getProperty("pangrova.e2e.media.python");
                 if (python != null) processes.verifyInstalledMediaClient(java.nio.file.Path.of(python));
                 requireKeys(processes, " FOR VERSION AS OF 1", 101L);
+                requireBlobCopy(processes, db, insert, java.util.HexFormat.of().parseHex(packed));
+                try (var s3 = client(endpoint)) {
+                    PublishedLanceSchemaOracle.verifyBlob(db, CATALOG, s3, oracle);
+                }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
                 processes.stopWorkers();
             } catch (Exception | Error failure) {
@@ -318,6 +319,31 @@ class IndependentLancePartitionDatasetE2ETest extends ContainerTestBase {
                         + processes.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    private static void requireBlobCopy(IndependentLocalProcesses processes, javax.sql.DataSource db,
+            String insert, byte[] original) throws Exception {
+        OriginalBlobAdmissionEvidence.install(db);
+        String copy = insert + "CAST(505 AS BIGINT), BLOB_SLICE('payload', ";
+        for (String invalid : List.of("3, 3, 17, 98275)", "4, 3, 98303, 2)", "4, 2, 0, 1)")) {
+            assertThat(processes.executeSql(copy + invalid, FLIGHT).exitCode()).isNotZero();
+            assertThat(acceptedVersion(db)).isEqualTo(4);
+        }
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 4);
+        processes.command(copy + "4, 3, 17, 98275)", FLIGHT);
+        assertThat(acceptedVersion(db)).isEqualTo(5);
+        assertThat(processes.executeSql(copy + "4, 3, 17, 98275)", FLIGHT).exitCode()).isNotZero();
+        PublishedLanceSchemaOracle.requireNoUnacceptedBlobStage(db, CATALOG, 5);
+        requireKeys(processes, "", 101L, 205L, 303L, 404L, 505L);
+        try (var connection = processes.openJdbc(); var sql = connection.createStatement();
+                var result = sql.executeQuery("CALL " + CATALOG
+                        + ".read_blob('default.records', 'payload', 5, 4, 65529, 47)")) {
+            assertThat(result.next()).isTrue();
+            assertThat(result.getLong(2)).isEqualTo(original.length - 29);
+            assertThat(java.util.Base64.getDecoder().decode(result.getString(3)))
+                    .containsExactly(java.util.Arrays.copyOfRange(original, 17 + 65529, 17 + 65529 + 47));
+            assertThat(result.next()).isFalse();
         }
     }
 

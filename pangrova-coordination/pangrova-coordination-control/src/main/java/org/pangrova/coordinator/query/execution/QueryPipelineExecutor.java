@@ -414,6 +414,26 @@ final class QueryPipelineExecutor {
                         && !insert.overwrite())) {
             throw new IllegalArgumentException("Qualified materialization requires a plain protected INSERT SELECT");
         }
+        var slice = BlobSliceInsert.bind(stmt);
+        if (slice.isPresent()) {
+            if (materialization.isPresent() || session.internalMaterializationExecution()
+                    || session.stageImportWrite().isPresent()) {
+                throw new IllegalArgumentException("BLOB_SLICE requires a client INSERT");
+            }
+            var request = slice.orElseThrow();
+            var target = org.pangrova.query.statement.StatementTableTargets.resolve(stmt, session);
+            var connector = org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(
+                    session, target.catalog(), target.schema());
+            var metadata = catalogRegistry.queryCatalog(target.catalog(), connector).metadata();
+            var table = metadata.getTableHandle(connector,
+                    new org.pangrova.connector.api.metadata.table.SchemaTableName(target.schema(), target.table()));
+            var limits = table.sqlOriginalInputLimits().orElseThrow(() ->
+                    new IllegalArgumentException("Target does not admit managed media input"));
+            var singleton = new org.pangrova.connector.api.metadata.NativeOriginalInputLimits(1,
+                    limits.maximumObjectBytes(), limits.maximumTotalBytes(), limits.maximumObjects());
+            return startOriginalInputInsert(sm, request.statement(), session, new OriginalInputInsertAdmission(
+                    session.queryId(), session.tenantId(), target, singleton, request.slice()));
+        }
         SqlCompiler compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());
@@ -533,6 +553,14 @@ final class QueryPipelineExecutor {
         var snapshot = oss ? original.snapshot() : metadata.retainedPublication(connector, selected).orElseThrow(() ->
                 new IllegalArgumentException("Original media requires the current accepted parent"));
         var protectedRead = authorizeBlobRead(session, source, selected, snapshot.version(), cell.column());
+        if (cell instanceof org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.BlobSlice slice) {
+            var columns = metadata.getTableMetadata(connector, selected.handle()).columns();
+            if (oss || snapshot.version() != slice.version() || slice.ordinal() >= columns.size()
+                    || !columns.get(slice.ordinal()).equals(slice.column())
+                    || !selected.handle().supportsBlobWindow(slice.column(), slice.stableRowId())) {
+                throw new IllegalArgumentException("BLOB_SLICE differs from the exact current target and field");
+            }
+        }
         var identity = selected.schemaIdentity().map(field -> field.tableIdentity())
                 .or(selected.handle()::tableIdentity).orElseThrow();
         var pin = org.pangrova.connector.api.index.SnapshotPinOwner.forOriginalRetainedMedia(session.queryId());
@@ -540,7 +568,10 @@ final class QueryPipelineExecutor {
         var key = new org.pangrova.connector.api.metadata.SourceTableKey(session.tenantId(), table);
         org.pangrova.protocol.v2.OriginalArrowRetainedMediaInput input;
         if (oss) {
-            input = port.originalPinnedOssRetainedMedia(connector, key, pin, snapshot, cell, identity);
+            if (!(cell instanceof org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.RetainedMediaCell exact)) {
+                throw new IllegalArgumentException("OSS retained media requires an exact trusted selection");
+            }
+            input = port.originalPinnedOssRetainedMedia(connector, key, pin, snapshot, exact, identity);
         } else {
             var pins = metadata.getRetainedSnapshotPinProvider(connector).orElseThrow();
             pins.pinRetainedSnapshot(source.catalog(), source.schema(), source.table(),

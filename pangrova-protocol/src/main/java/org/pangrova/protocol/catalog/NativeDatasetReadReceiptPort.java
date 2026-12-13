@@ -144,9 +144,30 @@ public interface NativeDatasetReadReceiptPort {
         }
     }
 
-    /** Internal logical source cell selector. No path, provider revision or credentials supplied by the caller. */
+    /** Both selectors bind a single cell of the exact current APPEND parent. */
+    sealed interface MediaSelection permits BlobSlice, RetainedMediaCell {
+        String column();
+        long stableRowId();
+        long rangeOffset();
+        long rangeLength();
+    }
+
+    /** User intent. The ordinal belongs to the destination INSERT, never a physical field ID. */
+    record BlobSlice(String column, long version, long stableRowId, long rangeOffset, long rangeLength,
+            int ordinal) implements MediaSelection {
+        public BlobSlice {
+            if (column == null || column.isBlank() || version <= 0 || stableRowId < 0 || ordinal < 0
+                    || rangeOffset < 0 || rangeLength <= 0
+                    || rangeLength > NativeLanceBlobCodec.MAX_RETAINED_INPUT_BYTES
+                    || rangeOffset > Long.MAX_VALUE - rangeLength) {
+                throw new IllegalArgumentException("Invalid BLOB_SLICE coordinates");
+            }
+        }
+    }
+
+    /** Exact physical coordinates supplied by a trusted host, verified again by Native. */
     record RetainedMediaCell(String column, long partitionId, int physicalOffset, long stableRowId,
-            int fieldId, long rangeOffset, long rangeLength) {
+            int fieldId, long rangeOffset, long rangeLength) implements MediaSelection {
         public RetainedMediaCell {
             if (column == null || column.isBlank() || partitionId < 0 || partitionId >= PARTITION_ID_LIMIT
                     || physicalOffset < 0 || physicalOffset >= MAX_PARTITION_ROWS || fieldId < 0
@@ -186,7 +207,7 @@ public interface NativeDatasetReadReceiptPort {
 
     /** Only an already-authorized raw read owner and its original live pin can supply this private input. */
     default OriginalArrowRetainedMediaInput originalRetainedMedia(ConnectorSession session,
-            SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, RetainedMediaCell cell) {
+            SourceTableKey table, SnapshotPinOwner owner, AcceptedSourceSnapshot source, MediaSelection cell) {
         throw new UnsupportedOperationException("Connector has no qualified retained media input");
     }
 

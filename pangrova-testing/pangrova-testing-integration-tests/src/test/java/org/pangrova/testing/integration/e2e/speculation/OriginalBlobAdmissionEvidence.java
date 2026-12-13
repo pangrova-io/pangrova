@@ -24,7 +24,7 @@ record OriginalBlobAdmissionEvidence(byte[] writeOutputBinding, byte[] authoriza
                     """);
             statement.execute("""
                     CREATE TRIGGER fixture_blob_admission AFTER INSERT ON write_commit_journal
-                    FOR EACH ROW WHEN (NEW.catalog_name = 'blob_qualification')
+                    FOR EACH ROW WHEN (NEW.catalog_name IN ('blob_qualification', 'lance_physical'))
                     EXECUTE FUNCTION fixture_record_blob_admission()
                     """);
             connection.commit();

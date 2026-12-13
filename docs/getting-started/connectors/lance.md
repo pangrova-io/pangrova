@@ -269,6 +269,28 @@ if ref is not None:
     assert ref.read_at(1, 2) == tail
 ```
 
+#### Copying bytes from a managed object
+
+Use `BLOB_SLICE(column, version, stable_row_id, offset, length)` in a
+single-row `INSERT ... SELECT` to copy a range from the current version
+of the same table and column. For example, suppose version 4 contains a
+96 KiB managed object at stable row ID 3. This statement copies 98,275
+bytes, skipping the first 17 and last 12 bytes.
+
+```sql
+INSERT INTO lake_lance.sales.assets
+SELECT CAST(505 AS BIGINT), BLOB_SLICE('payload', 4, 3, 17, 98275);
+```
+
+The caller needs INSERT on the target and unrestricted SELECT on the
+source field. The server pins the source and verifies the selected bytes
+before publication. Supply columns in table order. Use literals or cast
+literals for the remaining values. A column list, FROM, filters and
+multiple slices are unsupported. The range must be nonempty and wholly
+inside a managed object in `_blobs/`. Inline values, NULL, external paths
+and stale versions are rejected. To read a small inline value, use
+`read_blob`.
+
 
 ### Deleting rows
 
