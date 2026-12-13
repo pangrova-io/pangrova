@@ -31,7 +31,16 @@ public final class IndependentUnionInputs {
      * the original allocation rule.
      */
     public static Optional<List<Branch>> prove(byte[] planBytes, Set<String> expectedSources) {
-        return prove(parseIndependentPlan(planBytes), expectedSources);
+        return prove(parseIndependentPlan(planBytes), expectedSources, false);
+    }
+
+    /**
+     * A graph-validated hash exchange routes output rows after each local UNION ALL. It can
+     * preserve split independence without authorizing physical selection of individual branches.
+     * The caller must execute the complete original producer, including its exchange.
+     */
+    public static Optional<List<Branch>> proveAllocation(byte[] planBytes, Set<String> expectedSources) {
+        return prove(parseIndependentPlan(planBytes), expectedSources, true);
     }
 
     private static Plan parseIndependentPlan(byte[] planBytes) {
@@ -42,11 +51,19 @@ public final class IndependentUnionInputs {
         }
     }
 
-    private static Optional<List<Branch>> prove(Plan plan, Set<String> expectedSources) {
+    private static Optional<List<Branch>> prove(Plan plan, Set<String> expectedSources, boolean allocation) {
         if (plan.getRelationsCount() != 1 || !plan.getRelations(0).hasRoot() || !localFields(plan)) {
             return Optional.empty();
         }
         var root = plan.getRelations(0).getRoot().getInput();
+        if (allocation && root.hasExchange()) {
+            var exchange = root.getExchange();
+            if (!exchange.hasScatterByFields() || exchange.getScatterByFields().getFieldsCount() == 0
+                    || exchange.getPartitionCount() < 1 || exchange.getCommon().hasEmit()) {
+                return Optional.empty();
+            }
+            root = exchange.getInput();
+        }
         if (!root.hasSet() || root.getSet().getOp() != SetRel.SetOp.SET_OP_UNION_ALL
                 || root.getSet().getInputsCount() < 2) {
             return Optional.empty();
@@ -75,7 +92,7 @@ public final class IndependentUnionInputs {
 
     private static PhysicalBranches physicalBranches(byte[] admittedPlan, Set<String> expectedSources) {
         Plan plan = parseIndependentPlan(admittedPlan);
-        var branches = prove(plan, expectedSources).orElseThrow(
+        var branches = prove(plan, expectedSources, false).orElseThrow(
                 () -> new IllegalArgumentException("Physical source pages require a proven independent union"));
         var root = plan.getRelations(0).getRoot();
         var set = root.getInput().getSet();

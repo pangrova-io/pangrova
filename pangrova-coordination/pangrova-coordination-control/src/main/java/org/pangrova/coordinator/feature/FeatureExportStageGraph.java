@@ -97,7 +97,7 @@ final class FeatureExportStageGraph {
         // Simultaneous multiple local inputs require their compiled partitioning proof.
         // This fixed allocator must not independently scatter both sides of an unproven join.
         if (ids.size() > 1 && stage.parallelism() != 1) {
-            var branches = IndependentUnionInputs.prove(stage.serializedPlan().planBytes(), Set.copyOf(ids));
+            var branches = IndependentUnionInputs.proveAllocation(stage.serializedPlan().planBytes(), Set.copyOf(ids));
             if (branches.isEmpty()) {
                 throw new IllegalArgumentException("Several local export inputs require one proven partition");
             }

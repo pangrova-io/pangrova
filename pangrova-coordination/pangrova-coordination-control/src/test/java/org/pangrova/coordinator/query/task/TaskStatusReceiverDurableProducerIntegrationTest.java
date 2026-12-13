@@ -409,6 +409,13 @@ class TaskStatusReceiverDurableProducerIntegrationTest {
         assertThat(executionRouteReads() - before).as("authority reads for the whole cohort").isOne();
         assertThat(prepared).extracting(value -> value.lease().partitionId())
                 .containsExactlyElementsOf(java.util.stream.IntStream.range(0, window).boxed().toList());
+        assertThat(prepared).allSatisfy(value -> {
+            var grant = value.request().taskRequest().getResourceGrant();
+            assertThat(grant.getShuffleBufferBytes()).isPositive();
+            assertThat(grant.getNativeMemoryBytes()).isPositive();
+            assertThat(grant.getNativeMemoryBytes() + grant.getShuffleBufferBytes())
+                    .isEqualTo(placementSpec.maxMemoryBytes());
+        });
         var workersByPartition = new java.util.ArrayList<String>();
         workersByPartition.add(preferred.workerId());
         workersByPartition.addAll(java.util.Collections.nCopies(window - 1, alternate.workerId()));

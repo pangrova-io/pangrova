@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.generation.api.enums.GenerationGraphPurpose;
 import org.pangrova.coordinator.query.execution.dispatch.shuffle.generation.DurableStageShuffleEvidence;
 import org.pangrova.execution.authority.StageExecutionContext;
@@ -287,7 +288,7 @@ public final class DurableStageRuntime {
             var request = DurablePartitionRequest.prepare(evidence, plan,
                     input.apply(evidence.lease().partitionId()), now, control.traceContext());
             var task = request.taskRequest();
-            if (task.getResourceGrant().getNativeMemoryBytes() != memory) {
+            if (TaskMemoryGrant.totalBytes(task.getResourceGrant()) != memory) {
                 throw new IllegalStateException("Durable partition resource grant differs from its bound stage");
             }
             long work = placementWork(task);

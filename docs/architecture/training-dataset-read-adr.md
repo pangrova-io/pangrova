@@ -60,6 +60,13 @@ cannot dispatch a retained partition because only the vector scheduler
 prepares the original source receipts. The Paimon path checks its retained
 publication and enumerates the accepted files under their original owner.
 
+For a grouped export, the planner can place a hash exchange directly above
+a protected `UNION ALL`. The allocator checks that each branch reads a
+distinct retained source and assigns each split once. Every producer executes
+the original union and exchange with the compiler's partition count and keys.
+The consumer groups rows from the resulting partitions. This allocation
+does not qualify the producer for single-branch physical reads.
+
 Private qualification and public service have separate admission rules.
 Public materialization requires an exact S3 destination, an independently
 [signed deployment](../configuration/coordinator.md#signed-dataset-deployment)

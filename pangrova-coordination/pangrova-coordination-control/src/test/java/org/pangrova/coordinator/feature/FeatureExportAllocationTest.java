@@ -200,6 +200,48 @@ class FeatureExportAllocationTest {
     }
 
     @Test
+    void groupedUnionAllocatesTheCompleteProtectedShuffleProducer() throws Exception {
+        var root = CalciteSchema.createRootSchema(false);
+        var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());
+        var table = new AbstractTable() {
+            @Override public RelDataType getRowType(RelDataTypeFactory factory) {
+                return factory.builder().add("id", SqlTypeName.BIGINT).add("label", SqlTypeName.VARCHAR).build();
+            }
+        };
+        schema.add("source", table);
+        schema.add("other", table);
+        var planner = new PangrovaPlanner(root, List.of("lake", "raw"));
+        var compiler = new SqlCompiler(planner, new SubstraitConverter(), new SubstraitPlanSerializer());
+        var planned = planner.plan("SELECT id FROM (SELECT id FROM lake.raw.source "
+                + "UNION ALL SELECT id FROM lake.raw.other) AS combined GROUP BY id").toPlannedQuery();
+        var graph = planned.serializeAuthorizedStageGraph(compiler, 4);
+        assertThat(graph.transfers()).hasSize(1);
+        var edge = graph.transfers().get(0);
+        assertThat(edge.shuffleType()).isEqualTo(ShuffleType.HASH);
+        var producer = graph.stages().stream().filter(stage -> stage.stageId() == edge.upstreamStageId())
+                .findFirst().orElseThrow();
+        var bytes = producer.serializedPlan().planBytes();
+        var ids = Set.of(SOURCE, "lake.raw.other");
+        assertThat(IndependentUnionInputs.prove(bytes, ids)).isEmpty();
+        assertThatThrownBy(() -> IndependentUnionInputs.branchPlans(bytes, ids))
+                .hasMessage("Physical source pages require a proven independent union");
+        assertThat(IndependentUnionInputs.proveAllocation(bytes, Set.of(SOURCE))).isEmpty();
+        var changed = Plan.parseFrom(bytes).toBuilder();
+        changed.getRelationsBuilder(0).getRootBuilder().getInputBuilder().getExchangeBuilder()
+                .getCommonBuilder().getEmitBuilder().addOutputMapping(0);
+        assertThat(IndependentUnionInputs.proveAllocation(changed.build().toByteArray(), ids)).isEmpty();
+        var left = partition(SOURCE, "left-0", 12);
+        var right = partition("lake.raw.other", "right-0", 8);
+        var allocation = FeatureExportStageGraph.fixedAllocation(graph,
+                Map.of(SOURCE, List.of(left), "lake.raw.other", List.of(right)));
+        assertThat(allocation.pages(edge.upstreamStageId())).hasSize(4);
+        assertThat(allocation.pages(edge.downstreamStageId())).allSatisfy(page -> assertThat(page).isEmpty());
+        assertThat(producer.serializedPlan().planBytes()).isEqualTo(bytes);
+        assertThat(allocation.pages(edge.upstreamStageId()).stream().flatMap(List::stream))
+                .containsExactlyInAnyOrder(left, right);
+    }
+
+    @Test
     void independentUnionAllocatesTheActualProtectedFourPartitionPlan() {
         var root = CalciteSchema.createRootSchema(false);
         var schema = root.plus().add("lake", new AbstractSchema()).add("raw", new AbstractSchema());

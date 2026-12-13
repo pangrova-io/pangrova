@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.task;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.coordinator.task.TaskReportPublication.Fact;
@@ -488,13 +489,7 @@ final class TaskIdentityRegistry {
     }
 
     private static long grantBytes(SubmitTaskRequest request) {
-        var grant = request.taskRequest().getResourceGrant();
-        long nativeBytes = grant.getNativeMemoryBytes();
-        long bufferBytes = grant.getShuffleBufferBytes();
-        if (nativeBytes < 0 || bufferBytes < 0) {
-            throw new IllegalArgumentException("Task memory grant exceeds signed byte accounting");
-        }
-        return Math.addExact(nativeBytes, bufferBytes);
+        return TaskMemoryGrant.totalBytes(request.taskRequest().getResourceGrant());
     }
 
     synchronized CoordinatorTaskTracker.RealtimeInitialWriteDrain sealRealtimeInitialWrite(

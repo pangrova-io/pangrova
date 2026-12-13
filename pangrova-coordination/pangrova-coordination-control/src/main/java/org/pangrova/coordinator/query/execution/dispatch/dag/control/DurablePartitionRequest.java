@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.query.execution.dispatch.dag.control;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.shuffle.api.coordinator.ExternalShuffleDescriptorEncoder;
 import org.pangrova.execution.authority.StageExecutionContext;
 import org.pangrova.execution.api.stage.TaskStage;
@@ -81,14 +82,15 @@ public final class DurablePartitionRequest {
         return TaskRequestFactory.buildLeafTaskRequest(new TaskRequestFactory.LeafTask(
                 new StageExecutionContext.Deferred(partition.authority(), lease, traceContext),
                 requestPlan.plan, plan, lease.partitionId(),
-                resourceGrant(partition, prepared.operatorBindings()), exchange.inputs(),
+                resourceGrant(partition, prepared.operatorBindings(), exchange.output() != null), exchange.inputs(),
                 exchange.output(), prepared.splits(),
                 TaskLeaseDeadlines.forPartition(lease, spec, now),
                 new TaskAttemptDescriptor(exchange.planEpoch(), lease.attemptId(), lease.fencingToken()),
                 prepared.operatorBindings(), exchange.allocation(), requestPlan.bindings.resultColumnTypes()));
     }
 
-    private static StageResourceGrant resourceGrant(PreparedPartition partition, List<OperatorBinding> bindings) {
+    private static StageResourceGrant resourceGrant(PreparedPartition partition, List<OperatorBinding> bindings,
+            boolean shuffleProducer) {
         var spec = partition.authority().dispatchSpec();
         long reads = spec.stageGraph().requireStage(partition.lease().stageId()).exactSourceReadBytesPerTask();
         long writes = 0;
@@ -96,8 +98,9 @@ public final class DurablePartitionRequest {
             reads = Math.addExact(reads, binding.getResources().getObjectStoreReadBytes());
             writes = Math.addExact(writes, binding.getResources().getObjectStoreWriteBytes());
         }
-        return StageResourceGrant.newBuilder().setCpuSlots(spec.maxThreads())
-                .setNativeMemoryBytes(spec.maxMemoryBytes()).setSpillBytes(spec.maxSpillBytes())
+        var grant = shuffleProducer ? TaskMemoryGrant.serializedOutput(spec.maxMemoryBytes())
+                : StageResourceGrant.newBuilder().setNativeMemoryBytes(spec.maxMemoryBytes());
+        return grant.setCpuSlots(spec.maxThreads()).setSpillBytes(spec.maxSpillBytes())
                 .setObjectStoreReadBytes(reads).setObjectStoreWriteBytes(writes).build();
     }
 }

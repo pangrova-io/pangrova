@@ -34,7 +34,6 @@ import org.pangrova.protocol.v2.StageResourceGrant;
 public final class DefaultWorkerSelector implements WorkerSelector {
 
     private static final long MIN_TASK_MEMORY_BYTES = 64L * 1024 * 1024;
-    private static final long MAX_SHUFFLE_BUFFER_BYTES = 32L * 1024 * 1024;
     private static final long MAX_GOVERNED_MEDIA_BYTES_PER_TASK = 64L * 1024 * 1024;
 
     private final WorkerManager workerManager;
@@ -230,16 +229,10 @@ public final class DefaultWorkerSelector implements WorkerSelector {
         int totalParallelism = Math.max(parallelism * concurrentStages, 1);
         long perTaskMemory = Math.min(targetBudget,
                 Math.max(capacity.availableMemoryBytes() / totalParallelism, MIN_TASK_MEMORY_BYTES));
-        // Split one admitted worker budget between the Velox pool and the
-        // serialized producer queue; reserving both at their full size would
-        // oversubscribe a worker whose available capacity equals this grant.
-        long shuffleBufferBytes = Math.min(perTaskMemory / 4, MAX_SHUFFLE_BUFFER_BYTES);
         int perTaskThreads = taskCpuSlots(capacity.workers(), parallelism, totalParallelism);
-        return StageResourceGrant.newBuilder()
+        return TaskMemoryGrant.serializedOutput(perTaskMemory)
                 .setGrantId("unbound-stage-grant")
                 .setCpuSlots(perTaskThreads)
-                .setNativeMemoryBytes(perTaskMemory - shuffleBufferBytes)
-                .setShuffleBufferBytes(shuffleBufferBytes)
                 .setSpillBytes(spillBudget.maxSpillBytes())
                 .setObjectStoreReadBytes(perTaskMemory)
                 .setObjectStoreWriteBytes(spillBudget.maxSpillBytes())

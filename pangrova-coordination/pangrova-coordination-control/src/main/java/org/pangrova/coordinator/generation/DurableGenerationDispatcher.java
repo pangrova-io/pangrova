@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.generation;
 
+import org.pangrova.coordinator.scheduler.placement.TaskMemoryGrant;
 import org.pangrova.coordinator.enums.ScheduledTaskState;
 import org.pangrova.coordinator.generation.runtime.GenerationDispatchFailure;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
@@ -389,7 +390,7 @@ public final class DurableGenerationDispatcher implements AutoCloseable {
 
     private static ActiveAttempt graphAttempt(PreparedTask task, TaskAttemptId boundIdentity) {
         return new ActiveAttempt(task.lease(), task.worker(), task.lease().expiresAt(),
-                task.request().taskRequest().getResourceGrant().getNativeMemoryBytes(), task, boundIdentity);
+                TaskMemoryGrant.totalBytes(task.request().taskRequest().getResourceGrant()), task, boundIdentity);
     }
 
     private static boolean supportsMultipartControl(SubmitTaskRequest bound) {
