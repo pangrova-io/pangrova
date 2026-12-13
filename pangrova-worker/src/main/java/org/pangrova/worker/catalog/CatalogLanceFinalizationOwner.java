@@ -5,6 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.CompactionStageFrames;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
@@ -22,6 +23,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.channels.SeekableByteChannel;
 import java.security.cert.X509Certificate;
+import java.time.Clock;
 import java.util.List;
 import java.util.Objects;
 
@@ -125,6 +127,8 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     private final String workerId;
     private final TaskManager tasks;
     private final OriginalResolver resolver;
+    private final LanceFinalizationObserverReplies observerReplies =
+            new LanceFinalizationObserverReplies(Clock.systemUTC(), CompactionStageFrames.MAX_REPLY_BYTES);
 
     CatalogLanceFinalizationOwner(CatalogLanceFinalizationResources catalog, NodeMemoryPool memory,
             MemoryArbitrator arbitrator, String workerId, TaskManager tasks,
@@ -150,12 +154,20 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
                 .map(stage -> new CatalogLanceFinalizationResources.Stage(stage.attempt(), stage.receipt()))
                 .toList();
         issued.requireLiveRegistration().run();
+        if (dispatch.lease().role() == Role.OBSERVER) {
+            var prior = observerReplies.reopen(locator, issued.seal());
+            if (prior.isPresent()) {
+                requireCurrentRole(issued);
+                return prior.orElseThrow();
+            }
+        }
         var admission = tasks.admitRecordedLanceFinalization(issued.seal());
         Runnable current = () -> {
             issued.requireLiveRegistration().run();
             admission.requireOriginal();
         };
         var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentAdmissionOwner(), current);
+        LanceCompactionFinalJoin observed;
         try {
             admission.onCancel(scope::cancel);
             current.run();
@@ -164,10 +176,24 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
                         stages, (reader, frozen, accounting) ->
                                 writer.transfer().transfer(reader::read, frozen, accounting));
             }
-            return scope.observe(stages, ((Observe) issued.completion()).receipts());
+            observed = scope.observe(stages, ((Observe) issued.completion()).receipts());
+            current.run();
         } finally {
             scope.close();
             admission.joined();
         }
+        requireCurrentRole(issued);
+        observerReplies.retainClosed(locator, issued.seal(), observed);
+        requireCurrentRole(issued);
+        return observed;
+    }
+
+    private void requireCurrentRole(Issued issued) {
+        issued.requireLiveRegistration().run();
+        var current = tasks.currentAdmissionOwner();
+        var assignment = issued.dispatch().lease();
+        assignment.requireLocal(workerId, current.workerExecutionIdentity());
+        current.verifyCurrentOwner(issued.seal().getAttempt());
+        tasks.verifyAdmissionDeadline(issued.seal().getDeadlineEpochMs());
     }
 }
