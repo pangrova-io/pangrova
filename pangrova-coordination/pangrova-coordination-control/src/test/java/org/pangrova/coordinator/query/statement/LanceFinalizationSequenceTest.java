@@ -59,11 +59,11 @@ class LanceFinalizationSequenceTest {
     private static final UUID RUN = new UUID(0, 21);
 
     @Test
-    void productionAndObservationMustJoinBeforeTheFormatReplacementAndCatalogAdoption() throws Exception {
+    void producerJoinsBeforeObservationAndTheCatalogOwnsTheObserverJoin() throws Exception {
         var f = new Fixture(false, false);
         assertThat(f.run()).isSameAs(f.snapshot);
         assertThat(f.events).containsExactly("issue:PRODUCER", "send:PRODUCER", "join:PRODUCER",
-                "issue:OBSERVER", "send:OBSERVER", "join:OBSERVER", "format", "adopt");
+                "issue:OBSERVER", "send:OBSERVER", "format", "adopt");
     }
 
     @Test
@@ -71,7 +71,7 @@ class LanceFinalizationSequenceTest {
         var f = new Fixture(true, false);
         assertThat(f.run()).isSameAs(f.snapshot);
         assertThat(f.events).containsExactly("issue:PRODUCER", "issue:OBSERVER", "send:OBSERVER",
-                "join:OBSERVER", "format", "adopt");
+                "format", "adopt");
     }
 
     @Test

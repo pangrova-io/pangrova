@@ -511,13 +511,13 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 HexFormat.of().formatHex(baseline.schemaSha256()), metadata.manifest().sha256(),
                 metadata.transaction().sha256(), List.of(), generated);
         var reply = finalReply(observedInvocation, observer, new LanceCompactionFinalJoin.Observation(observed));
-        assertThat(catalog.joinFinalization(observe, reply, observer.workerId(), observer.identity())
-                .joinedSha256()).isPresent();
-        assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
-                .joinedSha256()).isPresent();
+        assertThatThrownBy(() -> catalog.joinFinalization(observe, reply, observer.workerId(), observer.identity()))
+                .hasMessageContaining("joins only with publication");
         var stale = new LanceCompactionAuthority.FinalizationAdoption(observe, settlements, reply,
                 observer.workerId(), observer.identity(), baseline);
         assertThatThrownBy(() -> catalog.adoptFinalization(stale)).hasMessageContaining("replacement differs");
+        assertThat(catalog.reopenFinalization(observe, observedInvocation, observer.workerId(), observer.identity())
+                .joinedSha256()).isEmpty();
         assertThat(catalog.load(KEY).orElseThrow().version()).isEqualTo(baseline.version());
         var next = new SourceTableState(baseline.key(), baseline.tableId(), baseline.datasetUri(),
                 baseline.generation(), baseline.revision() + 1, baseline.version() + 1, baseline.rows(), baseline.schemaSha256(),

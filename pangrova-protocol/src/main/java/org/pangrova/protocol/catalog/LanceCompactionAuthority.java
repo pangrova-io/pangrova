@@ -261,7 +261,7 @@ public interface LanceCompactionAuthority {
     FinalizationIssued reopenFinalization(FinalizationDispatch request, LanceCompactionFinalCommand locator,
             String registeredWorker, WorkerExecutionIdentity live);
 
-    /** Records the exact reply from the independently authenticated original Worker, never a timeout. */
+    /** Records the original producer reply; an observer is joined only in the publication transaction. */
     FinalizationIssued joinFinalization(FinalizationDispatch request, LanceCompactionFinalJoin joined,
             String registeredWorker, WorkerExecutionIdentity live);
 
@@ -282,7 +282,7 @@ public interface LanceCompactionAuthority {
         }
     }
 
-    /** Seal receipts, CAS HEAD and finish the original maintenance run in one transaction. */
+    /** Join the exact observer, seal receipts, CAS HEAD and finish the original run in one transaction. */
     SourceSnapshot adoptFinalization(FinalizationAdoption adoption);
 
     /** No provider or SDK permission is conveyed; this is only the original bounded physical receipt session. */

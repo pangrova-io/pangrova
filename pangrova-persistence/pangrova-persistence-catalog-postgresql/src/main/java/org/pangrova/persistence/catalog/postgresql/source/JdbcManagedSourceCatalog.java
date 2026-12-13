@@ -544,6 +544,9 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             LanceCompactionAuthority.FinalizationDispatch dispatch,
             LanceCompactionFinalJoin joined, String registeredWorker,
             WorkerExecutionIdentity live) {
+        if (dispatch.lease().role() != LanceCompactionFinalWorkerLease.Role.PRODUCER) {
+            throw new IllegalArgumentException("Lance final observer joins only with publication");
+        }
         return finalizeInvocation(dispatch, (connection, prepared) ->
                 JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), prepared.owner(),
                         dispatch.lease(), prepared.endpoint(), prepared.request(), prepared.identity(),
@@ -614,7 +617,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             var retained = LanceCompactionAuthority.StageSource.complete(original.reference(), dispatch.request(),
                     inventory.closure(), inventory.data());
             var publication = lockedFinalPublication(connection, admission, reservation, exactScope);
-            var observer = requireJoinedFinalObserver(connection, adoption, expected, retained, publication.identity());
+            var observer = joinFinalObserver(connection, adoption, expected, retained, publication.identity());
             byte[] reply = observer.joined().orElseThrow();
             var proof = LanceCompactionVerifiedClosure.reconcile(admission, verifiedFinalMetadata(publication),
                     retained, settlements,
@@ -722,6 +725,19 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var transaction = verified.stream().filter(value -> value.uri().equals(identity.transactionUri()))
                 .findFirst().orElseThrow();
         return publication.verifyMetadata(manifest, transaction);
+    }
+
+    private static JdbcLanceFinalizationInvocations.Original joinFinalObserver(Connection connection,
+            LanceCompactionAuthority.FinalizationAdoption adoption, ExecutionAnchor expected,
+            LanceCompactionAuthority.StageSource source, LanceCompactionAuthority.FinalIdentity identity)
+            throws SQLException {
+        var dispatch = adoption.dispatch();
+        var request = dispatch.lease().digest(dispatch.request(), dispatch.admission(), identity, source,
+                dispatch.profile());
+        // Do not commit a hash-only observer result separately from the accepted publication.
+        return JdbcLanceFinalizationInvocations.join(connection, dispatch.reservation(), expected, dispatch.lease(),
+                dispatch.privateEndpoint().toASCIIString(), java.util.HexFormat.of().parseHex(request), identity,
+                adoption.joined(), adoption.workerId(), adoption.worker());
     }
 
     private static JdbcLanceFinalizationInvocations.Original requireJoinedFinalObserver(Connection connection,

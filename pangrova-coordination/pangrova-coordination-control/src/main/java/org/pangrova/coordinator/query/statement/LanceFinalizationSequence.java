@@ -68,7 +68,7 @@ final class LanceFinalizationSequence {
         requireCurrent.run();
         var issuedObserver = authority.issueFinalization(observer);
         // An exact replay still needs the observer's original semantic proof, not just the stored digest.
-        var proof = join(observer, issuedObserver.invocation(), requireCurrent);
+        var proof = reply(observer, issuedObserver.invocation(), requireCurrent);
         var observed = (LanceCompactionFinalJoin.Observation) proof.joined().outcome();
         var next = replacement.apply(observer.admission(), observed.observed());
         requireCurrent.run();
@@ -78,12 +78,18 @@ final class LanceFinalizationSequence {
 
     private AuthenticatedReply join(FinalizationDispatch role, SourcePrepareInvocation issued,
             Runnable requireCurrent) throws IOException {
-        var reply = dispatch.execute(role, issued);
-        role.lease().requireLocal(reply.peerId(), reply.peer());
-        requireCurrent.run();
+        var reply = reply(role, issued, requireCurrent);
         if (authority.joinFinalization(role, reply.joined(), reply.peerId(), reply.peer()).joinedSha256().isEmpty()) {
             throw new IllegalStateException("Lance finalization reply did not join the original invocation");
         }
+        return reply;
+    }
+
+    private AuthenticatedReply reply(FinalizationDispatch role, SourcePrepareInvocation issued,
+            Runnable requireCurrent) throws IOException {
+        var reply = dispatch.execute(role, issued);
+        role.lease().requireLocal(reply.peerId(), reply.peer());
+        requireCurrent.run();
         return reply;
     }
 
