@@ -76,6 +76,20 @@ class LanceCompactionFinalJoinTest {
         assertThat(decode(observer, LanceCompactionFinalWorkerLease.Role.OBSERVER)).isEqualTo(observer);
     }
 
+    @Test
+    void boundedReplyRejectsMissingWorkerOrReadEvidence() throws IOException {
+        var producer = joined(MANIFEST, 42);
+        var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var outcome = (LanceCompactionFinalJoin.Frozen) producer.outcome();
+        for (boolean missingWorker : new boolean[]{true, false}) {
+            var malformed = new LanceCompactionFinalReply(1, producer.invocationId(), producer.requestSha256(),
+                    missingWorker ? null : producer.worker(), missingWorker ? producer.reads() : null, outcome, null);
+            var encoded = CompactionStageFrames.encode(malformed, CompactionStageFrames.MAX_REPLY_BYTES);
+            assertThatThrownBy(() -> LanceCompactionFinalReply.decode(encoded, role))
+                    .isInstanceOf(IOException.class).hasMessageContaining("Incomplete original");
+        }
+    }
+
     private static LanceCompactionFinalJoin decode(LanceCompactionFinalJoin join,
             LanceCompactionFinalWorkerLease.Role role) throws IOException {
         var output = new ByteArrayOutputStream();

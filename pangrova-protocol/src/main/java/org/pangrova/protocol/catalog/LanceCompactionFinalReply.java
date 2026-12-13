@@ -46,11 +46,15 @@ public record LanceCompactionFinalReply(int version, String invocationId, String
         if (reply == null || (reply.frozen() != null) != (expected == Role.PRODUCER)) {
             throw new IOException("Unexpected role in Lance finalization reply");
         }
+        if (reply.invocationId() == null || reply.requestSha256() == null || reply.worker() == null
+                || reply.reads() == null) {
+            throw new IOException("Incomplete original Lance finalization reply");
+        }
         try {
             return new LanceCompactionFinalJoin(reply.invocationId(), reply.requestSha256(), reply.worker(),
                     reply.reads(), reply.frozen() != null ? reply.frozen()
                             : new LanceCompactionFinalJoin.Observation(reply.observed()));
-        } catch (IllegalArgumentException | NullPointerException failure) {
+        } catch (IllegalArgumentException failure) {
             throw new IOException("Invalid original Lance finalization reply", failure);
         }
     }
