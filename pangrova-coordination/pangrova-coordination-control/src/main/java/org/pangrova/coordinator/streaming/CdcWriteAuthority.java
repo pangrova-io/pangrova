@@ -3,6 +3,7 @@ package org.pangrova.coordinator.streaming;
 import org.pangrova.connector.api.commit.WriteAuthorizationReceipt;
 import org.pangrova.connector.api.commit.WriteDeclarationSnapshot;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.coordinator.exception.UnsupportedCdcTargetException;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
@@ -78,6 +79,7 @@ public final class CdcWriteAuthority {
     public static CdcWritePlan allocate(
             StreamState state,
             CatalogHandle catalogHandle,
+            ConnectorMetadata metadata,
             ConnectorSession session,
             WriteAuthorityResolver resolver) {
         Objects.requireNonNull(state, "state");
@@ -86,24 +88,30 @@ public final class CdcWriteAuthority {
         Set<Privilege> actions = privileges(state);
         QualifiedTableName table = QualifiedTableName.resolve(
                 List.of(state.targetTable().split("\\.")));
-        ConnectorMetadata metadata = catalogHandle.getMetadata(session);
+        Objects.requireNonNull(metadata, "metadata");
         var tableHandle = ConnectorTableLookup.requireTableHandle(metadata, session, table);
         var tableMetadata = metadata.getTableMetadata(session, tableHandle);
         var definitions = GeneratedColumnMetadataCodec.decode(tableMetadata.properties());
         WriteDeclarationSnapshot declaration = WriteDeclarationSnapshot.capture(
                 table, tableMetadata, definitions.toByteArray(),
                 definitions.getDefinitionsCount() != 0);
+        if (state.targetKind() != CdcTargetKind.fromProperties(tableMetadata.properties())) {
+            throw new UnsupportedCdcTargetException("Stream and table declare different CDC target kinds");
+        }
         boolean realtime = state.targetKind() == CdcTargetKind.EVENT_TABLE;
         boolean appendOnly = actions.equals(Set.of(Privilege.INSERT));
         RealtimeCdcWriteMetadata eventMetadata = null;
         if (realtime) {
-            if (declaration.hasGeneratedColumns() || !(metadata instanceof RealtimeCdcWriteMetadata events)
-                    || !events.supportsRealtimeCdcEvents(session, tableHandle)) {
+            if (declaration.hasGeneratedColumns() || !(metadata instanceof RealtimeCdcWriteMetadata events)) {
+                throw new UnsupportedCdcTargetException("Target cannot accept realtime event rows");
+            }
+            // Live release qualification also depends on available Workers and can change without new DDL.
+            if (!events.supportsRealtimeCdcEvents(session, tableHandle)) {
                 throw new UnsupportedOperationException("Connector has no qualified realtime event-table writer");
             }
             eventMetadata = events;
         } else if (!appendOnly && !metadata.supportsCdcMutations()) {
-            throw new UnsupportedOperationException("Connector does not support atomic CDC UPDATE/DELETE");
+            throw new UnsupportedCdcTargetException("Connector does not support atomic CDC UPDATE/DELETE");
         }
         String writeMode = realtime ? RealtimeCdcOutputHandle.MODE : appendOnly ? "INSERT" : "MERGE";
         // Every source operation remains explicitly admitted; an event-table sink additionally

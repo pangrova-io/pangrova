@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.concurrency.ExecutorDrain;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
+import org.pangrova.coordinator.exception.UnsupportedCdcTargetException;
 import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.table.QualifiedTableName;
 import org.pangrova.coordinator.task.CoordinatorTaskTracker;
@@ -410,12 +411,23 @@ final class JournaledCdcRuntime implements AutoCloseable {
             CdcTaskPlanner.SourceOffsets observed, BatchOwner owner) {
         ExecutionAnchor anchor = owner.anchor();
         boolean events = state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE;
-        if (events && (local != null || !eventIoBudget.enabled())) {
-            throw new UnsupportedOperationException(
-                    "Realtime event tables require admitted Native Workers and explicit object I/O budgets");
+        CdcWriteAuthority.CdcWritePlan writePlan;
+        try {
+            if (events && (local != null || !eventIoBudget.enabled())) {
+                throw new UnsupportedCdcTargetException(
+                        "Realtime event tables require admitted Native Workers and explicit object I/O budgets");
+            }
+            writePlan = CdcWriteAuthority.allocate(state, catalog, metadata, session, authorityResolver);
+        } catch (UnsupportedCdcTargetException rejection) {
+            // No connector write or task exists yet. Fence the exact stream revision, then retire
+            // this execution normally. A transient Worker outage never reaches this transition.
+            requireCurrentOwner(state, owner);
+            var failed = state.withError(rejection.getMessage()).toBuilder()
+                    .epoch(Math.incrementExact(state.epoch())).build();
+            stateStore.saveStateIfEpoch(failed, state.epoch());
+            LOG.warn("event=cdc_target_rejected stream={} epoch={}", state.streamName(), state.epoch(), rejection);
+            return false;
         }
-        CdcWriteAuthority.CdcWritePlan writePlan = CdcWriteAuthority.allocate(
-                state, catalog, session, authorityResolver);
         var originalCdc = originalCdcRole(state, writePlan);
         String targetTableUuid = writePlan.outputHandle().tableIdentity()
                 .filter(identity -> identity.hasFormatUuid())

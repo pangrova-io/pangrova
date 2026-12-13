@@ -1,5 +1,10 @@
 package org.pangrova.persistence.streaming.postgresql;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectReader;
+import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.common.concurrency.ThreadSafe;
 import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.common.exception.StaleEpochException;
@@ -21,8 +26,7 @@ import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
+import java.util.TreeMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -39,12 +43,15 @@ import java.util.Optional;
  * <p>Concurrency strategy: database transactions serialize capacity-increasing
  * lifecycle changes for each tenant and fence exact stream revisions. No in-process
  * mutable state. Map fields (sourceProperties,
- * streamProperties) are serialized as simple {@code key=value} lines.</p>
+ * streamProperties) are stored as JSON objects with string values.</p>
  */
 @ThreadSafe
 public final class JdbcStreamStateStore implements StreamStateStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(JdbcStreamStateStore.class);
+
+    private static final ObjectReader PROPERTIES = JsonMapperFactory.shared().reader()
+            .with(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY, DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     private static final int DEFAULT_MAX_ACTIVE_STREAMS_PER_TENANT = 10;
     private static final String ACTIVE_CAPACITY_LOCK = """
@@ -311,81 +318,35 @@ public final class JdbcStreamStateStore implements StreamStateStore {
     }
 
     // ── Map serialization ───────────────────────────────────────────
-    // Simple key=value\n format. No external JSON library needed.
-    // Keys and values are escaped: \n → \\n, = → \\=, \\ → \\\\
 
-    static String serializeMap(Map<String, String> map) {
-        if (map == null || map.isEmpty()) {
-            return "";
+    // The source identity fence compares text, while the event custody trigger reads a JSON object.
+    // Ordering the keys also keeps a read/modify/write from changing an otherwise identical source.
+    private static String serializeMap(Map<String, String> map) {
+        try {
+            return JsonMapperFactory.shared().writeValueAsString(new TreeMap<>(map));
+        } catch (JsonProcessingException invalid) {
+            throw new StreamingStoreException("Cannot encode CDC properties", invalid);
         }
-        StringBuilder sb = new StringBuilder();
-        for (Map.Entry<String, String> entry : map.entrySet()) {
-            if (!sb.isEmpty()) {
-                sb.append('\n');
-            }
-            sb.append(escape(entry.getKey()))
-                    .append('=')
-                    .append(escape(entry.getValue()));
-        }
-        return sb.toString();
     }
 
     static Map<String, String> deserializeMap(String text) {
-        if (text == null || text.isEmpty()) {
-            return Map.of();
-        }
-        Map<String, String> map = new LinkedHashMap<>();
-        for (String line : text.split("\n")) {
-            int sep = findUnescapedEquals(line);
-            if (sep < 0) {
-                continue;
+        if (text == null) return Map.of();
+        try {
+            JsonNode object = PROPERTIES.readTree(text);
+            if (object == null || !object.isObject()) {
+                throw new IllegalArgumentException("CDC properties require a JSON object");
             }
-            String key = unescape(line.substring(0, sep));
-            String value = unescape(line.substring(sep + 1));
-            map.put(key, value);
-        }
-        return Collections.unmodifiableMap(map);
-    }
-
-    private static String escape(String s) {
-        return s.replace("\\", "\\\\")
-                .replace("=", "\\=")
-                .replace("\n", "\\n");
-    }
-
-    private static String unescape(String s) {
-        StringBuilder sb = new StringBuilder(s.length());
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (c == '\\' && i + 1 < s.length()) {
-                sb.append(unescapeChar(s.charAt(i + 1)));
-                i++;
-            } else {
-                sb.append(c);
+            var result = new TreeMap<String, String>();
+            for (var field : object.properties()) {
+                if (!field.getValue().isTextual()) {
+                    throw new IllegalArgumentException("CDC properties require string values");
+                }
+                result.put(field.getKey(), field.getValue().textValue());
             }
+            return Map.copyOf(result);
+        } catch (JsonProcessingException | IllegalArgumentException invalid) {
+            throw new StreamingStoreException("Invalid persisted CDC properties", invalid);
         }
-        return sb.toString();
-    }
-
-    private static char unescapeChar(char next) {
-        return switch (next) {
-            case '\\' -> '\\';
-            case '=' -> '=';
-            case 'n' -> '\n';
-            default -> next;
-        };
-    }
-
-    private static int findUnescapedEquals(String line) {
-        for (int i = 0; i < line.length(); i++) {
-            char c = line.charAt(i);
-            if (c == '\\') {
-                i++; // skip escaped char
-            } else if (c == '=') {
-                return i;
-            }
-        }
-        return -1;
     }
 
     // ── Nullable helpers ────────────────────────────────────────────

@@ -10,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.ConnectorMetadata;
 import org.pangrova.connector.api.metadata.ConnectorOutputTableHandle;
 import org.pangrova.connector.api.metadata.RealtimeCdcTableInitialization;
+import org.pangrova.connector.api.metadata.RealtimeCdcWriteMetadata;
 import org.pangrova.connector.api.plugin.Connector;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -34,7 +35,8 @@ class RealtimeCreateInvocationScopeTest {
             var scope = new ConnectorInvocationScope(plugin, closed::incrementAndGet);
             var connector = scope.connector(connector(plugin, delegate));
             var metadata = connector.getMetadata(null);
-            assertThat(metadata).isInstanceOf(RealtimeCdcTableInitialization.class);
+            assertThat(metadata).isInstanceOf(RealtimeCdcTableInitialization.class)
+                    .isNotInstanceOf(RealtimeCdcWriteMetadata.class);
             assertThat(metadata).isNotSameAs(delegate);
             assertThat(delegate.getClass().getClassLoader()).isSameAs(plugin);
             assertThat(((RealtimeCdcTableInitialization) metadata)
@@ -75,6 +77,27 @@ class RealtimeCreateInvocationScopeTest {
                     .hasMessage("Original realtime event empty write is not supported");
             assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
             previousConnector.shutdown();
+        }
+    }
+
+    @Test
+    void initializationAndPublicationRemainIndependentScopedServices() throws Exception {
+        var host = Thread.currentThread().getContextClassLoader();
+        try (var plugin = new URLClassLoader(new URL[0], host)) {
+            var delegate = (ConnectorMetadata) Proxy.newProxyInstance(plugin,
+                    new Class<?>[] {ConnectorMetadata.class, RealtimeCdcWriteMetadata.class},
+                    (object, method, args) -> {
+                        assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(plugin);
+                        assertThat(method.getName()).isEqualTo("supportsRealtimeCdcEvents");
+                        return true;
+                    });
+            var scope = new ConnectorInvocationScope(plugin, () -> {});
+            var connector = scope.connector(connector(plugin, delegate));
+            var metadata = connector.getMetadata(null);
+            assertThat(metadata).isNotSameAs(delegate).isNotInstanceOf(RealtimeCdcTableInitialization.class);
+            assertThat(((RealtimeCdcWriteMetadata) metadata).supportsRealtimeCdcEvents(null, null)).isTrue();
+            assertThat(Thread.currentThread().getContextClassLoader()).isSameAs(host);
+            connector.shutdown();
         }
     }
 

@@ -50,6 +50,20 @@ explicit comma-separated subset of `INSERT`, `UPDATE`, and `DELETE`; the
 Coordinator never infers write authority from the source format. Missing or
 invalid actions fail before connector allocation. A decoded event outside the declared
 operation set fails the batch without catalog publication or offset advancement.
+A stream and its destination must declare the same target kind. The default
+is `BUSINESS_ROWS`. On a deployment qualified for Lance event ingestion, set
+`'cdc.target.kind'='EVENT_TABLE'` on both the event table and the stream.
+The stream still requires an explicit list of permitted source operations.
+The destination stores each change as an immutable event.
+
+When a batch finds incompatible target kinds, the Coordinator records
+`FAILED` on that stream revision before allocating a write. The committed
+offset stays unchanged. Correct the stream settings or the destination
+and use `ALTER STREAM orders_stream RESUME` to resume processing. Missing
+event I/O budgets and an unsupported target connector also require
+operator intervention. Temporary Worker unavailability leaves the
+stream eligible for scheduling.
+
 Paimon primary-key tables and a bounded subset of Iceberg tables support CDC
 `UPDATE` and `DELETE`. Paimon primary-key MERGE uses one ordered source
 partition and one SDK writer per bounded publication range. Multiple polls of

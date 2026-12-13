@@ -245,7 +245,8 @@ final class CdcMultiPartitionSdkPublicationFixture {
     }
 
     private static CdcWriteAuthority.CdcWritePlan allocateAppend(Context context) {
-        var write = CdcWriteAuthority.allocate(context.stream(), context.coordinator(), SESSION, request -> {
+        var write = CdcWriteAuthority.allocate(context.stream(), context.coordinator(),
+                context.coordinator().getMetadata(SESSION), SESSION, request -> {
             // The named principal owns precisely the ordinary fixture's INSERT declaration.
             assertThat(request.session().getUser()).isEqualTo(PRINCIPAL);
             assertThat(request.requiredWritePrivileges()).containsExactly(Privilege.INSERT);

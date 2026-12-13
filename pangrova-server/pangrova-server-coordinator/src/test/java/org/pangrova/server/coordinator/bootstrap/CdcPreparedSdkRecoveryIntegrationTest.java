@@ -417,7 +417,8 @@ class CdcPreparedSdkRecoveryIntegrationTest extends ContainerTestBase {
 
     private static CdcWriteAuthority.CdcWritePlan allocateMerge(StreamState stream, ConnectorCatalogHandle catalog,
             ConnectorSession session, long base) {
-        var writePlan = CdcWriteAuthority.allocate(stream, catalog, session, request -> {
+        var writePlan = CdcWriteAuthority.allocate(stream, catalog,
+                catalog.getMetadata(session), session, request -> {
             // This isolated fixture's named principal holds these exact declared rights.
             // The compiled declaration and canonical receipt are real, not a fabricated production grant.
             assertThat(request.session().getUser()).isEqualTo(PRINCIPAL);

@@ -205,7 +205,8 @@ class CdcLocalSuspensionSdkIntegrationTest extends ContainerTestBase {
 
     private static CdcWriteAuthority.CdcWritePlan allocate(Context context, StreamState stream,
             ConnectorSession session) {
-        return CdcWriteAuthority.allocate(stream, context.catalog(), session, request -> {
+        return CdcWriteAuthority.allocate(stream, context.catalog(),
+                context.catalog().getMetadata(session), session, request -> {
             assertThat(request.requiredWritePrivileges()).containsExactlyInAnyOrder(
                     Privilege.INSERT, Privilege.UPDATE, Privilege.DELETE);
             var permissions = request.requiredWritePrivileges().stream().map(operation ->

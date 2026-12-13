@@ -578,7 +578,13 @@ carried by a write. `NativeDatasetSchemaProfile` identifies the declared schema 
 The same package owns `DeleteMutationMode` and `MergeMutationMode`. The planner and
 coordinator use the table handle’s declared modes to choose the physical input for each write.
 The shared `org.pangrova.common.enums.CdcTargetKind` interprets the `cdc.target.kind`
-property for stream definitions and event tables.
+property for stream definitions and event tables. The catalog proxy exposes
+`RealtimeCdcTableInitialization` and `RealtimeCdcWriteMetadata` independently
+when the connector implements them. The same scoped metadata instance
+allocates and publishes each batch. The Coordinator persists source and
+stream properties as JSON objects with string values and sorted keys.
+This preserves the source identity across lifecycle changes and lets the
+PostgreSQL file custody check verify the exact event declaration.
 
 **Relationship between ClassLoader isolation and the Native layer**: Java ClassLoader isolation applies only to Java-layer Connector plugins (metadata, Split planning, transaction management). The Native-layer DataSourceFactory is registered by the `connector_type` string (such as `"iceberg"`, `"paimon"`); it is a global, stateless format reader and is not affected by Java ClassLoader isolation. When multiple Connectors need to read the Parquet format, the Native layer shares the same `ParquetFormatReader` instance and distinguishes the semantics of different lakehouse formats via `SplitInfo.connector_info` (oneof) (such as Iceberg Delete File handling vs Paimon LSM Merge). Therefore, Java-layer ClassLoader isolation and Native-layer DataSourceFactory registration are two independent dimensions that do not interfere with each other.
 

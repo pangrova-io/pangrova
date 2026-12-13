@@ -81,16 +81,16 @@ public record StreamState(
         Objects.requireNonNull(updatedAt, "updatedAt must not be null");
         sourceProperties = Map.copyOf(sourceProperties);
         streamProperties = streamProperties != null ? Map.copyOf(streamProperties) : Map.of();
-        targetKind(streamProperties);
+        if (streamProperties.containsKey(TARGET_KIND_PROPERTY)) {
+            var canonical = new java.util.HashMap<>(streamProperties);
+            canonical.put(TARGET_KIND_PROPERTY, CdcTargetKind.fromProperties(streamProperties).name());
+            streamProperties = Map.copyOf(canonical);
+        }
     }
 
     /** Explicit immutable sink semantics; ordinary streams do not silently become event tables. */
     public CdcTargetKind targetKind() {
-        return targetKind(streamProperties);
-    }
-
-    private static CdcTargetKind targetKind(Map<String, String> properties) {
-        return CdcTargetKind.fromProperties(properties);
+        return CdcTargetKind.fromProperties(streamProperties);
     }
 
     /**
