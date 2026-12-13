@@ -447,6 +447,14 @@ head revision; recovery cannot leave a partially applied configuration.
 ALTER DYNAMIC TABLE prod.analytics.daily_revenue_summary REFRESH;
 ```
 
+For a dynamic table pinned to `APPEND_ONLY` or `PARTITION_REPLACE`, a manual
+refresh can return the existing generation without starting a new attempt.
+This requires the current single source to match the published snapshot,
+schema, and policy under the original definition and authorized context.
+Retrying the same command returns its original generation. If exact
+observation is unavailable or the source changed, the normal refresh path
+runs. This shortcut does not apply to scheduled or full refreshes.
+
 **SET TARGET_LAG:** A target is a positive ISO-8601 duration in whole milliseconds, up to 365 days.
 Setting the same target leaves the deadline and current claim unchanged. Changing the target
 invalidates a superseded scheduler claim, but does not publish a generation or resume a paused schedule.

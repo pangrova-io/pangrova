@@ -845,6 +845,21 @@ public final class JdbcMaterializationRepository implements MaterializationRepos
                         "existing command observation no longer matches head");
             }
             var receipt = UnchangedCommandReceipt.observe(commandId, current, requester, intent);
+            if (intent instanceof AttemptCommandIntent.NoWorkRefresh) {
+                String generationSql = "SELECT " + JdbcMaterializationRows.GENERATION_COLUMNS
+                        + " FROM materialization.generations g LEFT JOIN materialization.commit_evidence e"
+                        + " ON e.attempt_id=g.producing_attempt_id"
+                        + " WHERE g.generation_id=? AND g.state='PUBLISHED' FOR SHARE OF g";
+                try (var query = connection.prepareStatement(generationSql)) {
+                    query.setObject(1, receipt.generation().value());
+                    try (var row = query.executeQuery()) {
+                        if (!row.next()) {
+                            throw MaterializationException.evidenceMismatch("unchanged refresh lost its original head");
+                        }
+                        receipt.requireObservedRefreshGeneration(JdbcMaterializationRows.mapGeneration(row));
+                    }
+                }
+            }
             return JdbcMaterializationCommandReceipts.observe(connection, receipt,
                     JdbcMaterializationScheduling.databaseNow(connection));
         });

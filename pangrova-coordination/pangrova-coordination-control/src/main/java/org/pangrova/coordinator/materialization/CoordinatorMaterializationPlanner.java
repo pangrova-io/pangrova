@@ -126,7 +126,8 @@ public final class CoordinatorMaterializationPlanner implements DefinitionPlanne
      * Observes one current complete source under the original definition's authenticated context.
      * This is metadata observation only, not a new execution or a substitute for an exact pin.
      */
-    Optional<SourceVector> observeExactCurrent(DefinitionRevision definition,
+    @Override
+    public Optional<SourceVector> observeExactCurrent(DefinitionRevision definition,
             org.pangrova.materialization.api.enums.MaterializationKind kind, SourceVector published) {
         var actor = session.userIdentity();
         if (actor == null || !actor.principal().equals(definition.definer().name())

@@ -21,6 +21,7 @@ import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.materialization.kernel.InMemoryMaterializationRepository;
 import org.pangrova.materialization.kernel.MaterializationTestFixtures;
 import org.pangrova.materialization.api.domain.CommandId;
+import org.pangrova.materialization.api.domain.DefinitionRevision;
 import org.pangrova.materialization.api.domain.Dependency;
 import org.pangrova.materialization.api.enums.DependencyKind;
 import org.pangrova.materialization.api.domain.ExecutionFence;
@@ -297,6 +298,56 @@ class MaterializationServiceLifecycleTest {
                                 .isEqualTo(PangrovaErrorCode.MATERIALIZATION_INVALID_STATE_TRANSITION));
         assertThat(repository.findObject(OBJECT)).contains(failed);
         assertThat(repository.findSchedule(OBJECT)).contains(manualSchedule);
+    }
+
+    @Test
+    void identicalExactSourceCompletesManualRefreshWithoutAttemptAndReplaysOriginalGeneration() {
+        planner.kinds = Set.of(RefreshKind.FULL, RefreshKind.INCREMENTAL_APPEND_ONLY);
+        var created = service().create(create("SELECT id, name FROM orders", RefreshMode.INCREMENTAL,
+                Optional.of(StrategyId.APPEND_ONLY), Optional.empty(), "manual-no-work-create", false));
+        planner.exactCurrent = Optional.of(created.generation().sourceVector());
+        var id = new CommandId("manual-no-work");
+        var command = new RefreshMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
+                TriggerKind.MANUAL, id, Optional.empty());
+
+        var unchanged = service().refresh(command);
+        assertThat(unchanged.newlyPublished()).isFalse();
+        assertThat(unchanged.generation().id()).isEqualTo(created.generation().id());
+        var intent = new AttemptCommandIntent.NoWorkRefresh(created.generation().sourceVector().canonicalHash());
+        assertThat(repository.findMaterializationCommand(OBJECT.tenant(), id))
+                .hasValueSatisfying(value -> assertThat(value).isInstanceOfSatisfying(UnchangedCommandReceipt.class,
+                        receipt -> assertThat(receipt.requestedIntent()).isEqualTo(intent)));
+        assertThat(repository.findObject(OBJECT)).contains(created.object());
+        assertThat(execution.requests).hasSize(1);
+        assertThat(authorizer.capabilities).hasSize(1);
+        assertThat(planner.observations).isOne();
+
+        var later = service().setRefreshMode(new SetRefreshMode(OBJECT, MaterializationTestFixtures.REQUESTER,
+                RefreshMode.FULL, Optional.empty(), new CommandId("manual-no-work-later")));
+        assertThat(later.generation().id()).isNotEqualTo(created.generation().id());
+        var replayed = service().refresh(command);
+        assertThat(replayed.generation().id()).isEqualTo(created.generation().id());
+        assertThat(replayed.object().publishedGeneration()).contains(later.generation().id());
+        assertThat(execution.requests).hasSize(2);
+        assertThat(planner.observations).isOne();
+        authorizer.denyRefresh = true;
+        assertThatThrownBy(() -> service().refresh(command)).isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("refresh no longer authorized");
+    }
+
+    @Test
+    void fullRefreshWithEqualSourcesStillExecutesWithoutUsingNoWorkObservation() {
+        var created = service().create(create("SELECT id, name FROM orders", RefreshMode.FULL,
+                Optional.empty(), Optional.empty(), "full-equal-create", false));
+        planner.exactCurrent = Optional.of(created.generation().sourceVector());
+        var command = new RefreshMaterialization(OBJECT, MaterializationTestFixtures.REQUESTER,
+                TriggerKind.MANUAL, new CommandId("full-equal"), Optional.empty());
+        var refreshed = service().refresh(command);
+
+        assertThat(refreshed.newlyPublished()).isTrue();
+        assertThat(refreshed.generation().id()).isNotEqualTo(created.generation().id());
+        assertThat(execution.requests).hasSize(2);
+        assertThat(planner.observations).isZero();
     }
 
     @Test
@@ -626,10 +677,19 @@ class MaterializationServiceLifecycleTest {
         private SourceVector vector;
         private Set<RefreshKind> kinds;
         private final List<RefreshMode> modes = new ArrayList<>();
+        private Optional<SourceVector> exactCurrent = Optional.empty();
+        private int observations;
 
         private MutablePlanner(SourceVector vector, Set<RefreshKind> kinds) {
             this.vector = vector;
             this.kinds = kinds;
+        }
+
+        @Override
+        public Optional<SourceVector> observeExactCurrent(DefinitionRevision definition,
+                MaterializationKind kind, SourceVector published) {
+            observations++;
+            return exactCurrent;
         }
 
         @Override
@@ -663,6 +723,7 @@ class MaterializationServiceLifecycleTest {
     private static final class RecordingAuthorizer implements MaterializationAuthorizer {
 
         private final List<MaterializationWriteCapability> capabilities = new ArrayList<>();
+        private boolean denyRefresh;
 
         @Override
         public void requireCreate(MaterializationId object, MaterializationKind kind,
@@ -672,6 +733,9 @@ class MaterializationServiceLifecycleTest {
         @Override
         public void requireManage(MaterializationId object, Principal requester,
                 MaterializationAction action) {
+            if (denyRefresh && action == MaterializationAction.REFRESH) {
+                throw new IllegalStateException("refresh no longer authorized");
+            }
         }
 
         @Override
