@@ -1,5 +1,6 @@
 package org.pangrova.server.worker.bootstrap;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.api.io.TempDir;
@@ -7,6 +8,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
+import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
+import org.pangrova.testing.testkit.security.TestTlsAuthority;
 
 import java.io.File;
 import java.io.IOException;
@@ -14,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
@@ -23,12 +27,21 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarOutputStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Exercises the standalone proof loader using the Worker entrypoint's actual child-JVM code source. */
 class SelectedOssPackagedStartupTest {
+    @Test
+    void partialPlannerFlagsCannotEnableAWorkerAndNoFlagsRemainDisabled(@TempDir Path directory) throws Exception {
+        assertThat(LancePlanningReleaseDeployment.load(new String[0])).isEmpty();
+        assertThatThrownBy(() -> LancePlanningReleaseDeployment.load(new String[]{
+                LancePlanningReleaseDeployment.TRUST, directory.resolve("key.der").toString()}))
+                .hasMessageContaining("role proof and original Coordinator leaf");
+    }
+
     @ParameterizedTest
     @EnumSource(value = TrustedReleaseRole.class, names = {
-            "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ"})
+            "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ", "LANCE_COMPACT_RECORDED_PLANNER"})
     void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(TrustedReleaseRole role, @TempDir Path directory)
             throws Exception {
         var worker = packageWorkerEntrypoint(directory);
@@ -40,10 +53,14 @@ class SelectedOssPackagedStartupTest {
                 "linux-x86_64", "9", "1");
         var artifacts = new TrustedReleaseEvidence.Artifacts(digest(coordinator), digest(worker),
                 digest(nativeLibrary), digest(inventory));
-        String prefix = role == TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ
-                ? "LANCE:OSS:SELECTED_PARTITION_V1:" : "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:";
+        String cohort = switch (role) {
+            case LANCE_OSS_SELECTED_PARTITION_READ -> "LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64);
+            case PAIMON_OSS_LOGICAL_READ -> "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:" + "a".repeat(64);
+            case LANCE_COMPACT_RECORDED_PLANNER -> LanceRecordedPlanningQualification.COHORT;
+            default -> throw new AssertionError(role);
+        };
         var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, artifacts, "worker-fixture",
-                digest(report), Set.of(prefix + "a".repeat(64)));
+                digest(report), Set.of(cohort));
         var key = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         var signing = Signature.getInstance("Ed25519");
         signing.initSign(key.getPrivate());
@@ -57,20 +74,36 @@ class SelectedOssPackagedStartupTest {
         var manifest = Files.write(directory.resolve("dataset.json"),
                 JsonMapperFactory.create().writeValueAsBytes(bundle));
 
+        if (role != TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER) {
+            assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedRoleDeployment.verifiedLancePlanner(
+                    keyPath, manifest, coordinator, worker)).hasMessageContaining("Unexpected or repeated");
+        }
+
         var log = directory.resolve("worker-verifier.log");
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
-        var process = new ProcessBuilder(java.toString(), "-cp",
-                worker + File.pathSeparator + System.getProperty("java.class.path"), StartupProbe.class.getName(),
-                "--dataset-trust-key", keyPath.toString(), "--dataset-release", manifest.toString(),
-                "--dataset-coordinator-artifact", coordinator.toString()).redirectErrorStream(true)
-                .redirectOutput(log.toFile()).start();
-        try {
-            assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("Worker verifier should exit").isTrue();
-            assertThat(process.exitValue()).as(Files.readString(log)).isZero();
-            assertThat(Files.readAllLines(log).stream().filter(line -> line.startsWith("VERIFIED_ROLE=")))
-                    .containsExactly("VERIFIED_ROLE=" + role.name());
-        } finally {
-            if (process.isAlive()) process.destroyForcibly();
+        boolean planner = role == TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER;
+        try (var ca = planner ? new TestTlsAuthority(directory) : null) {
+            var command = new ArrayList<>(List.of(java.toString(), "-cp",
+                    worker + File.pathSeparator + System.getProperty("java.class.path"), StartupProbe.class.getName()));
+            if (planner) {
+                var peer = ca.issue("coordinator", "coordinator.example", false);
+                command.addAll(List.of(LancePlanningReleaseDeployment.TRUST, keyPath.toString(),
+                        LancePlanningReleaseDeployment.MANIFEST, manifest.toString(),
+                        LancePlanningReleaseDeployment.COORDINATOR, coordinator.toString(),
+                        LancePlanningReleaseDeployment.PEER, peer.certificateChain().toString()));
+            } else {
+                command.addAll(List.of("--dataset-trust-key", keyPath.toString(), "--dataset-release",
+                        manifest.toString(), "--dataset-coordinator-artifact", coordinator.toString()));
+            }
+            var process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile()).start();
+            try {
+                assertThat(process.waitFor(30, TimeUnit.SECONDS)).as("Worker verifier should exit").isTrue();
+                assertThat(process.exitValue()).as(Files.readString(log)).isZero();
+                assertThat(Files.readAllLines(log).stream().filter(line -> line.startsWith("VERIFIED_ROLE=")))
+                        .containsExactly("VERIFIED_ROLE=" + role.name());
+            } finally {
+                if (process.isAlive()) process.destroyForcibly();
+            }
         }
     }
 
@@ -97,6 +130,9 @@ class SelectedOssPackagedStartupTest {
 
         /** Runs only the packaged Worker deployment verifier. */
         public static void main(String[] args) throws Exception {
+            var planner = LancePlanningReleaseDeployment.load(args);
+            planner.ifPresent(proof ->
+                    System.out.println("VERIFIED_ROLE=" + proof.role().verified().acceptance().role()));
             var roles = OssDatasetReleaseDeployment.load(args);
             roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));
             roles.paimonLogical().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));

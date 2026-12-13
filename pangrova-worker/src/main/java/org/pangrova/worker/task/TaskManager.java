@@ -369,6 +369,13 @@ public class TaskManager implements AutoCloseable {
         admissionFences.observeEpoch(epoch);
     }
 
+    /** Deployment readiness check only; every task still requires its exact issued epoch and owner. */
+    public void requireControlPlaneRegistration() {
+        if (!admissionFences.hasObservedControlEpoch()) {
+            throw new IllegalStateException("Worker has not completed its Coordinator registration handshake");
+        }
+    }
+
     /** Rejects admission when the request does not carry the active control epoch. */
     public void verifyControlEpochForAdmission(Long epoch) {
         admissionFences.verifyEpoch(epoch);

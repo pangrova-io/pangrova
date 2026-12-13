@@ -33,6 +33,9 @@ public final class WorkerAdmissionFences {
 
     public CurrentOwner currentOwner() { return current; }
 
+    /** Positive original Coordinator handshake; a local process ID alone is not registration. */
+    public boolean hasObservedControlEpoch() { return control.currentEpoch().isPresent(); }
+
     /** Borrowed check against the live admission state. Only the task manager can advance or retire it. */
     public final class CurrentOwner {
         private CurrentOwner() {}

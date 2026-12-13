@@ -48,6 +48,13 @@ existing Worker transport certificate on the private Coordinator stage channel.
 The channel still uses the dedicated stage CA and the original stage peer
 credential. This does not enable a Lance role or change other stage clients.
 
+The packaged read-only planning role is opt-in. Supply all four paths:
+`--lance-planner-trust-key`, `--lance-planner-release`,
+`--lance-planner-coordinator-artifact`, and `--lance-planner-coordinator-leaf`.
+The release must contain only the independent Lance recorded-planning proof;
+the leaf file pins the Coordinator's existing client certificate. These flags
+do not enable physical rewrites or final publication.
+
 The optional JVM compaction stage is installed only for an explicitly qualified
 Worker deployment. The stage service has an independently provisioned credential
 and an explicit trust root; neither the normal cluster HTTP credential nor

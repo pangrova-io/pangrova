@@ -42,13 +42,15 @@ public final class PangrovaWorkerMain {
             WorkerBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionConfig(config);
             var ossRead = OssDatasetReleaseDeployment.load(args);
+            var lancePlanner = LancePlanningReleaseDeployment.load(args);
             WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
             try {
                 installConfiguredRoles(pangrovaConfig, bootstrap, java.util.Optional.empty(),
                         java.util.Optional.empty(), java.util.Optional.empty(), java.util.Optional.empty(),
                         TrustedOfficialIndexWorkerRelease.unavailable(), ossRead.paimonLogical(),
                         java.util.Optional.empty(),
-                        new QualifiedLanceCatalogRoles(ossRead.lanceSelected(), java.util.Optional.empty()));
+                        new QualifiedLanceCatalogRoles(ossRead.lanceSelected(),
+                                lancePlanner.map(deployment -> deployment.bind(bootstrap))));
                 Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdownForProcessExit, "worker-shutdown"));
                 bootstrap.start();
             } catch (RuntimeException | Error failure) {
