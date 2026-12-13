@@ -16,7 +16,7 @@ The private scalar index publication API admits BTree. The connector records the
 | Component | Pinned version | Evidence |
 |---|---:|---|
 | Rust Lance SDK | 15.0.0 | `pangrova-worker-native/lance-ffi/Cargo.toml` (official registry cohort) |
-| Lance C ABI | 41 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
+| Lance C ABI | 42 | `pangrova-worker-native/lance-ffi/include/lance_c_ffi.h` |
 | Arrow Rust crates | 59.3.3 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Object Store Rust crate | 0.14.2 | `pangrova-worker-native/lance-ffi/Cargo.toml` |
 | Java Lance SDK used by Paimon's independent Lance reader | 0.39 | Paimon connector dependency; not the managed writer |
@@ -24,7 +24,7 @@ The private scalar index publication API admits BTree. The connector records the
 ### Production SDK and retired paths
 
 The production Lance C FFI archive is built from the official Lance 15 cohort and
-declares C ABI 41, including the internal selected-partition cursor and original
+declares C ABI 42, including the internal selected-partition cursor and original
 managed S3 member reader. These use the same official SDK and Worker-owned exact
 read lease; they do not expand public READ or materialization qualification. `build-lance-ffi.sh` seals the archive and re-verifies
 the archive, header and canonical protocol inputs; the provenance gate rejects
@@ -32,7 +32,7 @@ an archive whose exported symbols differ from the header. The private mutation a
 and the durable catalog publication lifecycle before public use.
 
 The linked C++ qualification probe reads original row positions from historical
-datasets and exercises ordinary compaction through ABI 41. It replans the
+datasets and exercises ordinary compaction through ABI 42. It replans the
 three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
@@ -51,6 +51,13 @@ The Worker checks the original catalog revision, tenant and storage provider
 before opening an initialization receipt. A route mismatch rejects the
 operation. The Worker reports the command and error class without passing
 SDK diagnostics or storage credentials to the Coordinator.
+
+The Worker passes the original publication deadline through the C ABI.
+Both the replay fence and the new generation fence use the remaining time.
+On expiry the writer closes and joins its background work. Cleanup can
+outlast the deadline. The caller receives no successful receipt in that
+case. When the SDK opens an individual generation, it uses the same
+Worker-supplied storage settings as the admitted base.
 
 The Lance 15.0.0 MemWAL qualification checks compaction of a frozen shard
 prefix with the SDK's merge insert operation. The base rows and compacted
@@ -240,7 +247,7 @@ after deleting every row, and appends with retained inline deletions. Each
 new row receives an ID above the previous allocation boundary. Earlier IDs
 stay reserved even after the last fragment disappears. A whole-table
 replacement allocates fresh fields and rows. Its first append preserves the
-replacement IDs. C ABI 41 passes the original operation to the finalizer so
+replacement IDs. C ABI 42 passes the original operation to the finalizer so
 an append sidecar cannot be used to replace a dataset.
 
 The same Java JNI cohort has an upstream OSS provider with explicit endpoint,

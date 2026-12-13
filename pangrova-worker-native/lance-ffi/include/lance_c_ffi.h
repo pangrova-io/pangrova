@@ -146,7 +146,7 @@ int32_t lance_ffi_blob_stage_retire(LanceCBlobStage* stage);
 void lance_ffi_blob_stage_close(LanceCBlobStage* stage);
 
 /** ABI implemented by the pinned Rust crate and required by Native. */
-#define PANGROVA_LANCE_C_FFI_ABI_VERSION 41u
+#define PANGROVA_LANCE_C_FFI_ABI_VERSION 42u
 #define PANGROVA_LANCE_C_FFI_MAX_BLOB_FACTS 4096u
 #define PANGROVA_LANCE_C_FFI_MAX_BATCH_ROWS 1048576u
 
@@ -175,6 +175,7 @@ typedef struct LanceCRealtimeEventOptions {
   int64_t last_offset_exclusive;
   uint64_t retained_shard_version;
   uint64_t retained_writer_epoch;
+  uint64_t deadline_epoch_ms;
 } LanceCRealtimeEventOptions;
 typedef struct LanceCRealtimeEventReceipt {
   uint64_t base_version;

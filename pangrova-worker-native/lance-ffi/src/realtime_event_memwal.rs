@@ -103,6 +103,7 @@ pub(crate) async fn publish_events<F, Fut>(
     expected: RecordBatch,
     extent: OriginalFragmentExtent,
     memory_bytes: usize,
+    deadline_epoch_ms: u64,
     mut reopen: F,
 ) -> Result<EventPublication>
 where
@@ -133,6 +134,7 @@ where
         .with_max_unflushed_memtable_bytes(memory_bytes)
         .with_max_wal_buffer_size(memory_bytes)
         .with_max_wal_flush_interval(Duration::from_millis(10));
+    remaining(deadline_epoch_ms)?;
     let writer = dataset.mem_wal_writer(shard, config).await?;
     let lookup = EventLookup {
         original: dataset, base_path, shard, dir_id: &details.dir_id,
@@ -148,7 +150,7 @@ where
         }
         // A recovered WAL row is not independently visible until its exact
         // frozen generation has joined the official shard manifest.
-        writer.force_freeze_active().await?.wait().await?;
+        wait_for_freeze(deadline_epoch_ms, writer.force_freeze_active().await?.wait()).await?;
         let before = lookup.observe(reopen().await?).await?;
         let mut additions = expected_keys.iter()
             .filter_map(|(key, row)| (!before.found.contains(*key)).then_some(*row as u32))
@@ -160,8 +162,9 @@ where
                 .map(|column| take(column.as_ref(), &indices, None))
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let new_events = RecordBatch::try_new(expected.schema(), columns)?;
+            remaining(deadline_epoch_ms)?;
             writer.put(vec![new_events]).await?;
-            writer.force_freeze_active().await?.wait().await?;
+            wait_for_freeze(deadline_epoch_ms, writer.force_freeze_active().await?.wait()).await?;
         }
         writer.check_fenced().await?;
         let after = lookup.observe(reopen().await?).await?;
@@ -184,6 +187,17 @@ where
         (Ok(receipt), Ok(())) => Ok(receipt),
         (Err(error), _) | (Ok(_), Err(error)) => Err(error),
     }
+}
+
+fn remaining(deadline_epoch_ms: u64) -> Result<Duration> {
+    crate::managed_reference::remaining_commit_time(deadline_epoch_ms).map_err(Error::invalid_input)
+}
+
+// Only the observer of the SDK durability fence is cancellable. On expiry the
+// caller still owns the writer and joins close(), which stops SDK flush retries.
+async fn wait_for_freeze(deadline_epoch_ms: u64, fence: impl Future<Output = Result<()>>) -> Result<()> {
+    tokio::time::timeout(remaining(deadline_epoch_ms)?, fence).await
+        .map_err(|_| invalid("MemWAL durability fence exceeded the publication deadline"))?
 }
 
 fn require_table(dataset: &Dataset, batch: &RecordBatch) -> Result<()> {
@@ -295,7 +309,7 @@ async fn event_store_incarnation(dataset: &Dataset) -> Result<String> {
 /// observation independently reopens that same original accepted manifest.
 pub(crate) async fn publish_admitted_events(storage: &StorageContext,
     reference: &AcceptedSourceSnapshotRef, original_dir: &str, shard: Uuid,
-    expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize)
+    expected: RecordBatch, extent: OriginalFragmentExtent, memory_bytes: usize, deadline_epoch_ms: u64)
         -> std::result::Result<EventPublication, String> {
     let dataset = modern_managed::open_for_uncommitted_write(storage, reference).await?;
     if event_store_incarnation(&dataset).await.map_err(|error| error.to_string())? != original_dir {
@@ -305,7 +319,7 @@ pub(crate) async fn publish_admitted_events(storage: &StorageContext,
     // the accepted-manifest opener, not a mutable listing or new warehouse.
     let (_, base) = LanceStore::from_uri_and_params(Arc::new(ObjectStoreRegistry::default()),
         &reference.dataset_uri, &storage.static_params()).await.map_err(|error| error.to_string())?;
-    publish_events(&dataset, &base, shard, expected, extent, memory_bytes, || async {
+    publish_events(&dataset, &base, shard, expected, extent, memory_bytes, deadline_epoch_ms, || async {
         modern_managed::open_for_uncommitted_write(storage, reference).await.map(Arc::new)
             .map_err(|error| Error::invalid_input(error))
     }).await.map_err(|error| error.to_string())
@@ -747,6 +761,23 @@ mod tests {
     use arrow_schema::Field;
     use lance::dataset::WriteParams;
 
+    fn deadline(after_ms: u64) -> u64 {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 + after_ms
+    }
+
+    #[test]
+    fn publication_expiry_stops_waiting_for_a_retrying_flush() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            assert!(wait_for_freeze(0, std::future::ready(Ok(()))).await.is_err());
+            assert!(wait_for_freeze(deadline(30), std::future::pending()).await.is_err());
+            let error = wait_for_freeze(deadline(120_000),
+                std::future::ready(Err(invalid("fenced writer")))).await.unwrap_err();
+            assert!(error.to_string().contains("fenced writer"));
+        });
+    }
+
     fn typed_image(amount: i64) -> Vec<u8> {
         let schema = Arc::new(Schema::new(vec![Field::new("amount", DataType::Int64, false)]));
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![amount]))])
@@ -826,14 +857,14 @@ mod tests {
             assert_eq!(shard.to_string(), "967294a1-93b9-801f-81ae-1dbb76d29447");
             let root = Path::from_filesystem_path(&directory).unwrap();
             let extent = OriginalFragmentExtent { rows: 2, first_offset: 10, last_offset_exclusive: 11 };
-            let first = publish_events(&dataset, &root, shard, events.clone(), extent, 4 << 20, || {
+            let first = publish_events(&dataset, &root, shard, events.clone(), extent, 4 << 20, deadline(120_000), || {
                 let uri = uri.clone();
                 async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
             })
                 .await.unwrap();
             assert_eq!((first.matched_rows, first.inserted_rows), (2, 2));
             let reopened = Dataset::open(&uri).await.unwrap();
-            let replay = publish_events(&reopened, &root, shard, events.clone(), extent, 4 << 20,
+            let replay = publish_events(&reopened, &root, shard, events.clone(), extent, 4 << 20, deadline(120_000),
                 || {
                     let uri = uri.clone();
                     async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
@@ -855,7 +886,7 @@ mod tests {
             let later_event = RecordBatch::try_new(schema.clone(), fields).unwrap();
             let later = publish_events(&reopened, &root, shard, later_event.clone(),
                 OriginalFragmentExtent { rows: 1, first_offset: 11, last_offset_exclusive: 12 },
-                4 << 20, || {
+                4 << 20, deadline(120_000), || {
                     let uri = uri.clone();
                     async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
                 }).await.unwrap();
@@ -927,7 +958,7 @@ mod tests {
             let after = EventLookup { original: merged.as_ref(), ..current };
             let visible = after.observe(merged.clone()).await.unwrap();
             assert_eq!(visible.found, current_observation.found);
-            let replay = publish_events(&merged, &root, shard, events.clone(), extent, 4 << 20, || {
+            let replay = publish_events(&merged, &root, shard, events.clone(), extent, 4 << 20, deadline(120_000), || {
                 let uri = uri.clone();
                 async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
             }).await.unwrap();
@@ -990,7 +1021,7 @@ mod tests {
             let root = Path::from_filesystem_path(&directory).unwrap();
             let shard = source_shard("fixture", "fixture-group-source", "orders", 0);
             let extent = OriginalFragmentExtent { rows, first_offset: start, last_offset_exclusive: end };
-            let first = publish_events(&dataset, &root, shard, expected.clone(), extent, 4 << 20, || {
+            let first = publish_events(&dataset, &root, shard, expected.clone(), extent, 4 << 20, deadline(120_000), || {
                 let uri = uri.clone();
                 async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
             }).await.unwrap();
@@ -1005,7 +1036,7 @@ mod tests {
             let later_event = RecordBatch::try_new(schema, later_fields).unwrap();
             let later = publish_events(&dataset, &root, shard, later_event,
                 OriginalFragmentExtent { rows: 1, first_offset: end, last_offset_exclusive: end + 1 },
-                4 << 20, || {
+                4 << 20, deadline(120_000), || {
                     let uri = uri.clone();
                     async move { Ok(Arc::new(Dataset::open(&uri).await?)) }
                 }).await.unwrap();

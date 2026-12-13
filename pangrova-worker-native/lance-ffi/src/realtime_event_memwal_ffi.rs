@@ -31,6 +31,7 @@ pub struct LanceCRealtimeEventOptions {
     last_offset_exclusive: i64,
     retained_shard_version: u64,
     retained_writer_epoch: u64,
+    deadline_epoch_ms: u64,
 }
 
 #[repr(C)]
@@ -103,6 +104,7 @@ pub unsafe extern "C" fn lance_ffi_realtime_events_publish(storage: *const Lance
     output: *mut LanceCRealtimeEventReceipt) -> i32 {
     ffi(-1, || {
         let options = unsafe { options.as_ref() }.ok_or("Missing original event publication options")?;
+        managed_reference::remaining_commit_time(options.deadline_epoch_ms)?;
         let memory_bytes = usize::try_from(options.native_memory_bytes).map_err(|error| error.to_string())?;
         if output.is_null() || ipc.is_null() || ipc_len == 0 || ipc_len > memory_bytes
             || memory_bytes == 0 || memory_bytes > MAX_EVENT_BYTES {
@@ -129,11 +131,12 @@ pub unsafe extern "C" fn lance_ffi_realtime_events_publish(storage: *const Lance
         let shard = Uuid::from_bytes(options.shard);
         let facts = match (options.retained_shard_version, options.retained_writer_epoch) {
             (0, 0) => runtime()?.block_on(publish_admitted_events(&context, &accepted, &directory,
-                shard, batch, extent, memory_bytes))?,
+                shard, batch, extent, memory_bytes, options.deadline_epoch_ms))?,
             (version, epoch) if version > 0 && epoch > 0 => runtime()?.block_on(observe_admitted_event_version(
                 &context, &accepted, &directory, shard, batch, extent, memory_bytes, version, epoch))?,
             _ => return Err("Retained event observation requires both original shard version and epoch".into()),
         };
+        managed_reference::remaining_commit_time(options.deadline_epoch_ms)?;
         let receipt = LanceCRealtimeEventReceipt {
             base_version: facts.base_version,
             shard_version: facts.shard_version,

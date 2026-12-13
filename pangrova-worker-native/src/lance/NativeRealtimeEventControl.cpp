@@ -427,6 +427,7 @@ pb::RuntimeCommandResponse NativeRealtimeEventControl::publish(
     options.last_offset_exclusive = fragment.last_offset_exclusive();
     options.retained_shard_version = request.retained_shard_version();
     options.retained_writer_epoch = request.retained_writer_epoch();
+    options.deadline_epoch_ms = request.deadline_epoch_ms();
     LanceCRealtimeEventReceipt actual{};
     requireSdk(lance_ffi_realtime_events_publish(storage.get(), &options,
         reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size(), &actual));
