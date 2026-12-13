@@ -5,8 +5,12 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.time.Instant;
 import java.util.HexFormat;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -57,6 +61,26 @@ class LanceCompactionFinalJoinTest {
                 PRODUCER.identity())).hasMessageContaining("Worker incarnation");
         assertThatThrownBy(() -> producer.verifyOriginal(ISSUED, lease, IDENTITY, OBSERVER.workerId(),
                 OBSERVER.identity())).hasMessageContaining("original invocation or grant");
+    }
+
+    @Test
+    void boundedReplyPreservesOriginalProducerAndObserverDigests() throws IOException {
+        var producer = joined(MANIFEST, 42);
+        assertThat(decode(producer, LanceCompactionFinalWorkerLease.Role.PRODUCER)).isEqualTo(producer);
+        assertThatThrownBy(() -> decode(producer, LanceCompactionFinalWorkerLease.Role.OBSERVER))
+                .isInstanceOf(IOException.class).hasMessageContaining("Unexpected role");
+        var observed = new LanceCompactionVerifiedClosure.Observed(2, 4, 1, INTENT, REQUEST, INTENT, REQUEST,
+                List.of(), List.of(new CatalogObjectMembership.Required(ROOT + "/data/part.lance", 4)));
+        var observer = new LanceCompactionFinalJoin(INVOCATION, REQUEST, OBSERVER, producer.reads(),
+                new LanceCompactionFinalJoin.Observation(observed));
+        assertThat(decode(observer, LanceCompactionFinalWorkerLease.Role.OBSERVER)).isEqualTo(observer);
+    }
+
+    private static LanceCompactionFinalJoin decode(LanceCompactionFinalJoin join,
+            LanceCompactionFinalWorkerLease.Role role) throws IOException {
+        var output = new ByteArrayOutputStream();
+        LanceCompactionFinalReply.encode(join).writeTo(output);
+        return LanceCompactionFinalReply.decode(new ByteArrayInputStream(output.toByteArray()), role);
     }
 
     private static LanceCompactionFinalJoin joined(String manifest, long bytes) {

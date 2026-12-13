@@ -1,0 +1,48 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.util.Objects;
+
+/** Bounded role-specific wire reply; decoding grants neither Worker nor publication authority. */
+@Internal
+public record LanceCompactionFinalReply(int version, String invocationId, String requestSha256,
+        LanceCompactionFinalWorkerLease.Target worker, LanceCompactionFinalJoin.PhysicalReads reads,
+        LanceCompactionFinalJoin.Frozen frozen, LanceCompactionVerifiedClosure.Observed observed) {
+    private static final int VERSION = 1;
+
+    public LanceCompactionFinalReply {
+        if (version != VERSION || (frozen == null) == (observed == null)) {
+            throw new IllegalArgumentException("Expected one outcome in a supported Lance finalization reply");
+        }
+    }
+
+    /** Encodes one role-specific outcome without serializing class names. */
+    public static CompactionStageFrames.Frame encode(LanceCompactionFinalJoin join) throws IOException {
+        var frozen = join.outcome() instanceof LanceCompactionFinalJoin.Frozen value ? value : null;
+        var observed = join.outcome() instanceof LanceCompactionFinalJoin.Observation value ? value.observed() : null;
+        return CompactionStageFrames.encode(new LanceCompactionFinalReply(VERSION, join.invocationId(),
+                join.requestSha256(), join.worker(), join.reads(), frozen, observed),
+                CompactionStageFrames.MAX_REPLY_BYTES);
+    }
+
+    /** Reads a bounded reply for the role already assigned by the caller. */
+    public static LanceCompactionFinalJoin decode(InputStream input, Role expected) throws IOException {
+        Objects.requireNonNull(expected);
+        var reply = CompactionStageFrames.read(input, CompactionStageFrames.MAX_REPLY_BYTES,
+                LanceCompactionFinalReply.class);
+        if (reply == null || (reply.frozen() != null) != (expected == Role.PRODUCER)) {
+            throw new IOException("Unexpected role in Lance finalization reply");
+        }
+        try {
+            return new LanceCompactionFinalJoin(reply.invocationId(), reply.requestSha256(), reply.worker(),
+                    reply.reads(), reply.frozen() != null ? reply.frozen()
+                            : new LanceCompactionFinalJoin.Observation(reply.observed()));
+        } catch (IllegalArgumentException | NullPointerException failure) {
+            throw new IOException("Invalid original Lance finalization reply", failure);
+        }
+    }
+}
