@@ -29,6 +29,7 @@ import org.pangrova.parser.api.ast.Identifier;
 import org.pangrova.parser.api.ast.InsertStatement;
 import org.pangrova.parser.api.ast.Literal;
 import org.pangrova.parser.api.ast.Statement;
+import org.pangrova.parser.syntax.AntlrSqlParser;
 import org.pangrova.parser.api.ast.TableRef;
 import org.pangrova.parser.api.ast.expression.ArrayConstructor;
 import org.pangrova.parser.api.ast.expression.FunctionCall;
@@ -140,6 +141,44 @@ class PlanExecutionFactoryInsertTest {
         assertThat(fixture.metadata.beginOverwriteCount).isZero();
         assertThat(fixture.dispatched).containsExactly(statement);
         assertThat(fixture.tracker.hasWriteContext("insert-query")).isFalse();
+    }
+
+    @Test
+    void ordinaryComputedWritesDoNotClaimManagedFileOwnership() {
+        var parser = new AntlrSqlParser();
+        for (String sql : List.of(
+                "INSERT INTO test.analytics.events (asset) SELECT asset FROM test.analytics.source",
+                "UPDATE test.analytics.events SET asset = asset",
+                "MERGE INTO test.analytics.events t USING test.analytics.source s ON t.id = s.id "
+                        + "WHEN MATCHED THEN UPDATE SET asset = s.asset",
+                "MERGE INTO test.analytics.events t USING test.analytics.source s ON t.id = s.id "
+                        + "WHEN NOT MATCHED THEN INSERT (asset) VALUES (s.asset)")) {
+            var fixture = new Fixture();
+            fixture.metadata.properties = Map.of("pangrova.file.storage.asset", "MANAGED");
+            var statement = parser.parse(sql);
+            assertThatThrownBy(() -> fixture.execute(statement))
+                    .isInstanceOf(org.pangrova.common.exception.ValidationException.class)
+                    .hasMessageContaining("FILE MANAGED column 'asset'");
+            assertThat(fixture.dispatched).isEmpty();
+            assertThat(fixture.events).isEmpty();
+        }
+    }
+
+    @Test
+    void ordinaryDmlCanLeaveManagedColumnsUntouchedOrSetLiteralNull() {
+        var parser = new AntlrSqlParser();
+        for (String sql : List.of(
+                "INSERT INTO test.analytics.events (id) SELECT id FROM test.analytics.source",
+                "UPDATE test.analytics.events SET asset = NULL",
+                "UPDATE test.analytics.events SET id = id",
+                "MERGE INTO test.analytics.events t USING test.analytics.source s ON t.id = s.id "
+                        + "WHEN NOT MATCHED THEN INSERT (asset) VALUES (NULL)")) {
+            var fixture = new Fixture();
+            fixture.metadata.properties = Map.of("pangrova.file.storage.asset", "MANAGED");
+            var statement = parser.parse(sql);
+            fixture.execute(statement);
+            assertThat(fixture.dispatched).containsExactly(statement);
+        }
     }
 
     @Test
@@ -260,6 +299,7 @@ class PlanExecutionFactoryInsertTest {
         int beginInsertCount;
         int beginOverwriteCount;
         Map<String, String> staticPartition = Map.of();
+        Map<String, String> properties = Map.of();
 
         InsertMetadata(List<String> events) { this.events = events; }
         @Override public List<String> listSchemaNames(ConnectorSession session) { return List.of("analytics"); }
@@ -290,7 +330,7 @@ class PlanExecutionFactoryInsertTest {
                     new ConnectorTableMetadata.Column("amount", PangrovaType.DECIMAL),
                     new ConnectorTableMetadata.Column("created_at", PangrovaType.TIMESTAMP),
                     new ConnectorTableMetadata.Column("embedding", PangrovaType.VECTOR),
-                    new ConnectorTableMetadata.Column("asset", PangrovaType.STRUCT)), Map.of());
+                    new ConnectorTableMetadata.Column("asset", PangrovaType.STRUCT)), properties);
         }
         @Override public Map<String, ColumnHandle> getColumnHandles(
                 ConnectorSession session, ConnectorTableHandle handle) {

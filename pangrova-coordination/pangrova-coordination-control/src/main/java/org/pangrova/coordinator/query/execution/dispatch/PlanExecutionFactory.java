@@ -193,6 +193,8 @@ public final class PlanExecutionFactory implements StatementExecutionFactory<Sta
             } else {
                 ManagedFileWriteGuard.requireSupported(table, columns, rows);
             }
+        } else {
+            ManagedFileWriteGuard.requireComputedWritesSupported(table, statement);
         }
         GeneratedColumnWriteGuard.requireNativeMaterializationPlan(
                 table, connectorSession, ref, statement.getClass().getSimpleName(),
