@@ -192,8 +192,14 @@ final class QueryBootstrap {
         return new LanceRecordedCompactionDeployment.Runtime(
                 java.util.Objects.requireNonNull(inventory), stateJournal, queryDispatcher.taskDispatcher(),
                 queryDispatcher.workerSelector(), workerManager::getActiveWorkers, coordinationService::getCurrentEpoch,
-                request -> coordinationService.requireExecutionAnchor(request.run().runId().toString()),
-                java.util.Objects.requireNonNull(grants));
+                request -> {
+                    var execution = request.run().runId().toString();
+                    var owner = coordinationService.requireExecutionAnchor(execution);
+                    if (!coordinationService.validateDurableExecutionToken(execution, owner.fencingToken())) {
+                        throw new IllegalStateException("The original Lance compaction execution is no longer owned");
+                    }
+                    return owner;
+                }, java.util.Objects.requireNonNull(grants));
     }
 
     /** Route exact old maintenance anchors before HA can classify them as ordinary SQL. */

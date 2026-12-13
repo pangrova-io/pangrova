@@ -174,7 +174,7 @@ class TrustedDatasetReleaseBootstrapTest {
             throws Exception {
         var release = new TrustedReleaseEvidence.Release("f".repeat(40), "lance-fixture",
                 "linux-x86_64", "9", "1");
-        var fixture = new EvidenceFixture(root, release);
+        var fixture = new EvidenceFixture(root, release, packageCoordinator(root));
         var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
         var proofs = new ArrayList<Map<String, Object>>();
         var peers = new ArrayList<LanceCoordinatorRoleEvidence.Peer>();
@@ -204,12 +204,133 @@ class TrustedDatasetReleaseBootstrapTest {
         var preflight = LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers);
         assertThat(preflight.planning().workers()).hasSize(1);
         assertThat(preflight.finalization().workers()).hasSize(2);
+        var enrollment = root.resolve("lance-enrollment.json");
+        Files.write(enrollment, mapper.writeValueAsBytes(Map.of("version", 1, "peers", peers)));
+        assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 0))
+                .contains("VERIFIED_LANCE_DEPLOYMENT");
         assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.worker, peers))
                 .isInstanceOf(java.security.GeneralSecurityException.class);
         proofs.remove(2);
         Files.write(manifest, mapper.writeValueAsBytes(values));
         assertThatThrownBy(() -> LanceCoordinatorRoleEvidence.load(key, manifest, fixture.coordinator, peers))
                 .hasMessageContaining("Missing independent Lance planning, producer or observer evidence");
+        assertThat(runLancePackage(root, fixture.coordinator, key, manifest, enrollment, 1))
+                .contains("Missing independent Lance planning, producer or observer evidence")
+                .doesNotContain("VERIFIED_LANCE_DEPLOYMENT");
+    }
+
+    private static Path packageCoordinator(Path root) throws Exception {
+        var jar = root.resolve("coordinator.jar");
+        var main = PangrovaCoordinatorMain.class;
+        String entry = main.getName().replace('.', '/') + ".class";
+        try (var output = new java.util.jar.JarOutputStream(Files.newOutputStream(jar));
+                var source = main.getClassLoader().getResourceAsStream(entry)) {
+            if (source == null) throw new java.io.IOException("Missing Coordinator entrypoint");
+            output.putNextEntry(new java.util.jar.JarEntry(entry));
+            source.transferTo(output);
+            output.closeEntry();
+            String spi = "META-INF/services/" + CoordinatorCompactionDeploymentFactory.class.getName();
+            output.putNextEntry(new java.util.jar.JarEntry(spi));
+            output.write((PackagedLanceProvider.class.getName() + "\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            output.closeEntry();
+        }
+        return jar;
+    }
+
+    private static String runLancePackage(Path root, Path jar, Path key, Path release, Path enrollment,
+            int expectedExit) throws Exception {
+        var log = root.resolve("lance-packaged-start.log");
+        var command = Path.of(System.getProperty("java.home"), "bin", "java").toString();
+        var process = new ProcessBuilder(command, "-cp",
+                jar + java.io.File.pathSeparator + System.getProperty("java.class.path"),
+                PackagedLanceProbe.class.getName(), key.toString(), release.toString(), enrollment.toString())
+                .redirectErrorStream(true).redirectOutput(log.toFile()).start();
+        try {
+            assertThat(process.waitFor(30, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+            var output = Files.readString(log);
+            assertThat(process.exitValue()).as(output).isEqualTo(expectedExit);
+            return output;
+        } finally {
+            if (process.isAlive()) process.destroyForcibly();
+        }
+    }
+
+    /** Child JVM verifies the actual standard configured launcher without opening runtime resources. */
+    public static final class PackagedLanceProbe {
+        private PackagedLanceProbe() {}
+
+        /** Uses the test provider declared in the packaged Coordinator service descriptor. */
+        public static void main(String[] args) {
+            var configuration = PangrovaConfiguration.fromYaml(Map.of(
+                    "coordinator.compaction.deployment-provider", "lance-test-packaged",
+                    "coordinator.compaction.deployment.properties.key", args[0],
+                    "coordinator.compaction.deployment.properties.release", args[1],
+                    "coordinator.compaction.deployment.properties.peers", args[2]));
+            var config = PangrovaCoordinatorMain.buildBootstrapConfig(configuration);
+            PangrovaCoordinatorMain.configuredBootstrap(configuration, config);
+        }
+    }
+
+    /** Test-only launcher: verify artifacts and obtain typed Launch; never start a transport or a Worker. */
+    public static final class PackagedLanceProvider implements CoordinatorCompactionDeploymentFactory {
+        @Override public String providerId() { return "lance-test-packaged"; }
+        @Override public int apiVersion() { return API_VERSION; }
+
+        @Override public CoordinatorCompactionDeployment prepare(Map<String, String> properties,
+                IndependentPeerCredentialPolicy credentials) {
+            throw new AssertionError("Packaged launch lost its late Startup");
+        }
+
+        @Override public Launch prepareLaunch(Map<String, String> properties,
+                IndependentPeerCredentialPolicy credentials) {
+            try {
+                var startup = verifiedFixtureStartup(properties);
+                var base = new CoordinatorCompactionDeployment(target -> Optional.empty(),
+                        (worker, security, work) -> Optional.empty(), 1, java.time.Duration.ofSeconds(15),
+                        roles -> { throw new AssertionError("Preflight opened a transport"); });
+                System.out.println("VERIFIED_LANCE_DEPLOYMENT");
+                return new Launch(base, Optional.of(startup));
+            } catch (Exception failure) {
+                throw new IllegalStateException("Cannot verify packaged Lance provider", failure);
+            }
+        }
+
+        private static LanceRecordedCompactionDeployment.Startup verifiedFixtureStartup(Map<String, String> props)
+                throws Exception {
+            var declaration = new org.pangrova.connector.api.metadata.SourceCatalogDeclaration(
+                    new org.pangrova.connector.api.metadata.SourceCatalogDeployment("lance", "fixture", 1),
+                    "lance", Map.of("warehouse", "s3://fixture"), Set.of("fixture"));
+            var binding = org.pangrova.protocol.v2.CatalogExecutionBinding.newBuilder().setCatalogName("lance")
+                    .setCatalogIncarnationId("fixture").setCatalogRevision(1).setConnectorProvider("lance")
+                    .setConfigurationFingerprint(
+                            org.pangrova.protocol.catalog.CatalogDeploymentFingerprint.checksum(declaration)).build();
+            var authority = org.pangrova.connector.api.metadata.ManagedSourceCatalog.class;
+            var owner = authority.cast(java.lang.reflect.Proxy.newProxyInstance(authority.getClassLoader(),
+                    new Class<?>[]{authority}, (proxy, method, args) -> { throw new AssertionError(method); }));
+            var profile = new org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4,
+                    4096, 0, 4, 1024, 1024, 4, 64, 4096, 0);
+            var catalog = new LanceRecordedCompactionDeployment.Catalog(binding, "fixture", declaration, owner,
+                    Map.of("warehouse", "s3://fixture"), profile);
+            var budget = new org.pangrova.connector.api.compaction.CompactionPlan.Budget(
+                    4, 65536, 8, 4096, 4096, 4, 4096);
+            var limits = new org.pangrova.coordinator.query.statement.WorkerCompactionRunHost.Limits(budget,
+                    java.time.Duration.ofSeconds(10), 1, 1, java.time.Duration.ofSeconds(5),
+                    java.time.Duration.ofMillis(50));
+            var stage = new LanceRecordedCompactionDeployment.StageAdmission(limits,
+                    (worker, security, work) -> Optional.empty());
+            var transport = new LanceRecordedCompactionDeployment.PrivateTransport(
+                    null, null, java.time.Clock.systemUTC(), java.time.Duration.ofSeconds(2), null, null, null);
+            var inventory = new org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess() {
+                @Override public <T> Optional<org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease<T>>
+                        acquireService(String provider, Class<T> service) {
+                    throw new AssertionError("Preflight borrowed a connector");
+                }
+            };
+            return LanceRecordedCompactionDeployment.verifiedStartupFromFiles(Path.of(props.get("key")),
+                    Path.of(props.get("release")), Path.of(props.get("peers")), List.of(catalog), inventory,
+                    request -> { throw new AssertionError("Preflight requested a grant"); }, transport, stage);
+        }
     }
 
     private static final class EvidenceFixture {
@@ -223,9 +344,14 @@ class TrustedDatasetReleaseBootstrapTest {
         private final TrustedReleaseEvidence.Artifacts identities;
 
         private EvidenceFixture(Path directory, TrustedReleaseEvidence.Release release) throws Exception {
+            this(directory, release, Files.writeString(directory.resolve("coordinator"), "fixture coordinator role"));
+        }
+
+        private EvidenceFixture(Path directory, TrustedReleaseEvidence.Release release, Path coordinatorArtifact)
+                throws Exception {
             this.directory = directory;
             this.release = release;
-            coordinator = Files.writeString(directory.resolve("coordinator"), "fixture coordinator role");
+            coordinator = coordinatorArtifact;
             worker = Files.writeString(directory.resolve("worker"), "fixture worker role");
             nativeArtifact = Files.writeString(directory.resolve("native"), "fixture native bytes");
             inventory = Files.writeString(directory.resolve("inventory"), "fixture registered inventory");
