@@ -79,7 +79,8 @@ public final class WorkerCompactionRuntimeBootstrap {
             var resources = selected.stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
                             settings.fileLimit(), settings.spoolLimit(), config)).toList();
             planner.ifPresent(binding -> binding.install(bootstrap, stageControl, settings.concurrent()));
-            finalization.ifPresent(role -> role.install(bootstrap, stageControl, settings.concurrent()));
+            finalization.ifPresent(role -> role.install(bootstrap, stageControl, catalogs, accessors,
+                    settings.concurrent()));
             // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
             bootstrap.installCompactionResources(resources, settings.concurrent(), settings.queue(),
                     closeDeployment, () -> accessors);

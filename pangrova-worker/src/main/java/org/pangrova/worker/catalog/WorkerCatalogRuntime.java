@@ -576,6 +576,53 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 memory, arbitrator, workerId, tasks, resolver);
     }
 
+    /** Resolves the exact current local catalog and provider for an explicitly qualified finalization role. */
+    @Internal
+    public LanceFinalizationTaskClient.LocalCatalog lanceFinalizationLocalCatalog(
+            java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration, String,
+                    org.pangrova.connector.api.metadata.ManagedSourceCatalog> authorities,
+            org.pangrova.worker.file.ObjectStoreAccessorFactory accessors) {
+        java.util.Objects.requireNonNull(authorities);
+        java.util.Objects.requireNonNull(accessors);
+        return (certificate, expected) -> {
+            var request = expected.request();
+            java.util.function.Consumer<org.pangrova.connector.api.metadata.SourceCatalogDeclaration> verify = raw -> {
+                if (!request.matchesDeployment(raw)) {
+                    throw new IllegalStateException("Original Lance Worker catalog declaration changed");
+                }
+            };
+            long deadline = expected.role().assignment().deadlineEpochMs();
+            Runnable current = () -> {
+                if (System.currentTimeMillis() >= deadline) {
+                    throw new IllegalStateException("Original Lance Worker role expired");
+                }
+                verify.accept(catalogs.inspectDeclaration(request.catalog(), request.tenant()));
+            };
+            current.run();
+            try (var lease = catalogs.acquirePrivateDeclaration(request.catalog(), request.tenant(), verify)) {
+                var exposed = lease.declaration();
+                var authority = authorities.apply(exposed.declaration(), request.tenant());
+                if (!(authority instanceof org.pangrova.protocol.catalog.LanceCompactionAuthority.Provider)) {
+                    throw new IllegalStateException("Original Lance Worker catalog authority is unavailable");
+                }
+                var state = authority.load(request.key()).orElseThrow(
+                        () -> new IllegalStateException("Original Lance Worker source is unavailable"));
+                var source = authority.snapshot(state);
+                expected.bind(source);
+                var storage = NativeStorageScopeResolver.create(request.catalog(), request.tenant(),
+                        exposed.resolved());
+                var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.encode(
+                        source.reference(), request.catalog());
+                NativeStorageScopeResolver.requireLocation(storage, source.reference().datasetUri());
+                var location = WorkerStorageRevisionScope.sourceLocation(source.reference().datasetUri(),
+                        accepted.getExactRevisionScopeSha256(), storage);
+                var accessor = accessors.accessor(location.profile());
+                current.run();
+                return new LanceFinalizationTaskClient.OriginalSource(source, accessor, location, current);
+            }
+        };
+    }
+
     public int cachedCatalogRevisionCount() {
         return catalogs.size();
     }

@@ -7,6 +7,8 @@ import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment;
 import org.pangrova.worker.catalog.CompactionStageChannel;
 import org.pangrova.worker.catalog.LanceFinalizationTaskClient;
+import org.pangrova.worker.catalog.WorkerCatalogRuntime;
+import org.pangrova.worker.file.ObjectStoreAccessorFactory;
 
 import java.util.Objects;
 import java.util.function.BiFunction;
@@ -15,7 +17,21 @@ import java.util.function.BiFunction;
 @Internal
 public record LanceFinalizationWorkerRole(TrustedLanceFinalizationWorkerRelease release,
         BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> authority,
-        LanceFinalizationTaskClient.LocalResolver local, int maxConcurrent) {
+        ResolverFactory local, int maxConcurrent) {
+    /** Bind the admitted local catalog only after the existing Worker runtime owns the channel and accessors. */
+    @FunctionalInterface
+    public interface ResolverFactory {
+        LanceFinalizationTaskClient.LocalResolver bind(CompactionStageChannel channel, WorkerCatalogRuntime catalogs,
+                ObjectStoreAccessorFactory accessors);
+    }
+
+    public LanceFinalizationWorkerRole(TrustedLanceFinalizationWorkerRelease release,
+            BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> authority,
+            LanceFinalizationTaskClient.LocalResolver local, int maxConcurrent) {
+        this(release, authority, (channel, catalogs, accessors) -> Objects.requireNonNull(local), maxConcurrent);
+        Objects.requireNonNull(local);
+    }
+
     public LanceFinalizationWorkerRole {
         Objects.requireNonNull(release);
         Objects.requireNonNull(authority);
@@ -25,9 +41,10 @@ public record LanceFinalizationWorkerRole(TrustedLanceFinalizationWorkerRelease 
         }
     }
 
-    void install(WorkerBootstrap bootstrap, CompactionStageChannel channel, int stageConcurrency) {
+    void install(WorkerBootstrap bootstrap, CompactionStageChannel channel, WorkerCatalogRuntime catalogs,
+            ObjectStoreAccessorFactory accessors, int stageConcurrency) {
         release.install(bootstrap, new WorkerLanceFinalizationDeployment(release.qualification(),
-                authority, LanceFinalizationTaskClient.bind(channel, local),
+                authority, LanceFinalizationTaskClient.bind(channel, local.bind(channel, catalogs, accessors)),
                 Math.min(maxConcurrent, stageConcurrency)));
     }
 }
