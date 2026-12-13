@@ -1,19 +1,15 @@
 package org.pangrova.worker.catalog;
 
-import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
-import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.runtime.lifecycle.ConnectorPluginInventory;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceFinalizationReadPlan;
-import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
-import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
@@ -24,7 +20,6 @@ import java.io.UncheckedIOException;
 import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
-import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -32,13 +27,10 @@ import java.util.function.Supplier;
 final class CatalogLanceFinalizationResources {
     private final WorkerCatalogRegistry catalogs;
     private final ConnectorPluginInventory plugins;
-    private final BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> authorities;
 
-    CatalogLanceFinalizationResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins,
-            BiFunction<SourceCatalogDeclaration, String, ManagedSourceCatalog> authorities) {
+    CatalogLanceFinalizationResources(WorkerCatalogRegistry catalogs, ConnectorPluginInventory plugins) {
         this.catalogs = Objects.requireNonNull(catalogs);
         this.plugins = Objects.requireNonNull(plugins);
-        this.authorities = Objects.requireNonNull(authorities);
     }
 
     /** Both budgets are already granted by the caller's original qualified execution; do not infer them per group. */
@@ -77,7 +69,8 @@ final class CatalogLanceFinalizationResources {
 
     Scope open(Original original, NodeMemoryPool node, MemoryArbitrator arbitrator, String registeredWorker,
             WorkerAdmissionFences.CurrentOwner currentOwner,
-            Supplier<LanceCompactionAuthority.StageSource> originalSource, Runnable requireLiveRegistration) {
+            Supplier<LanceCompactionAuthority.StageSource> originalSource, Runnable requireLiveRegistration,
+            Runnable requireOriginalDurableSeal) {
         Runnable requireOwned = () -> {
             requireLiveRegistration.run();
             original.lease().requireLocal(registeredWorker, currentOwner.workerExecutionIdentity());
@@ -94,11 +87,11 @@ final class CatalogLanceFinalizationResources {
             });
             try {
                 var exposed = declaration.declaration();
-                var authority = authorities.apply(exposed.declaration(), request.tenant());
                 var host = ConnectorServiceLease.captureHostContext();
                 Runnable requireDurable = () -> host.call(() -> {
                     requireOwned.run();
-                    validateIssuance(original, authority, registeredWorker, currentOwner.workerExecutionIdentity());
+                    requireOriginalDurableSeal.run();
+                    requireOwned.run();
                     return null;
                 });
                 requireDurable.run();
@@ -136,15 +129,6 @@ final class CatalogLanceFinalizationResources {
             suppress(failure, service::close);
             throw failure;
         }
-    }
-
-    private static void validateIssuance(Original original, ManagedSourceCatalog authority,
-            String workerId, WorkerExecutionIdentity peer) {
-        if (!(authority instanceof LanceCompactionAuthority.Provider provider)) {
-            throw new IllegalStateException("Original Lance invocation authority is unavailable");
-        }
-        var locator = LanceCompactionFinalCommand.from(original.lease().role(), original.invocation());
-        provider.lanceCompactionAuthority().reopenFinalization(original.dispatch(), locator, workerId, peer);
     }
 
     private static final class ProviderReadJoin implements LanceCompactionFinalTransfer.ReadAccounting {

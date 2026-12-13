@@ -5,6 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
@@ -16,6 +17,7 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.StageSource;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -139,6 +141,13 @@ public final class LanceFinalizationTaskClient {
         };
     }
 
+    private static TaskAdmissionSealRequest readSeal(CompactionStageChannel channel,
+            LanceCompactionFinalCommand locator, LanceCompactionFinalWorkerLease assignment) throws IOException {
+        var reply = channel.exchange(LanceFinalizationTaskExchange.PATH, locator,
+                LanceFinalizationTaskExchange.Opened.class);
+        return reply.reopen(locator, assignment);
+    }
+
     /** The local resolver still owns source and provider access; it cannot supply the journal seal itself. */
     public static CatalogLanceFinalizationOwner.OriginalResolver bind(CompactionStageChannel channel,
             LocalResolver resolver) {
@@ -149,15 +158,23 @@ public final class LanceFinalizationTaskClient {
             var assignment = original.dispatch().lease();
             locator.requireOriginal(assignment.role(), original.invocation());
             original.requireLiveRegistration().run();
-            var reply = channel.exchange(LanceFinalizationTaskExchange.PATH, locator,
-                    LanceFinalizationTaskExchange.Opened.class);
-            var seal = reply.reopen(locator, assignment);
+            var seal = readSeal(channel, locator, assignment);
             original.requireLiveRegistration().run();
+            Runnable requireDurable = () -> {
+                try {
+                    if (!seal.equals(readSeal(channel, locator, assignment))) {
+                        throw new IllegalStateException("Original Lance finalization seal changed");
+                    }
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            };
             return new CatalogLanceFinalizationOwner.Issued(original.dispatch(), original.identity(),
                     original.invocation(), seal,
                     new LanceFinalizationStageFeed(locator, original.dispatch().admission().plan(),
                             call -> readOriginalSettlement(channel, call, original.dispatch().admission().plan())),
-                    original.completion(), original.originalSource(), original.requireLiveRegistration());
+                    original.completion(), original.originalSource(),
+                    original.requireLiveRegistration(), requireDurable);
         };
     }
 }

@@ -117,7 +117,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     public record Issued(FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
             SourcePrepareInvocation invocation, TaskAdmissionSealRequest seal, StageFeed stages,
             Completion completion, Supplier<LanceCompactionAuthority.StageSource> originalSource,
-            Runnable requireLiveRegistration) {
+            Runnable requireLiveRegistration, Runnable requireDurable) {
         public Issued {
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(identity);
@@ -126,6 +126,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             Objects.requireNonNull(completion);
             Objects.requireNonNull(originalSource);
             Objects.requireNonNull(requireLiveRegistration);
+            Objects.requireNonNull(requireDurable);
             Objects.requireNonNull(stages);
             requireRole(dispatch, completion);
         }
@@ -181,7 +182,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         };
         LanceCompactionFinalJoin observed;
         try (var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentAdmissionOwner(),
-                issued.originalSource(), current)) {
+                issued.originalSource(), current, issued.requireDurable())) {
             admission.onCancel(scope::cancel);
             current.run();
             if (issued.completion() instanceof Produce writer) {
