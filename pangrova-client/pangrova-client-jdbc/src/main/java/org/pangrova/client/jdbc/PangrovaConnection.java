@@ -88,6 +88,12 @@ public final class PangrovaConnection implements Connection {
         return PangrovaMediaRef.resolve(this, catalog, schema, table, column, version, rowId);
     }
 
+    /** Stream native catalog relations with this connection's credentials and Flight transport. */
+    public org.pangrova.client.http.CatalogMetadataClient catalogMetadata() throws SQLException {
+        checkOpen();
+        return restClient.catalogMetadata();
+    }
+
     /** Observe task profiles and history under this connection's credentials without claiming a result. */
     public QueryDiagnosticsClient queryDiagnostics() throws SQLException {
         checkOpen();

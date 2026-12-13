@@ -43,6 +43,7 @@ path exists.
 | Query cancellation | yes | yes | yes | yes |
 | Client-side positional values | yes | yes | JSON scalars | yes |
 | Server-side prepared statements | unsupported | unsupported | unsupported | unsupported |
+| Table branches, tags and snapshots | yes | yes | yes | yes |
 | Catalog metadata listing | yes | yes | yes | yes |
 | Training-dataset API | yes | yes | partial | yes |
 | Dataset native Arrow IPC export | yes | yes | yes | yes |
@@ -65,7 +66,7 @@ declaration or branch.
 | Bearer token | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/authentication/ClientAuthentication.java:25` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDriver.java:148` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:373` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:125` |
 | Basic credentials | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/authentication/ClientAuthentication.java:40` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDriver.java:145` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:371` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:126` |
 | Secret from environment | — | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:35` | — |
-| Arbitrary session properties | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:120` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:411` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:338` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:318` |
+| Arbitrary session properties | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:120` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:417` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:338` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:318` |
 | Durable SQL session | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:192` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:80` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlSessionCommand.java:25` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:318` |
 | Query submission | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:120` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:38` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:351` |
 | Arrow result stream | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:385` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:29` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:409` |
@@ -75,16 +76,17 @@ declaration or branch.
 | Cancellation | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:274` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:432` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/QueryJobCommand.java:59` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:287` |
 | Client-side positional values | `SqlParameters.bind` | `PreparedStatement` | `--parameters-file` | `Client.submit(sql, parameters)` |
 | Server-side prepared statements | — | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaStatement.java:66` | — | — |
-| Catalog metadata | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:152` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDatabaseMetaData.java:21` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/CatalogMetadataCommand.java:18` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:485` |
-| Training datasets | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:91` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetMetadataCommand.java` and `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py` |
-| Dataset native Arrow IPC export | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java:135` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:91` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java:50` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py:530` |
-| Retained event history stages | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java:95` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:91` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetHistoryCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_history.py:70` |
-| Stage import | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:175` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:97` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/StageImportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/stage.py` |
+| Table branches, tags and snapshots | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/CatalogMetadataClient.java:280` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:92` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/NativeCatalogCommand.java:22` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:768` |
+| Catalog metadata | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:152` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDatabaseMetaData.java:21` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/CatalogMetadataCommand.java:22` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:485` |
+| Training datasets | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:97` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetMetadataCommand.java` and `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py` |
+| Dataset native Arrow IPC export | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java:135` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:97` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetExportCommand.java:50` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_client.py:530` |
+| Retained event history stages | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java:95` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:97` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/DatasetHistoryCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/dataset_history.py:70` |
+| Stage import | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:175` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:103` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/StageImportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/stage.py` |
 | Versioned Blob range reads | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:168` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:85` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/MediaCommand.java:79` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:395` |
-| Governed FILE | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/FileClient.java:45` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:103` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/FileOperationCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/files.py` |
-| Server info | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:346` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:87` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:152` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:239` |
-| Timeouts | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClientConfig.java:21` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDriver.java:168` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:218` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:127` |
-| Retry and failover | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RetryableHttpExecutor.java:55` | inherited from the HTTP SDK | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:218` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:143` |
+| Governed FILE | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/FileClient.java:45` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:109` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/FileOperationCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/files.py` |
+| Server info | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:346` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:87` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:154` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:239` |
+| Timeouts | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClientConfig.java:21` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDriver.java:168` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:220` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:127` |
+| Retry and failover | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RetryableHttpExecutor.java:55` | inherited from the HTTP SDK | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:220` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:143` |
 | Error-code extraction | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RestResponseHandler.java:98` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/JdbcExceptions.java:14` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:164` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:154` |
 
 Cancellation identifies an accepted submission. A cancellation acknowledgement
@@ -100,11 +102,13 @@ Narrowed forms:
 - **JDBC streaming cursor** is forward-only; `isBeforeFirst()` and `isLast()`
   raise an unsupported-operation error.
 - **CLI streaming** renders bounded pages of the same result cursor.
-- **CLI training-dataset API** exposes `status` and `export`. Export writes a
+- **CLI training-dataset API** exposes `status`, `export`, `history-source`,
+  `history-enroll` and `history-export`. Export writes a
   new local IPC file for a complete retained snapshot or explicit materialized
   ordinal range. It does not expose an interactive Dataset cursor or manage an
   application checkpoint. Java and Python SDKs provide exact page, logical
-  range and full snapshot streaming; JDBC has no dedicated Dataset API.
+  range and full snapshot streaming. JDBC exposes the same Java client via
+  `PangrovaConnection.trainingDatasets()`.
 - **JDBC prepared statements** substitute literals on the client side; no
   statement is prepared on the server.
 - **Python retry** now retries idempotent methods with exponential backoff on transient errors and 429/503 responses.
@@ -137,8 +141,8 @@ consistency harness must pin down.
    recovery.
 7. **Result rendering.** The CLI renders an ASCII table by default and exposes
    Arrow IPC through `--query-job-output` or `--dataset-action export`. JDBC
-   maps Arrow values to JDBC types. The HTTP SDK and Python SDK expose Arrow directly. No client encodes
-   CSV or JSON results.
+   maps Arrow values to JDBC types. The HTTP SDK and Python SDK expose Arrow directly. The CLI also streams
+   [table metadata](./cli.md#table-metadata) as JSON Lines.
 
 ## Verification scope
 
@@ -147,5 +151,7 @@ Arrow IPC and CLI Dataset-export fixtures exercise the actual SDK against
 loopback REST and Flight, including exact page close, snapshot schema, caller
 checkpoint ownership and local output publication. They do not prove deployed
 Native Worker execution, object-store throughput or production-scale acceptance.
-Live cross-client execution requires the packaged native runtime and its E2E
-suites.
+The packaged-runtime suite `IndependentCatalogReferencesE2ETest` checks
+Iceberg tags, branches and snapshot IDs through all four clients against the
+catalog’s committed Iceberg metadata file. Other connectors require their
+own verification.

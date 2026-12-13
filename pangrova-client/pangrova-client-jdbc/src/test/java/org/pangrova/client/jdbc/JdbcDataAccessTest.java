@@ -22,11 +22,15 @@ class JdbcDataAccessTest {
         var path = new FileLocation(new FileSpace(FileSpaceKind.STAGE, "lake", "raw", "landing"), "item.bin");
         try (var connection = new PangrovaConnection(PangrovaRestClient.builder()
                 .coordinatorHost("localhost").coordinatorPort(8080).build(), "lake")) {
+            var catalog = connection.catalogMetadata();
             var diagnostics = connection.queryDiagnostics();
             var datasets = connection.trainingDatasets();
             var stages = connection.stageImports();
             var files = connection.files(config);
             connection.close();
+            assertThatThrownBy(connection::catalogMetadata).isInstanceOf(SQLException.class);
+            assertThatThrownBy(() -> catalog.listCatalogs(java.time.Duration.ofSeconds(1)))
+                    .isInstanceOf(IllegalStateException.class).hasMessageContaining("admission is closed");
             assertThatThrownBy(connection::queryDiagnostics).isInstanceOf(SQLException.class);
             assertThatThrownBy(() -> diagnostics.history(UUID.randomUUID().toString()))
                     .isInstanceOf(IllegalStateException.class).hasMessageContaining("admission is closed");

@@ -212,6 +212,28 @@ remains separate and is not silently approximated by scalar getters.
 
 ### Native catalog metadata
 
+For connector-specific metadata, unwrap the open connection and use its
+authenticated catalog client. Supply a fully qualified identifier. The cursor
+uses the connection’s Flight TLS settings. Close each cursor before closing
+the connection.
+
+```java
+var catalog = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).catalogMetadata();
+var table = new org.pangrova.common.client.metadata.MetadataTableIdentifier(
+        java.util.List.of("lake", "training"), "frames");
+try (var tags = catalog.listTags(table, java.time.Duration.ofSeconds(60))) {
+    while (tags.next()) {
+        System.out.println(tags.row().value("snapshot_id"));
+    }
+    tags.awaitDrained();
+}
+```
+
+The same client exposes `listBranches`, `listSnapshots`, `listDataFiles`,
+`listManifests`, `listPartitions` and `listIndexes`. Check `columns()` for the
+connector’s actual schema. Each call uses its own supplied timeout. These
+streaming cursors are separate from the JDBC metadata result sets below.
+
 The JDBC driver's `getCatalogs`, `getSchemas`, `getTables` and `getColumns`
 use the same authenticated native SQL metadata authority as the Java and Python
 SDKs, not the open-catalog REST interoperability adapter. Explicit JDBC catalog

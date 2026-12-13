@@ -1015,6 +1015,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     JsonNode cliReceipt(List<String> options, boolean flight) throws Exception {
+        return JsonMapperFactory.shared().readTree(Files.readString(cliReceiptOutput(options, flight)));
+    }
+
+    Path cliReceiptOutput(List<String> options, boolean flight) throws Exception {
         var command = cliCommand();
         command.addAll(options);
         if (flight) addResultTls(command);
@@ -1023,7 +1027,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
         if (runCli(command, UUID.randomUUID().toString(), output, log, output) != 0) {
             throw new IllegalStateException("CLI receipt command failed: " + tail(log));
         }
-        return JsonMapperFactory.shared().readTree(Files.readString(output));
+        return output;
     }
 
     private void addResultTls(List<String> command) {
@@ -1042,6 +1046,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
             verifyInstalledClient(Path.of(ray), "ray_rgbd.py", "Ray " + expected + " query=.+ workers=.+ version=.+",
                     String.join(",", workers));
         }
+    }
+
+    void verifyCatalogReferences(long pinned, long current) throws Exception {
+        runArrowAcceptance("catalog_references.py", "--catalog-references",
+                "Catalog pinned=" + pinned + " current=" + current, Long.toString(pinned), Long.toString(current));
     }
 
     void cancelAcceptedSubmission(Path receipt, String queryId) throws Exception {

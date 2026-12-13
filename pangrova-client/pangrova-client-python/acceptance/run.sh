@@ -16,6 +16,9 @@ elif [[ "${1:-}" == --large-file ]]; then
 elif [[ "${1:-}" == --managed-blob ]]; then
     driver=managed_blob.py
     shift
+elif [[ "${1:-}" == --catalog-references ]]; then
+    driver=catalog_references.py
+    shift
 elif [[ "${1:-}" == --query-cancellation ]]; then
     driver=query_cancellation.py
     shift
@@ -36,6 +39,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
         "Large FILE gate: run.sh --large-file --version-receipt PATH --expected-sha256 HEX --max-bytes N" \
         "              --worker-origin HTTPS_ORIGIN --rss-limit-mib N --timeout-seconds N" \
         "              --deployment-evidence PATH --metrics NEW_PATH" \
+        "Iceberg reference comparison: run.sh --catalog-references PINNED_ID CURRENT_ID" \
         "Isolated seeded sensor deployment: run.sh --rgbd-retrieval WORKER_ORIGINS_CSV" \
         "Local external PyTorch rank/restart gate: run.sh --torch-rank-contract" \
         "Credentials, TLS, fixture and offline PyTorch wheelhouse: see docs/getting-started/clients/python-acceptance.md."

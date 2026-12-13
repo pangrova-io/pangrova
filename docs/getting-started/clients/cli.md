@@ -51,8 +51,10 @@ verification to connect a client.
 | `--session-property <name=value>` | — | Repeat for each SQL submission property. Values may contain additional equals signs. |
 | `--server-action info` | — | Check API compatibility and print server identity as JSON. Accepts only connection options. |
 | `--catalog-action <list/schemas/tables>` | — | List visible catalogs, schemas or tables via REST |
-| `--catalog-name <name>` | — | Required for `schemas` and `tables` |
-| `--schema-name <name>` | — | Required for `tables` |
+| `--catalog-action <branches/tags/snapshots/files/manifests/partitions/indexes>` | — | Stream table metadata in JSON Lines over the configured SQL and Flight connection |
+| `--catalog-name <name>` | — | Required for every catalog action except `list` |
+| `--schema-name <name>` | — | Required for `tables` and table metadata |
+| `--table-name <name>` | — | Required for table metadata |
 | `--file <path>` | — | Execute one complete statement from a regular UTF-8 SQL file up to 8 MiB. |
 | `--parameters-file <path>` | — | Bind an ordered JSON array of scalar values to `?` in the SQL file. |
 | `--output <path>` | stdout | Write batch results to a new file; requires `--file` |
@@ -546,6 +548,25 @@ including collisions with `--catalog` or `--schema`, are rejected. Use
 nonempty values and names without whitespace. Keep credentials out of
 command-line properties. Standalone metadata and lifecycle actions reject
 `--session-property`.
+
+### Table metadata
+
+To inspect a versioned Iceberg table, supply all three identifier components
+separately. Add your usual authentication and Flight TLS options.
+
+```bash
+bin/pangrova-cli.sh --catalog-action tags --catalog-name lake --schema-name training --table-name frames
+```
+
+Choose `branches`, `tags`, `snapshots`, `files`, `manifests`, `partitions` or
+`indexes` according to connector support. The CLI submits a native metadata
+query and streams one JSON object per line. The first event is `schema` with
+ordered `columns`. Each `row` carries a `values` array in that order. Use a
+parser that preserves signed 64-bit integers for snapshot IDs. A successful
+empty result has a schema and a `complete` event with `rows` equal to zero.
+Require both a zero exit code and the final `complete` event with its
+`query_id` and row count. Earlier rows alone cannot confirm success. The
+`--query-timeout` budget includes waiting for the query to drain.
 
 ### Durable SQL session lifecycle
 

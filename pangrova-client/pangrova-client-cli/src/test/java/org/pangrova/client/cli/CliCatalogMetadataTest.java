@@ -99,6 +99,24 @@ class CliCatalogMetadataTest {
     }
 
     @Test
+    void nativeMetadataUsesExplicitTablePartsAndRejectsMixedCommands() {
+        for (String action : List.of("branches", "tags", "snapshots", "files", "manifests", "partitions", "indexes")) {
+            var args = new ArrayList<>(List.of("--catalog-action", action, "--catalog-name", "my catalog",
+                    "--schema-name", "a.b", "--query-timeout", "45s"));
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args.toArray(String[]::new)))
+                    .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("--table-name");
+            args.addAll(List.of("--table-name", "items"));
+            var mode = (PangrovaCli.CatalogRun) PangrovaCli.parseArgs(args.toArray(String[]::new)).execution;
+            var command = (NativeCatalogCommand) mode.command();
+            assertThat(command.table().namespace()).containsExactly("my catalog", "a.b");
+            assertThat(command.table().name()).isEqualTo("items");
+            args.addAll(List.of("--file", "other.sql"));
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(args.toArray(String[]::new)))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void unknownCatalogActionIsRejected() {
         assertThatThrownBy(() -> PangrovaCli.parseArgs(new String[]{
                 "--host", "localhost", "--catalog-action", "drop"}))

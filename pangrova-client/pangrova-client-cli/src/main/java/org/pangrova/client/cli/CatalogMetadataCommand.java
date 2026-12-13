@@ -2,23 +2,27 @@ package org.pangrova.client.cli;
 
 import org.pangrova.client.http.PangrovaRestClient;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
-/** CLI catalog metadata listing through the Coordinator REST namespace endpoints. */
-sealed interface CatalogMetadataCommand {
+/** REST namespace receipts and native catalog streams through the configured client. */
+sealed interface CatalogMetadataCommand permits CatalogMetadataCommand.ListCatalogs,
+        CatalogMetadataCommand.ListSchemas, CatalogMetadataCommand.ListTables, NativeCatalogCommand {
     String ACTION = "--catalog-action";
     String CATALOG_NAME = "--catalog-name";
     String SCHEMA_NAME = "--schema-name";
-    Set<String> OPTIONS = Set.of(ACTION, CATALOG_NAME, SCHEMA_NAME);
+    String TABLE_NAME = "--table-name";
+    Set<String> OPTIONS = Set.of(ACTION, CATALOG_NAME, SCHEMA_NAME, TABLE_NAME);
 
-    Object execute(PangrovaRestClient client);
+    void execute(PangrovaRestClient client, Duration timeout, Consumer<Object> output);
 
     static CatalogMetadataCommand parse(Map<String, String> params) {
         String action = params.get(ACTION);
         if (action == null) {
-            if (params.containsKey(CATALOG_NAME) || params.containsKey(SCHEMA_NAME)) {
+            if (params.keySet().stream().anyMatch(OPTIONS::contains)) {
                 throw new IllegalArgumentException(ACTION + " is required for catalog metadata");
             }
             return null;
@@ -36,7 +40,19 @@ sealed interface CatalogMetadataCommand {
                 requireOnly(params, Set.of(ACTION, CATALOG_NAME, SCHEMA_NAME));
                 yield new ListTables(requireCatalog(params), requireSchema(params));
             }
-            default -> throw new IllegalArgumentException("Unknown catalog action: " + action);
+            default -> {
+                var reader = NativeCatalogCommand.READERS.get(action);
+                if (reader == null) throw new IllegalArgumentException("Unknown catalog action: " + action);
+                var allowed = new java.util.HashSet<>(OPTIONS);
+                allowed.addAll(DatasetExportCommand.READ_OPTIONS);
+                requireOnly(params, allowed);
+                String table = params.get(TABLE_NAME);
+                if (table == null || table.isBlank()) {
+                    throw new IllegalArgumentException(TABLE_NAME + " is required for this catalog action");
+                }
+                yield new NativeCatalogCommand(reader, new org.pangrova.common.client.metadata.MetadataTableIdentifier(
+                        List.of(requireCatalog(params), requireSchema(params)), table));
+            }
         };
     }
 
@@ -65,20 +81,20 @@ sealed interface CatalogMetadataCommand {
     }
 
     record ListCatalogs() implements CatalogMetadataCommand {
-        @Override public List<String> execute(PangrovaRestClient client) {
-            return client.listCatalogs();
+        @Override public void execute(PangrovaRestClient client, Duration timeout, Consumer<Object> output) {
+            output.accept(client.listCatalogs());
         }
     }
 
     record ListSchemas(String catalog) implements CatalogMetadataCommand {
-        @Override public List<String> execute(PangrovaRestClient client) {
-            return client.listSchemas(catalog);
+        @Override public void execute(PangrovaRestClient client, Duration timeout, Consumer<Object> output) {
+            output.accept(client.listSchemas(catalog));
         }
     }
 
     record ListTables(String catalog, String schema) implements CatalogMetadataCommand {
-        @Override public List<?> execute(PangrovaRestClient client) {
-            return client.listTables(catalog + "\u001f" + schema);
+        @Override public void execute(PangrovaRestClient client, Duration timeout, Consumer<Object> output) {
+            output.accept(client.listTables(catalog + "\u001f" + schema));
         }
     }
 }

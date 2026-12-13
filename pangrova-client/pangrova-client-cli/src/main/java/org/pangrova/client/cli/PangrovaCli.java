@@ -97,6 +97,8 @@ public final class PangrovaCli {
         out.println("Server discovery: --server-action info");
         out.println("Catalog metadata: --catalog-action list|schemas|tables --catalog-name --schema-name");
         out.println("Batch: --file --parameters-file --output --execution-receipt");
+        out.println("  --catalog-action branches|tags|snapshots|files|manifests|partitions|indexes");
+        out.println("  --catalog-name NAME --schema-name NAME --table-name NAME (streaming JSON Lines)");
         out.println("Media: --media-action describe|read --media-catalog NAME --media-schema NAME");
         out.println("  --media-table NAME --media-column NAME --media-version N --media-row-id N");
         out.println("  read --media-manifest SHA256 --media-offset N --media-length N --media-output FILE");
@@ -246,11 +248,9 @@ public final class PangrovaCli {
     }
 
     private static void runCatalog(CliArgs parsed, CatalogMetadataCommand command, java.io.PrintStream out) {
-        Object receipt;
         try (PangrovaRestClient client = createClient(parsed)) {
-            receipt = command.execute(client);
+            command.execute(client, parsed.queryTimeout, event -> writeReceipt(event, "Catalog metadata", out));
         }
-        writeReceipt(receipt, "Catalog metadata", out);
     }
 
     private static void runSessionCommand(CliArgs parsed, SqlSessionCommand command, java.io.PrintStream out) {
