@@ -105,5 +105,10 @@ class LanceDeclaredPartitionRetentionTest {
         assertThatThrownBy(() -> provider.validateRetainedSnapshot("lake", "data", "table", "1", owner, expected))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("accepted physical rows");
         assertThat(cursorReads).hasValue(3);
+
+        ready.set(false);
+        assertThatThrownBy(() -> provider.validateRetainedSnapshot("lake", "data", "table", "1", owner, expected))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("original Native Lance partition");
+        assertThat(cursorReads).hasValue(3);
     }
 }

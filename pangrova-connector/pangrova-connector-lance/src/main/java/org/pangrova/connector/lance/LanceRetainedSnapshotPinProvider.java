@@ -119,10 +119,16 @@ final class LanceRetainedSnapshotPinProvider implements SnapshotPinProvider {
 
     private void verify(SourceTableKey key, SnapshotPinOwner owner, SourceSnapshot accepted) {
         var budget = org.pangrova.connector.api.metadata.SplitPlanningBudget.standard();
-        var original = control.openRetainedPartitionCursor(session, key, owner, accepted.reference());
-        var page = original.isPresent()
-                ? original.orElseThrow().page(OptionalLong.empty(), 1, budget)
-                : control.scanPartitions(session, accepted.reference(), OptionalLong.empty(), 1, budget);
+        var snapshot = accepted.reference();
+        var original = control.openRetainedPartitionCursor(session, key, owner, snapshot);
+        boolean requiresOriginal = owner.isTrainingDataset() && snapshot.datasetUri().startsWith("oss://")
+                && !snapshot.exactRevisionScopeSha256().isEmpty();
+        var page = requiresOriginal
+                ? original.orElseThrow(() -> new IllegalStateException(
+                        "The original Native Lance partition authority is unavailable"))
+                        .page(OptionalLong.empty(), 1, budget)
+                : original.map(cursor -> cursor.page(OptionalLong.empty(), 1, budget)).orElseGet(() ->
+                        control.scanPartitions(session, snapshot, OptionalLong.empty(), 1, budget));
         verifyPage(accepted, page);
     }
 
