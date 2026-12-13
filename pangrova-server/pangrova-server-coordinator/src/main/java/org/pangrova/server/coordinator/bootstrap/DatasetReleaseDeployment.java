@@ -27,6 +27,7 @@ final class DatasetReleaseDeployment {
     private static final String KEY = "--dataset-trust-key";
     private static final String MANIFEST = "--dataset-release";
     private static final int MAX_BYTES = 128 * 1024;
+    private static final int MAX_ROLES = 5;
 
     private DatasetReleaseDeployment() {}
 
@@ -70,7 +71,7 @@ final class DatasetReleaseDeployment {
                 .enable(DeserializationFeature.FAIL_ON_NULL_CREATOR_PROPERTIES)
                 .enable(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                 .readValue(read(manifest), Deployment.class);
-        if (deployment.version() != 1 || deployment.proofs().isEmpty() || deployment.proofs().size() > 4) {
+        if (deployment.version() != 1 || deployment.proofs().isEmpty() || deployment.proofs().size() > MAX_ROLES) {
             throw new IllegalArgumentException("Invalid Dataset deployment version or proof count");
         }
         var roles = new EnumMap<TrustedReleaseRole, VerifiedRole>(TrustedReleaseRole.class);
@@ -78,7 +79,7 @@ final class DatasetReleaseDeployment {
             var role = proof.acceptance().role();
             switch (role) {
                 case DATASET_PHYSICAL_VECTOR, DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
-                        DATASET_PUBLIC_MATERIALIZED -> {
+                        DATASET_PUBLIC_MATERIALIZED, LANCE_OSS_SELECTED_PARTITION_READ -> {
                     if (roles.containsKey(role)) throw new IllegalArgumentException("Duplicate Dataset role");
                 }
                 default -> throw new IllegalArgumentException("Unexpected Dataset role");
@@ -92,7 +93,8 @@ final class DatasetReleaseDeployment {
         return new TrustedDatasetRelease(Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_TERMINAL_EXPORT)),
                 Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_COMPUTE_EXPORT)),
-                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED)));
+                Optional.ofNullable(roles.get(TrustedReleaseRole.DATASET_PUBLIC_MATERIALIZED)),
+                Optional.ofNullable(roles.get(TrustedReleaseRole.LANCE_OSS_SELECTED_PARTITION_READ)));
     }
 
     private static Path absolute(String name) {

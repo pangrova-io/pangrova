@@ -93,6 +93,15 @@ materialized reads require separate `DATASET_TERMINAL_EXPORT`,
 `DATASET_COMPUTE_EXPORT` and `DATASET_PUBLIC_MATERIALIZED` evidence.
 A physical grant never permits an unqualified export.
 
+An independently accepted `LANCE_OSS_SELECTED_PARTITION_READ` proof can be
+loaded into the private selected-partition route. Its cohort is
+`LANCE:OSS:SELECTED_PARTITION_V1:<exact cohort SHA-256>`. Use the cohort
+recorded in the independent acceptance report. It binds the original catalog,
+table generation and storage scope to the accepted Worker identity.
+It does not enable public Dataset serving or qualify a Worker. A matching
+independently qualified live Worker and the original retained read authorization
+are still required.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role
