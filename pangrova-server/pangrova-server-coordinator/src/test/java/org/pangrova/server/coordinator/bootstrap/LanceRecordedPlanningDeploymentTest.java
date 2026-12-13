@@ -21,6 +21,7 @@ import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -31,6 +32,25 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class LanceRecordedPlanningDeploymentTest {
+    @Test
+    void hostedResolutionRejectsChangedServingScopeBeforeBorrowingAnyOwner() {
+        var catalog = new org.pangrova.metadata.api.catalog.CatalogDescriptor("lance_source",
+                org.pangrova.metadata.api.enums.CatalogType.CONNECTOR, "lance",
+                org.pangrova.metadata.api.enums.CatalogState.ACTIVE, Map.of("warehouse", "s3://warehouse"),
+                "", Set.of("tenant"), "owner", 7);
+        var binding = org.pangrova.coordinator.metadata.CatalogExecutionBindingFactory.from(catalog);
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
+                1024, 1024, 4, 64, 4096, 0);
+        for (var scope : List.of(new LanceCompactionCatalogs.Scope(binding, "other", profile),
+                new LanceCompactionCatalogs.Scope(binding.toBuilder().setCatalogRevision(8).build(),
+                        "tenant", profile))) {
+            assertThatThrownBy(() -> LanceCompactionCatalogs.resolve(scope, name -> Optional.of(catalog),
+                    null, null, ignored -> { throw new AssertionError("Rejected scope opened an authority"); }))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("exact qualified Lance catalog is not serving");
+        }
+    }
+
     @Test
     void catalogQualificationCannotExtendTenantOrReuseAnotherDeploymentRevision() {
         var declaration = new SourceCatalogDeclaration(new SourceCatalogDeployment("lance_source", "owner", 7),
