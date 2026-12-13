@@ -7,7 +7,6 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispat
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
-import org.pangrova.scheduler.api.enums.HealthState;
 
 import javax.net.ssl.SSLSession;
 import java.io.IOException;
@@ -24,16 +23,19 @@ import java.util.function.Supplier;
 @Internal
 public final class LanceFinalizationPeerEnrollments {
     /** The trusted deployment independently observes both the installed role and the actual private certificate. */
-    public record Enrollment(WorkerInfo registered, LanceFinalizationQualification qualification,
+    public record Enrollment(LanceCompactionWorkerBinding registered, LanceFinalizationQualification qualification,
             String tlsLeafSha256) {
+        public Enrollment(WorkerInfo registered, LanceFinalizationQualification qualification, String tlsLeafSha256) {
+            this(LanceCompactionWorkerBinding.from(registered), qualification, tlsLeafSha256);
+        }
         public Enrollment {
             Objects.requireNonNull(registered);
             Objects.requireNonNull(qualification);
             Sha256Digests.requireSha256(tlsLeafSha256, "original Lance Worker certificate");
-            if (registered.copyTaskTlsPort() <= 0 || registered.workerExecutionIdentity() == null) {
-                throw new IllegalArgumentException("Lance finalization enrollment needs the exact private Worker");
+            if (!Sha256Digests.equalSha256(registered.nativeInventorySha256(),
+                    qualification.nativeInventorySha256())) {
+                throw new IllegalArgumentException("Lance finalization enrollment differs from its accepted inventory");
             }
-            qualification.requireInventory(registered.capabilityInventory());
         }
     }
 
@@ -57,16 +59,7 @@ public final class LanceFinalizationPeerEnrollments {
 
     boolean qualifies(WorkerInfo current, Role role) {
         var enrolled = accepted.get(new Key(current.workerId(), role));
-        if (enrolled == null || current.healthState() != HealthState.ACTIVE) return false;
-        var original = enrolled.registered();
-        if (!original.workerExecutionIdentity().equals(current.workerExecutionIdentity())
-                || original.copyTaskTlsPort() != current.copyTaskTlsPort() || !original.host().equals(current.host())) {
-            return false;
-        }
-        var inventory = current.capabilityInventory();
-        return inventory.equals(original.capabilityInventory())
-                && Sha256Digests.equalSha256(enrolled.qualification().nativeInventorySha256(),
-                        Sha256Digests.sha256Hex(inventory.toByteArray()));
+        return enrolled != null && enrolled.registered().matches(current);
     }
 
     Optional<LanceFinalizationWorkers.Pair> select() {

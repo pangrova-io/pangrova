@@ -5,7 +5,6 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningQualification;
-import org.pangrova.scheduler.api.enums.HealthState;
 
 import java.net.URI;
 import java.net.URISyntaxException;
@@ -19,15 +18,18 @@ import java.util.function.Supplier;
 @Internal
 public final class LanceRecordedPlanningPeers {
     /** Trusted release pins the registration, inventory and independently observed private TLS leaf. */
-    public record Enrollment(WorkerInfo worker, LanceRecordedPlanningQualification qualification, String leafSha256) {
+    public record Enrollment(LanceCompactionWorkerBinding worker, LanceRecordedPlanningQualification qualification,
+            String leafSha256) {
+        public Enrollment(WorkerInfo worker, LanceRecordedPlanningQualification qualification, String leafSha256) {
+            this(LanceCompactionWorkerBinding.from(worker), qualification, leafSha256);
+        }
         public Enrollment {
             Objects.requireNonNull(worker);
             Objects.requireNonNull(qualification);
             Sha256Digests.requireSha256(leafSha256, "Lance recorded planner enrolled TLS leaf");
-            if (worker.workerExecutionIdentity() == null || worker.copyTaskTlsPort() <= 0) {
-                throw new IllegalArgumentException("Lance recorded planner needs an enrolled private Worker");
+            if (!Sha256Digests.equalSha256(worker.nativeInventorySha256(), qualification.nativeInventorySha256())) {
+                throw new IllegalArgumentException("Lance planner enrollment differs from its accepted inventory");
             }
-            qualification.requireInventory(worker.capabilityInventory());
         }
     }
 
@@ -49,18 +51,18 @@ public final class LanceRecordedPlanningPeers {
     /** Exact enrolled identity and resources; eligibility alone does not authorize a planning task. */
     public boolean qualifies(WorkerInfo candidate) {
         var exact = registered.get(candidate.workerId());
-        return exact != null && sameWorker(exact.worker(), candidate);
+        return exact != null && exact.worker().matches(candidate);
     }
 
     /** Builds a target only for the existing admitted Worker, never another member of the compatible cohort. */
     public LanceRecordedPlanningClient.OriginalPlanner requireOriginal(WorkerInfo admitted) {
         var exact = registered.get(admitted.workerId());
-        if (exact == null || !sameWorker(exact.worker(), admitted)) {
+        if (exact == null || !exact.worker().matches(admitted)) {
             throw new IllegalStateException("Original admitted Worker has no matching recorded planning enrollment");
         }
         Runnable current = () -> {
             var sameId = live.get().stream().filter(w -> w.workerId().equals(admitted.workerId())).toList();
-            if (sameId.size() != 1 || !sameWorker(admitted, sameId.get(0))) {
+            if (sameId.size() != 1 || !exact.worker().matches(sameId.get(0))) {
                 throw new IllegalStateException("Original Lance recorded planner is not the active Worker");
             }
         };
@@ -75,11 +77,4 @@ public final class LanceRecordedPlanningPeers {
         }
     }
 
-    private static boolean sameWorker(WorkerInfo expected, WorkerInfo actual) {
-        return actual.healthState() == HealthState.ACTIVE
-                && expected.workerExecutionIdentity().equals(actual.workerExecutionIdentity())
-                && expected.host().equals(actual.host()) && expected.httpPort() == actual.httpPort()
-                && expected.copyTaskTlsPort() == actual.copyTaskTlsPort()
-                && expected.capabilityInventory().equals(actual.capabilityInventory());
-    }
 }

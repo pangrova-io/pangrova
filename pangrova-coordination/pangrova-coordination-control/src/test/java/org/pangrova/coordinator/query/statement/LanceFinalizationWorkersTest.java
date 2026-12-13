@@ -96,6 +96,26 @@ class LanceFinalizationWorkersTest {
     }
 
     @Test
+    void preflightEnrollmentDoesNotNeedASyntheticWorkerOrTrustDifferentLiveRegistration() {
+        var active = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
+        var inventory = Sha256Digests.sha256Hex(active.capabilityInventory().toByteArray());
+        var enrollment = new LanceCompactionWorkerBinding("planner", active.workerExecutionIdentity(),
+                "worker-a", active.httpPort(), PRIVATE_PORT, inventory);
+        var qualified = new LanceRecordedPlanningQualification("a".repeat(64), inventory);
+        var live = new AtomicReference<List<WorkerInfo>>(List.of());
+        var peers = new LanceRecordedPlanningPeers(List.of(
+                new LanceRecordedPlanningPeers.Enrollment(enrollment, qualified, "b".repeat(64))), live::get);
+        assertThatThrownBy(() -> peers.requireOriginal(active)).hasMessageContaining("not the active Worker");
+        live.set(List.of(active));
+        assertThat(peers.requireOriginal(active).workerId()).isEqualTo("planner");
+        live.set(List.of(worker("planner", "worker-replaced", PRIVATE_PORT, 1, 1)));
+        assertThatThrownBy(() -> peers.requireOriginal(active)).hasMessageContaining("not the active Worker");
+        assertThatThrownBy(() -> new LanceRecordedPlanningPeers.Enrollment(enrollment,
+                new LanceRecordedPlanningQualification("a".repeat(64), "0".repeat(64)), "b".repeat(64)))
+                .hasMessageContaining("accepted inventory");
+    }
+
+    @Test
     void recordedPlanningJournalKeepsOneOriginalEventAcrossSameOwnerRetries() throws java.io.IOException {
         var planner = worker("planner", "worker-a", PRIVATE_PORT, 1, 1);
         var run = UUID.randomUUID();

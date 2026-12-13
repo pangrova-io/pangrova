@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.statement.LanceFinalizationPeerEnrollments;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.coordinator.query.statement.LanceCompactionWorkerBinding;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -16,8 +17,12 @@ import java.util.function.Supplier;
 /** Independently verified same-artifact enrollments; never derived from a Worker heartbeat or install flag. */
 @Internal
 public record TrustedLanceFinalizationCoordinatorRelease(List<WorkerRelease> workers) {
-    public record WorkerRelease(WorkerInfo registered, TrustedReleaseEvidence.VerifiedRole verified,
+    public record WorkerRelease(LanceCompactionWorkerBinding registered, TrustedReleaseEvidence.VerifiedRole verified,
             String independentlyObservedLeafSha256) {
+        public WorkerRelease(WorkerInfo registered, TrustedReleaseEvidence.VerifiedRole verified,
+                String independentlyObservedLeafSha256) {
+            this(LanceCompactionWorkerBinding.from(registered), verified, independentlyObservedLeafSha256);
+        }
         public WorkerRelease {
             Objects.requireNonNull(registered);
             Objects.requireNonNull(verified);
