@@ -55,10 +55,13 @@ For a managed Blob copy, the Worker reserves the full payload before opening
 the object. It separately accounts for the exact-version HEAD that verifies
 the size and encryption policy before the first range GET.
 
-For an original Arrow write, the Worker obtains nested field names from the
-Substrait DML root. It binds the computed Velox batch to those names before
-checking the connector's frozen Arrow layout and writing the retained segments.
-The binding preserves the original buffers and validates scalar representations.
+For Lance writes the Worker obtains nested field names from the Substrait
+DML root. This includes computed `STRUCT` values in Stage imports to a
+managed `FILE` column. The connector supplies the destination table identity,
+base version and schema digest. The Worker checks the physical layout and
+binds the computed batch to the admitted field names before writing. This
+binding preserves the original buffers and rejects scalar type changes.
+The writer still verifies the resulting schema against the connector digest.
 For every Lance sink the Java Worker compares the requested schema profile
 and the presence of an ordinary file plan with the decoded connector allocation
 before admitting Native work. This check also applies to original Arrow writes

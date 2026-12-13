@@ -11,6 +11,7 @@ import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.metadata.NativeOriginalArrowInputAllocation;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
 import java.util.Optional;
 import java.util.OptionalLong;
 
@@ -137,6 +138,7 @@ public record LanceOutputHandle(LanceTableHandle table, NativeWriteAllocation al
 
     @Override public Optional<SchemaTableName> targetTable() { return Optional.of(table.table()); }
     @Override public String writeMode() { return mode; }
+    @Override public Optional<TableIdentity> tableIdentity() { return table.tableIdentity(); }
     @Override public OptionalLong writeBaseSnapshotId() { return OptionalLong.of(table.version()); }
     @Override public Optional<NativeWriteAllocation> nativeWriteAllocation() { return Optional.of(allocation); }
 

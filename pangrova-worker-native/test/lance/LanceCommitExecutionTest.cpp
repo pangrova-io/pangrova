@@ -80,6 +80,34 @@ TEST_F(LanceCommitExecutionTest, WriterReturnsUncommittedMetadataAndReportsUsage
   EXPECT_EQ(written->size(), 2);
 }
 
+TEST_F(LanceCommitExecutionTest, ComputedNestedFieldsRetainAdmittedNamesAndRejectLayoutChanges) {
+  auto path = (tmpDir_ / "computed_nested.lance").string();
+  const auto target = ROW({"attachment"}, {ROW({"size_bytes"}, {BIGINT()})});
+  const auto config = createConfig(path, "computed-nested", target);
+  LanceBatchWriter writer(pool_, target, config);
+  facebook::velox::test::VectorMaker maker(pool_.get());
+  auto computed = [&](VectorPtr values) {
+    auto inner = std::make_shared<RowVector>(pool_.get(), ROW({"field_0"}, {values->type()}),
+        nullptr, 2, std::vector<VectorPtr>{values});
+    return std::make_shared<RowVector>(pool_.get(), ROW({"attachment"}, {inner->type()}),
+        nullptr, 2, std::vector<VectorPtr>{inner});
+  };
+  EXPECT_THROW(writer.writeBatch(computed(maker.flatVector<double>({1.5, 2.5}))), std::invalid_argument);
+  writer.writeBatch(computed(maker.flatVector<int64_t>({13, 17})));
+  EXPECT_EQ(commitFragment(config, writer.finish()), 1);
+  PartitionedTestDatasetReader reader(pool_.get(), target, path, datasetVersion(path), {});
+  auto result = reader.next(1024);
+  ASSERT_NE(result, nullptr);
+  ASSERT_EQ(result->size(), 2);
+  auto* nested = result->childAt(0)->as<RowVector>();
+  ASSERT_NE(nested, nullptr);
+  auto* sizes = nested->childAt(0)->asFlatVector<int64_t>();
+  ASSERT_NE(sizes, nullptr);
+  EXPECT_EQ(sizes->valueAt(0), 13);
+  EXPECT_EQ(sizes->valueAt(1), 17);
+  EXPECT_EQ(reader.next(1024), nullptr);
+}
+
 TEST_F(LanceCommitExecutionTest, WriterPublishesOrdinaryConstantListAndRetainsNullElements) {
   auto path = (tmpDir_ / "nested_writer.lance").string();
   auto outputType = ROW({"id", "samples"}, {BIGINT(), ARRAY(DOUBLE())});

@@ -24,6 +24,10 @@
 #include "velox/type/Type.h"
 #include "velox/vector/ComplexVector.h"
 
+namespace arrow {
+class Schema;
+}
+
 namespace facebook::velox::memory {
 class MemoryPool;
 }  // namespace facebook::velox::memory
@@ -134,6 +138,7 @@ class LanceBatchWriter {
 
   std::shared_ptr<facebook::velox::memory::MemoryPool> pool_;
   facebook::velox::RowTypePtr output_type_;
+  std::shared_ptr<arrow::Schema> nested_schema_;
   LanceWriterConfig config_;
   LanceWriteStats stats_;
 

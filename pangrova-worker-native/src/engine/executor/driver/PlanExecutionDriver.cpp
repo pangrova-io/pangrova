@@ -160,12 +160,12 @@ PlanExecutionDriver::prepareExecution(observability::SpanScope* span) {
   scratchRoot.reset();
   if (!plan) throw std::runtime_error("Failed to convert Substrait plan to Velox PlanNode");
   execution->writeOutputType = plan->outputType();
-  if (config_.write_config.lance_output && config_.write_config.lance_output->original_input) {
+  if (config_.write_config.lance_output) {
     // RelRoot carries the DML target's DFS names. Computed ROW values use
     // ordinal names inside Velox, even when SQL named every nested field.
     auto declared = velox::admittedCanonicalResultType(converter.resultOutputSchema());
     if (!declared->equivalent(*plan->outputType())) {
-      throw std::invalid_argument("Original Arrow input output differs from the planned target layout");
+      throw std::invalid_argument("Lance write output differs from the planned target layout");
     }
     execution->writeOutputType = std::move(declared);
   }

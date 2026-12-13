@@ -16,6 +16,8 @@
 #include <utility>
 
 #include <arrow/c/abi.h>
+#include <arrow/c/bridge.h>
+#include "engine/velox/serde/CanonicalArrowSchema.h"
 
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/LazyVector.h"
@@ -141,6 +143,15 @@ void LanceBatchWriter::exportSchemaToArrow() {
   options.flattenConstant = true;
   facebook::velox::exportToArrow(emptyVector, exported.schema, options);
 
+  // Computed ROW children can retain Velox's ordinal field names. Keep the
+  // admitted target layout independently of those per-batch vector names.
+  for (const auto& child : output_type_->children()) {
+    if (child->size() != 0 && !config_.realtimeEventSchema) {
+      nested_schema_ = velox::exportArrowRecordBatch(
+          std::static_pointer_cast<facebook::velox::RowVector>(emptyVector), pool_.get())->schema();
+      break;
+    }
+  }
   columnar::ArrowCData exact;
   ArrowSchema* selected = &exported.schema;
   if (config_.realtimeEventSchema) {
@@ -203,7 +214,17 @@ void LanceBatchWriter::writeBatch(const facebook::velox::RowVectorPtr& batch) {
   columnar::ArrowCData exported;
   // Use the same canonical C Data transport as the physical Lance writer
   // and Java DML stream, after recursively normalizing write encodings.
-  write::exportWriteArrowCData(batch, pool_.get(), exported);
+  if (nested_schema_) {
+    auto normalized = std::static_pointer_cast<facebook::velox::RowVector>(write::prepareWriteArrowExport(batch));
+    auto physical = velox::exportArrowRecordBatch(normalized, pool_.get());
+    auto named = velox::bindCanonicalArrowSchema(physical, nested_schema_);
+    const auto status = arrow::ExportRecordBatch(*named, &exported.array, &exported.schema);
+    if (!status.ok()) {
+      throw std::runtime_error("Lance nested batch export failed: " + status.ToString());
+    }
+  } else {
+    write::exportWriteArrowCData(batch, pool_.get(), exported);
+  }
 
   // lance_ffi_writer_write_batch takes ownership of arrowArray data.
   // The FFI clears its ownership slot on both success and failure.

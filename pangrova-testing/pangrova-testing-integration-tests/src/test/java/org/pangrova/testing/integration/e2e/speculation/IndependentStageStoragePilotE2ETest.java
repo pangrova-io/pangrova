@@ -10,6 +10,12 @@ import org.pangrova.common.json.JsonMapperFactory;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.pangrova.client.http.enums.FileSpaceKind;
+import org.pangrova.client.http.file.FileLocation;
+import org.pangrova.client.http.file.FileSpace;
+import org.pangrova.common.client.stage.StageImportRequest;
+import org.pangrova.common.file.StageSourceSelection;
+import org.pangrova.common.enums.StageImportState;
 import org.pangrova.common.client.enums.ResultProtocol;
 import org.pangrova.file.api.enums.FileSpaceType;
 import org.pangrova.persistence.file.postgresql.profile.JdbcStorageProfileRegistry;
@@ -27,40 +33,109 @@ import static org.assertj.core.api.Assertions.assertThat;
 @E2ETest
 @Tag("multimodal-storage")
 class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
+    private record Deployment(java.util.UUID stageId, java.util.UUID destinationId) {}
+
+    private static Deployment deploy(IndependentStageStorage storage, IndependentLocalProcesses processes)
+            throws Exception {
+        processes.allowCatalog("lance_pilot");
+        processes.configureStageStorage(storage);
+        processes.startCoordinatorAndFirstWorker();
+        processes.createSourceCatalog();
+        processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", ResultProtocol.GRPC_TLS);
+        processes.startSecondWorker();
+        assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
+                processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
+        var db = processes.metadataDataSource();
+        var profiles = new JdbcStorageProfileRegistry(db);
+        assertThat(profiles.createIfAbsent(storage.sourceProfile())).isTrue();
+        var grants = new JdbcGrantStore(db);
+        for (Privilege privilege : Set.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
+            grants.addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "STORAGE_PROFILE",
+                    IndependentStageStorage.PROFILE, null, null, null));
+        }
+        processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
+                + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'",
+                ResultProtocol.GRPC_TLS);
+        var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
+                "spec_catalog", "default", "landing").orElseThrow();
+        processes.command("CREATE CATALOG lance_pilot WITH ('connector'='lance','warehouse'='"
+                + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')",
+                ResultProtocol.GRPC_TLS);
+        processes.command("CREATE SCHEMA IF NOT EXISTS lance_pilot.default", ResultProtocol.GRPC_TLS);
+        processes.command("CREATE TABLE lance_pilot.default.imported (attachment FILE MANAGED)",
+                ResultProtocol.GRPC_TLS);
+        var destination = new JdbcTableControlStore(db).find("lance_pilot", "default", "imported")
+                .orElseThrow();
+        return new Deployment(stage.id(), destination.tableId());
+    }
+
+    @Test
+    void jdbcImportsAnExactWorkerVersionAndVerifiesTheManagedObject(@org.junit.jupiter.api.io.TempDir
+            java.nio.file.Path directory) throws Exception {
+        try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
+            try {
+                var deployment = deploy(storage, processes);
+                var payload = "jdbc-exact-stage-data".repeat(8192).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(payload));
+                var source = java.nio.file.Files.write(directory.resolve("input.bin"), payload);
+                var space = new FileSpace(FileSpaceKind.STAGE, "spec_catalog", "default", "landing");
+                var location = new FileLocation(space, "jdbc/input.bin");
+                try (var connection = processes.openJdbc()) {
+                    var jdbc = connection.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class);
+                    try (var files = jdbc.files(processes.fileTransportConfig())) {
+                        var version = files.putFile(location, source, payload.length);
+                        assertThat(files.stat(location).version()).isEqualTo(version.version());
+                        var stored = storage.objects().listObjectVersionsPaginator(request -> request
+                                .bucket(storage.sourceBucket()).prefix("input/")).versions().stream().toList();
+                        assertThat(stored).hasSize(1);
+                        assertThat(stored.get(0).versionId()).isEqualTo(version.version());
+                        assertThat(exactDigest(storage, storage.sourceBucket(), stored.get(0))).isEqualTo(digest);
+                        try (var reader = files.openRange(version, 65530, 65558)) {
+                            var window = new java.io.ByteArrayOutputStream();
+                            reader.transferTo(window);
+                            assertThat(window.toByteArray()).isEqualTo(java.util.Arrays.copyOfRange(payload, 65530, 65558));
+                        }
+                        var imports = jdbc.stageImports();
+                        var id = java.util.UUID.randomUUID();
+                        var selected = new StageSourceSelection.Source(location.path(), version.version(), version.size());
+                        var request = new StageImportRequest(id, deployment.stageId(), deployment.destinationId(),
+                                StageSourceSelection.expectedExact(java.util.List.of(selected)));
+                        assertThat(imports.submitImport(request).importId()).isEqualTo(id);
+                        var terminal = imports.await(id, java.time.Duration.ofSeconds(90));
+                        assertThat(terminal.state()).as("Stage receipt %s", terminal).isEqualTo(StageImportState.PUBLISHED);
+                        assertThat(imports.sources(id, 1)).singleElement().satisfies(row -> {
+                            assertThat(row.relativePath()).isEqualTo(location.path());
+                            assertThat(row.contentSha256()).isEqualTo(digest);
+                        });
+                        org.slf4j.LoggerFactory.getLogger(IndependentStageStoragePilotE2ETest.class)
+                                .info("JDBC Stage import={} version={} manifest={} payload={}",
+                                        id, version.version(), terminal.manifestSha256(), digest);
+                    }
+                    try (var statement = jdbc.createStatement();
+                            var rows = statement.executeQuery("SELECT COUNT(*) FROM lance_pilot.default.imported")) {
+                        assertThat(rows.next()).isTrue();
+                        assertThat(rows.getLong(1)).isOne();
+                        assertThat(rows.next()).isFalse();
+                    }
+                }
+                var managed = storage.objects().listObjectVersionsPaginator(request -> request
+                        .bucket(storage.managedBucket()).prefix("managed-file/")).versions().stream().toList();
+                assertThat(managed).hasSize(1);
+                assertThat(exactDigest(storage, storage.managedBucket(), managed.get(0))).isEqualTo(digest);
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "JDBC Stage diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
+    }
+
     @Test
     void installedPythonMulticorpusPilotPreservesExactVersionedBytesAndManagedRows() throws Exception {
         try (var storage = new IndependentStageStorage(); var processes = new IndependentLocalProcesses()) {
             try {
-                processes.allowCatalog("lance_pilot");
-                processes.configureStageStorage(storage);
-                processes.startCoordinatorAndFirstWorker();
-                processes.createSourceCatalog();
-                processes.command("CREATE SCHEMA IF NOT EXISTS spec_catalog.default", ResultProtocol.GRPC_TLS);
-                processes.startSecondWorker();
-                assertThat(Set.of(processes.coordinatorPid(), processes.pid("local-worker-1"),
-                        processes.pid("local-worker-2"), ProcessHandle.current().pid())).hasSize(4);
-                var db = processes.metadataDataSource();
-                var profiles = new JdbcStorageProfileRegistry(db);
-                assertThat(profiles.createIfAbsent(storage.sourceProfile())).isTrue();
-                var grants = new JdbcGrantStore(db);
-                for (Privilege privilege : Set.of(Privilege.READ_STORAGE_PROFILE, Privilege.VIEW_STORAGE_PROFILE)) {
-                    grants.addGrant(PrivilegeGrant.of("spec_process_operator", privilege, "STORAGE_PROFILE",
-                            IndependentStageStorage.PROFILE, null, null, null));
-                }
-                processes.command("CREATE EXTERNAL STAGE spec_catalog.default.landing URL = '"
-                        + storage.stageLocation() + "' STORAGE_PROFILE = '" + IndependentStageStorage.PROFILE + "'",
-                        ResultProtocol.GRPC_TLS);
-                var stage = new JdbcFileSpaceRegistry(db).find(FileSpaceType.STAGE,
-                        "spec_catalog", "default", "landing").orElseThrow();
-                processes.command("CREATE CATALOG lance_pilot WITH ('connector'='lance','warehouse'='"
-                        + processes.warehouse().resolve("lance").toString().replace("'", "''") + "')",
-                        ResultProtocol.GRPC_TLS);
-                processes.command("CREATE SCHEMA IF NOT EXISTS lance_pilot.default", ResultProtocol.GRPC_TLS);
-                processes.command("CREATE TABLE lance_pilot.default.imported (attachment FILE MANAGED)",
-                        ResultProtocol.GRPC_TLS);
-                var destination = new JdbcTableControlStore(db).find("lance_pilot", "default", "imported")
-                        .orElseThrow();
-                var evidence = processes.runStageStoragePilot(stage.id(), destination.tableId());
+                var deployment = deploy(storage, processes);
+                var evidence = processes.runStageStoragePilot(deployment.stageId(), deployment.destinationId());
                 // A fresh SDK exercised real Stage and SQL paths; verify provider receipts independently.
                 var versions = storage.objects().listObjectVersionsPaginator(request -> request
                         .bucket(storage.sourceBucket()).prefix("input/")).versions().stream().toList();

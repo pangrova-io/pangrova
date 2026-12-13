@@ -51,6 +51,9 @@ class LanceOutputHandleCodecTest {
         var codec = new LanceOutputHandleCodec();
         byte[] bytes = codec.serialize(handle);
         var decoded = (LanceOutputHandle) codec.deserialize(1, bytes);
+        assertThat(handle.tableIdentity()).contains(handle.table().tableIdentity().orElseThrow());
+        assertThat(decoded.tableIdentity()).isEqualTo(handle.tableIdentity());
+        assertThat(decoded.writeBaseSnapshotId()).hasValue(handle.table().version());
         assertThat(codec.serialize(decoded)).containsExactly(bytes);
         assertThat(decoded.table().columns().stream().map(column -> column.metadata().parameterizedType()).toList())
                 .containsExactlyElementsOf(types);
