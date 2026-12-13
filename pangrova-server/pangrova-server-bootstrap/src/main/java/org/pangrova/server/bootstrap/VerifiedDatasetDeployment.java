@@ -27,7 +27,7 @@ public final class VerifiedDatasetDeployment {
     public static final String KEY = "--dataset-trust-key";
     public static final String MANIFEST = "--dataset-release";
     private static final int MAX_BYTES = 128 * 1024;
-    private static final int MAX_ROLES = 5;
+    private static final int MAX_ROLES = 6;
 
     private VerifiedDatasetDeployment() {}
 
@@ -82,7 +82,7 @@ public final class VerifiedDatasetDeployment {
             var role = proof.acceptance().role();
             switch (role) {
                 case DATASET_PHYSICAL_VECTOR, DATASET_TERMINAL_EXPORT, DATASET_COMPUTE_EXPORT,
-                        DATASET_PUBLIC_MATERIALIZED, LANCE_OSS_SELECTED_PARTITION_READ -> {
+                        DATASET_PUBLIC_MATERIALIZED, LANCE_OSS_SELECTED_PARTITION_READ, PAIMON_OSS_LOGICAL_READ -> {
                     if (roles.containsKey(role)) throw new IllegalArgumentException("Duplicate Dataset role");
                 }
                 default -> throw new IllegalArgumentException("Unexpected Dataset role");

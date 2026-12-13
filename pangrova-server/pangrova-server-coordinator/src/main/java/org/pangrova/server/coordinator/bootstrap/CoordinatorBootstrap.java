@@ -563,6 +563,8 @@ public final class CoordinatorBootstrap {
             releasePolicies.realtimeEvents().install(nativeDatasetControl);
             releasePolicies.generatedSource().ifPresent(role -> role.install(nativeDatasetControl));
             releasePolicies.selectedOssPartition().ifPresent(nativeDatasetControl::installOriginalOssSelectedRead);
+            releasePolicies.paimonOssLogicalRead().ifPresent(proof ->
+                    nativeDatasetControl.installPaimonOssLogicalRead(proof, nativeReadReceiptPorts));
             releasePolicies.externalRegistrations().forEach(role -> role.install(nativeDatasetControl,
                     java.time.Duration.ofSeconds(config.queryTimeoutSeconds()), externalRegistrationDependencies(),
                     java.time.Clock.systemUTC()));
@@ -907,10 +909,17 @@ public final class CoordinatorBootstrap {
                 || verified.acceptance().role() != TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ) {
             throw new IllegalStateException("Paimon OSS logical read requires the verified original Coordinator role");
         }
-        var proof = new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(
-                verified.acceptance().cohorts(), verified.acceptance().acceptanceSha256(),
-                verified.observedArtifacts().inventorySha256());
-        nativeDatasetControl.installPaimonOssLogicalRead(proof, nativeReadReceiptPorts);
+        nativeDatasetControl.installPaimonOssLogicalRead(paimonOssLogicalReadProof(verified), nativeReadReceiptPorts);
+    }
+
+    static org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalReadProof(
+            TrustedReleaseEvidence.VerifiedRole verified) {
+        var acceptance = verified.acceptance();
+        if (acceptance.role() != TrustedReleaseRole.PAIMON_OSS_LOGICAL_READ) {
+            throw new IllegalArgumentException("Expected independent Paimon OSS logical read acceptance");
+        }
+        return new org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification(
+                acceptance.cohorts(), acceptance.acceptanceSha256(), verified.observedArtifacts().inventorySha256());
     }
 
     /** Supplies the independently verified original Dataset read, not an OSS or Blob feature flag. */
