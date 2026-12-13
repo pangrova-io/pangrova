@@ -1,6 +1,16 @@
 package org.pangrova.server.coordinator.bootstrap;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.connector.api.compaction.CompactionPlan;
+import org.pangrova.connector.api.compaction.CompactionStage;
+import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.table.TableIdentity;
+import org.pangrova.connector.api.metadata.table.TableVersionToken;
+import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
+import org.pangrova.protocol.checksum.ProtocolChecksums;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
@@ -9,9 +19,13 @@ import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 
 import java.lang.reflect.Proxy;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -39,5 +53,48 @@ class LanceRecordedPlanningDeploymentTest {
         assertThatThrownBy(() -> new LanceRecordedCompactionDeployment.Catalog(
                 typed.toBuilder().setCatalogRevision(8).build(), "tenant", declaration, owner, options, profile))
                 .hasMessageContaining("exact qualified deployment and tenant");
+    }
+
+    @Test
+    void lanceUsesOnlyItsExplicitScopedPhysicalGrantAndKeepsOtherFormatPolicy() {
+        var catalog = CatalogExecutionBinding.newBuilder().setCatalogName("lake")
+                .setCatalogIncarnationId(UUID.randomUUID().toString()).setCatalogRevision(1)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1}))
+                .setConnectorProvider("lance").build();
+        var tenant = SecurityContext.newBuilder().setTenantId("tenant").build();
+        var budget = new CompactionPlan.Budget(4, 65536, 8, 4096, 4096, 4, 4096);
+        var limits = new WorkerCompactionRunHost.Limits(budget, Duration.ofSeconds(60),
+                1, 1, Duration.ofSeconds(1), Duration.ofSeconds(1));
+        var original = StageResourceGrant.newBuilder().setCpuSlots(2).build();
+        var lance = StageResourceGrant.newBuilder().setCpuSlots(3).build();
+        var stages = new LanceRecordedCompactionDeployment.StageAdmission(limits,
+                (worker, security, work) -> Optional.of(lance));
+        var grants = LanceRecordedCompactionDeployment.qualifiedStageGrants(
+                (worker, security, work) -> Optional.of(original), stages,
+                Set.of(new LanceRecordedCompactionDeployment.CatalogTenant(catalog, "tenant")));
+        var work = stage(catalog, "LANCE", "s3://warehouse/table", budget);
+        assertThat(grants.grant(null, tenant, work)).contains(lance);
+        assertThat(grants.forPlacement(tenant, work).apply(null)).contains(lance);
+        assertThat(grants.grant(null, tenant.toBuilder().setTenantId("other").build(), work)).isEmpty();
+        assertThat(grants.forPlacement(tenant, stage(catalog.toBuilder().setCatalogRevision(2).build(),
+                "LANCE", "s3://warehouse/table", budget)).apply(null)).isEmpty();
+        assertThat(grants.grant(null, tenant, stage(catalog, "LANCE", "oss://warehouse/table", budget))).isEmpty();
+        assertThat(grants.grant(null, tenant, stage(catalog, "LANCE", "s3://warehouse/table",
+                new CompactionPlan.Budget(4, 65536, 8, 8192, 4096, 4, 4096)))).isEmpty();
+        var iceberg = catalog.toBuilder().setConnectorProvider("iceberg").build();
+        assertThat(grants.grant(null, tenant, stage(iceberg, "ICEBERG", "s3://warehouse/table", budget)))
+                .contains(original);
+    }
+
+    private static CompactionStageCodec.Work stage(CatalogExecutionBinding catalog, String format,
+            String location, CompactionPlan.Budget budget) {
+        var source = new TableVersionToken(format, "1");
+        var run = new ConnectorMaintenanceRun(UUID.randomUUID(), UUID.randomUUID(), "leader", 1, source.token());
+        var plan = new CompactionPlan(run, new TableIdentity(format, "physical", location, "schema"),
+                source, "a".repeat(64), budget);
+        var group = new CompactionPlan.Group(0, new CompactionPlan.Scope("b".repeat(64), "c".repeat(64),
+                OptionalInt.of(0)), "d".repeat(64), "inventory", 1, 10, 4096);
+        return new CompactionStageCodec.Work(catalog, "schema", "table", 0,
+                new CompactionStage.Attempt(plan, group, UUID.randomUUID()));
     }
 }

@@ -8,6 +8,7 @@ import org.pangrova.connector.runtime.lifecycle.ConnectorServiceAccess;
 import org.pangrova.coordinator.query.statement.LanceQualifiedFinalization;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningClient;
 import org.pangrova.coordinator.query.statement.LanceRecordedPlanningDispatch;
+import org.pangrova.coordinator.query.statement.WorkerCompactionAdmissionSelector.QualifiedGrantPolicy;
 import org.pangrova.coordinator.query.statement.WorkerCompactionRunHost;
 import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.coordinator.scheduler.placement.WorkerSelector;
@@ -16,8 +17,11 @@ import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CatalogDeploymentFingerprint;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
+import org.pangrova.protocol.maintenance.CompactionStageCodec;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.StageResourceGrant;
 import org.pangrova.table.api.enums.MaintenanceOperation;
 
 import java.net.http.HttpClient;
@@ -29,6 +33,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -38,7 +43,7 @@ import java.util.function.Supplier;
 public final class LanceRecordedCompactionDeployment {
     private LanceRecordedCompactionDeployment() {}
 
-    private record CatalogTenant(CatalogExecutionBinding catalog, String tenant) {}
+    record CatalogTenant(CatalogExecutionBinding catalog, String tenant) {}
 
     /** Exact existing catalog deployment, trusted resolved options and original Native SDK profile. */
     public record Catalog(CatalogExecutionBinding catalog, String tenant, SourceCatalogDeclaration declaration,
@@ -80,11 +85,19 @@ public final class LanceRecordedCompactionDeployment {
             CompactionStageControlTransport.PeerAuthenticator authenticateWorkers,
             Function<CoordinatorStageServices, List<CompactionStageControlTransport.Endpoint<?>>> existingRoutes) {}
 
+    /** Separate finite limits and original Worker resource policy; no inheritance from another format. */
+    public record StageAdmission(WorkerCompactionRunHost.Limits limits, QualifiedGrantPolicy grants) {
+        public StageAdmission {
+            Objects.requireNonNull(limits);
+            Objects.requireNonNull(grants);
+        }
+    }
+
     /** Contributes the exact Lance planning policy and reverse role to the existing deployment coordinator. */
     public static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
             TrustedLanceRecordedPlanningCoordinatorRelease planning,
             TrustedLanceFinalizationCoordinatorRelease finalization, List<Catalog> catalogs,
-            Runtime runtime, PrivateTransport transport) {
+            Runtime runtime, PrivateTransport transport, StageAdmission stages) {
         var planner = planning.workers().get(0).verified();
         var publisher = finalization.workers().get(0).verified();
         if (!planner.acceptance().release().equals(publisher.acceptance().release())
@@ -118,8 +131,10 @@ public final class LanceRecordedCompactionDeployment {
                 throw new IllegalArgumentException("Duplicate exact Lance planning catalog");
             }
         }
-        return new CoordinatorCompactionDeployment(policy(base.policy(), Map.copyOf(scopes)), base.grants(),
-                base.maxActiveRuns(), base.leaseTtl(), roles -> start(transport, roles, publish),
+        var deploymentPolicy = policy(base.policy(), Map.copyOf(scopes), stages.limits());
+        var deploymentGrants = qualifiedStageGrants(base.grants(), stages, Set.copyOf(scopes.keySet()));
+        return new CoordinatorCompactionDeployment(deploymentPolicy, deploymentGrants, base.maxActiveRuns(),
+                base.leaseTtl(), roles -> start(transport, roles, publish),
                 base.preparedRecovery(),
                 base.ordinaryIceberg(), base.paimonMow(), Optional.of(runs));
     }
@@ -134,10 +149,10 @@ public final class LanceRecordedCompactionDeployment {
     }
 
     private static WorkerCompactionRunHost.Policy policy(WorkerCompactionRunHost.Policy base,
-            Map<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner> scopes) {
+            Map<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner> scopes, WorkerCompactionRunHost.Limits limits) {
         return new WorkerCompactionRunHost.Policy() {
             @Override public Optional<WorkerCompactionRunHost.Limits> qualify(WorkerCompactionRunHost.Target target) {
-                return isLance(target) && recordedPlanner(target).isEmpty() ? Optional.empty() : base.qualify(target);
+                return isLance(target) ? recordedPlanner(target).map(ignored -> limits) : base.qualify(target);
             }
 
             @Override public Optional<WorkerCompactionRunHost.RecordedPlanner> recordedPlanner(
@@ -155,6 +170,34 @@ public final class LanceRecordedCompactionDeployment {
                     if (original == null) throw new IllegalStateException("Lance planning catalog scope changed");
                     return original.open(request, current);
                 });
+            }
+        };
+    }
+
+    static QualifiedGrantPolicy qualifiedStageGrants(QualifiedGrantPolicy original, StageAdmission stages,
+            Set<CatalogTenant> scopes) {
+        return new QualifiedGrantPolicy() {
+            @Override public Optional<StageResourceGrant> grant(
+                    WorkerInfo worker, SecurityContext security, CompactionStageCodec.Work work) {
+                return select(security, work).flatMap(policy -> policy.grant(worker, security, work));
+            }
+
+            @Override public Function<WorkerInfo, Optional<StageResourceGrant>> forPlacement(
+                    SecurityContext security, CompactionStageCodec.Work work) {
+                return select(security, work).map(policy -> policy.forPlacement(security, work))
+                        .orElseGet(() -> ignored -> Optional.empty());
+            }
+
+            private Optional<QualifiedGrantPolicy> select(SecurityContext security, CompactionStageCodec.Work work) {
+                var table = work.attempt().plan().table();
+                boolean lanceProvider = ConnectorFormat.LANCE.connectorId()
+                        .equals(work.catalog().getConnectorProvider());
+                boolean lanceTable = ConnectorFormat.LANCE.formatName().equals(table.format());
+                if (!lanceProvider && !lanceTable) return Optional.of(original);
+                return lanceProvider && lanceTable && table.location().startsWith("s3://")
+                        && scopes.contains(new CatalogTenant(work.catalog(), security.getTenantId()))
+                        && stages.limits().budget().equals(work.attempt().plan().budget())
+                        ? Optional.of(stages.grants()) : Optional.empty();
             }
         };
     }
