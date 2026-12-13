@@ -133,10 +133,19 @@ public final class LanceRecordedCompactionDeployment {
             throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
         var installed = org.pangrova.server.bootstrap.VerifiedRoleDeployment.runningArtifact(
                 PangrovaCoordinatorMain.class);
-        var evidence = LanceCoordinatorRoleEvidence.load(key, manifest, installed, peers.stream()
+        var evidence = LanceCoordinatorRoleEvidence.load(key, manifest, installed,
+                LanceCoordinatorRoleEvidence.boundedPeers(peers).stream()
                 .map(peer -> new LanceCoordinatorRoleEvidence.Peer(peer.role(), peer.worker(), peer.tlsLeafSha256()))
                 .toList());
         return new Startup(evidence, catalogs, inventory, grants, transport, stages);
+    }
+
+    static Startup verifiedStartupFromFiles(java.nio.file.Path key, java.nio.file.Path releaseManifest,
+            java.nio.file.Path enrollments, List<Catalog> catalogs, ConnectorServiceAccess inventory,
+            LanceCompactionPlanningArtifact.GrantSource grants, PrivateTransport transport, StageAdmission stages)
+            throws java.io.IOException, java.security.GeneralSecurityException, java.net.URISyntaxException {
+        return verifiedStartup(key, releaseManifest, LanceCompactionEnrollmentManifest.read(enrollments),
+                catalogs, inventory, grants, transport, stages);
     }
 
     static CoordinatorCompactionDeployment compose(CoordinatorCompactionDeployment base,
