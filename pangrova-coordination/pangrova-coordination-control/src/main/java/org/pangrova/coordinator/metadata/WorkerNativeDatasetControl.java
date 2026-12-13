@@ -156,6 +156,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         private final Supplier<WriteCommitFencer> fencer;
         private final LongSupplier controlEpoch;
         private final Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification;
+        private final Supplier<Optional<ScalarIndexWorkerQualification>> scalarIndexQualification;
         private final OriginalRetainedMediaHolds originalMediaHolds = new OriginalRetainedMediaHolds();
 
         /** One shared process owner for controls obtained from separate catalog ports. */
@@ -168,11 +169,25 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
         public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
                 Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch,
                 Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification) {
+            this(workers, journal, fencer, controlEpoch, generatedSourceQualification, Optional::empty);
+        }
+
+        /** Releases are supplied by the existing trusted installation and checked at each dispatch. */
+        public Dependencies(Supplier<List<WorkerInfo>> workers, Supplier<WriteCommitJournal> journal,
+                Supplier<WriteCommitFencer> fencer, LongSupplier controlEpoch,
+                Supplier<Optional<LanceGeneratedSourceQualification>> generatedSourceQualification,
+                Supplier<Optional<ScalarIndexWorkerQualification>> scalarIndexQualification) {
             this.workers = Objects.requireNonNull(workers);
             this.journal = Objects.requireNonNull(journal);
             this.fencer = Objects.requireNonNull(fencer);
             this.controlEpoch = Objects.requireNonNull(controlEpoch);
             this.generatedSourceQualification = Objects.requireNonNull(generatedSourceQualification);
+            this.scalarIndexQualification = Objects.requireNonNull(scalarIndexQualification);
+        }
+
+        private ScalarIndexWorkerQualification requireScalarIndexQualification() {
+            return Objects.requireNonNull(scalarIndexQualification.get()).orElseThrow(() ->
+                    new UnsupportedOperationException("Independent scalar index release is not qualified"));
         }
 
         private Optional<LanceGeneratedSourceQualification> currentGeneratedSourceQualification() {
@@ -303,6 +318,12 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             Objects.requireNonNull(qualification).requireInventory(worker.capabilityInventory());
         }
+    }
+
+    /** Qualifies only the signed current S3 B-tree producer or independent observer. */
+    @FunctionalInterface
+    public interface ScalarIndexWorkerQualification {
+        boolean qualifies(WorkerInfo worker, boolean independentObserver);
     }
 
     /** The original private installation must qualify each registered process for this exact SDK profile. */
@@ -2393,6 +2414,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     @Override
     public SourceSnapshot publishScalarIndex(ConnectorSession session,
             SourceScalarIndexIntent intent, byte[] originalAuthorizationScope) {
+        dependencies.requireScalarIndexQualification();
+        if (StorageObjectScope.remoteProvider(intent.base().table().datasetUri())
+                .filter(provider -> provider == StorageType.S3).isEmpty()) {
+            throw new UnsupportedOperationException("Scalar index release covers only retained S3 sources");
+        }
         var query = session.getQueryAuthority().orElseThrow();
         try (var ignored = query.enterOperation()) {
             var principal = security(session);
@@ -2413,7 +2439,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     throw new IllegalArgumentException("Scalar index retry differs from its original principal");
                 }
             } else {
-                var selected = selectScalarIndexWorker(Optional.empty());
+                var selected = selectScalarIndexWorker(false, Optional.empty());
+                selectScalarIndexWorker(true, Optional.of(selected.worker()));
                 var lease = mutationLease(query, intent.executionId());
                 var now = java.time.Instant.now();
                 long timestamp = Math.addExact(Math.multiplyExact(now.getEpochSecond(), NANOS_PER_SECOND),
@@ -2428,7 +2455,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                     (accessor, location) -> new ScalarIndexDispatcher(authority, client).complete(issued,
                             accessor, location, () -> mutationLease(query, intent.executionId()),
                             this::resolveOriginalScalarIndexWorker,
-                            () -> selectScalarIndexWorker(Optional.of(original)), intent.budget().observerReadBytes()));
+                            () -> selectScalarIndexWorker(true, Optional.of(original)),
+                            intent.budget().observerReadBytes()));
         } catch (java.io.IOException failure) {
             throw new NativeDatasetControlRpcException("Scalar index publication or stage retirement is unconfirmed",
                     failure);
@@ -2458,9 +2486,11 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         budget.metadataBytes()));
     }
 
-    private ScalarIndexDispatcher.Target selectScalarIndexWorker(
+    private ScalarIndexDispatcher.Target selectScalarIndexWorker(boolean observer,
             Optional<LanceScalarIndexEvidence.Worker> exclude) {
+        var qualification = dependencies.requireScalarIndexQualification();
         return dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                .filter(worker -> qualification.qualifies(worker, observer))
                 .filter(worker -> exclude.filter(original -> worker.workerId().equals(original.id())
                         || sameScalarIndexProcess(worker, original)).isEmpty())
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
@@ -2470,7 +2500,9 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
 
     private ScalarIndexDispatcher.Target resolveOriginalScalarIndexWorker(
             LanceScalarIndexEvidence.Worker original) {
+        var qualification = dependencies.requireScalarIndexQualification();
         return dependencies.workers().get().stream().filter(WorkerNativeDatasetControl::activeScalarIndexWorker)
+                .filter(worker -> qualification.qualifies(worker, false))
                 .filter(worker -> worker.workerId().equals(original.id()) && sameScalarIndexProcess(worker, original))
                 .findFirst().map(WorkerNativeDatasetControl::scalarIndexTarget)
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);

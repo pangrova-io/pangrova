@@ -3,6 +3,7 @@ package org.pangrova.server.coordinator.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -33,11 +34,23 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         public WorkerRole {
             Objects.requireNonNull(worker);
             Objects.requireNonNull(proof);
-            if (worker.workerExecutionIdentity() == null || worker.capabilityInventory() == null
+            if (worker.healthState() != HealthState.ACTIVE || worker.workerExecutionIdentity() == null
+                    || worker.capabilityInventory() == null
                     || !Sha256Digests.equalSha256(proof.observedArtifacts().inventorySha256(),
                             Sha256Digests.sha256Hex(worker.capabilityInventory().toByteArray()))) {
                 throw new IllegalArgumentException("Scalar index role requires its exact registered Worker inventory");
             }
+        }
+
+        /** Rechecks the current exact process, endpoints, role inventory and health before dispatch. */
+        public boolean matches(WorkerInfo current) {
+            return current.healthState() == HealthState.ACTIVE && worker.workerId().equals(current.workerId())
+                    && worker.workerExecutionIdentity().equals(current.workerExecutionIdentity())
+                    && worker.host().equals(current.host()) && worker.httpPort() == current.httpPort()
+                    && worker.transportPort() == current.transportPort()
+                    && worker.resultServerPort() == current.resultServerPort()
+                    && worker.copyTaskTlsPort() == current.copyTaskTlsPort()
+                    && worker.capabilityInventory().equals(current.capabilityInventory());
         }
     }
 

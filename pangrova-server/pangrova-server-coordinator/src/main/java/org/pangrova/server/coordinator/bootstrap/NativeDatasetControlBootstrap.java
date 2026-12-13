@@ -42,6 +42,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
+    private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
@@ -73,7 +74,8 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 () -> requireStarted(requireStarted(queries.get()).workerManager()).getActiveWorkers(),
                 () -> requireStarted(requireStarted(queries.get()).writeCommitJournal()),
                 () -> WriteCommitComponentFactory.createFencer(requireStarted(coordination.get())),
-                () -> requireStarted(coordination.get()).getCurrentEpoch(), this::currentGeneratedSourceQualification);
+                () -> requireStarted(coordination.get()).getCurrentEpoch(), this::currentGeneratedSourceQualification,
+                this::currentScalarIndexQualification);
     }
 
     synchronized Optional<NativeDatasetControlPlane> forCatalog(CatalogDescriptor catalog) {
@@ -203,6 +205,35 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 (spec, target) -> WorkerNativeDatasetControl.qualifiedOfficialReadTarget(
                         enrolled, currentOfficialWorkers(), spec, target)));
         officialIndexRoles = enrolled;
+    }
+
+    /** Registers the independent B-tree pair without enabling any public publication route. */
+    synchronized void installScalarIndex(TrustedScalarIndexCoordinatorRelease release) {
+        if (closed || scalarIndexRelease != null) {
+            throw new IllegalStateException("Original scalar index release cannot be replaced");
+        }
+        var workers = dependencies.workers().get();
+        if (workers.stream().noneMatch(release.producer()::matches)
+                || workers.stream().noneMatch(release.observer()::matches)) {
+            throw new IllegalStateException("Scalar index qualification requires both currently registered Workers");
+        }
+        scalarIndexRelease = release;
+    }
+
+    synchronized boolean scalarIndexPublicationInstalled() {
+        return !closed && scalarIndexRelease != null;
+    }
+
+    private synchronized Optional<WorkerNativeDatasetControl.ScalarIndexWorkerQualification>
+            currentScalarIndexQualification() {
+        return !scalarIndexPublicationInstalled() ? Optional.empty()
+                : Optional.of(this::currentScalarIndexWorkerMatches);
+    }
+
+    private synchronized boolean currentScalarIndexWorkerMatches(
+            org.pangrova.coordinator.worker.WorkerInfo worker, boolean observer) {
+        if (!scalarIndexPublicationInstalled()) return false;
+        return (observer ? scalarIndexRelease.observer() : scalarIndexRelease.producer()).matches(worker);
     }
 
     boolean officialIndexPublicationInstalled() {
