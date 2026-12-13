@@ -77,7 +77,7 @@ public final class LanceFinalizationPeerEnrollments {
         LanceFinalizationWorkers.requireCurrent(pair, registration.get(), this::qualifies);
     }
 
-    Target requireAuthenticated(SSLSession session, FinalizationDispatch dispatch) throws IOException {
+    WorkerInfo requireOriginalRegistration(FinalizationDispatch dispatch) throws IOException {
         var role = dispatch.lease().role();
         var expected = dispatch.lease().target();
         var candidate = registration.get().stream().filter(worker -> worker.workerId().equals(expected.workerId()))
@@ -87,12 +87,20 @@ public final class LanceFinalizationPeerEnrollments {
         }
         var worker = candidate.get(0);
         var endpoint = dispatch.privateEndpoint();
-        if (!worker.host().equals(endpoint.getHost()) || worker.copyTaskTlsPort() != endpoint.getPort()
-                || !worker.host().equalsIgnoreCase(session.getPeerHost())
+        if (!worker.host().equals(endpoint.getHost()) || worker.copyTaskTlsPort() != endpoint.getPort()) {
+            throw new IOException("The original Lance Worker endpoint differs from its registration");
+        }
+        dispatch.lease().requireLocal(worker.workerId(), worker.workerExecutionIdentity());
+        return worker;
+    }
+
+    Target requireAuthenticated(SSLSession session, FinalizationDispatch dispatch) throws IOException {
+        var worker = requireOriginalRegistration(dispatch);
+        var role = dispatch.lease().role();
+        if (!worker.host().equalsIgnoreCase(session.getPeerHost())
                 || worker.copyTaskTlsPort() != session.getPeerPort()) {
             throw new IOException("The authenticated Lance Worker endpoint differs from its registration");
         }
-        dispatch.lease().requireLocal(worker.workerId(), worker.workerExecutionIdentity());
         var chain = session.getPeerCertificates();
         if (chain.length == 0 || !(chain[0] instanceof X509Certificate leaf)) {
             throw new IOException("Missing the original Lance Worker certificate");

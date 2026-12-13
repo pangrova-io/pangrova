@@ -4,6 +4,8 @@ import org.junit.jupiter.api.Test;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
+import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
+import org.pangrova.protocol.v2.TaskAttemptId;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -111,6 +113,30 @@ class LanceCompactionFinalJoinTest {
         assertThatThrownBy(() -> LanceCompactionFinalCommand.decode(
                 new ByteArrayInputStream(new byte[LanceCompactionFinalCommand.MAX_BYTES + 1])))
                 .isInstanceOf(IOException.class).hasMessageContaining("exceeds its bound");
+    }
+
+    @Test
+    void privateFinalizationSealBindsOriginalRoleInvocationAndWorker() {
+        var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var command = LanceCompactionFinalCommand.from(role, ISSUED);
+        var lease = lease(50, role);
+        var owner = lease.owner();
+        var attempt = TaskAttemptId.newBuilder().setQueryOrJobId(RUN.toString()).setTaskId(command.taskId())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(lease.controlEpoch())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId(owner.ownerId())
+                        .setOwnerIncarnation(owner.ownerIncarnation()).setFencingToken(owner.fencingToken()))
+                .setWorkerExecutionIdentity(PRODUCER.identity().toProto()).build();
+        var original = command.seal(attempt, lease);
+        command.requireSeal(original, lease);
+        var otherDigest = new LanceCompactionFinalCommand(command.version(), role, RUN,
+                INTENT, INVOCATION, INTENT);
+        assertThatThrownBy(() -> otherDigest.requireSeal(original, lease))
+                .hasMessageContaining("original task admission seal");
+        var otherWorker = attempt.toBuilder().setWorkerExecutionIdentity(OBSERVER.identity().toProto()).build();
+        assertThatThrownBy(() -> command.seal(otherWorker, lease))
+                .hasMessageContaining("original Worker assignment");
+        assertThatThrownBy(() -> command.seal(attempt, lease(50, LanceCompactionFinalWorkerLease.Role.OBSERVER)))
+                .hasMessageContaining("original Worker assignment");
     }
 
     private static LanceCompactionFinalJoin joined(String manifest, long bytes) {

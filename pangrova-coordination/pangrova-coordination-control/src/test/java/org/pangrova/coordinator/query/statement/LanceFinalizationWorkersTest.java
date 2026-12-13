@@ -126,6 +126,24 @@ class LanceFinalizationWorkersTest {
                         .setCode(org.pangrova.protocol.catalog.LanceRecordedPlanningCommand.JOINED_CODE)).build();
         assertThat(LanceRecordedPlanningDispatch.requireJoined(first,
                 org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(joined))).isEqualTo(joined);
+        var finalRole = org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var command = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1, finalRole,
+                run, "a".repeat(64), "b".repeat(32), "c".repeat(64));
+        var other = worker("observer", "worker-b", PRIVATE_PORT, 2, 2);
+        var finalGrant = new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease(anchor, 1, 500,
+                new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target(
+                        planner.workerId(), planner.workerExecutionIdentity()),
+                new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target(
+                        other.workerId(), other.workerExecutionIdentity()), finalRole, 4096, 4096);
+        var finalSeal = command.seal(attempt.toBuilder().setTaskId(command.taskId()).build(), finalGrant);
+        var finalizationExit = joined.toBuilder().setAttempt(finalSeal.getAttempt()).setError(joined.getError()
+                .toBuilder().setCode(org.pangrova.protocol.catalog.LanceCompactionFinalCommand.JOINED_CODE)).build();
+        assertThatThrownBy(() -> LanceFinalizationTaskLifecycle.requireJoined(finalSeal,
+                org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(joined)))
+                .hasMessageContaining("has not proven its release");
+        assertThat(LanceFinalizationTaskLifecycle.requireJoined(finalSeal,
+                org.pangrova.coordinator.scheduler.contract.SchedulerCancelResult.drained(finalizationExit)))
+                .isEqualTo(finalizationExit);
         var restarted = worker("planner", "worker-a", PRIVATE_PORT, 1, 2);
         assertThatThrownBy(() -> LanceRecordedPlanningIssuance.freeze(locator, anchor, restarted, attempt, 500))
                 .hasMessageContaining("exact admitted execution and Worker");

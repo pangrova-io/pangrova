@@ -100,7 +100,8 @@ public final class LanceRecordedCompactionDeployment {
         var dispatch = new LanceRecordedPlanningDispatch(runtime.journal(), runtime.tasks(), remote,
                 transport.exitWait());
         var publish = new LanceQualifiedFinalization(finalization.bind(runtime.liveWorkers()),
-                transport.mutualTlsClient(), authorization, transport.clock());
+                transport.mutualTlsClient(), authorization, transport.clock(), runtime.journal(),
+                runtime.tasks(), transport.exitWait());
         var recorded = LanceCompactionPlanningArtifact.registeredWorker(dispatch, registered);
         var scopes = new HashMap<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner>();
         for (var catalog : catalogs) {

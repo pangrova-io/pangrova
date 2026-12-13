@@ -2,6 +2,7 @@ package org.pangrova.worker.task;
 
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.enums.ReportedTaskState;
+import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
 import org.pangrova.worker.enums.TaskAdmissionReason;
 import org.pangrova.worker.exception.TaskAdmissionException;
 
@@ -418,18 +419,30 @@ public class TaskManager implements AutoCloseable {
 
     /** Admits only a private planner whose exact journal issuance was already independently established. */
     @org.pangrova.common.api.annotation.Internal
-    public RecordedLancePlanningAdmission admitRecordedLancePlanning(
+    public LanceMaintenanceAdmission admitRecordedLancePlanning(
             org.pangrova.protocol.v2.TaskAdmissionSealRequest authority) {
+        return admitLanceMaintenance(authority, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING);
+    }
+
+    /** Registers the independently resolved durable Lance finalization owner before any local Native access. */
+    @org.pangrova.common.api.annotation.Internal
+    public LanceMaintenanceAdmission admitRecordedLanceFinalization(
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest authority) {
+        return admitLanceMaintenance(authority, TaskAdmissionOwnerKind.RECORDED_LANCE_FINALIZATION);
+    }
+
+    private LanceMaintenanceAdmission admitLanceMaintenance(
+            org.pangrova.protocol.v2.TaskAdmissionSealRequest authority, TaskAdmissionOwnerKind kind) {
         org.pangrova.protocol.task.CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
         var attempt = authority.getAttempt();
         verifyWorkerExecutionIdentity(attempt);
         verifyControlEpochForAdmission(attempt.getControlEpoch());
         verifyAdmissionDeadline(authority.getDeadlineEpochMs());
         verifyExecutionOwnerForControl(attempt.getQueryOrJobId(), attempt.getExecutionOwner());
-        var reservation = taskAdmissions.reserveRecordedLancePlanning(authority);
+        var reservation = taskAdmissions.reserveLanceMaintenance(authority, kind);
         if (!reservation.first()) {
             throw new TaskAdmissionException(TaskAdmissionReason.IDENTITY_CONFLICT,
-                    "Original recorded Lance planning is already owned");
+                    "Original recorded Lance maintenance is already owned");
         }
         try {
             reservation.admitted();
@@ -437,7 +450,7 @@ public class TaskManager implements AutoCloseable {
             reservation.rejectedBeforeOwnership(failure);
             throw failure;
         }
-        return new RecordedLancePlanningAdmission(this, authority, reservation);
+        return new LanceMaintenanceAdmission(this, authority, reservation, kind);
     }
 
     /** Applies the same execution-owner fence to metadata publication commands. */

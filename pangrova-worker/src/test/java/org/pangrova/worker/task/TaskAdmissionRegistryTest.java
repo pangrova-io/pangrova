@@ -96,6 +96,50 @@ class TaskAdmissionRegistryTest {
     }
 
     @Test
+    void originalFinalizationRemainsOwnedUntilItsOwnNativeRelease() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var run = java.util.UUID.randomUUID();
+        var role = org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role.PRODUCER;
+        var command = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1, role,
+                run, "a".repeat(64), "b".repeat(32), "c".repeat(64));
+        var execution = new org.pangrova.execution.api.ownership.ExecutionAnchor(run.toString(), "owner", "instance",
+                1, Instant.ofEpochMilli(1000), Instant.ofEpochMilli(3000));
+        var producer = finalizationTarget("producer");
+        var lease = new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease(execution, 1, 2000, producer,
+                finalizationTarget("observer"), role, 4096, 4096);
+        var attempt = TaskAttemptId.newBuilder().setTaskId(command.taskId()).setQueryOrJobId(run.toString())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1)
+                .setWorkerExecutionIdentity(producer.identity().toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("instance").setFencingToken(1)).build();
+        var seal = command.seal(attempt, lease);
+        var kind = org.pangrova.worker.enums.TaskAdmissionOwnerKind.RECORDED_LANCE_FINALIZATION;
+        var owner = registry.reserveLanceMaintenance(seal, kind);
+        owner.admitted();
+        var cancelled = new java.util.concurrent.atomic.AtomicInteger();
+        registry.bindLanceMaintenanceCancellation(seal, kind, cancelled::incrementAndGet);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.cancelLanceMaintenance(seal)).isTrue();
+        assertThat(cancelled.get()).isEqualTo(1);
+        assertThat(registry.inFlightTaskCount()).isEqualTo(1);
+        var released = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        assertThatThrownBy(() -> registry.recordedLancePlanningJoined(seal, released))
+                .hasMessageContaining("no original joined owner");
+        registry.lanceMaintenanceJoined(seal, kind, released);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(released);
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    private static org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target finalizationTarget(
+            String worker) {
+        return new org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Target(worker,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString()));
+    }
+
+    @Test
     void duplicateWaitsForSetupWhileControlCanAlreadyResolveTheOwner() throws Exception {
         var registry = new TaskAdmissionRegistry(2, NOW);
         var original = registry.reserve(request("task", 2000), "worker-task");

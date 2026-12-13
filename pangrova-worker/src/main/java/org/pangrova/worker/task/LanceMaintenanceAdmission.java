@@ -2,6 +2,8 @@ package org.pangrova.worker.task;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
+import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
+import org.pangrova.worker.enums.TaskAdmissionOwnerKind;
 import org.pangrova.protocol.v2.ErrorClass;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.ExecutionError;
@@ -12,23 +14,25 @@ import org.pangrova.protocol.v2.TaskState;
 
 import java.util.Objects;
 
-/** The Worker owns the exact planning attempt until its actual Native resources join. */
+/** Owns one original private Lance maintenance attempt until actual Native release. */
 @Internal
-public final class RecordedLancePlanningAdmission {
+public final class LanceMaintenanceAdmission {
     private final TaskManager tasks;
     private final TaskAdmissionSealRequest seal;
     private final TaskAdmissionRegistry.Reservation reservation;
+    private final TaskAdmissionOwnerKind kind;
 
-    RecordedLancePlanningAdmission(TaskManager tasks, TaskAdmissionSealRequest seal,
-            TaskAdmissionRegistry.Reservation reservation) {
+    LanceMaintenanceAdmission(TaskManager tasks, TaskAdmissionSealRequest seal,
+            TaskAdmissionRegistry.Reservation reservation, TaskAdmissionOwnerKind kind) {
         this.tasks = tasks;
         this.seal = seal;
         this.reservation = reservation;
+        this.kind = kind;
     }
 
     /** The active Native handle receives seal cancellation, including cancellation before it was opened. */
     public void onCancel(Runnable cancelNative) {
-        tasks.taskAdmissions.bindRecordedPlanningCancellation(seal, Objects.requireNonNull(cancelNative));
+        tasks.taskAdmissions.bindLanceMaintenanceCancellation(seal, kind, Objects.requireNonNull(cancelNative));
     }
 
     /** Enables a new Native action or return only while its original task is still live and unsealed. */
@@ -40,13 +44,16 @@ public final class RecordedLancePlanningAdmission {
     /** Called only after Native, its plugin and source declaration have joined and released. */
     public void joined() {
         // This is exit-only evidence. The authenticated reply, not this exit receipt, owns the plan result.
+        boolean planning = kind == TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING;
         var result = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_CANCELLED)
                 .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_WORKER_RECONCILED)
                 .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED)
                 .setError(ExecutionError.newBuilder().setErrorClass(ErrorClass.ERROR_CLASS_CANCELLED)
-                        .setCode(LanceRecordedPlanningCommand.JOINED_CODE)
-                        .setMessage("Recorded Lance planning no longer owns any Native resources")
-                        .setFailedComponent("lance-planning")).build();
-        tasks.taskAdmissions.recordedLancePlanningJoined(seal, result);
+                        .setCode(planning ? LanceRecordedPlanningCommand.JOINED_CODE
+                                : LanceCompactionFinalCommand.JOINED_CODE)
+                        .setMessage(planning ? "Recorded Lance planning no longer owns any Native resources"
+                                : "Original Lance finalization no longer owns any Native resources")
+                        .setFailedComponent(planning ? "lance-planning" : "lance-finalization")).build();
+        tasks.taskAdmissions.lanceMaintenanceJoined(seal, kind, result);
     }
 }

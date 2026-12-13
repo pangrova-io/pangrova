@@ -1,11 +1,13 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.coordinator.scheduler.TaskDispatcher;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.connector.runtime.lifecycle.ConnectorServiceLease;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
+import org.pangrova.persistence.query.api.state.QueryStateJournal;
 import org.pangrova.protocol.catalog.CompactionPlanningRequest;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
@@ -19,6 +21,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.http.HttpClient;
 import java.time.Clock;
+import java.time.Duration;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -27,13 +30,23 @@ import java.util.function.Supplier;
 @Internal
 public final class LanceQualifiedFinalization {
     private final LanceFinalizationPeerEnrollments peers;
-    private final LanceFinalizationPrivateClient client;
+    private final LanceFinalizationSequence.PrivateDispatch client;
 
+    /** Uses the original Coordinator journal before its independently authenticated Worker dispatch. */
     public LanceQualifiedFinalization(LanceFinalizationPeerEnrollments peers, HttpClient mutualTlsClient,
-            String internalAuth, Clock clock) {
+            String internalAuth, Clock clock, QueryStateJournal journal, TaskDispatcher tasks, Duration exitWait) {
         this.peers = Objects.requireNonNull(peers);
-        this.client = new LanceFinalizationPrivateClient(mutualTlsClient, internalAuth, peers::requireAuthenticated,
+        var lifecycle = new LanceFinalizationTaskLifecycle(journal, tasks, exitWait);
+        var transport = new LanceFinalizationPrivateClient(mutualTlsClient, internalAuth, peers::requireAuthenticated,
                 clock);
+        this.client = (dispatch, issued) -> {
+            var worker = peers.requireOriginalRegistration(dispatch);
+            var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
+            lifecycle.issue(event);
+            var reply = transport.execute(dispatch, issued);
+            lifecycle.retainJoined(event);
+            return reply;
+        };
     }
 
     /** Original immutable per-role grant. It does not allocate, renew or select an execution owner. */

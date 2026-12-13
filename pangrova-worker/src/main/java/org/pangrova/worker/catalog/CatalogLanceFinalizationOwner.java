@@ -12,11 +12,11 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
-import org.pangrova.protocol.v2.TaskAttemptId;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
 import org.pangrova.worker.resource.memory.NodeMemoryPool;
-import org.pangrova.worker.task.admission.WorkerAdmissionFences;
+import org.pangrova.worker.task.TaskManager;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -101,13 +101,13 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
 
     /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
     public record Issued(FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
-            SourcePrepareInvocation invocation, TaskAttemptId task, List<Stage> stages, Completion completion,
-            Runnable requireLiveRegistration) {
+            SourcePrepareInvocation invocation, TaskAdmissionSealRequest seal, List<Stage> stages,
+            Completion completion, Runnable requireLiveRegistration) {
         public Issued {
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(identity);
             Objects.requireNonNull(invocation);
-            Objects.requireNonNull(task);
+            Objects.requireNonNull(seal);
             Objects.requireNonNull(completion);
             Objects.requireNonNull(requireLiveRegistration);
             if (stages.isEmpty() || stages.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
@@ -123,17 +123,17 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     private final NodeMemoryPool memory;
     private final MemoryArbitrator arbitrator;
     private final String workerId;
-    private final WorkerAdmissionFences.CurrentOwner owner;
+    private final TaskManager tasks;
     private final OriginalResolver resolver;
 
     CatalogLanceFinalizationOwner(CatalogLanceFinalizationResources catalog, NodeMemoryPool memory,
-            MemoryArbitrator arbitrator, String workerId, WorkerAdmissionFences.CurrentOwner owner,
+            MemoryArbitrator arbitrator, String workerId, TaskManager tasks,
             OriginalResolver resolver) {
         this.catalog = Objects.requireNonNull(catalog);
         this.memory = Objects.requireNonNull(memory);
         this.arbitrator = Objects.requireNonNull(arbitrator);
         this.workerId = Objects.requireNonNull(workerId);
-        this.owner = Objects.requireNonNull(owner);
+        this.tasks = Objects.requireNonNull(tasks);
         this.resolver = Objects.requireNonNull(resolver);
     }
 
@@ -143,19 +143,31 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         var issued = resolver.requireIssued(caller, locator);
         var dispatch = issued.dispatch();
         locator.requireOriginal(dispatch.lease().role(), issued.invocation());
+        locator.requireSeal(issued.seal(), dispatch.lease());
         var original = new CatalogLanceFinalizationResources.Original(dispatch, issued.identity(),
-                issued.invocation(), issued.task());
+                issued.invocation(), issued.seal().getAttempt());
         var stages = issued.stages().stream()
                 .map(stage -> new CatalogLanceFinalizationResources.Stage(stage.attempt(), stage.receipt()))
                 .toList();
-        try (var scope = catalog.open(
-                original, memory, arbitrator, workerId, owner, issued.requireLiveRegistration())) {
+        issued.requireLiveRegistration().run();
+        var admission = tasks.admitRecordedLanceFinalization(issued.seal());
+        Runnable current = () -> {
+            issued.requireLiveRegistration().run();
+            admission.requireOriginal();
+        };
+        var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentAdmissionOwner(), current);
+        try {
+            admission.onCancel(scope::cancel);
+            current.run();
             if (issued.completion() instanceof Produce writer) {
                 return scope.freezeAndTransfer(
                         stages, (reader, frozen, accounting) ->
                                 writer.transfer().transfer(reader::read, frozen, accounting));
             }
             return scope.observe(stages, ((Observe) issued.completion()).receipts());
+        } finally {
+            scope.close();
+            admission.joined();
         }
     }
 }

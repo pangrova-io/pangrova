@@ -66,17 +66,25 @@ final class TaskAdmissionRegistry {
     }
 
     Reservation reserveRecordedLancePlanning(TaskAdmissionSealRequest authority) {
+        return reserveLanceMaintenance(authority, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING);
+    }
+
+    Reservation reserveLanceMaintenance(TaskAdmissionSealRequest authority, TaskAdmissionOwnerKind kind) {
         CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
         return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
                 authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
-                TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING);
+                kind);
     }
 
     void bindRecordedPlanningCancellation(TaskAdmissionSealRequest seal, Runnable cancel) {
+        bindLanceMaintenanceCancellation(seal, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING, cancel);
+    }
+
+    void bindLanceMaintenanceCancellation(TaskAdmissionSealRequest seal, TaskAdmissionOwnerKind kind, Runnable cancel) {
         boolean alreadySealed;
         synchronized (entries) {
             var entry = entries.get(seal.getAttempt().getTaskId());
-            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING
+            if (entry == null || entry.ownerKind != kind
                     || !entry.handedOff || entry.drainReceipt != null || entry.recordedPlanningCancellation != null) {
                 throw new IllegalStateException("No active original recorded planning owner");
             }
@@ -88,10 +96,17 @@ final class TaskAdmissionRegistry {
     }
 
     boolean cancelRecordedPlanning(TaskAdmissionSealRequest seal) {
+        return cancelLanceMaintenance(seal);
+    }
+
+    boolean cancelLanceMaintenance(TaskAdmissionSealRequest seal) {
         Runnable cancel;
         synchronized (entries) {
             var entry = entries.get(seal.getAttempt().getTaskId());
-            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING) return false;
+            if (entry == null || (entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING
+                    && entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_FINALIZATION)) {
+                return false;
+            }
             requireSealMatch(entry, seal);
             if (!entry.sealed) throw new IllegalStateException("Original recorded planner has not been sealed");
             cancel = entry.recordedPlanningCancellation;
@@ -102,10 +117,14 @@ final class TaskAdmissionRegistry {
 
     /** Retains exit only after the synchronous private planner has actually joined and closed its Native owner. */
     void recordedLancePlanningJoined(TaskAdmissionSealRequest authority, TaskReport receipt) {
+        lanceMaintenanceJoined(authority, TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING, receipt);
+    }
+
+    void lanceMaintenanceJoined(TaskAdmissionSealRequest authority, TaskAdmissionOwnerKind kind, TaskReport receipt) {
         TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(receipt);
         synchronized (entries) {
             Entry entry = entries.get(authority.getAttempt().getTaskId());
-            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING
+            if (entry == null || entry.ownerKind != kind
                     || !entry.handedOff || !authority.getAttempt().equals(compact.getAttempt())) {
                 throw new IllegalStateException("Recorded Lance planning has no original joined owner");
             }

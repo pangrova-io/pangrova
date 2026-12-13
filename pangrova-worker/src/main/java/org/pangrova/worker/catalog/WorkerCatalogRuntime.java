@@ -581,10 +581,9 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                     org.pangrova.connector.api.metadata.ManagedSourceCatalog> authority,
             org.pangrova.worker.resource.memory.NodeMemoryPool memory,
             org.pangrova.worker.resource.memory.MemoryArbitrator arbitrator, String workerId,
-            org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner owner,
-            CatalogLanceFinalizationOwner.OriginalResolver resolver) {
+            org.pangrova.worker.task.TaskManager tasks, CatalogLanceFinalizationOwner.OriginalResolver resolver) {
         return new CatalogLanceFinalizationOwner(new CatalogLanceFinalizationResources(catalogs, plugins, authority),
-                memory, arbitrator, workerId, owner, resolver);
+                memory, arbitrator, workerId, tasks, resolver);
     }
 
     public int cachedCatalogRevisionCount() {

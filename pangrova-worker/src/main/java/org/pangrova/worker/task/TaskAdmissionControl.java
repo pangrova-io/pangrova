@@ -33,7 +33,7 @@ final class TaskAdmissionControl {
         var sealed = owner.taskAdmissions.seal(request, existingCleanup);
         var receipt = sealed.exitReceipt(request);
         if (receipt.isPresent()) return receipt;
-        if (owner.taskAdmissions.cancelRecordedPlanning(request)) {
+        if (owner.taskAdmissions.cancelLanceMaintenance(request)) {
             return owner.taskAdmissions.seal(request, true).exitReceipt(request);
         }
         var source = owner.sourcePreparations();

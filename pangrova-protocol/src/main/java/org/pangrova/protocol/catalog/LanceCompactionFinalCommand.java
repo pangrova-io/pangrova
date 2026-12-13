@@ -1,9 +1,15 @@
 package org.pangrova.protocol.catalog;
 
+import com.google.protobuf.ByteString;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
+import org.pangrova.protocol.v2.TaskAttemptId;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,6 +22,7 @@ import java.util.UUID;
 public record LanceCompactionFinalCommand(int version, Role role, UUID run, String intentSha256,
         String invocationId, String requestSha256) {
     public static final String PATH = "/v1/task/maintenance/lance-finalization";
+    public static final String JOINED_CODE = "LANCE_FINALIZATION_OWNER_RELEASED";
     public static final int MAX_BYTES = 4096;
     private static final int VERSION = 1;
 
@@ -56,6 +63,46 @@ public record LanceCompactionFinalCommand(int version, Role role, UUID run, Stri
                 || !Sha256Digests.equalSha256(requestSha256, HexFormat.of().formatHex(issued.requestSha256()))
                 || pageIndex(role) != issued.pageIndex() || !afterPath(role).equals(issued.afterPath())) {
             throw new IllegalArgumentException("Lance maintenance command differs from its original issuance");
+        }
+    }
+
+    /** The original role and invocation own a distinct private control task, not a rewrite task. */
+    public String taskId() {
+        return "lance-finalization-" + run + "-" + pageIndex(role) + "-" + invocationId;
+    }
+
+    /** Confirms a seal belongs to this durable invocation and exact current assignment. */
+    public TaskAdmissionSealRequest seal(TaskAttemptId attempt, LanceCompactionFinalWorkerLease assignment) {
+        var owner = assignment.owner();
+        var supplied = attempt.getExecutionOwner();
+        if (assignment.role() != role || !run.toString().equals(owner.executionId())
+                || !owner.executionId().equals(attempt.getQueryOrJobId())
+                || !owner.ownerId().equals(supplied.getOwnerId())
+                || !owner.ownerIncarnation().equals(supplied.getOwnerIncarnation())
+                || owner.fencingToken() != supplied.getFencingToken()
+                || assignment.controlEpoch() != attempt.getControlEpoch()
+                || !assignment.target().identity().toProto().equals(attempt.getWorkerExecutionIdentity())) {
+            throw new IllegalArgumentException("Lance finalization seal changed the original Worker assignment");
+        }
+        var digest = Sha256Digests.sha256();
+        for (String field : new String[] {"pangrova.lance.finalization-admission.v1", run.toString(),
+                role.name(), intentSha256, invocationId, requestSha256, assignment.target().workerId(),
+                Sha256Digests.sha256Hex(attempt.toByteArray()), Long.toString(assignment.deadlineEpochMs())}) {
+            Sha256Digests.updateUtf8Frame(digest, field);
+        }
+        var seal = TaskAdmissionSealRequest.newBuilder().setProtocol(CanonicalProtocolIdentity.current())
+                .setAttempt(attempt).setDeadlineEpochMs(assignment.deadlineEpochMs())
+                .setCanonicalRequestChecksum(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(digest.digest())))
+                .build();
+        CanonicalTaskAdmissionSeals.validate(seal, taskId());
+        return seal;
+    }
+
+    /** Reject a different persisted task, deadline or original V51 request. */
+    public void requireSeal(TaskAdmissionSealRequest original, LanceCompactionFinalWorkerLease assignment) {
+        if (!seal(original.getAttempt(), assignment).equals(original)) {
+            throw new IllegalArgumentException("Lance finalization differs from its original task admission seal");
         }
     }
 

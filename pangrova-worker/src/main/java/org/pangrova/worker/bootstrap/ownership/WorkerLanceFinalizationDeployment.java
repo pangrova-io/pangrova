@@ -31,7 +31,7 @@ public record WorkerLanceFinalizationDeployment(LanceFinalizationQualification q
         }
         qualification.requireInventory(CapabilityInventoryCodec.decode(refs.nativeCapabilityInventory()));
         var owner = catalogs.lanceFinalizationOwner(authority, refs.nodeMemoryPool(), refs.memoryArbitrator(), workerId,
-                refs.taskManager().currentAdmissionOwner(), (certificate, command) -> {
+                refs.taskManager(), (certificate, command) -> {
                     qualification.requireRole(command.role());
                     return original.requireIssued(certificate, command);
                 });
