@@ -26,6 +26,7 @@ import java.util.HexFormat;
 import java.util.Objects;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 /** Worker-local construction only. No default dispatch and no remote publication or receipt authority. */
 final class CatalogLanceFinalizationResources {
@@ -75,7 +76,8 @@ final class CatalogLanceFinalizationResources {
     }
 
     Scope open(Original original, NodeMemoryPool node, MemoryArbitrator arbitrator, String registeredWorker,
-            WorkerAdmissionFences.CurrentOwner currentOwner, Runnable requireLiveRegistration) {
+            WorkerAdmissionFences.CurrentOwner currentOwner,
+            Supplier<LanceCompactionAuthority.StageSource> originalSource, Runnable requireLiveRegistration) {
         Runnable requireOwned = () -> {
             requireLiveRegistration.run();
             original.lease().requireLocal(registeredWorker, currentOwner.workerExecutionIdentity());
@@ -101,8 +103,15 @@ final class CatalogLanceFinalizationResources {
                 });
                 requireDurable.run();
                 var source = service.call(format ->
-                        format.openPlanningSource(exposed.declaration(), request, actual -> host.call(
-                                () -> reopen(original, authority, actual, requireOwned))));
+                        format.openPlanningSource(exposed.declaration(), request, actual -> host.call(() -> {
+                            if (!request.equals(actual)) {
+                                throw new IllegalArgumentException("Finalization source request changed");
+                            }
+                            requireOwned.run();
+                            var opened = originalSource.get();
+                            requireOwned.run();
+                            return opened;
+                        })));
                 requireOwned.run();
                 var lease = original.lease();
                 String digest = lease.digest(request, original.admission(), original.identity(), source,
@@ -136,21 +145,6 @@ final class CatalogLanceFinalizationResources {
         }
         var locator = LanceCompactionFinalCommand.from(original.lease().role(), original.invocation());
         provider.lanceCompactionAuthority().reopenFinalization(original.dispatch(), locator, workerId, peer);
-    }
-
-    private static LanceCompactionAuthority.StageSource reopen(Original original, ManagedSourceCatalog authority,
-            CompactionPlanningRequest actual, Runnable requireOwned) {
-        requireOwned.run();
-        if (!original.request().equals(actual) || !(authority instanceof LanceCompactionAuthority.Provider provider)) {
-            throw new IllegalArgumentException("Missing original Lance read-only plan authority");
-        }
-        var live = authority.snapshot(authority.load(actual.key()).orElseThrow());
-        var admitted = original.admission().source().table();
-        if (live.table().revision() != admitted.revision()) {
-            throw new IllegalStateException("Finalization lost the original current catalog revision");
-        }
-        return provider.lanceCompactionAuthority().openPlanningSource(
-                new LanceCompactionAuthority.PlanningAdmission(actual, live));
     }
 
     private static final class ProviderReadJoin implements LanceCompactionFinalTransfer.ReadAccounting {

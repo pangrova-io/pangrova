@@ -18,10 +18,12 @@ import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.cert.X509Certificate;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Resolves the actual Coordinator task seal over the existing authenticated stage channel. */
 @Internal
@@ -36,12 +38,13 @@ public final class LanceFinalizationTaskClient {
     /** Worker-local source/transfer inputs deliberately carry no journal seal. */
     public record LocalRole(FinalizationDispatch dispatch, FinalIdentity identity, SourcePrepareInvocation invocation,
             CatalogLanceFinalizationOwner.Completion completion,
-            Runnable requireLiveRegistration) {
+            Supplier<StageSource> originalSource, Runnable requireLiveRegistration) {
         public LocalRole {
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(identity);
             Objects.requireNonNull(invocation);
             Objects.requireNonNull(completion);
+            Objects.requireNonNull(originalSource);
             Objects.requireNonNull(requireLiveRegistration);
             CatalogLanceFinalizationOwner.requireRole(dispatch, completion);
         }
@@ -126,7 +129,13 @@ public final class LanceFinalizationTaskClient {
                     ? objects.producer(locator, dispatch, expected.identity(), source.accessor(),
                             source.location(), current)
                     : objects.observer(locator, dispatch, expected.identity(), current);
-            return new LocalRole(dispatch, expected.identity(), expected.role().invocation(), completion, current);
+            return new LocalRole(dispatch, expected.identity(), expected.role().invocation(), completion, () -> {
+                try {
+                    return readOriginalSource(channel, locator, expected);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }, current);
         };
     }
 
@@ -148,8 +157,7 @@ public final class LanceFinalizationTaskClient {
                     original.invocation(), seal,
                     new LanceFinalizationStageFeed(locator, original.dispatch().admission().plan(),
                             call -> readOriginalSettlement(channel, call, original.dispatch().admission().plan())),
-                    original.completion(),
-                    original.requireLiveRegistration());
+                    original.completion(), original.originalSource(), original.requireLiveRegistration());
         };
     }
 }
