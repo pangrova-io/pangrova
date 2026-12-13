@@ -982,10 +982,11 @@ def stage_connector_plugin(root, closure, provider):
     plugin.mkdir(parents=True)
     for artifact in closure:
         target = plugin / artifact.name
-        try:
-            os.link(artifact, target)
-        except OSError:
-            shutil.copyfile(artifact, target)
+        # Plugin inputs can be rewritten in place by a concurrent Maven build.
+        # Only files already inside one frozen inventory may share an inode.
+        shutil.copyfile(artifact, target)
+        if not filecmp.cmp(artifact, target, shallow=False):
+            raise ValueError(f"Plugin input changed during staging: {artifact.name}")
     return plugin / closure[0].name
 
 

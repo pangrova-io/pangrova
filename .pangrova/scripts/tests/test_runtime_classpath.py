@@ -394,6 +394,20 @@ class RuntimeClasspathTest(unittest.TestCase):
                         self.assertEqual(result.stdout.strip().split(":"), [
                             str(role_dir / name) for name in expected_hosts[role]])
 
+    def test_staged_plugin_survives_in_place_rebuild_of_module_and_dependencies(self):
+        spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")
+        stage = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(stage)
+        artifacts = [self.home / "connector.jar", self.home / "sdk.jar"]
+        for artifact in artifacts:
+            artifact.write_bytes(artifact.name.encode())
+        plugin = stage.stage_connector_plugin(self.home / "plugins", artifacts, "lance")
+        for artifact in artifacts:
+            artifact.write_bytes(b"parallel build")
+            staged = plugin.parent / artifact.name
+            self.assertEqual(staged.read_bytes(), artifact.name.encode())
+            self.assertFalse(staged.samefile(artifact))
+
     def test_extracted_role_replay_checks_complete_private_runtime(self):
         import shutil
         spec = importlib.util.spec_from_file_location("stage", ROOT / "deploy/docker/stage-role-classpaths.py")

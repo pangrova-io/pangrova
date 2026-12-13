@@ -93,8 +93,10 @@ consumer re-verifies the frozen JAR manifest, the ordered role classpaths and
 that every staged JNI entry matches the Release library byte for byte, so a
 stale stage fails instead of testing old code.
 
-To exercise the explicit private connector candidate instead of the bundled
-local roles, use a separate empty stage directory:
+Use a separate empty directory for the isolated connector candidate. Staging
+copies each plugin and its dependencies into the role directory. Subsequent
+Maven builds can rewrite their outputs without changing the staged JARs.
+Create a new stage to exercise a newer build.
 
 ```bash
 mkdir -p /tmp/pangrova-isolated-runtime
