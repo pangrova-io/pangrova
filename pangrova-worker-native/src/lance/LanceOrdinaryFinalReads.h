@@ -24,7 +24,7 @@ namespace pangrova::lance {
 class LanceOrdinaryFinalReads final {
  public:
   using Accepted = protocol::v2::AcceptedSourceSnapshotRef;
-  using Binding = protocol::v2::ObjectStoreExecutionBinding;
+  using FinalObjectReadScope = protocol::v2::ObjectStoreExecutionBinding;
   using Receipt = protocol::v2::LanceReadObjectReceipt;
   using Lease = resource::StorageReadLease;
   using Attempt = std::array<uint8_t, 16>;
@@ -37,7 +37,7 @@ class LanceOrdinaryFinalReads final {
     std::vector<ObservedMember> generated;
   };
 
-  LanceOrdinaryFinalReads(Accepted original, Binding storage, std::shared_ptr<Lease> lease,
+  LanceOrdinaryFinalReads(Accepted original, FinalObjectReadScope storage, std::shared_ptr<Lease> lease,
       uint64_t deadline)
       : original_(std::move(original)), storage_(std::move(storage)), lease_(std::move(lease)), deadline_(deadline) {
     if (!lease_ || deadline_ == 0 || !original_.has_catalog() || original_.tenant_id().empty()
@@ -155,7 +155,7 @@ class LanceOrdinaryFinalReads final {
   }
 
   const Accepted original_;
-  const Binding storage_;
+  const FinalObjectReadScope storage_;
   const std::shared_ptr<Lease> lease_;
   const uint64_t deadline_;
   std::shared_ptr<const resource::OrdinaryFileProviderSession> provider_;
