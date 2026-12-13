@@ -44,7 +44,7 @@ public record LanceFinalizationWorkerRole(TrustedLanceFinalizationWorkerRelease 
     void install(WorkerBootstrap bootstrap, CompactionStageChannel channel, WorkerCatalogRuntime catalogs,
             ObjectStoreAccessorFactory accessors, int stageConcurrency) {
         release.install(bootstrap, new WorkerLanceFinalizationDeployment(release.qualification(),
-                authority, LanceFinalizationTaskClient.bind(channel, local.bind(channel, catalogs, accessors)),
+                LanceFinalizationTaskClient.bind(channel, local.bind(channel, catalogs, accessors)),
                 Math.min(maxConcurrent, stageConcurrency)));
     }
 }

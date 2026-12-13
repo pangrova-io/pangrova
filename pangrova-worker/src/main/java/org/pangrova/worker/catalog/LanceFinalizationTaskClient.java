@@ -5,6 +5,7 @@ import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
+import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceFinalizationSettlementExchange;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalIdentity;
@@ -16,12 +17,15 @@ import org.pangrova.protocol.catalog.LanceCompactionAuthority.StageSource;
 import org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange;
 import org.pangrova.protocol.catalog.LanceFinalizationPlanContext;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.cert.X509Certificate;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Supplier;
 
 /** Resolves the actual Coordinator task seal over the existing authenticated stage channel. */
 @Internal
@@ -36,12 +40,13 @@ public final class LanceFinalizationTaskClient {
     /** Worker-local source/transfer inputs deliberately carry no journal seal. */
     public record LocalRole(FinalizationDispatch dispatch, FinalIdentity identity, SourcePrepareInvocation invocation,
             CatalogLanceFinalizationOwner.Completion completion,
-            Runnable requireLiveRegistration) {
+            Supplier<StageSource> originalSource, Runnable requireLiveRegistration) {
         public LocalRole {
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(identity);
             Objects.requireNonNull(invocation);
             Objects.requireNonNull(completion);
+            Objects.requireNonNull(originalSource);
             Objects.requireNonNull(requireLiveRegistration);
             CatalogLanceFinalizationOwner.requireRole(dispatch, completion);
         }
@@ -126,8 +131,21 @@ public final class LanceFinalizationTaskClient {
                     ? objects.producer(locator, dispatch, expected.identity(), source.accessor(),
                             source.location(), current)
                     : objects.observer(locator, dispatch, expected.identity(), current);
-            return new LocalRole(dispatch, expected.identity(), expected.role().invocation(), completion, current);
+            return new LocalRole(dispatch, expected.identity(), expected.role().invocation(), completion, () -> {
+                try {
+                    return readOriginalSource(channel, locator, expected);
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            }, current);
         };
+    }
+
+    private static TaskAdmissionSealRequest readSeal(CompactionStageChannel channel,
+            LanceCompactionFinalCommand locator, LanceCompactionFinalWorkerLease assignment) throws IOException {
+        var reply = channel.exchange(LanceFinalizationTaskExchange.PATH, locator,
+                LanceFinalizationTaskExchange.Opened.class);
+        return reply.reopen(locator, assignment);
     }
 
     /** The local resolver still owns source and provider access; it cannot supply the journal seal itself. */
@@ -140,16 +158,23 @@ public final class LanceFinalizationTaskClient {
             var assignment = original.dispatch().lease();
             locator.requireOriginal(assignment.role(), original.invocation());
             original.requireLiveRegistration().run();
-            var reply = channel.exchange(LanceFinalizationTaskExchange.PATH, locator,
-                    LanceFinalizationTaskExchange.Opened.class);
-            var seal = reply.reopen(locator, assignment);
+            var seal = readSeal(channel, locator, assignment);
             original.requireLiveRegistration().run();
+            Runnable requireDurable = () -> {
+                try {
+                    if (!seal.equals(readSeal(channel, locator, assignment))) {
+                        throw new IllegalStateException("Original Lance finalization seal changed");
+                    }
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
+            };
             return new CatalogLanceFinalizationOwner.Issued(original.dispatch(), original.identity(),
                     original.invocation(), seal,
                     new LanceFinalizationStageFeed(locator, original.dispatch().admission().plan(),
                             call -> readOriginalSettlement(channel, call, original.dispatch().admission().plan())),
-                    original.completion(),
-                    original.requireLiveRegistration());
+                    original.completion(), original.originalSource(),
+                    original.requireLiveRegistration(), requireDurable);
         };
     }
 }

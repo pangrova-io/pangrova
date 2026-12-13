@@ -116,14 +116,17 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
     public record Issued(FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
             SourcePrepareInvocation invocation, TaskAdmissionSealRequest seal, StageFeed stages,
-            Completion completion, Runnable requireLiveRegistration) {
+            Completion completion, Supplier<LanceCompactionAuthority.StageSource> originalSource,
+            Runnable requireLiveRegistration, Runnable requireDurable) {
         public Issued {
             Objects.requireNonNull(dispatch);
             Objects.requireNonNull(identity);
             Objects.requireNonNull(invocation);
             Objects.requireNonNull(seal);
             Objects.requireNonNull(completion);
+            Objects.requireNonNull(originalSource);
             Objects.requireNonNull(requireLiveRegistration);
+            Objects.requireNonNull(requireDurable);
             Objects.requireNonNull(stages);
             requireRole(dispatch, completion);
         }
@@ -177,9 +180,9 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             issued.requireLiveRegistration().run();
             admission.requireOriginal();
         };
-        var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentAdmissionOwner(), current);
         LanceCompactionFinalJoin observed;
-        try {
+        try (var scope = catalog.open(original, memory, arbitrator, workerId, tasks.currentAdmissionOwner(),
+                issued.originalSource(), current, issued.requireDurable())) {
             admission.onCancel(scope::cancel);
             current.run();
             if (issued.completion() instanceof Produce writer) {
@@ -192,7 +195,6 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         } catch (UncheckedIOException failure) {
             throw failure.getCause();
         } finally {
-            scope.close();
             admission.joined();
         }
         requireCurrentRole(issued);
