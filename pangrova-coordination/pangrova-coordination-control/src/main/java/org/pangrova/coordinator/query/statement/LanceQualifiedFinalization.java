@@ -61,9 +61,15 @@ public final class LanceQualifiedFinalization {
             IssuedCompactionStages.Peer peer, LanceCompactionFinalCommand locator) throws IOException {
         var opened = originalForWorker(peer, locator);
         var dispatch = opened.scope().dispatch();
-        locator.requireOriginal(dispatch.lease().role(), opened.invocation().invocation());
+        var invocation = opened.invocation().invocation();
+        locator.requireOriginal(dispatch.lease().role(), invocation);
+        if (!dispatch.privateEndpoint().toString().equals(invocation.workerEndpoint())) {
+            throw new IllegalStateException("Original Lance finalization endpoint differs from durable issuance");
+        }
         return org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.Opened.from(locator,
-                dispatch.request().tenant(), dispatch.request().catalog());
+                dispatch.request().tenant(), dispatch.request().catalog(),
+                new org.pangrova.protocol.catalog.LanceFinalizationCatalogExchange.RoleInput(
+                        dispatch.lease(), invocation));
     }
 
     private record ReopenedWorkerScope(LanceFinalizationDispatchScopes.Original scope,

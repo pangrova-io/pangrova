@@ -2,6 +2,7 @@ package org.pangrova.protocol.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.enums.ConnectorFormat;
+import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 
 import java.io.IOException;
@@ -17,9 +18,32 @@ public final class LanceFinalizationCatalogExchange {
 
     private LanceFinalizationCatalogExchange() {}
 
-    public record Opened(LanceCompactionFinalCommand locator, String tenant, byte[] canonicalCatalog) {
+    /** Original finite role assignment and persisted invocation, separate from the canonical journal seal. */
+    public record RoleInput(LanceCompactionFinalWorkerLease assignment, SourcePrepareInvocation invocation) {
+        public RoleInput {
+            Objects.requireNonNull(assignment);
+            Objects.requireNonNull(invocation);
+            var endpoint = java.net.URI.create(invocation.workerEndpoint());
+            if (!"https".equals(endpoint.getScheme()) || endpoint.getHost() == null || endpoint.getPort() <= 0
+                    || endpoint.getUserInfo() != null || endpoint.getQuery() != null
+                    || endpoint.getFragment() != null) {
+                throw new IllegalArgumentException("Lance role input needs its exact private HTTPS endpoint");
+            }
+        }
+
+        void requireOriginal(LanceCompactionFinalCommand locator) {
+            locator.requireOriginal(assignment.role(), invocation);
+            if (!assignment.owner().executionId().equals(locator.run().toString())) {
+                throw new IllegalArgumentException("Lance role assignment changed the original execution owner");
+            }
+        }
+    }
+
+    public record Opened(LanceCompactionFinalCommand locator, String tenant, byte[] canonicalCatalog,
+            RoleInput roleInput) {
         public Opened {
             Objects.requireNonNull(locator);
+            Objects.requireNonNull(roleInput).requireOriginal(locator);
             if (tenant == null || tenant.isBlank() || tenant.length() > 256 || canonicalCatalog == null
                     || canonicalCatalog.length == 0 || canonicalCatalog.length > MAX_CATALOG_BYTES) {
                 throw new IllegalArgumentException("Expected bounded original Lance catalog context");
@@ -29,10 +53,10 @@ public final class LanceFinalizationCatalogExchange {
 
         @Override public byte[] canonicalCatalog() { return canonicalCatalog.clone(); }
 
-        /** Only the admitted catalog identity, not its properties or access credentials. */
-        public static Opened from(LanceCompactionFinalCommand locator, String tenant, CatalogExecutionBinding catalog)
-                throws IOException {
-            var reply = new Opened(locator, tenant, catalog.toByteArray());
+        /** Joins only the original persisted role and catalog identity, never its options. */
+        public static Opened from(LanceCompactionFinalCommand locator, String tenant, CatalogExecutionBinding catalog,
+                RoleInput input) throws IOException {
+            var reply = new Opened(locator, tenant, catalog.toByteArray(), input);
             reply.reopen(locator);
             return reply;
         }

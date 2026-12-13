@@ -20,7 +20,8 @@ class LanceFinalizationCatalogExchangeTest {
         var catalog = CatalogExecutionBinding.newBuilder().setConnectorProvider("lance")
                 .setCatalogName("source").setCatalogIncarnationId("incarnation").setCatalogRevision(7)
                 .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
-        var opened = LanceFinalizationCatalogExchange.Opened.from(locator, "tenant", catalog);
+        var input = input(locator);
+        var opened = LanceFinalizationCatalogExchange.Opened.from(locator, "tenant", catalog, input);
         assertThat(opened.tenant()).isEqualTo("tenant");
         opened.canonicalCatalog()[0] = 0;
         assertThat(opened.reopen(locator)).isEqualTo(catalog);
@@ -29,10 +30,62 @@ class LanceFinalizationCatalogExchangeTest {
         assertThatThrownBy(() -> opened.reopen(other))
                 .isInstanceOf(IOException.class).hasMessageContaining("locator differs");
         assertThatThrownBy(() -> LanceFinalizationCatalogExchange.Opened.from(locator, "tenant",
-                catalog.toBuilder().setConnectorProvider("iceberg").build()))
+                catalog.toBuilder().setConnectorProvider("iceberg").build(), input))
                 .isInstanceOf(IOException.class).hasMessageContaining("noncanonical");
         assertThatThrownBy(() -> LanceFinalizationCatalogExchange.Opened.from(locator, "tenant",
-                catalog.toBuilder().setConfigurationFingerprint(Checksum.getDefaultInstance()).build()))
+                catalog.toBuilder().setConfigurationFingerprint(Checksum.getDefaultInstance()).build(), input))
                 .isInstanceOf(IOException.class).hasMessageContaining("noncanonical");
     }
+
+    @Test
+    void roundTripsOnlyTheExactDurableRoleAndFiniteOriginalAssignment() throws Exception {
+        var run = UUID.randomUUID();
+        var invocation = new org.pangrova.connector.api.metadata.SourcePrepareInvocation(run.toString(),
+                "a".repeat(64), "b".repeat(32), LanceCompactionFinalCommand.pageIndex(Role.PRODUCER),
+                LanceCompactionFinalCommand.afterPath(Role.PRODUCER), "https://producer.example:8443/internal",
+                java.util.HexFormat.of().parseHex("c".repeat(64)));
+        var locator = LanceCompactionFinalCommand.from(Role.PRODUCER, invocation);
+        var catalog = CatalogExecutionBinding.newBuilder().setConnectorProvider("lance")
+                .setCatalogName("source").setCatalogIncarnationId("incarnation").setCatalogRevision(7)
+                .setConfigurationFingerprint(ProtocolChecksums.sha256(new byte[]{1})).build();
+        var owner = new org.pangrova.execution.api.ownership.ExecutionAnchor(run.toString(),
+                "coordinator", "incarnation", 8, java.time.Instant.EPOCH, java.time.Instant.ofEpochMilli(100));
+        var producer = target("producer");
+        var observer = target("observer");
+        var lease = new LanceCompactionFinalWorkerLease(owner, 2, 75, producer, observer,
+                Role.PRODUCER, 4096, 2048);
+        var role = new LanceFinalizationCatalogExchange.RoleInput(lease, invocation);
+        var opened = LanceFinalizationCatalogExchange.Opened.from(locator, "tenant", catalog, role);
+        var decoded = CompactionStageFrames.encode(opened, LanceFinalizationCatalogExchange.MAX_FRAME_BYTES)
+                .read(LanceFinalizationCatalogExchange.Opened.class);
+        assertThat(decoded.reopen(locator)).isEqualTo(catalog);
+        assertThat(decoded.roleInput().assignment()).isEqualTo(lease);
+        assertThat(decoded.roleInput().invocation().requestSha256())
+                .isEqualTo(invocation.requestSha256());
+
+        var wrong = new LanceCompactionFinalWorkerLease(owner, 2, 75, producer, observer,
+                Role.OBSERVER, 4096, 2048);
+        assertThatThrownBy(() -> LanceFinalizationCatalogExchange.Opened.from(locator, "tenant", catalog,
+                new LanceFinalizationCatalogExchange.RoleInput(wrong, invocation)))
+                .hasMessageContaining("differs from its original issuance");
+    }
+
+    private static LanceFinalizationCatalogExchange.RoleInput input(LanceCompactionFinalCommand locator) {
+        var anchor = new org.pangrova.execution.api.ownership.ExecutionAnchor(locator.run().toString(),
+                "coordinator", "incarnation", 8, java.time.Instant.EPOCH, java.time.Instant.ofEpochMilli(100));
+        var lease = new LanceCompactionFinalWorkerLease(anchor, 2, 75, target("producer"), target("observer"),
+                locator.role(), 4096, 2048);
+        var invocation = new org.pangrova.connector.api.metadata.SourcePrepareInvocation(locator.run().toString(),
+                locator.intentSha256(), locator.invocationId(), LanceCompactionFinalCommand.pageIndex(locator.role()),
+                LanceCompactionFinalCommand.afterPath(locator.role()), "https://producer.example:8443/internal",
+                java.util.HexFormat.of().parseHex(locator.requestSha256()));
+        return new LanceFinalizationCatalogExchange.RoleInput(lease, invocation);
+    }
+
+    private static LanceCompactionFinalWorkerLease.Target target(String name) {
+        return new LanceCompactionFinalWorkerLease.Target(name,
+                new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                        UUID.randomUUID().toString(), UUID.randomUUID().toString()));
+    }
+
 }
