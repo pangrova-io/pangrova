@@ -513,7 +513,12 @@ TEST_F(NativeCommandExchangeTest, RejectsCorruptReassembledBatchAndChunkOrder) {
 }
 
 TEST_F(NativeCommandExchangeTest, PropagatesStructuredExternalFailure) {
-  connectAndSealExternal();
+  const std::string incomplete_batch(
+      pangrova::velox::kExternalShuffleChunkBytes + 1, 'p');
+  auto connection = externalConnect();
+  connection.mutable_external()->mutable_publications(0)->set_total_bytes(
+      incomplete_batch.size());
+  connectAndSealExternal(connection);
   auto binding =
       pangrova::velox::PendingEndpointRegistry::instance().takeSealedInput(
           handle_, kPlanNodeId);
@@ -522,6 +527,10 @@ TEST_F(NativeCommandExchangeTest, PropagatesStructuredExternalFailure) {
       pangrova::velox::PendingEndpointRegistry::instance().takeEndpoint(
           binding->sources.front().runtime_source_id);
   ASSERT_TRUE(endpoint.has_value());
+
+  const auto accepted_chunk =
+      sendChunk(pushRequest(0, incomplete_batch, 0, sha256(incomplete_batch)));
+  ASSERT_TRUE(accepted_chunk.success()) << accepted_chunk.error().message();
 
   proto::FinishExchangeSourceRequest invalid;
   invalid.set_plan_node_id(kPlanNodeId);

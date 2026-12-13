@@ -5,8 +5,10 @@ import io.grpc.ServerBuilder;
 import io.grpc.Status;
 import io.grpc.stub.StreamObserver;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.shuffle.codec.CanonicalBatchChunks;
 import org.pangrova.protocol.shuffle.codec.ShufflePartitionManifestChecksum;
 import org.pangrova.protocol.v2.BatchChunk;
 import org.pangrova.protocol.v2.Checksum;
@@ -88,9 +90,12 @@ class RemoteShuffleRangeReadTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void resumesOnlyOnceWithTheOriginalCertifiedRange(boolean secondFailure) throws Exception {
-        byte[] payload = {1, 2, 3, 4, 5};
+    @CsvSource({"false, false", "false, true", "true, false"})
+    void resumesOnlyCompleteBatchesWithTheOriginalCertifiedRange(boolean partial, boolean secondFailure)
+            throws Exception {
+        byte[] payload = new byte[partial ? CanonicalBatchChunks.MAX_CHUNK_BYTES + 1 : 5];
+        var firstChunk = CanonicalBatchChunks.chunk(payload, 4, 0, CanonicalBatchChunks.chunkCount(payload),
+                CanonicalBatchChunks.sha256(payload));
         byte[] batchDigest = Sha256Digests.sha256().digest(payload);
         var manifest = ByteString.copyFrom(ShufflePartitionManifestChecksum.accumulator(4)
                 .add(4, payload.length, 2, batchDigest).finishNonEmpty());
@@ -106,10 +111,7 @@ class RemoteShuffleRangeReadTest {
                 if (calls.incrementAndGet() == 1) {
                     original.set(request);
                     firstStream.set(out);
-                    out.onNext(ReadBatchResponse.newBuilder().setRowCount(2).setChunk(BatchChunk.newBuilder()
-                            .setBatchSequence(4).setChunkCount(1).setBatchSizeBytes(payload.length)
-                            .setData(ByteString.copyFrom(payload)).setChunkChecksum(checksum(batchDigest))
-                            .setBatchChecksum(checksum(batchDigest))).build());
+                    out.onNext(ReadBatchResponse.newBuilder().setRowCount(2).setChunk(firstChunk).build());
                 } else {
                     resumed.set(request);
                     if (secondFailure) {
@@ -140,16 +142,21 @@ class RemoteShuffleRangeReadTest {
                     lease)) {
                 assertThat(source.nextVerifiedChunk().getBatchSequence()).isEqualTo(4);
                 firstStream.get().onError(Status.UNAVAILABLE.asRuntimeException());
-                if (secondFailure) {
+                if (partial || secondFailure) {
                     assertThatThrownBy(source::nextVerifiedChunk).isInstanceOf(RemoteShuffleClientException.class);
                     assertThat(source.isFinished()).isFalse();
                 } else {
                     assertThat(source.nextVerifiedChunk()).isNull();
                     assertThat(source.isFinished()).isTrue();
                 }
-                assertThat(source.lastCompletedSequence()).isEqualTo(4);
-                assertThat(calls.get()).isEqualTo(2);
-                assertThat(resumed.get()).isEqualTo(original.get().toBuilder().setStartSequence(5).build());
+                assertThat(source.lastCompletedSequence()).isEqualTo(partial ? 3 : 4);
+                assertThat(calls.get()).isEqualTo(partial ? 1 : 2);
+                if (partial) {
+                    assertThat(resumed.get()).isNull();
+                    assertThatThrownBy(source::nextVerifiedChunk).isInstanceOf(RemoteShuffleClientException.class);
+                } else {
+                    assertThat(resumed.get()).isEqualTo(original.get().toBuilder().setStartSequence(5).build());
+                }
             }
         } finally {
             server.shutdownNow().awaitTermination(10, TimeUnit.SECONDS);
