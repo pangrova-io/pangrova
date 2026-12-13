@@ -580,6 +580,13 @@ LanceCOrdinaryRewriteTask* lance_ffi_ordinary_rewrite_open(
     const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
     const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
     uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
+// Independent OSS ABI; requires original OSS receipts and an already admitted Worker owner.
+// It does not authorize provider writes or publication and cannot consume S3 receipts.
+LanceCOrdinaryRewriteTask* lance_ffi_ordinary_oss_rewrite_open(
+    const LanceCRewriteBytes* accepted, const LanceCRewriteBytes* receipts, size_t count,
+    const uint8_t* complete_digest, LanceCJoinedReadOwner* owners,
+    const LanceCOrdinaryRewriteProfile* profile, uint64_t deadline_epoch_ms,
+    uint64_t row_bound, uint64_t metadata_bytes, uint64_t decoded_bytes);
 int32_t lance_ffi_ordinary_rewrite_summary(const LanceCOrdinaryRewriteTask* task,
     LanceCOrdinaryRewriteSummary* output);
 int32_t lance_ffi_ordinary_rewrite_group_count(const LanceCOrdinaryRewriteTask* task, size_t* output);

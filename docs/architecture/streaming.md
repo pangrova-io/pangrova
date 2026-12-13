@@ -452,6 +452,14 @@ or maintenance receipt. See [Maintenance SQL](../sql-reference/maintenance.md).
 
 A unified table maintenance interface supporting compaction, orphan cleanup, and snapshot expiration.
 
+The private Lance OSS ordinary rewrite ABI is separate from the S3 entry.
+It opens the exact original V2 manifest and complete immutable receipt inventory
+under the same catalog revision and a bounded Worker-owned lease. Its SDK
+output is local staging only; it grants neither OSS object writes nor catalogue
+publication. A cross-provider receipt is not a fallback. Worker selection,
+durable output verification and publication must be qualified in the original
+maintenance lifecycle before this route is available in production.
+
 ```java
 /**
  * Table Maintenance SPI — the caller owns the actual execution until return.

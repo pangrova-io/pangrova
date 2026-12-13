@@ -248,7 +248,7 @@ void verify_selected(const std::filesystem::path& root) {
 // A distinct private ordinary maintenance consumer of the same linked archive.
 // The real source was created by the pinned Rust SDK fixture, not handcrafted
 // fragment metadata. Two owner cohorts independently reopen the original plan.
-void verify_ordinary_rewrite(const std::filesystem::path& root) {
+void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
   const auto accepted = bytes(root / "accepted.pb");
   const auto complete = bytes(root / "complete.sha256");
   require(complete.size() == 32, "Missing original complete membership seal");
@@ -272,10 +272,23 @@ void verify_ordinary_rewrite(const std::filesystem::path& root) {
       1024 * 1024, 64, 64, budget, std::bit_cast<uint32_t>(0.1F)};
   const auto deadline = std::chrono::duration_cast<std::chrono::milliseconds>(
       (std::chrono::system_clock::now() + std::chrono::seconds(60)).time_since_epoch()).count();
+  const auto open_source = oss ? lance_ffi_ordinary_oss_rewrite_open : lance_ffi_ordinary_rewrite_open;
+  const auto wrong_source = oss ? lance_ffi_ordinary_rewrite_open : lance_ffi_ordinary_oss_rewrite_open;
+  std::atomic<size_t> rejected_closed{0};
+  {
+    SelectedSlots slots(data, rejected_closed);
+    auto* refused = wrong_source(&original, receipts.data(), count, complete.data(), slots.value.data(),
+        &profile, static_cast<uint64_t>(deadline), 64, budget, budget);
+    require(refused == nullptr, "Ordinary rewrite unexpectedly accepted the other provider");
+    require(std::all_of(slots.value.begin(), slots.value.end(), [](const auto& slot) {
+      return slot.owner && slot.close;
+    }), "Provider rejection unexpectedly took a borrowed owner");
+  }
+  require(rejected_closed.load() == count, "Each rejected slot must close exactly once in the caller");
   std::atomic<size_t> closed{0};
   auto open = [&] {
     SelectedSlots slots(data, closed);
-    auto* handle = lance_ffi_ordinary_rewrite_open(&original, receipts.data(), count, complete.data(),
+    auto* handle = open_source(&original, receipts.data(), count, complete.data(),
         slots.value.data(), &profile, static_cast<uint64_t>(deadline), 64, budget, budget);
     require(handle != nullptr, "Cannot open original ordinary rewrite SDK source");
     require(std::all_of(slots.value.begin(), slots.value.end(), [](const auto& slot) {
@@ -379,7 +392,8 @@ int main(int argc, char** argv) {
     verify(root / "legacy-dataset", false);
     verify(root / "legacy-deleted-dataset", true);
     verify_selected(root / "selected");
-    verify_ordinary_rewrite(root / "ordinary-rewrite");
+    verify_ordinary_rewrite(root / "ordinary-rewrite", false);
+    verify_ordinary_rewrite(root / "ordinary-oss-rewrite", true);
     lance_ffi_runtime_shutdown();
     std::cout << "Official ordinary and exact selected Dataset ABI40 C++: original rows/positions and joined owner release verified\n";
     return 0;

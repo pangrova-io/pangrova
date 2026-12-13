@@ -9,10 +9,12 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use tokio::runtime::Runtime;
 use crate::{
-    canonical::pangrova::protocol::v2::{AcceptedSourceSnapshotRef, LanceReadObjectReceipt},
+    canonical::pangrova::protocol::v2::{exact_object_revision_ref::Provider,
+        AcceptedSourceSnapshotRef, LanceReadObjectReceipt},
     exact_object::ExactObject,
     joined_owner::{native_owner::{take_joined_source, LanceCJoinedReadOwner}, JoinedReadTask, JOINED_RANGE_BYTES},
-    managed_reference::{exact_digest32, exact_managed_root, original_managed_object, require_original_manifest,
+    managed_reference::{exact_digest32, exact_managed_oss_root, exact_managed_root, original_managed_object_for,
+        require_original_manifest,
         remaining_commit_time, lance_object_membership_digest, OriginalManagedObject},
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES, MAX_PARTITION_REQUIREMENTS,
         ordinary_compaction::{OrdinaryCompactionPlan, OrdinaryRewriteStage, ordinary_rewrite_result_relative}},
@@ -133,6 +135,29 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_open(
     profile: *const LanceCOrdinaryRewriteProfile, deadline: u64, row_bound: u64,
     metadata_bytes: u64, decoded_bytes: u64,
 ) -> *mut LanceCOrdinaryRewriteTask {
+    unsafe { open_ordinary_rewrite(Provider::S3, accepted, receipts, count, complete_digest, owners,
+        profile, deadline, row_bound, metadata_bytes, decoded_bytes) }
+}
+
+/// A separate original OSS source ABI. The Worker still owns planning/attempt admission and every
+/// joined callback; this neither installs a role nor writes or publishes provider objects.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_oss_rewrite_open(
+    accepted: *const LanceCRewriteBytes, receipts: *const LanceCRewriteBytes, count: usize,
+    complete_digest: *const u8, owners: *mut LanceCJoinedReadOwner,
+    profile: *const LanceCOrdinaryRewriteProfile, deadline: u64, row_bound: u64,
+    metadata_bytes: u64, decoded_bytes: u64,
+) -> *mut LanceCOrdinaryRewriteTask {
+    unsafe { open_ordinary_rewrite(Provider::Oss, accepted, receipts, count, complete_digest, owners,
+        profile, deadline, row_bound, metadata_bytes, decoded_bytes) }
+}
+
+unsafe fn open_ordinary_rewrite(
+    provider: Provider, accepted: *const LanceCRewriteBytes, receipts: *const LanceCRewriteBytes, count: usize,
+    complete_digest: *const u8, owners: *mut LanceCJoinedReadOwner,
+    profile: *const LanceCOrdinaryRewriteProfile, deadline: u64, row_bound: u64,
+    metadata_bytes: u64, decoded_bytes: u64,
+) -> *mut LanceCOrdinaryRewriteTask {
     ffi(ptr::null_mut(), || {
         remaining_commit_time(deadline)?;
         if receipts.is_null() || owners.is_null() || complete_digest.is_null() || count < 2
@@ -148,16 +173,27 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_open(
         let total = wire.iter().try_fold(0usize, |sum, item| sum.checked_add(item.len)).ok_or("Source descriptor length overflow")?;
         if total > MAX_SOURCE_WIRE || total as u64 > metadata_bytes { return Err("Original source descriptors exceed their bound".into()); }
         let receipts = wire.iter().map(|item| unsafe { decode::<LanceReadObjectReceipt>(item) }).collect::<Result<Vec<_>>>()?;
-        let root = exact_managed_root(&accepted)?;
+        let root = match provider {
+            Provider::S3 => exact_managed_root(&accepted)?,
+            Provider::Oss => {
+                if accepted.naming_scheme != "V2" || !accepted.catalog.as_ref().is_some_and(|catalog|
+                    catalog.catalog_revision == accepted.accepted_origin_catalog_revision) {
+                    return Err("Original OSS rewrite requires its original catalog revision and V2 manifest".into());
+                }
+                exact_managed_oss_root(&accepted)?
+            },
+            _ => return Err("Original rewrite requires an admitted immutable remote provider".into()),
+        };
         let scope = &accepted.exact_revision_scope_sha256;
-        let manifest = original_managed_object(&root, scope, &receipts[0])?;
+        let manifest = original_managed_object_for(&root, scope, &receipts[0], provider)?;
         require_original_manifest(&accepted, &receipts[0], &manifest)?;
         let expected = unsafe { std::slice::from_raw_parts(complete_digest, 32) };
         if accepted.size_bytes > metadata_bytes || receipts[1..].windows(2).any(|pair| pair[0].relative_path >= pair[1].relative_path)
             || lance_object_membership_digest(&accepted.dataset_uri, scope, &receipts[1..])?.as_slice() != expected {
             return Err("Ordinary rewrite requires the complete original ordered source receipt inventory".into());
         }
-        let owned = receipts[1..].iter().map(|receipt| original_managed_object(&root, scope, receipt)).collect::<Result<Vec<_>>>()?;
+        let owned = receipts[1..].iter().map(|receipt|
+            original_managed_object_for(&root, scope, receipt, provider)).collect::<Result<Vec<_>>>()?;
         if owned.iter().any(|object| object.path == manifest.path) { return Err("Original data repeats accepted manifest".into()); }
         let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
         let mut contexts = HashSet::new();

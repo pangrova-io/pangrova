@@ -1671,8 +1671,13 @@ mod tests {
             // immutable versions and ordinary local bytes; no native cloud qualification.
             if let Some(root) = std::env::var_os("PANGROVA_LANCE_MANAGED_ABI_FIXTURE_ROOT") {
                 use futures::TryStreamExt;
-                let export = std::path::PathBuf::from(root).join("ordinary-rewrite");
+                let root = std::path::PathBuf::from(root);
+                let export = root.join("ordinary-rewrite");
+                let oss_export = root.join("ordinary-oss-rewrite");
                 std::fs::create_dir_all(&export).unwrap();
+                std::fs::create_dir_all(&oss_export).unwrap();
+                const OSS_ROOT: &str = "oss://bucket/warehouse/table.lance";
+                const OSS_SCOPE: [u8; 32] = [0x6e; 32];
                 const ROOT: &str = "s3://bucket/warehouse/table.lance";
                 const SCOPE: [u8; 32] = [0x56, 0xaa, 0xf9, 0x5b, 0x68, 0x11, 0xe8, 0x3b,
                     0x88, 0xdb, 0xb1, 0xda, 0xd2, 0x73, 0xdc, 0xa2, 0x9b, 0x8f, 0x86, 0x58,
@@ -1697,12 +1702,28 @@ mod tests {
                         }), content_sha256: Some(checksum(Sha256::digest(&bytes).to_vec())) };
                     std::fs::write(export.join(format!("receipt-{index}.pb")), receipt.encode_to_vec()).unwrap();
                     std::fs::write(export.join(format!("member-{index}.bin")), &bytes).unwrap();
+                    std::fs::write(oss_export.join(format!("member-{index}.bin")), &bytes).unwrap();
                     receipts.push(receipt);
                 }
                 std::fs::write(export.join("accepted.pb"), accepted.encode_to_vec()).unwrap();
                 std::fs::write(export.join("member-count.txt"), format!("{}\n", receipts.len())).unwrap();
                 std::fs::write(export.join("complete.sha256"), crate::managed_reference::lance_object_membership_digest(
                     ROOT, &SCOPE, &receipts[1..]).unwrap()).unwrap();
+                accepted.dataset_uri = OSS_ROOT.to_owned();
+                accepted.exact_revision_scope_sha256 = OSS_SCOPE.to_vec();
+                for (index, receipt) in receipts.iter_mut().enumerate() {
+                    let revision = receipt.revision.as_mut().unwrap();
+                    revision.provider = wire::exact_object_revision_ref::Provider::Oss as i32;
+                    revision.scope_sha256 = OSS_SCOPE.to_vec();
+                    revision.version_id = "local-fixture-1".to_owned();
+                    std::fs::write(oss_export.join(format!("receipt-{index}.pb")),
+                        receipt.encode_to_vec()).unwrap();
+                }
+                std::fs::write(oss_export.join("accepted.pb"), accepted.encode_to_vec()).unwrap();
+                std::fs::write(oss_export.join("member-count.txt"), format!("{}\n", receipts.len())).unwrap();
+                std::fs::write(oss_export.join("complete.sha256"),
+                    crate::managed_reference::lance_object_membership_digest(
+                        OSS_ROOT, &OSS_SCOPE, &receipts[1..]).unwrap()).unwrap();
             }
             let original_descriptor = plan.descriptor().clone();
             assert_eq!(original_descriptor.source_version, deleted.version);
