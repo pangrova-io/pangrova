@@ -78,6 +78,7 @@ class FixtureRest:
         self.qualification_member_pages = []
         self.qualification_pages = []
         self.physical_pages = []
+        self.physical_member_pages = []
         self.plan_echo_changes = {}
         now = datetime.now(timezone.utc)
         self.retention = int((now + timedelta(minutes=10)).timestamp() * 1000)
@@ -172,6 +173,10 @@ class FixtureRest:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.events.append(("POST", self.path, body))
                 owner.authorizations.append((self.path, self.headers.get("Authorization")))
+                if (self.path.endswith("/physical-members") and "/qualification/" not in self.path
+                        and owner.physical_member_pages):
+                    self._send(200, owner.physical_member_pages.pop(0))
+                    return
                 if self.path.endswith("/qualification/physical-members") and owner.qualification_member_pages:
                     self._send(200, owner.qualification_member_pages.pop(0))
                     return

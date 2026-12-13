@@ -416,21 +416,16 @@ before returning a candidate checkpoint (memory is at most one bounded page
 plus a bounded incoming Flight batch); the application still owns committing
 that checkpoint. A crash before consumer commit safely replays the page.
 
-The private Python qualification helpers also support bounded external data
-supply: a dispatcher lazily enumerates `iter_physical_member_pages`, commits
-assigned member starts and its separate metadata continuation, and releases
-the client before each page is exposed. Consumers use
-`consume_physical_member` with an explicit page budget and their independently
-saved checkpoint. A fresh client is obtained per page; only a fully verified
-Flight page enters the application callback. The callback must durably commit
-its application result and next position together, including an empty terminal
-page. A consumer can reopen from that durable state without retaining an
-earlier batch or live client. An exhausted member has no further network work.
-These helpers neither define a training topology nor own any framework,
-checkpoint store or automatic retries. Real local HTTP/Arrow Flight and
-SQLite consumer transactions exercise bounded dispatch, interrupted/resumed
-member consumption and empty EOF; this is transport/client evidence, not
-independent Pangrova Native qualification or a new public serving contract.
+After the Coordinator validates the [signed Dataset deployment](../configuration/coordinator.md#signed-dataset-deployment)
+and the current Worker inventory, an eligible published source vector can
+advertise physical reads. The Python dispatcher uses
+`iter_physical_dataset_members` and `consume_physical_dataset_member`. It
+persists assigned member starts separately from row progress. Each read opens
+a fresh authorized client. Only a verified Flight page enters the application
+callback. Commit output and checkpoint atomically, including empty terminal
+pages. A restarted consumer can continue without retaining an earlier batch
+or client. An exhausted member requires no further network work. The private
+qualification routes cannot confer a public grant.
 
 The internal page planner consumes the original retained file descriptor. Its
 in-process position is the split plan digest, a member index in the committed

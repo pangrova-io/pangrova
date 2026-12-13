@@ -36,6 +36,10 @@ import org.pangrova.connector.iceberg.enums.IcebergOverwriteScope;
 import org.pangrova.connector.iceberg.handle.IcebergDeclarationProperties;
 import org.pangrova.connector.iceberg.handle.IcebergOutputHandleCodec;
 import org.pangrova.connector.iceberg.handle.IcebergOutputTableHandle;
+import org.pangrova.connector.iceberg.handle.IcebergTableIdentity;
+import org.pangrova.persistence.table.postgresql.control.JdbcTableControlStore;
+import org.pangrova.table.api.identity.CatalogDeploymentIdentity;
+import org.pangrova.table.registration.TableRegistrations;
 import org.pangrova.execution.api.ownership.ExecutionAnchor;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
@@ -300,17 +304,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                 properties, "", Set.of("tenant"));
         new PostgresCatalogDeploymentRepository(db).saveCatalogDescriptor(desc);
         var declaration = desc.sourceDeclaration();
-        return prepareRegistered(db, declaration, stores, metadataCompression, sortOrder);
+        return prepareRegistered(db, declaration, stores, metadataCompression, sortOrder, "tenant", "alice");
     }
 
     static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
-            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression) throws SQLException {
-        return prepareRegistered(db, declaration, stores, metadataCompression, SortOrder.unsorted());
-    }
-
-    private static Planned prepareRegistered(DataSource db, SourceCatalogDeclaration declaration,
-            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression, SortOrder sortOrder)
-            throws SQLException {
+            Supplier<ObjectStoreAccessorProvider> stores, String metadataCompression, SortOrder sortOrder,
+            String tenant, String principal) throws SQLException {
         String root = declaration.properties().get("warehouse") + "/db/docs";
         var location = IcebergReservedWritePlan.location(declaration, root);
         var tableProperties = new java.util.HashMap<>(Map.of(TableProperties.FORMAT_VERSION, "2",
@@ -319,10 +318,12 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
             tableProperties.put(TableProperties.METADATA_COMPRESSION, metadataCompression);
         }
         var metadata = TableMetadata.newTableMetadata(SCHEMA, SPEC, sortOrder, root, tableProperties);
-        UUID tableId = UUID.randomUUID();
-        UUID tableUuid = UUID.fromString(metadata.uuid());
-        registerTable(db, declaration, tableId, tableUuid, root);
-        return prepare(db, declaration, tableId, metadata, location, stores);
+        var deployment = declaration.deployment();
+        var control = TableRegistrations.freshCreatedRecord(deployment.catalog(), "db", "docs", principal,
+                IcebergTableIdentity.of(metadata), java.time.Instant.now(),
+                new CatalogDeploymentIdentity(deployment.incarnation(), deployment.revision()), tenant);
+        new JdbcTableControlStore(db).save(control);
+        return prepare(db, declaration, control.tableId(), metadata, location, stores);
     }
 
     static Fixture nextWrite(DataSource db, Fixture previous, TableMetadata metadata,
@@ -409,33 +410,6 @@ public class IcebergWriteObjectAuthorityIntegrationTest {
                     location.profile().type(), new CatalogObjectMembership.Scope(location.revisionScopeSha256(),
                             metadata.location()));
             return new Fixture(owner, entry, metadata, location, plan, authority, declaration);
-        }
-    }
-
-    private static void registerTable(DataSource db, SourceCatalogDeclaration declaration, UUID tableId,
-            UUID tableUuid, String root) throws SQLException {
-        try (var c = db.getConnection()) {
-            c.setAutoCommit(false);
-            try (var insert = c.prepareStatement("""
-                    INSERT INTO table_control_registry
-                    (table_id,catalog_name,schema_name,table_name,format,format_table_uuid,format_location,
-                     ownership_mode,state,provenance,catalog_incarnation_id,catalog_revision)
-                    VALUES(?,'lake','db','docs','ICEBERG',?,?,'MANAGED','ACTIVE','CREATED',?,1)
-                    """)) {
-                insert.setObject(1, tableId);
-                insert.setString(2, tableUuid.toString());
-                insert.setString(3, root);
-                insert.setString(4, declaration.deployment().incarnation());
-                insert.executeUpdate();
-            }
-            try (var insert = c.prepareStatement("""
-                    INSERT INTO table_control_name_reservation(catalog_name,schema_name,table_name,table_id)
-                    VALUES('lake','db','docs',?)
-                    """)) {
-                insert.setObject(1, tableId);
-                insert.executeUpdate();
-            }
-            c.commit();
         }
     }
 

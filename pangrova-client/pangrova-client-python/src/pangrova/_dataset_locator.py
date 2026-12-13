@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from .client import Client, QueryBatchStream
 
 POSITION = "$pangrova$row_position"
+_RESULT_ORDINAL = b"pangrova:result:ordinal"
 MAX_METADATA_MEMBERS = 256
 MAX_PAGE_ROWS = 4096
 MAX_PAGE_BYTES = 64 * 1024 * 1024
@@ -119,8 +120,15 @@ def _verify_locator_page(
 
         if POSITION in expected_schema.names or not expected_schema.names:
             raise ValueError("Locator is internal and cannot be part of the application projection")
-        wire_schema = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *expected_schema],
-                                metadata=expected_schema.metadata)
+        # Native ResultSchemaOrdinals tags every projected field, including the hidden locator.
+        # Verify that transport identity before exposing the original application schema.
+        fields = [pa.field(POSITION, pa.int64(), nullable=False), *expected_schema]
+        if any(_RESULT_ORDINAL in (field.metadata or {}) for field in expected_schema):
+            raise ValueError("Transport ordinals cannot be part of the application projection")
+        wire_schema = pa.schema([
+            field.with_metadata({**(field.metadata or {}), _RESULT_ORDINAL: str(index).encode("ascii")})
+            for index, field in enumerate(fields)
+        ], metadata=expected_schema.metadata)
         rows = 0
         bytes_seen = 0
         previous = checkpoint.confirmed_position
@@ -141,7 +149,7 @@ def _verify_locator_page(
                 previous = position
             # The caller may stream into its own uncommitted output. Individual
             # batches are validated first; only the final candidate follows whole-page EOF and close.
-            append(batch.select(range(1, batch.num_columns)))
+            append(pa.RecordBatch.from_arrays(batch.columns[1:], schema=expected_schema))
             del batch
         terminal = stream.terminal_status
         if terminal is None or terminal.state != "FINISHED" or terminal.query_id != read_id:

@@ -120,20 +120,56 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                         snapshots, connector, allocated, first, original, relays)));
                 assertThat(assertMetadata(reopened, snapshots)).isEqualTo(manifest);
                 assertSealed(db, manifest, allocated);
+                String observationLog = processes.coordinatorLog();
                 String source = System.getProperty("pangrova.e2e.dataset.test-source");
+                String python = System.getProperty("pangrova.e2e.dataset.python");
+                if (python != null && source == null) {
+                    throw new IllegalArgumentException("The installed client requires the signed role fixture");
+                }
                 if (source != null) {
                     String plan = allocated.get(0).planSha256();
                     processes.restartWithPhysicalVectorAcceptance(source, connector, manifest, plan, verified);
                     PhysicalVectorAcceptance.verify(processes, manifest, plan, allocated.stream()
                             .map(DatasetPhysicalSplitPlan.Checkpoint::token).toList(), EXPECTED);
+                    if (python != null) processes.verifyInstalledPhysicalClient(Path.of(python), manifest, plan);
                     assertSealed(db, manifest, allocated);
                 }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
+                org.awaitility.Awaitility.await("periodic observer sees both current source heads")
+                        .atMost(Duration.ofSeconds(90)).untilAsserted(() -> assertObservationState(db));
+                assertThat(observationLog).doesNotContain("event=table_version_observation_failed",
+                        "event=table_version_observation_catalog_failed");
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Mixed physical Dataset diagnostics at "
                         + processes.retainDiagnostics()));
                 throw failure;
             }
+        }
+    }
+
+    private static void assertObservationState(DataSource db) throws Exception {
+        long head = acceptedLanceVersion(db);
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT catalog_name, observation_tenant, state, version_token, format_table_uuid, table_id
+                FROM table_control_registry r
+                JOIN table_control_version_observation o USING (table_id, version_token)
+                WHERE o.source='PERIODIC' AND (catalog_name, schema_name, table_name) IN
+                    (('lake','db','docs'), ('lance_physical','default','records'))
+                """); var rows = query.executeQuery()) {
+            var catalogs = new ArrayList<String>();
+            while (rows.next()) {
+                catalogs.add(rows.getString(1));
+                org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
+                        .info("Periodic Dataset source={} tableId={} token={}",
+                                rows.getString(1), rows.getString(6), rows.getString(4));
+                assertThat(rows.getString(2)).isEqualTo(ProcessSecurityAuthority.TENANT);
+                assertThat(rows.getString(3)).isEqualTo("ACTIVE");
+                assertThat(rows.getString(4)).isNotBlank();
+                if ("lance_physical".equals(rows.getString(1))) {
+                    assertThat(rows.getString(4)).startsWith(rows.getString(5) + ":" + head + ":");
+                }
+            }
+            assertThat(catalogs).containsExactlyInAnyOrder("lake", "lance_physical");
         }
     }
 

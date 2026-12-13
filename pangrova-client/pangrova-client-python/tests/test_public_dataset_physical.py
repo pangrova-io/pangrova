@@ -89,7 +89,7 @@ class PhysicalSupplyTest(unittest.TestCase):
                     "physicalRead": {"contractVersion": "source-occurrence-locator-v1",
                                      "planSha256": plan if sealed else None, "maxPageRows": 64},
                 }
-            self.assertEqual((method, path), ("POST", root + "/qualification/physical-members"))
+            self.assertEqual((method, path), ("POST", root + "/physical-members"))
             self.assertEqual(body, {"manifestSha256": metadata.manifest_sha256,
                                     "after": original_cursor if sealed else None, "limit": 1})
             member = second if sealed else first
@@ -119,6 +119,8 @@ class PhysicalSupplyTest(unittest.TestCase):
             with closing(sqlite3.connect(database)) as store:
                 self.assertEqual(store.execute("SELECT plan, cursor FROM dispatch_metadata").fetchone(), (plan, first))
                 prior_identity = store.execute("SELECT identity FROM dispatch_metadata").fetchone()
+            with self.assertRaisesRegex(RuntimeError, "Finish member enumeration"):
+                dispatcher.reassign(3)
             after = describe()
             self.assertEqual(after.physical_read.plan_sha256, plan)
             with self.assertRaisesRegex(ValueError, "different exact Dataset or worker layout"):
@@ -136,6 +138,26 @@ class PhysicalSupplyTest(unittest.TestCase):
                 self.assertEqual(store.execute("SELECT identity FROM dispatch_metadata").fetchone(), prior_identity)
                 self.assertEqual(store.execute("SELECT member, worker FROM dispatch_members ORDER BY ordinal").fetchall(),
                                  [(first, 0), (second, 1)])
+            with self.assertRaisesRegex(ValueError, "generation zero"):
+                PhysicalDatasetDispatch(Path(directory) / "new.sqlite", after, wire_schema, 1, generation=1)
+            with closing(sqlite3.connect(database)) as store:
+                tokens = store.execute("SELECT token FROM dispatch_members ORDER BY ordinal").fetchall()
+            self.assertEqual(resumed.reassign(1), 1)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                dispatcher.discover_page(connect)
+            current = PhysicalDatasetDispatch(database, after, wire_schema, 1, generation=1)
+            with closing(sqlite3.connect(database)) as store:
+                self.assertEqual(store.execute("SELECT worker FROM dispatch_members ORDER BY ordinal").fetchall(),
+                                 [(0,), (0,)])
+                self.assertEqual(store.execute("SELECT token FROM dispatch_members ORDER BY ordinal").fetchall(), tokens)
+            self.assertEqual(current.reassign(2), 2)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                resumed.reassign(2)
+            with self.assertRaisesRegex(ValueError, "different exact Dataset"):
+                PhysicalDatasetDispatch(database, after, wire_schema, 2)
+            with self.assertRaisesRegex(RuntimeError, "generation changed"):
+                resumed.consume_member(connect, 0, self.fail, max_rows=1, max_pages=1, max_bytes=4096)
+            self.assertFalse(PhysicalDatasetDispatch(database, after, wire_schema, 2, generation=2).complete())
         self.assertEqual([request[0] for request in fixture.requests], ["GET", "POST", "GET", "POST"])
         self.assertTrue(all(request[2]["Authorization"] == "Bearer same-training-consumer"
                             for request in fixture.requests))

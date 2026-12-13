@@ -38,8 +38,16 @@ try:
 finally:
     sys.path.remove(str(EXAMPLES))
 
+def _wire(schema):
+    return pa.schema([
+        pa.field(POSITION, pa.int64(), nullable=False, metadata={b"pangrova:result:ordinal": b"0"}),
+        *(field.with_metadata({**(field.metadata or {}), b"pangrova:result:ordinal": str(i).encode()})
+          for i, field in enumerate(schema, start=1))
+    ], metadata=schema.metadata)
+
+
 SCHEMA = pa.schema([pa.field("body", pa.string(), nullable=False)])
-WIRE = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *SCHEMA])
+WIRE = _wire(SCHEMA)
 INITIAL = LocatorCheckpoint("a" * 64, "b" * 64)
 
 
@@ -168,7 +176,7 @@ class LocatorPageTest(unittest.TestCase):
     def test_ordered_output_projection_uses_same_manifest_and_actual_flight(self):
         selected = pa.schema([pa.field("body", pa.string(), nullable=False),
                               pa.field("id", pa.int64(), nullable=False)])
-        wire = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *selected])
+        wire = _wire(selected)
         batch = pa.record_batch([pa.array([4, 9], pa.int64()),
                                  pa.array(["four", "nine"]), pa.array([40, 90], pa.int64())], schema=wire)
         server = _Flight([batch], wire)
@@ -225,11 +233,13 @@ class LocatorPageTest(unittest.TestCase):
         try:
             manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
                                                "c" * 64, ("body",), rest.retention,
-                                               (DatasetSourceVersion("lake.raw.samples", "LANCE", "1"),))
+                                               (DatasetSourceVersion("lake.raw.events", "ICEBERG", "9"),
+                                                DatasetSourceVersion("lake.raw.samples", "LANCE", "1")),
+                                               DatasetPhysicalRead("source-occurrence-locator-v1", INITIAL.plan_sha256, 2))
             # External assignment: two independent member owners, not an SDK
             # training scheduler. Their positions need not be dense or equal.
             second = LocatorCheckpoint(INITIAL.plan_sha256, "c" * 64)
-            rest.qualification_member_pages = [
+            rest.physical_member_pages = [
                 {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
                  "checkpointTokens": [INITIAL.to_token()], "nextMemberId": INITIAL.member_id},
                 {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
@@ -261,7 +271,7 @@ class LocatorPageTest(unittest.TestCase):
                 self.assertFalse(dispatcher.discover_page(connect, limit=1))
                 self.assertFalse(dispatcher.complete())
                 self.assertEqual([event[2]["after"] for event in rest.events
-                                  if event[0] == "POST" and event[1].endswith("/qualification/physical-members")],
+                                  if event[0] == "POST" and event[1].endswith("/physical-members")],
                                  [None, {"planSha256": INITIAL.plan_sha256, "lastMemberId": INITIAL.member_id}])
 
                 after_first = LocatorCheckpoint(INITIAL.plan_sha256, INITIAL.member_id, 8)
@@ -272,7 +282,7 @@ class LocatorPageTest(unittest.TestCase):
                     read_id = f"fixture-read-{index + 1}"
                     endpoint = {"host": "127.0.0.1", "port": server.port, "ticket": ticket, "protocol": "grpc"}
                     rest.range_endpoints[read_id] = endpoint
-                    rest.qualification_pages.append({"read": {
+                    rest.physical_pages.append({"read": {
                         "manifestSha256": manifest.manifest_sha256, "readId": read_id,
                         "admissionDeadlineEpochMs": rest.read_expiry, "resultEndpoint": endpoint},
                         "scope": {"catalog": manifest.catalog, "schema": manifest.schema, "name": manifest.name,
@@ -337,6 +347,7 @@ class LocatorPageTest(unittest.TestCase):
                 self.assertEqual(len(factories), 7)  # two metadata calls, five fresh read Clients
                 self.assertEqual([event[1] for event in rest.range_observations], ["FINISHED"] * 5)
                 self.assertIsNone(consume(1, 4))
+                self.assertFalse(any("/qualification/" in event[1] for event in rest.events))
                 self.assertEqual(len(factories), 7)  # exhausted means no additional network work
         finally:
             rest.close()
@@ -351,8 +362,10 @@ class LocatorPageTest(unittest.TestCase):
         try:
             manifest = SnapshotDatasetManifest("lake", "training", "samples", 7, "a" * 64,
                                                "c" * 64, ("body",), rest.retention,
-                                               (DatasetSourceVersion("lake.raw.samples", "LANCE", "1"),))
-            rest.qualification_member_pages = [
+                                               (DatasetSourceVersion("lake.raw.events", "ICEBERG", "9"),
+                                                DatasetSourceVersion("lake.raw.samples", "LANCE", "1")),
+                                               DatasetPhysicalRead("source-occurrence-locator-v1", INITIAL.plan_sha256, 2))
+            rest.physical_member_pages = [
                 {"manifestSha256": manifest.manifest_sha256, "planSha256": INITIAL.plan_sha256,
                  "checkpointTokens": [], "nextMemberId": None},
             ]
@@ -589,7 +602,7 @@ class LocatorPageTest(unittest.TestCase):
         cert, key = tls / "localhost-cert.pem", tls / "localhost-key.pem"
         schema = pa.schema([pa.field("payload", pa.binary(), metadata={b"unit": b"bytes"})],
                            metadata={b"dataset": b"multimodal"})
-        wire = pa.schema([pa.field(POSITION, pa.int64(), nullable=False), *schema], metadata=schema.metadata)
+        wire = _wire(schema)
         positions, size = [2, 5, 9, 12, 16], 8 * 1024 * 1024
         server = _LargePhysicalFlight((cert.read_bytes(), key.read_bytes()), wire, positions, size)
         thread = Thread(target=server.serve, daemon=True)
@@ -710,8 +723,18 @@ class LocatorPageTest(unittest.TestCase):
             self._read([_batch([1, 2])], terminal="FAILED")
         self.assertEqual(INITIAL.confirmed_position, -1)
 
+    def test_requires_exact_transport_ordinals_even_on_empty_pages(self):
+        for index, metadata in [(0, None), (1, None), (1, {b"pangrova:result:ordinal": b"0"}),
+                                (0, {b"pangrova:result:ordinal": b"00"}),
+                                (1, {b"pangrova:result:ordinal": b"1", b"unknown": b"value"})]:
+            wrong = WIRE.set(index, WIRE[index].with_metadata(metadata))
+            with self.assertRaisesRegex(DatasetReadError, "admitted schema"):
+                self._read([], wire=wrong)
+        result = self._read([_batch([4])])
+        self.assertTrue(result.batches[0].schema.equals(SCHEMA, check_metadata=True))
+
     def test_rejects_unqualified_arrow_schema_and_replayed_checkpoint_boundary(self):
-        wrong = pa.schema([pa.field(POSITION, pa.string(), nullable=False), *SCHEMA])
+        wrong = WIRE.set(0, WIRE[0].with_type(pa.string()))
         wrong_batch = pa.record_batch([pa.array(["5"]), pa.array(["body"])], schema=wrong)
         with self.assertRaisesRegex(DatasetReadError, "admitted schema"):
             self._read([wrong_batch], wire=wrong)

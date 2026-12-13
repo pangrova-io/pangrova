@@ -407,6 +407,34 @@ read budget across all entered pages. Cleanup still runs even after expiry.
 It does not roll back earlier successful application commits; recover your
 durable checkpoint if a later page or callback fails.
 
+The repository example `examples/python/physical_dataset_dispatch.py` assigns
+members in discovery order within each worker generation. It uses the public
+SDK and checks for the advertised capability before creating any consumer state.
+Each successful callback commits its output and checkpoint in the same SQLite
+transaction. Supply the application Arrow schema without the locator or the reserved
+`pangrova:result:ordinal` metadata key. The client verifies every transport
+ordinal, including the hidden locator at index zero, then delivers the original
+application fields and metadata to the callback.
+
+Reopen the same database with the same snapshot, Arrow projection
+and worker count after a restart. A short or empty page can finish a member.
+A worker with no current assignment cannot infer that discovery is complete.
+Call `complete()` to check both discovery and all member checkpoints.
+
+To change the local worker count, finish discovery and have one application
+owner call `generation = dispatcher.reassign(new_count)`. Start consumers with
+`PhysicalDatasetDispatch(database, manifest, schema, new_count, generation=generation)`.
+The initial generation is zero. The transaction keeps completed assignments and
+all confirmed positions. It distributes remaining members by discovery ordinal
+modulo the new count. An old process can finish a network read, but cannot
+publish output after the cutover, even if its worker number is reused. Discard
+its draft. The new owner replays from the last committed position. Keep the
+generation and worker count with the application's launch configuration. After
+an interrupted cutover both are in the SQLite `dispatch_metadata.identity` JSON.
+Each process reads one bounded page at a time without prefetch or a batch cache.
+Set row and byte limits per page and a page limit per call. Include the number
+of concurrent consumers and the application's tensor copies in the memory budget.
+
 Physical member IDs and checkpoints never authorize a read or a deletion.
 If the server does not advertise this capability, use the ordinary published
 snapshot or materialized range reader. There is no automatic fallback from a

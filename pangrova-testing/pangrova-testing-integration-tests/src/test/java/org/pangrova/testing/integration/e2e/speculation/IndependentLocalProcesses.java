@@ -800,9 +800,19 @@ final class IndependentLocalProcesses implements AutoCloseable {
     }
 
     void verifyInstalledMediaClient(Path python) throws Exception {
-        var script = TestProjectPaths.findProjectRoot().resolve(
-                "pangrova-client/pangrova-client-python/acceptance/managed_blob.py").toRealPath();
-        Path log = privateFile("python-media", ".log");
+        verifyInstalledClient(python, "managed_blob.py",
+                "Lance Python manifest=[0-9a-f]{64} media=[0-9a-f]{64} python=[0-9.]+");
+    }
+
+    void verifyInstalledPhysicalClient(Path python, String manifest, String plan) throws Exception {
+        verifyInstalledClient(python, "physical_dataset.py",
+                "Dataset Python manifest=" + manifest + " plan=" + plan + " members=[0-9]+ rows=6 torch=.+");
+    }
+
+    private void verifyInstalledClient(Path python, String program, String evidence) throws Exception {
+        var script = TestProjectPaths.findProjectRoot().resolve("pangrova-client/pangrova-client-python/acceptance")
+                .resolve(program).toRealPath();
+        Path log = privateFile("python-" + program, ".log");
         var builder = new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString())
                 .redirectErrorStream(true).redirectOutput(log.toFile());
         var env = builder.environment();
@@ -817,10 +827,10 @@ final class IndependentLocalProcesses implements AutoCloseable {
         var process = builder.start();
         try {
             if (!process.waitFor(3, TimeUnit.MINUTES) || process.exitValue() != 0) {
-                throw new IllegalStateException("Installed media client failed, see " + log);
+                throw new IllegalStateException("Installed client failed, see " + log);
             }
             var receipt = Files.readAllLines(log).stream()
-                    .filter(line -> line.matches("Lance Python manifest=[0-9a-f]{64} media=[0-9a-f]{64} python=[0-9.]+"))
+                    .filter(line -> line.matches(evidence))
                     .findFirst().orElseThrow();
             org.slf4j.LoggerFactory.getLogger(IndependentLocalProcesses.class).info("{}", receipt);
         } finally {

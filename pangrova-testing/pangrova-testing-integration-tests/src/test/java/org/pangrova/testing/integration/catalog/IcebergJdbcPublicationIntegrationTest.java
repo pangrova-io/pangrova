@@ -374,7 +374,8 @@ public class IcebergJdbcPublicationIntegrationTest {
         var stores = (Supplier<ObjectStoreAccessorProvider>) fixture::provider;
         String root = declaration.properties().get("warehouse") + "/db/docs";
         var a = draft(root, spool, 7L);
-        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, declaration, stores, "gzip")
+        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, declaration, stores,
+                        "gzip", org.apache.iceberg.SortOrder.unsorted(), "tenant", "alice")
                 .record(db, List.of(a.fragment()));
         var base = initialize(db, first, stores, spool);
         upload(first, a, base.inventory(), stores, spool);
@@ -730,7 +731,8 @@ public class IcebergJdbcPublicationIntegrationTest {
             String tenant, String principal, Supplier<ObjectStoreAccessorProvider> stores, Path spool) throws Exception {
         String root = catalog.properties().get("warehouse") + "/db/docs";
         var a = draft(root, spool, 7L);
-        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, catalog, stores, "none")
+        var first = IcebergWriteObjectAuthorityIntegrationTest.prepareRegistered(db, catalog, stores,
+                        "none", org.apache.iceberg.SortOrder.unsorted(), tenant, principal)
                 .record(db, List.of(a.fragment()), tenant, principal);
         var base = initialize(db, first, stores, spool);
         upload(first, a, base.inventory(), stores, spool);
