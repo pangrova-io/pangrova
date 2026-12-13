@@ -162,7 +162,7 @@ final class DatasetMetadataWire {
         }
     }
 
-    private static List<String> columns(JsonNode node) {
+    static List<String> columns(JsonNode node) {
         if (!node.isArray()) throw malformed();
         var columns = new ArrayList<String>(node.size());
         node.forEach(column -> columns.add(text(column)));

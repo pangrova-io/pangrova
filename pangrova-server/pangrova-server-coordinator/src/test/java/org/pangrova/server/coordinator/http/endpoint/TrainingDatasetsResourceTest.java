@@ -138,6 +138,51 @@ class TrainingDatasetsResourceTest {
                 (response, clock, close) -> TrainingDatasetsResource.resumePhysicalPage(response, opened, clock, close));
     }
 
+    @Test
+    void historyEnrollmentOnlyAcceptsAnOriginalCommitAndDefinition() throws Exception {
+        var body = JsonMapperFactory.create().createObjectNode().put("originalCommitExecutionId", "cdc-orders-1");
+        body.putObject("definition").put("read_strategy", "SNAPSHOT");
+        var enrollment = TrainingDatasetsResource.parseHistoryEnrollment(body);
+        assertThat(enrollment.executionId()).isEqualTo("cdc-orders-1");
+        assertThat(JsonMapperFactory.create().readTree(enrollment.definition())).isEqualTo(body.get("definition"));
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryEnrollment(body.deepCopy().put("shard", "x")))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryEnrollment(body.put("originalCommitExecutionId",
+                " "))).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void historyStagesAreWholeAndOnlyCompletedStagesHaveSuccessors() {
+        var body = JsonMapperFactory.create().createObjectNode().put("manifestSha256", "a".repeat(64))
+                .putNull("checkpointToken");
+        var first = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1);
+        assertThat(TrainingDatasetsResource.parseHistoryStage(body, false).checkpoint()).isEmpty();
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        body.put("checkpointToken", first.token());
+        assertThat(TrainingDatasetsResource.parseHistoryStage(body, false).checkpoint()).contains(first);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, true))
+                .isInstanceOf(IllegalArgumentException.class);
+        var done = new DatasetPhysicalSplitPlan.Checkpoint(first.planSha256(), first.memberId(), -1, true);
+        body.put("checkpointToken", done.token());
+        assertThat(TrainingDatasetsResource.parseHistoryStage(body, true).checkpoint()).contains(done);
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, false))
+                .isInstanceOf(IllegalArgumentException.class);
+        body.put("checkpointToken", new DatasetPhysicalSplitPlan.Checkpoint(first.planSha256(), first.memberId(),
+                0).token());
+        assertThatThrownBy(() -> TrainingDatasetsResource.parseHistoryStage(body, false))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void lostOrExpiredHistoryAdmissionClosesOnlyItsOriginalLease() {
+        var deadline = Instant.parse("2026-01-01T01:00:00Z");
+        var token = new DatasetPhysicalSplitPlan.Checkpoint("b".repeat(64), "c".repeat(64), -1).token();
+        var receipt = new TrainingDatasetsResource.HistoryStage(snapshotReceipt(deadline), token);
+        assertOriginalDelivery(deadline, receipt, "Dataset snapshot version is not readable",
+                (response, clock, close) -> TrainingDatasetsResource.resumeHistoryStage(response, receipt, clock, close));
+    }
+
     @FunctionalInterface
     private interface ReceiptDelivery {
         void resume(AsyncResponse response, Clock clock, Runnable close);

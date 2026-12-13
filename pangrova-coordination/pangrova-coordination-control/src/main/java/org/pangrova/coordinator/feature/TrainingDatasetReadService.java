@@ -278,6 +278,22 @@ public final class TrainingDatasetReadService {
     public final class RetainedHistoryAccess {
         private RetainedHistoryAccess() {}
 
+        /** Discovery discloses only the base version of the current authenticated event checkpoint. */
+        public Optional<Long> committedBase(QuerySession caller,
+                org.pangrova.connector.api.metadata.table.QualifiedTableName table,
+                org.pangrova.persistence.query.api.commit.CdcWriteCheckpoint checkpoint) {
+            statements.authorizeHistorySource(caller, table);
+            if (checkpoint.state() != org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED) {
+                return Optional.empty();
+            }
+            return originalHistoryReceipts.apply(checkpoint.queryId())
+                    .filter(receipt -> receipt.queryId().equals(checkpoint.queryId())
+                            && receipt.commitFingerprint().equals(checkpoint.commitFingerprint())
+                            && checkpoint.cdcSource().equals(receipt.cdcSource())
+                            && TrainingDatasetStatementService.matchesHistorySource(caller, table, receipt))
+                    .map(org.pangrova.persistence.query.api.commit.WriteCommitReceipt::baseSnapshotId);
+        }
+
         public CompletionStage<TrainingDatasetLifecycleStore.Version> enroll(
                 org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement statement, QuerySession caller,
                 String originalCommitExecutionId) {
@@ -315,7 +331,7 @@ public final class TrainingDatasetReadService {
                 org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement statement, QuerySession caller) {
             Objects.requireNonNull(statement);
             return runDatasetMetadataQuery(caller, "DATASET RETAINED PARTITION ENROLL", submitMetadataWrite,
-                    session -> statements.createDeclaredPartitionCandidate(statement, session));
+                    (session, expiry) -> statements.createDeclaredPartitionCandidate(statement, session));
         }
 
         /** Publishes the already enrolled definition under its original hold and query owner. */
@@ -324,7 +340,7 @@ public final class TrainingDatasetReadService {
                 throw new IllegalArgumentException("Invalid retained partition publication identity");
             }
             return runDatasetMetadataQuery(caller, "DATASET RETAINED PARTITION PUBLISH", submitMetadataWrite,
-                    session -> statements.publishDeclaredPartitionCandidate(key, session));
+                    (session, expiry) -> statements.publishDeclaredPartitionCandidate(key, session));
         }
     }
 
@@ -687,11 +703,12 @@ public final class TrainingDatasetReadService {
         requireSnapshotIdentity(key, manifestSha256, caller);
         return runDatasetMetadataQuery(caller, label,
                 (id, operationLabel, session, operation) ->
-                        submitRead.submit(id, operationLabel, session, operation::dispatch), discover);
+                        submitRead.submit(id, operationLabel, session, operation::dispatch),
+                (session, expiry) -> discover.apply(session));
     }
 
     private <T> CompletionStage<T> runDatasetMetadataQuery(QuerySession caller, String label,
-            MetadataSubmitter submitter, Function<QuerySession, T> action) {
+            MetadataSubmitter submitter, BiFunction<QuerySession, Instant, T> action) {
         String queryId = UUID.randomUUID().toString();
         var resultValue = new AtomicReference<T>();
         return submitter.submit(queryId, label, caller.withQueryId(queryId), (state, session) -> {
@@ -701,7 +718,7 @@ public final class TrainingDatasetReadService {
                     throw new IllegalStateException("Dataset metadata operation requires an admitted query owner");
                 }
                 if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-                resultValue.set(Objects.requireNonNull(action.apply(session)));
+                resultValue.set(Objects.requireNonNull(action.apply(session, state.journalGrant().expiresAt())));
                 state.markNoResult();
                 state.toFinisher().run();
                 return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
@@ -718,7 +735,7 @@ public final class TrainingDatasetReadService {
     }
 
     /** Internal original history enrollment and publication through the existing admitted query owner. */
-    public CompletionStage<TrainingDatasetLifecycleStore.Version> enrollRetainedRealtimeHistory(
+    private CompletionStage<TrainingDatasetLifecycleStore.Version> enrollRetainedRealtimeHistory(
             org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement statement, QuerySession caller,
             String originalCommitExecutionId) {
         requireHistoryRole();
@@ -726,42 +743,20 @@ public final class TrainingDatasetReadService {
                 || originalCommitExecutionId.length() > 256) {
             throw new IllegalArgumentException("Expected original event commit execution identity");
         }
-        String queryId = UUID.randomUUID().toString();
-        var published = new AtomicReference<TrainingDatasetLifecycleStore.Version>();
-        return submitRead.submit(queryId, "DATASET RETAINED HISTORY ENROLL", caller.withQueryId(queryId),
-                (state, session) -> {
-                    try (var operation = enterReadOperation.apply(session.queryId())) {
-                        if (!state.hasJournalOwnership() || state.journalGrant() == null
-                                || !state.journalGrant().executionId().equals(session.queryId())) {
-                            throw new IllegalStateException("Retained history requires its admitted query owner");
-                        }
-                        if (!state.tryTransition(QueryState.PLANNING)) return cancelled();
-                        var original = originalHistoryReceipts.apply(originalCommitExecutionId).orElseThrow(
-                                () -> new IllegalStateException("Original committed event receipt is unavailable"));
-                        if (!originalCommitExecutionId.equals(original.queryId())) {
-                            throw new IllegalStateException("Original committed event receipt differs");
-                        }
-                        var defined = statements.createRealtimeHistoryCandidate(statement, session, original);
-                        var descriptor = statements.retainedHistoryDescriptor(defined.definition().key(), session);
-                        var planner = historyPlanner(descriptor);
-                        long deadline = Math.min(clock.instant().plus(timeout).toEpochMilli(),
-                                state.journalGrant().expiresAt().toEpochMilli());
-                        var limits = new NativeDatasetReadReceiptPort.ReadPlanningLimits(deadline,
-                                org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES);
-                        published.set(statements.publishRealtimeHistoryCandidate(defined.definition().key(),
-                                session, planner, limits));
-                        state.markNoResult();
-                        state.toFinisher().run();
-                        return CompletableFuture.completedFuture(QueryDispatchOutcome.none());
+        return runDatasetMetadataQuery(caller, "DATASET RETAINED HISTORY ENROLL", submitMetadataWrite,
+                (session, expiry) -> {
+                    var original = originalHistoryReceipts.apply(originalCommitExecutionId).orElseThrow(
+                            () -> new IllegalStateException("Original committed event receipt is unavailable"));
+                    if (!originalCommitExecutionId.equals(original.queryId())) {
+                        throw new IllegalStateException("Original committed event receipt differs");
                     }
-                }).thenApply(result -> {
-                    if (!queryId.equals(result.queryId()) || result.state() != QueryState.FINISHED
-                            || result.resultDisposition() != ResultDisposition.NONE) {
-                        throw new IllegalStateException("Retained history enrollment did not finish");
-                    }
-                    return Objects.requireNonNull(published.get(), "Missing original retained history publication");
-                }).whenComplete((result, failure) -> {
-                    if (failure != null) ResourceCloser.closeAll(failure, () -> cancelRead.accept(queryId));
+                    var defined = statements.createRealtimeHistoryCandidate(statement, session, original);
+                    var key = defined.definition().key();
+                    var planner = historyPlanner(statements.retainedHistoryDescriptor(key, session));
+                    long deadline = Math.min(clock.instant().plus(timeout).toEpochMilli(), expiry.toEpochMilli());
+                    var limits = new NativeDatasetReadReceiptPort.ReadPlanningLimits(deadline,
+                            org.pangrova.protocol.catalog.NativeRealtimeHistoryReadCodec.MAX_METADATA_BYTES);
+                    return statements.publishRealtimeHistoryCandidate(key, session, planner, limits);
                 });
     }
 
@@ -775,7 +770,7 @@ public final class TrainingDatasetReadService {
     public record OpenedRealtimeHistoryStage(OpenedSnapshot read, DatasetPhysicalSplitPlan.Checkpoint stage) {}
 
     /** Reopens a sealed immutable stage allocation without opening another provider read or manufacturing EOF. */
-    public CompletionStage<PhysicalMember> discoverRetainedRealtimeHistoryNext(Key key, String manifestSha256,
+    private CompletionStage<PhysicalMember> discoverRetainedRealtimeHistoryNext(Key key, String manifestSha256,
             DatasetPhysicalSplitPlan.Checkpoint confirmedStage, QuerySession caller) {
         requireHistoryRole();
         if (!confirmedStage.exhausted() || confirmedStage.confirmedPosition() != -1) {
@@ -793,7 +788,7 @@ public final class TrainingDatasetReadService {
     }
 
     /** Internal whole-stage read through the original immutable manifest, query, Flight and drain owners. */
-    public CompletionStage<OpenedRealtimeHistoryStage> openRetainedRealtimeHistoryStage(Key key, String manifestSha256,
+    private CompletionStage<OpenedRealtimeHistoryStage> openRetainedRealtimeHistoryStage(Key key, String manifestSha256,
             Optional<DatasetPhysicalSplitPlan.Checkpoint> from, QuerySession caller) {
         requireHistoryRole();
         var history = new AtomicReference<TrainingDatasetStatementService.RetainedHistoryRead>();

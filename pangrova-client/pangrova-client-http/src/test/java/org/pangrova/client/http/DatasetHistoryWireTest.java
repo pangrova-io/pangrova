@@ -1,0 +1,80 @@
+package org.pangrova.client.http;
+
+import org.junit.jupiter.api.Test;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.client.exception.PangrovaProtocolException;
+import org.pangrova.common.json.JsonMapperFactory;
+
+import java.util.List;
+import java.util.Optional;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+class DatasetHistoryWireTest {
+    private static final String PLAN = "1".repeat(64);
+    private static final String MEMBER = "2".repeat(64);
+    private static final String MANIFEST = "3".repeat(64);
+    private static final DatasetClient.RetainedHistory VERSION = new DatasetClient.RetainedHistory(
+            new DatasetVersionId("lake", "events", "frozen", 1), MANIFEST, List.of("event_id"),
+            "4".repeat(64), 10000);
+
+    @Test
+    void onlyTheRequestedStreamAndExactLogicalVersionCanBeEnrolled() throws Exception {
+        var mapper = JsonMapperFactory.create();
+        var source = mapper.createObjectNode().put("stream", "orders").put("catalog", "lake")
+                .put("schema", "events").put("table", "orders").put("baseSnapshotId", 2)
+                .put("originalCommitExecutionId", "cdc-orders-1");
+        var body = mapper.writeValueAsBytes(source);
+        assertThat(DatasetHistoryWire.source(body, "orders").baseSnapshotId()).isEqualTo(2);
+        assertThatThrownBy(() -> DatasetHistoryWire.source(body, "other")).isInstanceOf(PangrovaProtocolException.class);
+        var published = mapper.createObjectNode().put("catalog", "lake").put("schema", "events")
+                .put("name", "frozen").put("version", 1).put("manifestSha256", MANIFEST)
+                .put("outputSchemaSha256", VERSION.outputSchemaSha256()).put("retentionUntilEpochMs", 10000);
+        published.putArray("columns").add("event_id");
+        assertThat(DatasetHistoryWire.version(mapper.writeValueAsBytes(published), VERSION.id())).isEqualTo(VERSION);
+        published.put("version", 2);
+        assertThatThrownBy(() -> DatasetHistoryWire.version(mapper.writeValueAsBytes(published), VERSION.id()))
+                .isInstanceOf(PangrovaProtocolException.class);
+    }
+
+    @Test
+    void admissionChecksTheExactStageBeforeReturningAnEndpoint() {
+        var first = new DatasetPhysicalCheckpoint(PLAN, MEMBER, -1, false);
+        var stage = new DatasetHistoryWire.Stage(VERSION, Optional.of(first));
+        var body = JsonMapperFactory.shared().createObjectNode().put("checkpointToken", first.token());
+        var read = body.putObject("read").put("manifestSha256", MANIFEST).put("admissionDeadlineEpochMs", 9000)
+                .put("readId", "00000000-0000-0000-0000-000000000001");
+        read.putObject("resultEndpoint").put("host", "worker").put("port", 9012).put("protocol", "grpc+tls")
+                .put("ticket", "original");
+        assertThat(stage.decode(body).expiresAtEpochMs()).isEqualTo(9000);
+        assertThat(stage.completed()).isEqualTo(new DatasetPhysicalCheckpoint(PLAN, MEMBER, -1, true));
+        for (var other : List.of(stage.completed(), new DatasetPhysicalCheckpoint(PLAN, MEMBER, 0, false),
+                new DatasetPhysicalCheckpoint(PLAN, "5".repeat(64), -1, false))) {
+            body.put("checkpointToken", other.token());
+            assertThatThrownBy(() -> stage.decode(body)).isInstanceOf(PangrovaProtocolException.class);
+        }
+        body.put("checkpointToken", first.token());
+        read.put("admissionDeadlineEpochMs", 10001);
+        assertThatThrownBy(() -> stage.decode(body)).isInstanceOf(PangrovaProtocolException.class);
+    }
+
+    @Test
+    void successorRequiresTheOriginalPlanAndExplicitEndOfStream() throws Exception {
+        var previous = new DatasetPhysicalCheckpoint(PLAN, MEMBER, -1, true);
+        var next = new DatasetPhysicalCheckpoint(PLAN, "5".repeat(64), -1, false);
+        var mapper = JsonMapperFactory.create();
+        var node = mapper.createObjectNode().put("manifestSha256", MANIFEST).put("planSha256", PLAN)
+                .put("checkpointToken", next.token()).put("complete", false);
+        assertThat(DatasetHistoryWire.successor(mapper.writeValueAsBytes(node), VERSION, previous)).contains(next);
+        node.putNull("checkpointToken");
+        assertThatThrownBy(() -> DatasetHistoryWire.successor(mapper.writeValueAsBytes(node), VERSION, previous))
+                .isInstanceOf(PangrovaProtocolException.class);
+        node.put("complete", true);
+        assertThat(DatasetHistoryWire.successor(mapper.writeValueAsBytes(node), VERSION, previous)).isEmpty();
+        node.put("planSha256", "6".repeat(64));
+        assertThatThrownBy(() -> DatasetHistoryWire.successor(mapper.writeValueAsBytes(node), VERSION, previous))
+                .isInstanceOf(PangrovaProtocolException.class);
+    }
+}

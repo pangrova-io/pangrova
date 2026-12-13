@@ -345,20 +345,28 @@ public final class TrainingDatasetStatementService {
     static org.pangrova.connector.api.commit.CdcSourceCommitIdentity requireOriginalHistoryReceipt(
             QuerySession session, TrainingDatasetDefinitionValidator.SourceSelector source,
             org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
-        var name = source.name();
-        if (receipt.state() != org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED
-                || !receipt.tenantId().equals(session.tenantId()) || !receipt.catalogName().equals(name.catalog())
-                || !receipt.tableName().equals(name.schema() + "." + name.table())
-                || !org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE.equals(receipt.writeMode())
-                || receipt.baseSnapshotId() != source.snapshotId()) {
-            throw invalid("Original committed event receipt differs from the retained Dataset source");
-        }
-        if (!receipt.cdcWrite() || receipt.cdcSource() == null
-                || receipt.cdcSource().physicalSource().isEmpty()
-                || receipt.cdcSource().eventTimeEvidence().isEmpty()) {
+        if (receipt.baseSnapshotId() != source.snapshotId() || !matchesHistorySource(session, source.name(), receipt)) {
             throw invalid("Original committed event receipt differs from the retained Dataset source");
         }
         return receipt.cdcSource();
+    }
+
+    static boolean matchesHistorySource(QuerySession session,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName name,
+            org.pangrova.persistence.query.api.commit.WriteCommitReceipt receipt) {
+        return receipt.state() == org.pangrova.persistence.query.api.enums.WriteCommitState.COMMITTED
+                && receipt.tenantId().equals(session.tenantId()) && receipt.catalogName().equals(name.catalog())
+                && receipt.tableName().equals(name.schema() + "." + name.table()) && receipt.baseSnapshotId() > 0
+                && org.pangrova.connector.api.metadata.RealtimeCdcOutputHandle.MODE.equals(receipt.writeMode())
+                && receipt.cdcWrite() && receipt.cdcSource() != null
+                && receipt.cdcSource().physicalSource().isPresent()
+                && receipt.cdcSource().eventTimeEvidence().isPresent();
+    }
+
+    void authorizeHistorySource(QuerySession caller,
+            org.pangrova.connector.api.metadata.table.QualifiedTableName name) {
+        access.checkCanSelectFromTable(caller.userIdentity(), name.catalog(), name.schema(), name.table());
+        access.checkCanReadTableMetadata(caller.userIdentity(), name.catalog(), name.schema(), name.table());
     }
 
     private AuthorizedRelation compileHistory(TrainingDatasetDefinitionValidator.Definition definition,

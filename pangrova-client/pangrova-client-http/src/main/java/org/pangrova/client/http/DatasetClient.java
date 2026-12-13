@@ -16,6 +16,7 @@ import org.pangrova.common.enums.DatasetReadStrategy;
 import org.pangrova.common.enums.DatasetVersionState;
 import org.pangrova.common.enums.QueryWaitTarget;
 import org.pangrova.common.client.result.ResultEndpoint;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.transport.client.FlightResultFetcher;
@@ -30,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
@@ -83,6 +85,82 @@ public final class DatasetClient {
     DatasetClient(DatasetTransport transport, ReadAccess reads) {
         this.transport = Objects.requireNonNull(transport);
         this.reads = Objects.requireNonNull(reads);
+    }
+
+    /** One committed source identity. Discovering a newer commit never changes a frozen version. */
+    public record HistorySource(String stream, String catalog, String schema, String table, long baseSnapshotId,
+            String originalCommitExecutionId) {}
+
+    /** Selects the current committed checkpoint of the tenant's stream for explicit enrollment. */
+    public HistorySource retainedHistorySource(String stream) {
+        if (stream == null || stream.isBlank() || stream.length() > 256 || stream.equals(".") || stream.equals("..")) {
+            throw new IllegalArgumentException("Invalid event stream");
+        }
+        return DatasetHistoryWire.source(transport.version("/v1/training-datasets/retained-history/sources/"
+                + UriComponents.encode(stream)), stream);
+    }
+
+    /** Original private publication. It grants no public snapshot, count or row-level paging. */
+    public record RetainedHistory(DatasetVersionId id, String manifestSha256, List<String> columns,
+            String outputSchemaSha256, long retentionUntilEpochMs) {
+        public RetainedHistory {
+            Objects.requireNonNull(id);
+            columns = List.copyOf(columns);
+            if (!Sha256Digests.isSha256Hex(manifestSha256) || !Sha256Digests.isSha256Hex(outputSchemaSha256)
+                    || retentionUntilEpochMs <= 0 || columns.isEmpty() || columns.stream().anyMatch(String::isBlank)
+                    || new java.util.HashSet<>(columns).size() != columns.size()) {
+                throw new IllegalArgumentException("Invalid retained history publication");
+            }
+        }
+
+        private String path() {
+            return versionPath(id) + "/retained-history";
+        }
+    }
+
+    /** Enrolls the exact committed event source. An identical retry reopens the same private version. */
+    public RetainedHistory enrollRetainedHistory(DatasetVersionId id, String executionId,
+            Map<String, ?> definition, Duration timeout) {
+        if (executionId == null || executionId.isBlank() || !executionId.equals(executionId.strip())
+                || executionId.length() > 256) throw new IllegalArgumentException("Invalid commit execution ID");
+        var body = Map.of("originalCommitExecutionId", executionId, "definition", Map.copyOf(definition));
+        var result = transport.open(transport.current(), versionPath(id) + "/retained-history",
+                body, new QueryObservation(timeout));
+        return DatasetHistoryWire.version(result, id);
+    }
+
+    /** Only commit a candidate together with the complete caller-owned IPC draft. Discard both on failure. */
+    public record HistoryStageCandidate(DatasetPhysicalCheckpoint checkpoint, long rowCount) {}
+
+    /** Streams one complete stage. Empty selects the first stage. A supplied checkpoint must be a stage start. */
+    public HistoryStageCandidate exportHistoryStageArrowIpc(RetainedHistory history,
+            Optional<DatasetPhysicalCheckpoint> from, WritableByteChannel output, Duration timeout) throws IOException {
+        requireOutput(output);
+        if (from.isPresent() && (from.get().exhausted() || from.get().confirmedPosition() != -1)) {
+            throw new IllegalArgumentException("Expected a whole retained history stage start");
+        }
+        var body = org.pangrova.common.json.JsonMapperFactory.shared().createObjectNode()
+                .put("manifestSha256", history.manifestSha256())
+                .put("checkpointToken", from.map(DatasetPhysicalCheckpoint::token).orElse(null));
+        var stage = new DatasetHistoryWire.Stage(history, from);
+        var admission = admit(Instant.ofEpochMilli(history.retentionUntilEpochMs()), history.path() + "/open-stage",
+                body, stage::decode, node -> node.path("read"), new QueryObservation(timeout), this::closePhysicalRead);
+        long rows = exportIpc(admission, () -> reads.ipc().export(admission.endpoint(), admission.deadlineEpochMillis(),
+                output, history.columns(), OptionalLong.empty()));
+        return new HistoryStageCandidate(stage.completed(), rows);
+    }
+
+    /** Returns the next sealed stage start, or empty only for an explicit end of the same physical plan. */
+    public Optional<DatasetPhysicalCheckpoint> nextHistoryStage(RetainedHistory history,
+            DatasetPhysicalCheckpoint completed, Duration timeout) {
+        if (!completed.exhausted() || completed.confirmedPosition() != -1) {
+            throw new IllegalArgumentException("Expected a complete retained history stage");
+        }
+        if (System.currentTimeMillis() >= history.retentionUntilEpochMs()) throw DatasetReadWire.expired();
+        var body = Map.of("manifestSha256", history.manifestSha256(), "checkpointToken", completed.token());
+        var result = transport.open(transport.current(), history.path() + "/next-stage", body,
+                new QueryObservation(timeout));
+        return DatasetHistoryWire.successor(result, history, completed);
     }
 
     /** Returns one selected logical version, not a read lease or physical data grant. */
@@ -450,7 +528,13 @@ public final class DatasetClient {
     private Admission admit(DatasetVersionStatus status, String path, Object payload,
             Function<JsonNode, DatasetReadWire.Opened> decoder, Function<JsonNode, JsonNode> identity,
             QueryObservation observation, BiConsumer<EndpointSelector.Selection, String> closeRead) {
-        requireRetained(status);
+        return admit(status.retentionUntil(), path, payload, decoder, identity, observation, closeRead);
+    }
+
+    private Admission admit(Instant retainedUntil, String path, Object payload,
+            Function<JsonNode, DatasetReadWire.Opened> decoder, Function<JsonNode, JsonNode> identity,
+            QueryObservation observation, BiConsumer<EndpointSelector.Selection, String> closeRead) {
+        if (!Instant.now().isBefore(retainedUntil)) throw DatasetReadWire.expired();
         var origin = transport.current();
         // A single POST owns admission. An unknown or lost receipt must never be replayed.
         var node = DatasetReadWire.receipt(transport.open(origin, path, payload, observation));

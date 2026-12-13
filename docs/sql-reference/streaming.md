@@ -164,6 +164,50 @@ implicit reset.
 unsupported formats, and invalid required source settings fail before the definition
 is stored. Restart uses the provider identifier recorded with that definition.
 
+### Freeze a committed event batch for training
+
+This private API requires both roles to have the independent S3 history
+proof. Enable the Coordinator's Dataset lifecycle with `indexing.enabled`,
+configure a positive `coordinator.training-dataset.source-read.max-bytes-per-task`,
+and install the current Worker mTLS file-custody roster. The tenant must be
+active. The selected S3 object versions need Object Lock in COMPLIANCE mode
+through the requested retention deadline. Bucket versioning alone is insufficient.
+
+1. Call `client.trainingDatasets().retainedHistorySource("orders_stream")`
+   or `GET /v1/training-datasets/retained-history/sources/orders_stream`.
+   The caller needs table read and metadata access. Keep the returned
+   `originalCommitExecutionId` and `baseSnapshotId` together. A pending
+   checkpoint or a missing history role gives no source.
+2. Call `enrollRetainedHistory(id, executionId, definition, timeout)` with
+   a new Dataset version ID and a single-source `SNAPSHOT` definition.
+   Use the returned table and decimal base snapshot in `source_snapshots`.
+   The Coordinator checks the original journal receipt, source privileges
+   and Dataset creation privileges. It derives the shard selection itself.
+   Save the returned manifest and retention deadline. An identical request
+   by the same owner can reopen that version. A different commit requires
+   a new version.
+3. Call `exportHistoryStageArrowIpc(version, Optional.empty(), draft, timeout)`.
+   Commit the draft and returned completed checkpoint together only after
+   the call succeeds. On failure discard the draft and reuse the same
+   stage start. Call `nextHistoryStage(version, completed, timeout)` and
+   pass its returned start to the next export. Empty means the sealed
+   manifest has ended.
+
+The HTTP version path is
+`/v1/training-datasets/{catalog}/{schema}/{name}/versions/{version}/retained-history`.
+POST an object containing `originalCommitExecutionId` and `definition` there.
+POST `manifestSha256` and `checkpointToken` to its `/open-stage` or
+`/next-stage` subpath. Only the first open accepts a null checkpoint.
+The open response contains `read` and the stage start token. Use the exact
+Flight ticket, check terminal query success and close the lease with
+`DELETE /v1/training-datasets/reads/{readId}`. A completed token retains
+the same plan and member, with position −1 and the exhausted bit set.
+The Java client handles the ticket, terminal status and lease close.
+
+Each publication selects one committed batch. Later ingestion cannot change
+that selection. Ordinary snapshot reads and unpinned SQL scans do not grant
+access to a retained event version.
+
 ### ALTER STREAM
 
 **SUSPEND:**

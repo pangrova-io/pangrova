@@ -1,0 +1,110 @@
+package org.pangrova.client.http;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint;
+import org.pangrova.common.client.dataset.DatasetVersionId;
+import org.pangrova.common.crypto.Sha256Digests;
+
+import java.util.Optional;
+import java.util.Set;
+
+import static org.pangrova.client.http.DatasetMetadataWire.exactLong;
+import static org.pangrova.client.http.DatasetMetadataWire.malformed;
+import static org.pangrova.client.http.DatasetMetadataWire.requireFields;
+import static org.pangrova.client.http.DatasetMetadataWire.text;
+
+/** Whole immutable stages have no ordinal position, public snapshot status or ordinary SQL fallback. */
+final class DatasetHistoryWire {
+    private DatasetHistoryWire() {}
+
+    static DatasetClient.HistorySource source(byte[] body, String stream) {
+        var node = DatasetReadWire.receipt(body);
+        try {
+            requireFields(node, Set.of("stream", "catalog", "schema", "table", "baseSnapshotId",
+                    "originalCommitExecutionId"));
+            long base = exactLong(node.get("baseSnapshotId"));
+            String execution = text(node.get("originalCommitExecutionId"));
+            if (!stream.equals(text(node.get("stream"))) || base <= 0 || execution.length() > 256
+                    || !execution.equals(execution.strip())) throw malformed();
+            return new DatasetClient.HistorySource(stream, text(node.get("catalog")), text(node.get("schema")),
+                    text(node.get("table")), base, execution);
+        } catch (IllegalArgumentException failure) {
+            throw DatasetMetadataWire.invalid();
+        }
+    }
+
+    static DatasetClient.RetainedHistory version(byte[] body, DatasetVersionId id) {
+        var node = DatasetReadWire.receipt(body);
+        try {
+            requireFields(node, Set.of("catalog", "schema", "name", "version", "manifestSha256", "columns",
+                    "outputSchemaSha256", "retentionUntilEpochMs"));
+            if (!id.equals(new DatasetVersionId(text(node.get("catalog")), text(node.get("schema")),
+                    text(node.get("name")), exactLong(node.get("version"))))) {
+                throw malformed();
+            }
+            return new DatasetClient.RetainedHistory(id, text(node.get("manifestSha256")),
+                    DatasetMetadataWire.columns(node.get("columns")), text(node.get("outputSchemaSha256")),
+                    exactLong(node.get("retentionUntilEpochMs")));
+        } catch (IllegalArgumentException failure) {
+            throw DatasetMetadataWire.invalid();
+        }
+    }
+
+    static Optional<DatasetPhysicalCheckpoint> successor(byte[] body, DatasetClient.RetainedHistory history,
+            DatasetPhysicalCheckpoint completed) {
+        var node = DatasetReadWire.receipt(body);
+        try {
+            requireFields(node, Set.of("manifestSha256", "planSha256", "checkpointToken", "complete"));
+            if (!Sha256Digests.equalSha256(history.manifestSha256(), text(node.get("manifestSha256")))
+                    || !Sha256Digests.equalSha256(completed.planSha256(), text(node.get("planSha256")))
+                    || !node.get("complete").isBoolean()
+                    || node.get("complete").booleanValue() != node.get("checkpointToken").isNull()) {
+                throw malformed();
+            }
+            if (node.get("complete").booleanValue()) return Optional.empty();
+            var next = start(node);
+            if (!next.planSha256().equals(completed.planSha256()) || next.memberId().equals(completed.memberId())) {
+                throw malformed();
+            }
+            return Optional.of(next);
+        } catch (IllegalArgumentException failure) {
+            throw DatasetReadWire.invalid("Retained history successor differs from its sealed manifest");
+        }
+    }
+
+    private static DatasetPhysicalCheckpoint start(JsonNode node) {
+        var start = DatasetPhysicalCheckpoint.fromToken(text(node.get("checkpointToken")));
+        if (start.exhausted() || start.confirmedPosition() != -1) throw malformed();
+        return start;
+    }
+
+    /** Bound to one admission. The checkpoint becomes a candidate only after Flight and query completion. */
+    static final class Stage {
+        private final DatasetClient.RetainedHistory history;
+        private final Optional<DatasetPhysicalCheckpoint> expected;
+        private DatasetPhysicalCheckpoint admitted;
+
+        Stage(DatasetClient.RetainedHistory history, Optional<DatasetPhysicalCheckpoint> expected) {
+            this.history = history;
+            this.expected = expected;
+        }
+
+        DatasetReadWire.Opened decode(JsonNode node) {
+            try {
+                requireFields(node, Set.of("read", "checkpointToken"));
+                var checkpoint = start(node);
+                if (!checkpoint.equals(expected.orElse(checkpoint))) throw malformed();
+                var opened = DatasetReadWire.snapshot(node.get("read"), history.manifestSha256(),
+                        history.retentionUntilEpochMs());
+                admitted = checkpoint;
+                return opened;
+            } catch (IllegalArgumentException failure) {
+                throw DatasetReadWire.invalid("Retained history admission differs from the requested stage");
+            }
+        }
+
+        DatasetPhysicalCheckpoint completed() {
+            return new DatasetPhysicalCheckpoint(admitted.planSha256(), admitted.memberId(), -1, true);
+        }
+    }
+}

@@ -29,6 +29,8 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.lifecycle.ResourceCloser;
 import org.pangrova.coordinator.feature.TrainingDatasetStatementService;
 import org.pangrova.observability.api.tracing.ExecutionTraceContextFactory;
+import org.pangrova.parser.api.ast.Identifier;
+import org.pangrova.parser.api.ast.statement.CreateTrainingDatasetStatement;
 import org.pangrova.query.api.session.QuerySession;
 import org.pangrova.security.api.exception.AuthenticationRequiredException;
 import org.pangrova.security.api.exception.AuthorizationDeniedException;
@@ -57,15 +59,13 @@ public final class TrainingDatasetsResource {
     private final Clock clock;
     private final boolean physicalQualificationEnabled;
 
-    /** Binds the read service to authenticated tenant resolution and request tracing. */
-    public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
-            ExecutionTraceContextFactory traces, Clock clock) {
-        this(reads, tenants, traces, clock, false);
-    }
+    private final java.util.function.BiFunction<QuerySession, String, Optional<HistorySource>> historySources;
 
-    /** Binds Dataset reads and optionally enables private physical qualification. */
+    /** Binds authenticated Dataset reads, optional qualification and the original stream journal lookup. */
     public TrainingDatasetsResource(TrainingDatasetReadService reads, TenantResolver tenants,
-            ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled) {
+            ExecutionTraceContextFactory traces, Clock clock, boolean physicalQualificationEnabled,
+            java.util.function.BiFunction<QuerySession, String, Optional<HistorySource>> historySources) {
+        this.historySources = java.util.Objects.requireNonNull(historySources);
         this.physicalQualificationEnabled = physicalQualificationEnabled;
         this.reads = java.util.Objects.requireNonNull(reads);
         this.tenants = java.util.Objects.requireNonNull(tenants);
@@ -208,6 +208,122 @@ public final class TrainingDatasetsResource {
             // The exact receipt was not delivered. Persist only its original close intent, not a drain.
             close.run();
         }
+    }
+
+    private TrainingDatasetReadService.RetainedHistoryAccess history() {
+        return reads.retainedHistoryAccess().orElseThrow(
+                () -> new jakarta.ws.rs.NotFoundException("Retained event history is unavailable"));
+    }
+
+    public record HistorySource(String stream, String catalog, String schema, String table, long baseSnapshotId,
+            String originalCommitExecutionId) {}
+
+    /** Authenticated discovery returns no offsets, provider configuration or physical object identities. */
+    @GET
+    @Path("/retained-history/sources/{stream}")
+    public Response historySource(@PathParam("stream") String stream, @Context ContainerRequestContext context) {
+        var caller = session(context);
+        history();
+        if (stream == null || stream.isBlank() || stream.length() > 256) {
+            throw new IllegalArgumentException("Invalid event stream");
+        }
+        return noStore(Response.ok(historySources.apply(caller, stream).orElseThrow(
+                () -> new jakarta.ws.rs.NotFoundException("No committed event source is available")))).build();
+    }
+
+    record HistoryEnrollment(String executionId, String definition) {}
+
+    static HistoryEnrollment parseHistoryEnrollment(JsonNode request) {
+        if (request == null || !request.isObject() || request.size() != 2
+                || !request.path("originalCommitExecutionId").isTextual() || !request.path("definition").isObject()) {
+            throw new IllegalArgumentException("Expected the original commit execution ID and Dataset definition");
+        }
+        String execution = request.get("originalCommitExecutionId").textValue();
+        if (execution.isBlank() || !execution.equals(execution.strip()) || execution.length() > 256) {
+            throw new IllegalArgumentException("Invalid original commit execution ID");
+        }
+        return new HistoryEnrollment(execution, request.get("definition").toString());
+    }
+
+    /** Resolves the committed source in the journal. Clients cannot supply a selector or a physical source. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/retained-history")
+    public void enrollHistory(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        var session = session(context);
+        var access = history();
+        var enrollment = parseHistoryEnrollment(request);
+        var statement = new CreateTrainingDatasetStatement(Identifier.of(catalog, schema, name), version,
+                true, enrollment.definition());
+        access.enroll(statement, session, enrollment.executionId()).thenApply(published -> {
+            var definition = published.definition();
+            return Map.of("catalog", catalog, "schema", schema, "name", name, "version", version,
+                    "manifestSha256", published.readManifestSha256().orElseThrow(),
+                    "columns", definition.columns(), "outputSchemaSha256", definition.outputSchemaSha256(),
+                    "retentionUntilEpochMs", definition.retentionUntil().toEpochMilli());
+        }).whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    record HistoryStage(TrainingDatasetReadService.OpenedSnapshot read, String checkpointToken) {}
+
+    static PhysicalRequest parseHistoryStage(JsonNode request, boolean completed) {
+        var scope = parsePhysical(request, false);
+        var checkpoint = scope.checkpoint();
+        if (completed && checkpoint.isEmpty() || checkpoint.isPresent()
+                && (checkpoint.get().confirmedPosition() != -1 || checkpoint.get().exhausted() != completed)) {
+            throw new IllegalArgumentException("Expected a whole retained event stage checkpoint");
+        }
+        return scope;
+    }
+
+    /** Opens the first or an explicitly selected immutable stage on its admitted Worker Flight endpoint. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/retained-history/open-stage")
+    public void openHistoryStage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        var session = session(context);
+        var access = history();
+        var scope = parseHistoryStage(request, false);
+        access.openStage(key(session, catalog, schema, name, version), scope.manifestSha256(), scope.checkpoint(),
+                session).whenComplete((result, failure) -> {
+                    if (failure != null) {
+                        resumeFailure(response, failure);
+                        return;
+                    }
+                    var receipt = new HistoryStage(result.read(), result.stage().token());
+                    resumeHistoryStage(response, receipt, clock, () -> access.close(result.read().readId(), session));
+                });
+    }
+
+    static void resumeHistoryStage(AsyncResponse response, HistoryStage result, Clock clock, Runnable close) {
+        resumeAdmittedRead(response, result, result.read().admissionDeadlineEpochMs(), clock,
+                SNAPSHOT_NOT_READABLE, close);
+    }
+
+    /** Finds a successor in the original sealed manifest without opening another read. */
+    @POST
+    @Path("/{catalog}/{schema}/{name}/versions/{version}/retained-history/next-stage")
+    public void nextHistoryStage(@PathParam("catalog") String catalog, @PathParam("schema") String schema,
+            @PathParam("name") String name, @PathParam("version") long version, JsonNode request,
+            @Context ContainerRequestContext context, @Suspended AsyncResponse response) {
+        var session = session(context);
+        var access = history();
+        var scope = parseHistoryStage(request, true);
+        access.nextStage(key(session, catalog, schema, name, version), scope.manifestSha256(),
+                scope.checkpoint().orElseThrow(), session)
+                .whenComplete((result, failure) -> resumeMetadata(response, result, failure));
+    }
+
+    private static void resumeMetadata(AsyncResponse response, Object result, Throwable failure) {
+        if (failure == null) response.resume(noStore(Response.ok(result)).build());
+        else resumeFailure(response, failure);
+    }
+
+    private static void resumeFailure(AsyncResponse response, Throwable failure) {
+        response.resume(failure instanceof CompletionException && failure.getCause() != null
+                ? failure.getCause() : failure);
     }
 
     /** Private deployment qualification, never advertised by ordinary Dataset capability metadata. */

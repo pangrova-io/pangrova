@@ -5,6 +5,7 @@ import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.coordinator.indexing.ddl.OfficialIndexPublicationExecutor;
 import org.pangrova.query.api.enums.QueryState;
 import org.pangrova.query.api.session.QuerySession;
+import org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource;
 import org.pangrova.query.lifecycle.QueryDispatchOutcome;
 
 import org.pangrova.coordinator.query.statement.IssuedCompactionStages;
@@ -1173,11 +1174,30 @@ final class QueryBootstrap {
                 java.util.Objects.requireNonNull(trainingDatasetReads));
     }
 
-    org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource trainingDatasetsResource() {
+    /** Resolve the current stream incarnation through its own fenced journal checkpoint. */
+    private java.util.Optional<TrainingDatasetsResource.HistorySource> retainedHistorySource(
+            QuerySession session, String stream) {
+        if (streamingBootstrap == null || writeCommitJournal == null) return java.util.Optional.empty();
+        var described = streamingBootstrap.getDdlExecutor().describe(stream, session.tenantId())
+                .filter(state -> state.targetKind() == org.pangrova.common.enums.CdcTargetKind.EVENT_TABLE);
+        if (described.isEmpty()) return java.util.Optional.empty();
+        var state = described.orElseThrow();
+        var table = org.pangrova.connector.api.metadata.table.QualifiedTableName.resolve(
+                java.util.List.of(state.targetTable().split("\\.")));
+        var history = trainingDatasetReads.retainedHistoryAccess().orElseThrow();
+        return writeCommitJournal.findCdcCheckpoint(session.tenantId(), stream, state.checkpointId())
+                .filter(checkpoint -> checkpoint.cdcSource().streamId().equals(stream)
+                        && checkpoint.cdcSource().sourceEpoch().equals(state.checkpointId()))
+                .flatMap(checkpoint -> history.committedBase(session, table, checkpoint)
+                        .map(base -> new TrainingDatasetsResource.HistorySource(stream, table.catalog(), table.schema(),
+                                table.table(), base, checkpoint.queryId())));
+    }
+
+    TrainingDatasetsResource trainingDatasetsResource() {
         if (trainingDatasetReads == null) return null;
-        return new org.pangrova.server.coordinator.http.endpoint.TrainingDatasetsResource(
+        return new TrainingDatasetsResource(
                 trainingDatasetReads, moduleBootstrap.getTenantResolver(), new OtelExecutionTraceContextFactory(),
-                java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled());
+                java.time.Clock.systemUTC(), config.physicalDatasetQualificationEnabled(), this::retainedHistorySource);
     }
 
     org.pangrova.server.coordinator.http.endpoint.file.StageImportsResource stageImportsResource() {

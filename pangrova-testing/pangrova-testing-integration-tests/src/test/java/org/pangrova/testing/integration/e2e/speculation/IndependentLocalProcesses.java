@@ -91,6 +91,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean tlsClosed;
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
+    private List<String> workerReleaseArguments = List.of();
     private List<String> coordinatorReleaseArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
@@ -152,6 +153,11 @@ final class IndependentLocalProcesses implements AutoCloseable {
     static IndependentLocalProcesses cdc(String kafkaBootstrap) throws Exception {
         return new IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT,
                 false, ShuffleMode.NATIVE, java.util.Objects.requireNonNull(kafkaBootstrap), false);
+    }
+
+    static IndependentLocalProcesses realtimeEvents(String kafkaBootstrap) throws Exception {
+        return new IndependentLocalProcesses(org.pangrova.worker.function.NativeFunctionConfig.DEFAULT,
+                false, ShuffleMode.NATIVE, java.util.Objects.requireNonNull(kafkaBootstrap), true);
     }
 
     static IndependentLocalProcesses indexed(org.pangrova.worker.function.NativeFunctionConfig functions)
@@ -529,6 +535,28 @@ final class IndependentLocalProcesses implements AutoCloseable {
                         TrustedReleaseRole.REALTIME_EVENT_PUBLICATION, publication),
                 Files.readAllBytes(root.resolve("registered-worker.pb")));
         coordinatorQualification = null;
+    }
+
+    void enrollRetainedEventWorkers(String execution, String wal, List<Map<String, String>> versions)
+            throws Exception {
+        Path root = workspace.resolve("realtime-events");
+        var history = Files.write(root.resolve("retained-versions.json"), JsonMapperFactory.shared()
+                .writeValueAsBytes(Map.of("execution", execution, "walSha256", wal, "versions", versions)));
+        var args = LocalReleaseEvidence.REALTIME.signedArguments(root, artifacts,
+                System.getProperty("pangrova.e2e.dataset.test-source"), "S3",
+                Map.of(TrustedReleaseRole.REALTIME_EVENT_INITIALIZATION, root.resolve("initialization.json"),
+                        TrustedReleaseRole.REALTIME_EVENT_PUBLICATION, root.resolve("frozen-shard.json"),
+                        TrustedReleaseRole.REALTIME_HISTORY_READ, history),
+                Files.readAllBytes(root.resolve("registered-worker.pb")));
+        stopWorkers();
+        coordinatorReleaseArguments = args;
+        var workerArgs = new ArrayList<>(args);
+        workerArgs.add("--realtime-coordinator-artifact");
+        workerArgs.add(artifacts.roleArtifact("coordinator").toString());
+        workerReleaseArguments = List.copyOf(workerArgs);
+        startWorker(workerId(1));
+        startWorker(workerId(2));
+        enrollOrdinaryWorkers();
     }
 
     Path startMixedMaterializationProbe(Map<String, String> snapshots,
@@ -1148,6 +1176,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", classpath, mainClass, "--config", config.toString()));
         if ("coordinator".equals(name)) command.addAll(coordinatorReleaseArguments);
+        if (name.startsWith(nodeName + "-worker-")) command.addAll(workerReleaseArguments);
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;
@@ -1230,7 +1259,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
                 coordinatorJdbcUrl(), security.hostLdapUrl(), indexing,
                 artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
-                + (artifactRoot != null && artifactRoot.startsWith("s3://")
+                + (realtime || artifactRoot != null && artifactRoot.startsWith("s3://")
                         ? "coordinator.training-dataset.source-read.max-bytes-per-task: 67108864\n" : "")
                 + (realtime ? "coordinator.cdc.event-stage.read.max-bytes-per-task: 67108864\n"
                         + "coordinator.cdc.event-stage.write.max-bytes-per-task: 67108864\n" : "")

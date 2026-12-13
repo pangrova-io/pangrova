@@ -68,10 +68,11 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             var endpoint = URI.create("http://" + objects.getHost() + ":" + objects.getMappedPort(9000));
             var credentials = StaticCredentialsProvider.create(AwsBasicCredentials.create("minioadmin", "minioadmin"));
             try (var s3 = S3Client.builder().endpointOverride(endpoint).forcePathStyle(true)
+                        .addPlugin(software.amazon.awssdk.services.s3.LegacyMd5Plugin.create())
                         .region(Region.US_EAST_1).credentialsProvider(credentials).build();
-                    var processes = IndependentLocalProcesses.cdc(broker);
+                    var processes = IndependentLocalProcesses.realtimeEvents(broker);
                     var admin = AdminClient.create(Map.of("bootstrap.servers", broker))) {
-                s3.createBucket(request -> request.bucket(BUCKET));
+                s3.createBucket(request -> request.bucket(BUCKET).objectLockEnabledForBucket(true));
                 s3.putBucketVersioning(request -> request.bucket(BUCKET)
                         .versioningConfiguration(version -> version.status(BucketVersioningStatus.ENABLED)));
                 admin.createTopics(List.of(new NewTopic(TOPIC, 1, (short) 1))).all().get(30, TimeUnit.SECONDS);
@@ -87,9 +88,9 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     await("terminal shard before source acknowledgement").atMost(Duration.ofSeconds(90))
                             .untilAsserted(() -> verifyReceipt(processes, "PENDING", 0));
                     var original = verifyReceipt(processes, "PENDING", 0);
-                    String wal = verifyOriginalEvent(s3, original);
+                    var wal = verifyOriginalEvent(s3, original);
                     processes.useVerifiedRealtimeResults(createId, original.fingerprint(), original.shard(),
-                            original.version(), original.writerEpoch(), original.request(), wal);
+                            original.version(), original.writerEpoch(), original.request(), wal.sha256());
                     processes.restartQueryCoordinatorAfterCrash(() ->
                             CdcJournalCompletionFault.dropCompletionTrigger(processes));
                     await("successor confirms the original frozen shard and acknowledges one offset")
@@ -101,12 +102,96 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     var unpinned = processes.executeSql("SELECT event_id FROM " + TABLE, GRPC_TLS);
                     assertThat(unpinned.exitCode()).isNotZero();
                     assertThat(unpinned.errors() + unpinned.output()).contains("immutable retained shard selection");
+                    verifyFrozenHistory(processes, s3, original, wal, broker);
                 } catch (Exception | Error failure) {
                     failure.addSuppressed(new IllegalStateException(
                             "Realtime event diagnostics at " + processes.retainDiagnostics()));
                     throw failure;
                 }
             }
+        }
+    }
+
+    private static List<Map<String, String>> retainOriginalVersions(S3Client s3) {
+        var versions = new java.util.ArrayList<Map<String, String>>();
+        var through = java.time.Instant.now().plus(Duration.ofHours(1));
+        for (var version : s3.listObjectVersionsPaginator(r -> r.bucket(BUCKET)).versions()) {
+            s3.putObjectRetention(r -> r.bucket(BUCKET).key(version.key()).versionId(version.versionId())
+                    .retention(lock -> lock.mode("COMPLIANCE").retainUntilDate(through)));
+            var bytes = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(version.key()).versionId(version.versionId()));
+            var response = bytes.response();
+            assertThat(response.versionId()).isEqualTo(version.versionId());
+            assertThat(response.objectLockModeAsString()).isEqualTo("COMPLIANCE");
+            assertThat(response.objectLockRetainUntilDate()).isAfter(through.minusSeconds(1));
+            versions.add(Map.of("version", version.versionId(), "key", version.key(),
+                    "sha256", org.pangrova.common.crypto.Sha256Digests.sha256Hex(bytes.asByteArray()),
+                    "retainedUntil", response.objectLockRetainUntilDate().toString()));
+        }
+        assertThat(versions).isNotEmpty();
+        return List.copyOf(versions);
+    }
+
+    private static void verifyFrozenHistory(IndependentLocalProcesses processes, S3Client s3, Receipt original,
+            OriginalWal wal, String broker) throws Exception {
+        var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
+        var path = "/v1/training-datasets/events_catalog/default/orders_frozen/versions/1/retained-history";
+        var mapper = org.pangrova.common.json.JsonMapperFactory.shared();
+        var definition = Map.of("source_snapshots", Map.of(TABLE, "2"),
+                "source_query", "SELECT event_id, source_record_sha256 FROM " + TABLE,
+                "schema", Map.of("event_id", "VARCHAR", "source_record_sha256", "VARCHAR"),
+                "lineage", List.of(TABLE), "read_strategy", "SNAPSHOT",
+                "retention_until_epoch_ms", java.time.Instant.now().plus(Duration.ofMinutes(15)).toEpochMilli());
+        var body = mapper.createObjectNode().put("originalCommitExecutionId", original.execution());
+        body.set("definition", mapper.valueToTree(definition));
+        assertThat(api.request("POST", path, body).statusCode()).isEqualTo(404);
+        processes.enrollRetainedEventWorkers(original.execution(), wal.sha256(), retainOriginalVersions(s3));
+        var id = new org.pangrova.common.client.dataset.DatasetVersionId("events_catalog", "default", "orders_frozen", 1);
+        var timeout = Duration.ofSeconds(90);
+        try (var client = processes.coordinatorClientBuilder().build()) {
+            var datasets = client.trainingDatasets();
+            var source = datasets.retainedHistorySource("orders_stream");
+            assertThat(source.originalCommitExecutionId()).isEqualTo(original.execution());
+            assertThat(source.baseSnapshotId()).isEqualTo(2);
+            assertThat(source.catalog() + "." + source.schema() + "." + source.table()).isEqualTo(TABLE);
+            var version = datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout);
+            assertThat(version.columns()).containsExactly("event_id", "source_record_sha256");
+            assertThat(datasets.enrollRetainedHistory(id, source.originalCommitExecutionId(), definition, timeout))
+                    .isEqualTo(version);
+            var draft = new java.io.ByteArrayOutputStream();
+            var candidate = datasets.exportHistoryStageArrowIpc(version, java.util.Optional.empty(),
+                    java.nio.channels.Channels.newChannel(draft), timeout);
+            assertThat(candidate.rowCount()).isOne();
+            assertThat(candidate.checkpoint().exhausted()).isTrue();
+            assertThat(candidate.checkpoint().confirmedPosition()).isEqualTo(-1);
+            verifyFrozenRows(draft.toByteArray(), wal.eventId());
+            assertThat(datasets.nextHistoryStage(version, candidate.checkpoint(), timeout)).isEmpty();
+            sendRecord(broker, RECORD.replace("original event", "later event"), 1);
+            await("the same stream commits the next batch without changing the original training version")
+                    .atMost(Duration.ofSeconds(90)).untilAsserted(() -> verifySuccessor(processes, original));
+            var latest = datasets.retainedHistorySource("orders_stream");
+            assertThat(latest.originalCommitExecutionId()).isEqualTo(verifySuccessor(processes, original));
+            var replay = new org.pangrova.common.client.dataset.DatasetPhysicalCheckpoint(
+                    candidate.checkpoint().planSha256(), candidate.checkpoint().memberId(), -1, false);
+            draft.reset();
+            assertThat(datasets.exportHistoryStageArrowIpc(version, java.util.Optional.of(replay),
+                    java.nio.channels.Channels.newChannel(draft), timeout)).isEqualTo(candidate);
+            verifyFrozenRows(draft.toByteArray(), wal.eventId());
+            org.slf4j.LoggerFactory.getLogger(IndependentRealtimeEventE2ETest.class)
+                    .info("Frozen event execution={} wal={} manifest={} plan={} member={}", original.execution(),
+                            wal.sha256(), version.manifestSha256(), replay.planSha256(), replay.memberId());
+        }
+    }
+
+    private static void verifyFrozenRows(byte[] ipc, String eventId) throws Exception {
+        try (var allocator = new RootAllocator(8L * 1024 * 1024);
+                var reader = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
+            assertThat(reader.loadNextBatch()).isTrue();
+            var root = reader.getVectorSchemaRoot();
+            assertThat(root.getRowCount()).isOne();
+            assertThat(root.getVector("event_id").getObject(0).toString()).isEqualTo(eventId);
+            assertThat(root.getVector("source_record_sha256").getObject(0).toString()).isEqualTo(
+                    org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)));
+            assertThat(reader.loadNextBatch()).isFalse();
         }
     }
 
@@ -154,10 +239,39 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         processes.query("CREATE STREAM orders_stream FROM KAFKA ('bootstrap.servers'='" + broker
                 + "', 'topic'='" + TOPIC + "', 'group.id'='realtime-event-test') FORMAT 'debezium-json' INTO "
                 + TABLE + " WITH ('cdc.write.privileges'='INSERT','cdc.target.kind'='EVENT_TABLE')", GRPC_TLS);
+        sendRecord(broker, RECORD, 0);
+    }
+
+    private static void sendRecord(String broker, String payload, long offset) throws Exception {
         try (var producer = new KafkaProducer<String, String>(Map.of("bootstrap.servers", broker,
                 "key.serializer", StringSerializer.class.getName(), "value.serializer", StringSerializer.class.getName()))) {
-            var record = producer.send(new ProducerRecord<>(TOPIC, null, RECORD)).get(30, TimeUnit.SECONDS);
-            assertThat(record.offset()).isZero();
+            var record = producer.send(new ProducerRecord<>(TOPIC, null, payload)).get(30, TimeUnit.SECONDS);
+            assertThat(record.offset()).isEqualTo(offset);
+        }
+    }
+
+    private static String verifySuccessor(IndependentLocalProcesses processes, Receipt original)
+            throws SQLException {
+        try (var connection = processes.metadataDataSource().getConnection();
+                var statement = connection.prepareStatement("""
+                        SELECT s.realtime_event_terminal->>'shardId', o.committed_offset, r.query_id
+                        FROM write_commit_receipts r
+                        JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
+                        JOIN ingestion_stream_offsets o ON o.stream_name=r.cdc_stream_id
+                        WHERE r.query_id<>? AND r.state='COMMITTED' AND r.cdc_stream_id='orders_stream'
+                          AND o.topic=? AND o.partition_id=0 AND s.state='VERIFIED'
+                          AND s.realtime_event_terminal->>'commitFingerprint'=r.commit_fingerprint
+                        """)) {
+            statement.setString(1, original.execution());
+            statement.setString(2, TOPIC);
+            try (var rows = statement.executeQuery()) {
+                assertThat(rows.next()).isTrue();
+                assertThat(rows.getString(1)).isEqualTo(original.shard());
+                assertThat(rows.getLong(2)).isEqualTo(2);
+                String execution = rows.getString(3);
+                assertThat(rows.next()).isFalse();
+                return execution;
+            }
         }
     }
 
@@ -180,7 +294,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         }
     }
 
-    private record Receipt(String fingerprint, String shard, long version, long writerEpoch, String request) {}
+    private record Receipt(String fingerprint, String shard, long version, long writerEpoch, String request,
+            String execution) {}
 
     private static Receipt verifyReceipt(IndependentLocalProcesses processes, String state, long offset)
             throws SQLException {
@@ -189,7 +304,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                         SELECT r.commit_fingerprint, o.committed_offset, s.realtime_event_terminal->>'matchedRows',
                                s.realtime_event_terminal->>'shardVersion', s.realtime_event_terminal->>'shardId',
                                s.realtime_event_terminal->'observation'->>'nativeRequestSha256',
-                               s.realtime_event_terminal->>'writerEpoch'
+                               s.realtime_event_terminal->>'writerEpoch', r.query_id, r.base_snapshot_id
                         FROM write_commit_receipts r
                         JOIN write_commit_reserved_objects s ON s.execution_id=r.query_id
                         CROSS JOIN LATERAL jsonb_array_elements(r.cdc_offset_ranges) part
@@ -212,14 +327,17 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                 assertThat(rows.getString(6)).matches("[0-9a-f]{64}");
                 assertThat(rows.getLong(7)).isPositive();
                 var receipt = new Receipt(rows.getString(1), rows.getString(5), rows.getLong(4),
-                        rows.getLong(7), rows.getString(6));
+                        rows.getLong(7), rows.getString(6), rows.getString(8));
+                assertThat(rows.getLong(9)).isEqualTo(2);
                 assertThat(rows.next()).isFalse();
                 return receipt;
             }
         }
     }
 
-    private static String verifyOriginalEvent(S3Client s3, Receipt receipt) throws Exception {
+    private record OriginalWal(String sha256, String eventId) {}
+
+    private static OriginalWal verifyOriginalEvent(S3Client s3, Receipt receipt) throws Exception {
         var identity = ByteBuffer.wrap(HexFormat.of().parseHex(receipt.shard()));
         String shard = new UUID(identity.getLong(), identity.getLong()).toString();
         var keys = s3.listObjectsV2Paginator(request -> request.bucket(BUCKET)).contents().stream()
@@ -229,6 +347,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
         assertThat(keys).filteredOn(key -> key.endsWith(manifest)).hasSize(1);
         var wal = keys.stream().filter(key -> key.contains("/" + shard + "/wal/") && key.endsWith(".arrow")).toList();
         assertThat(wal).as("Original shard WAL among %s", keys).hasSize(1);
+        String eventId;
         byte[] ipc = s3.getObjectAsBytes(r -> r.bucket(BUCKET).key(wal.get(0))).asByteArray();
         try (var allocator = new RootAllocator(8L * 1024 * 1024);
                 var reader = new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
@@ -241,8 +360,8 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
             String source = root.getVector("source_incarnation").getObject(0).toString();
             var event = partitionDigest("pangrova.realtime-event.v1", provider, source);
             event.update(new byte[Long.BYTES + Integer.BYTES]);
-            assertThat(root.getVector("event_id").getObject(0).toString())
-                    .isEqualTo(HexFormat.of().formatHex(event.digest()));
+            eventId = HexFormat.of().formatHex(event.digest());
+            assertThat(root.getVector("event_id").getObject(0).toString()).isEqualTo(eventId);
             byte[] digest = partitionDigest("pangrova.realtime-shard.v1", provider, source).digest();
             digest[6] = (byte) ((digest[6] & 0x0f) | 0x80);
             digest[8] = (byte) ((digest[8] & 0x3f) | 0x80);
@@ -268,7 +387,7 @@ class IndependentRealtimeEventE2ETest extends ContainerTestBase {
                     org.pangrova.common.crypto.Sha256Digests.sha256Hex(RECORD.getBytes(StandardCharsets.UTF_8)));
             assertThat(reader.loadNextBatch()).isFalse();
         }
-        return org.pangrova.common.crypto.Sha256Digests.sha256Hex(ipc);
+        return new OriginalWal(org.pangrova.common.crypto.Sha256Digests.sha256Hex(ipc), eventId);
     }
 
     private static MessageDigest partitionDigest(String domain, String provider, String incarnation)
