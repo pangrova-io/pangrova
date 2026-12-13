@@ -116,7 +116,7 @@ class LanceCompactionFinalJoinTest {
     }
 
     @Test
-    void privateFinalizationSealBindsOriginalRoleInvocationAndWorker() {
+    void privateFinalizationSealBindsOriginalRoleInvocationAndWorker() throws IOException {
         var role = LanceCompactionFinalWorkerLease.Role.PRODUCER;
         var command = LanceCompactionFinalCommand.from(role, ISSUED);
         var lease = lease(50, role);
@@ -128,6 +128,12 @@ class LanceCompactionFinalJoinTest {
                 .setWorkerExecutionIdentity(PRODUCER.identity().toProto()).build();
         var original = command.seal(attempt, lease);
         command.requireSeal(original, lease);
+        var opened = LanceFinalizationTaskExchange.Opened.from(command, original);
+        var bytes = new ByteArrayOutputStream();
+        CompactionStageFrames.encode(opened, LanceCompactionFinalCommand.MAX_BYTES).writeTo(bytes);
+        var read = CompactionStageFrames.read(new ByteArrayInputStream(bytes.toByteArray()),
+                LanceCompactionFinalCommand.MAX_BYTES, LanceFinalizationTaskExchange.Opened.class);
+        assertThat(read.reopen(command, lease)).isEqualTo(original);
         var otherDigest = new LanceCompactionFinalCommand(command.version(), role, RUN,
                 INTENT, INVOCATION, INTENT);
         assertThatThrownBy(() -> otherDigest.requireSeal(original, lease))

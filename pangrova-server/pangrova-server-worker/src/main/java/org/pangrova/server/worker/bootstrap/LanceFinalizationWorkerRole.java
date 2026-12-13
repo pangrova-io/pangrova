@@ -3,6 +3,8 @@ package org.pangrova.server.worker.bootstrap;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 import org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment;
+import org.pangrova.worker.catalog.CompactionStageChannel;
+import org.pangrova.worker.catalog.LanceFinalizationTaskClient;
 
 import java.util.Objects;
 
@@ -18,7 +20,9 @@ public record LanceFinalizationWorkerRole(TrustedLanceFinalizationWorkerRelease 
         }
     }
 
-    void install(WorkerBootstrap bootstrap) {
-        release.install(bootstrap, deployment);
+    void install(WorkerBootstrap bootstrap, CompactionStageChannel channel, int stageConcurrency) {
+        release.install(bootstrap, new WorkerLanceFinalizationDeployment(deployment.qualification(),
+                deployment.authority(), LanceFinalizationTaskClient.bind(channel, deployment.original()),
+                Math.min(deployment.maxConcurrent(), stageConcurrency)));
     }
 }

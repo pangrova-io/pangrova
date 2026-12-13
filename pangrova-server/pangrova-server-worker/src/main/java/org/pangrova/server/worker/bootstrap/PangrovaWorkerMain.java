@@ -190,8 +190,7 @@ public final class PangrovaWorkerMain {
         } else {
             bootstrap.installProductionCatalogRuntime();
         }
-        WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner);
-        lanceFinalization.ifPresent(role -> role.install(bootstrap));
+        WorkerCompactionRuntimeBootstrap.install(configuration, bootstrap, lancePlanner, lanceFinalization);
         CdcWorkerRuntimeBootstrap.install(configuration, bootstrap);
         realtimeHistory.ifPresent(bootstrap::installQualifiedRealtimeHistoryRead);
         ossBlobRead.ifPresent(bootstrap::installQualifiedOriginalOssBlobRead);

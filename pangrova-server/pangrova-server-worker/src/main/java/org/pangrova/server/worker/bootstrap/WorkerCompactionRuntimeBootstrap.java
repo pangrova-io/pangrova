@@ -33,11 +33,21 @@ public final class WorkerCompactionRuntimeBootstrap {
     /** Adds a separately accepted planner to the transport already owned by the physical stages. */
     public static void install(PangrovaConfiguration config, WorkerBootstrap bootstrap,
             Optional<LanceRecordedPlanningWorkerRole> planner) {
+        install(config, bootstrap, planner, Optional.empty());
+    }
+
+    /** Reuses one stage channel for recorded planning and the explicitly qualified finalizer. */
+    public static void install(PangrovaConfiguration config, WorkerBootstrap bootstrap,
+            Optional<LanceRecordedPlanningWorkerRole> planner, Optional<LanceFinalizationWorkerRole> finalization) {
         Objects.requireNonNull(planner);
+        Objects.requireNonNull(finalization);
         var configured = read(config);
         if (configured.isEmpty()) {
             if (planner.isPresent()) {
                 throw new IllegalStateException("Lance planning requires configured compaction stage control");
+            }
+            if (finalization.isPresent()) {
+                throw new IllegalStateException("Lance finalization requires configured compaction stage control");
             }
             return;
         }
@@ -67,6 +77,7 @@ public final class WorkerCompactionRuntimeBootstrap {
                     .stream().map(role -> role.resources(catalogs, stageControl, settings.directory(),
                             settings.fileLimit(), settings.spoolLimit(), config)).toList();
             planner.ifPresent(binding -> binding.install(bootstrap, stageControl, settings.concurrent()));
+            finalization.ifPresent(role -> role.install(bootstrap, stageControl, settings.concurrent()));
             // The HTTP owner joins after stage leases and before the shared catalog inventory closes.
             bootstrap.installCompactionResources(resources, settings.concurrent(), settings.queue(),
                     closeDeployment, () -> accessors);

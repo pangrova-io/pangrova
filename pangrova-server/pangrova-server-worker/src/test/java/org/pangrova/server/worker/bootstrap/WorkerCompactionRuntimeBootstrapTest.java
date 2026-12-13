@@ -132,7 +132,7 @@ class WorkerCompactionRuntimeBootstrapTest {
     }
 
     @Test
-    void qualifiedFinalizationRequiresTheOriginalPrivateListener(@TempDir Path root) throws Exception {
+    void qualifiedFinalizationRequiresTheOriginalPrivateStageChannel(@TempDir Path root) throws Exception {
         var signed = TrustedOfficialIndexWorkerReleaseTest.signed(root,
                 org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER,
                 Set.of(org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT));
@@ -153,7 +153,7 @@ class WorkerCompactionRuntimeBootstrapTest {
                     Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(),
                     TrustedOfficialIndexWorkerRelease.unavailable(), Optional.empty(), Optional.empty(), roles))
                     .isInstanceOf(IllegalStateException.class)
-                    .hasMessage("Lance finalization requires the original private Worker deployment");
+                    .hasMessage("Lance finalization requires configured compaction stage control");
         } finally {
             bootstrap.shutdown();
         }

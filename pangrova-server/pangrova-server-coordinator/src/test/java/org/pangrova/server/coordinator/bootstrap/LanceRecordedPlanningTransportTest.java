@@ -67,8 +67,41 @@ class LanceRecordedPlanningTransportTest {
         }
     }
 
+    @Test
+    void finalizationTaskLookupUsesExistingHttpsPeerAuthentication() throws Exception {
+        try (var ca = new TestTlsAuthority(directory)) {
+            var server = ca.issue("coordinator", "localhost", false);
+            var settings = new CompactionStageControlTransport.Settings(new InetSocketAddress("localhost", 0),
+                    TestHttpsEndpoint.serverContext(ca.root(), server), 4, 2, 4, Duration.ofSeconds(2));
+            var client = HttpClient.newBuilder().sslContext(TestHttpsEndpoint.trustContext(ca.root())).build();
+            var identity = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                    UUID.randomUUID().toString(), UUID.randomUUID().toString());
+            var peer = new IssuedCompactionStages.Peer("original-worker", identity);
+            var locator = new org.pangrova.protocol.catalog.LanceCompactionFinalCommand(1,
+                    org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role.PRODUCER,
+                    UUID.randomUUID(), "a".repeat(64), "b".repeat(32), "c".repeat(64));
+            var reads = new AtomicInteger();
+            var endpoint = LanceFinalizationTaskEndpoint.bind((authenticated, command) -> {
+                assertThat(authenticated).isEqualTo(peer);
+                assertThat(command).isEqualTo(locator);
+                reads.incrementAndGet();
+                throw new IllegalStateException("no live original issuance in this transport fixture");
+            });
+            var credential = UUID.randomUUID().toString();
+            try (var transport = CompactionStageControlTransport.start(settings,
+                    (tls, token) -> ("Bearer " + credential).equals(token) ? Optional.of(peer) : Optional.empty(),
+                    List.of(endpoint))) {
+                var url = URI.create("https://localhost:" + transport.address().getPort() + endpoint.path());
+                assertThat(status(client, url, "not-enrolled", locator)).isEqualTo(403);
+                assertThat(reads).hasValue(0);
+                assertThat(status(client, url, credential, locator)).isEqualTo(409);
+                assertThat(reads).hasValue(1);
+            }
+        }
+    }
+
     private static int status(HttpClient client, URI endpoint, String credential,
-            LanceRecordedPlanningCommand command) throws Exception {
+            Object command) throws Exception {
         var body = CompactionStageFrames.write(command, LanceRecordedPlanningCommand.MAX_BYTES);
         var request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofSeconds(5))
                 .header("Content-Type", "application/json").header("Authorization", "Bearer " + credential)

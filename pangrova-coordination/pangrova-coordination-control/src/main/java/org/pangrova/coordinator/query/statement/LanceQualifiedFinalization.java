@@ -16,6 +16,7 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
+import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -30,23 +31,49 @@ import java.util.function.Supplier;
 @Internal
 public final class LanceQualifiedFinalization {
     private final LanceFinalizationPeerEnrollments peers;
-    private final LanceFinalizationSequence.PrivateDispatch client;
+    private final LanceFinalizationPrivateClient transport;
+    private final LanceFinalizationTaskLifecycle lifecycle;
+    private final LanceFinalizationDispatchScopes scopes;
 
     /** Uses the original Coordinator journal before its independently authenticated Worker dispatch. */
     public LanceQualifiedFinalization(LanceFinalizationPeerEnrollments peers, HttpClient mutualTlsClient,
-            String internalAuth, Clock clock, QueryStateJournal journal, TaskDispatcher tasks, Duration exitWait) {
+            String internalAuth, Clock clock, QueryStateJournal journal, TaskDispatcher tasks, Duration exitWait,
+            int maximumDispatches) {
         this.peers = Objects.requireNonNull(peers);
-        var lifecycle = new LanceFinalizationTaskLifecycle(journal, tasks, exitWait);
-        var transport = new LanceFinalizationPrivateClient(mutualTlsClient, internalAuth, peers::requireAuthenticated,
+        lifecycle = new LanceFinalizationTaskLifecycle(journal, tasks, exitWait);
+        scopes = new LanceFinalizationDispatchScopes(maximumDispatches, clock);
+        transport = new LanceFinalizationPrivateClient(mutualTlsClient, internalAuth, peers::requireAuthenticated,
                 clock);
-        this.client = (dispatch, issued) -> {
-            var worker = peers.requireOriginalRegistration(dispatch);
-            var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
-            lifecycle.issue(event);
-            var reply = transport.execute(dispatch, issued);
-            lifecycle.retainJoined(event);
-            return reply;
-        };
+    }
+
+    /** Returns only the original live task seal after the authenticated Worker reopens its V51 issuance. */
+    public TaskAdmissionSealRequest readOriginalTask(IssuedCompactionStages.Peer peer,
+            LanceCompactionFinalCommand locator) throws IOException {
+        var original = scopes.reopen(locator);
+        var registered = peers.requireOriginalRegistration(original.dispatch());
+        if (!registered.workerId().equals(peer.id()) || !registered.workerExecutionIdentity().equals(peer.identity())) {
+            throw new IllegalArgumentException("Finalization task is assigned to another registered Worker");
+        }
+        original.authority().reopenFinalization(original.dispatch(), locator, peer.id(), peer.identity());
+        scopes.requireActive(locator, original);
+        return original.seal();
+    }
+
+    private LanceFinalizationSequence.AuthenticatedReply dispatch(LanceCompactionAuthority authority,
+            FinalizationDispatch dispatch, org.pangrova.connector.api.metadata.SourcePrepareInvocation issued,
+            Runnable current) throws IOException {
+        var worker = peers.requireOriginalRegistration(dispatch);
+        var event = LanceFinalizationTaskIssuance.freeze(dispatch, issued, worker);
+        lifecycle.issue(event);
+        var locator = LanceCompactionFinalCommand.from(dispatch.lease().role(), issued);
+        var seal = TaskAdmissionSealRequest.parseFrom(event.issuance().admissionSeal());
+        var original = new LanceFinalizationDispatchScopes.Original(authority, dispatch, seal, current);
+        LanceFinalizationSequence.AuthenticatedReply reply;
+        try (var scope = scopes.hold(locator, original)) {
+            reply = transport.execute(dispatch, issued);
+        }
+        lifecycle.retainJoined(event);
+        return reply;
     }
 
     /** Original immutable per-role grant. It does not allocate, renew or select an execution owner. */
@@ -68,18 +95,18 @@ public final class LanceQualifiedFinalization {
         var pair = peers.select().orElseThrow(() -> new IllegalStateException("No independently qualified Lance pair"));
         var producer = lease(grants, pair, Role.PRODUCER, grants.producerReadBytes());
         var observer = lease(grants, pair, Role.OBSERVER, grants.observerReadBytes());
-        var sequence = new LanceFinalizationSequence(authority,
-                (admission, observed) -> {
-                    try (var service = format.get()) {
-                        return service.call(active -> active.finalizationReplacement(admission, observed));
-                    }
-                }, client);
         return (plan, settled, checkpoint) -> {
             Runnable current = () -> {
                 checkpoint.run();
                 requireOwned.run();
                 peers.requireCurrent(pair);
             };
+            var sequence = new LanceFinalizationSequence(authority,
+                    (admission, observed) -> {
+                        try (var service = format.get()) {
+                            return service.call(active -> active.finalizationReplacement(admission, observed));
+                        }
+                    }, (assignment, issued) -> dispatch(authority, assignment, issued, current));
             current.run();
             var admission = admitted(original, admitted, plan);
             var counts = originalCounts(authority, admission, settled, current);

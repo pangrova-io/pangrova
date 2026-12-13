@@ -101,7 +101,7 @@ public final class LanceRecordedCompactionDeployment {
                 transport.exitWait());
         var publish = new LanceQualifiedFinalization(finalization.bind(runtime.liveWorkers()),
                 transport.mutualTlsClient(), authorization, transport.clock(), runtime.journal(),
-                runtime.tasks(), transport.exitWait());
+                runtime.tasks(), transport.exitWait(), base.maxActiveRuns());
         var recorded = LanceCompactionPlanningArtifact.registeredWorker(dispatch, registered);
         var scopes = new HashMap<CatalogTenant, WorkerCompactionRunHost.RecordedPlanner>();
         for (var catalog : catalogs) {
@@ -119,14 +119,17 @@ public final class LanceRecordedCompactionDeployment {
             }
         }
         return new CoordinatorCompactionDeployment(policy(base.policy(), Map.copyOf(scopes)), base.grants(),
-                base.maxActiveRuns(), base.leaseTtl(), roles -> start(transport, roles), base.preparedRecovery(),
+                base.maxActiveRuns(), base.leaseTtl(), roles -> start(transport, roles, publish),
+                base.preparedRecovery(),
                 base.ordinaryIceberg(), base.paimonMow(), Optional.of(runs));
     }
 
-    private static CompactionStageControlTransport start(PrivateTransport transport, CoordinatorStageServices roles) {
+    private static CompactionStageControlTransport start(PrivateTransport transport, CoordinatorStageServices roles,
+            LanceQualifiedFinalization publish) {
         var routes = new ArrayList<>(transport.existingRoutes().apply(roles));
         routes.add(roles.lanceRecordedPlanningEndpoint());
         routes.add(roles.lanceOrdinaryEndpoint());
+        routes.add(LanceFinalizationTaskEndpoint.bind(publish::readOriginalTask));
         return CompactionStageControlTransport.start(transport.listener(), transport.authenticateWorkers(), routes);
     }
 
