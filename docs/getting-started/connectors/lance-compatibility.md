@@ -37,6 +37,16 @@ three fixture groups, reads two closed output members and verifies release of
 all 14 source owners. The write probe passes Arrow C Data into the physical
 writer and checks the returned receipt against an independent SDK readback.
 
+For a deployment qualified for event tables, the original CREATE query
+resolves the target schema for its empty write. That declaration grants no
+access to event rows. An event read requires a retained shard selection.
+
+The same execution owns two publications. Version 1 records the empty table.
+Version 2 initializes MemWAL against that exact accepted version. The catalog
+checks the initialization intent, table identity, schema, storage scope and
+execution owner before admitting the second phase. A committed empty write
+alone cannot authorize ingestion or offset advancement.
+
 The Lance 15.0.0 MemWAL qualification checks compaction of a frozen shard
 prefix with the SDK's merge insert operation. The base rows and compacted
 generations commit together. A separate reader checks both event images in

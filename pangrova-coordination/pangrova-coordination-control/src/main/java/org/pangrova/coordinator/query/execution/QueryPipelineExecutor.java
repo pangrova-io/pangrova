@@ -469,7 +469,10 @@ final class QueryPipelineExecutor {
 
     CompletionStage<DispatchResult> startRealtimeCreate(QueryStateMachine state, QuerySession session,
             org.pangrova.coordinator.query.statement.OriginalRealtimeEventCreate admission) {
-        admission.requireOwner(session);
+        if (session.queryAuthority().orElseThrow() != state.connectorAuthority()) {
+            throw new IllegalStateException("Realtime event CREATE requires its original query state");
+        }
+        state.bindOriginalInputDefinition(admission.inputDefinition(session));
         var compiler = securityPolicyApplier.getCompiler().forSession(
                 org.pangrova.coordinator.query.session.SessionContextConverter.toConnectorSession(session),
                 session.publicationRevision());

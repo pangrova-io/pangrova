@@ -93,6 +93,21 @@ class RealtimeCreateWriteAdmissionTest {
     }
 
     @Test
+    void onlyTheOriginalCreateOwnerCanBindItsWriteDeclaration() {
+        var fixture = new Fixture();
+        var admission = fixture.original.realtimeCreate().orElseThrow();
+        var definition = admission.inputDefinition(fixture.session);
+        assertThat(definition.executionId()).isEqualTo(fixture.session.queryId());
+        assertThat(definition.tenant()).isEqualTo(fixture.session.tenantId());
+        assertThat(definition.table()).isEqualTo(TABLE);
+        var differentOwner = new Fixture().session;
+        assertThat(differentOwner.queryId()).isEqualTo(fixture.session.queryId());
+        assertThatThrownBy(() -> admission.inputDefinition(differentOwner))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("original admitted CREATE owner");
+        assertThat(fixture.metadata.inserts).isZero();
+    }
+
+    @Test
     void normalRecreatedV0AllocationCannotBecomeTheOriginalCreateWriteContext() {
         var fixture = new Fixture();
         fixture.metadata.allocationTable = metadataHandle(REPLACED);

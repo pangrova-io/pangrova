@@ -58,6 +58,13 @@ public final class OriginalRealtimeEventCreate implements Runnable {
         return emptyWrite;
     }
 
+    /** Resolves the unopened target declaration without selecting any event data for the empty write. */
+    public org.pangrova.connector.api.metadata.OriginalInputDefinitionScope inputDefinition(QuerySession session) {
+        requireOwner(session);
+        return new org.pangrova.connector.api.metadata.OriginalInputDefinitionScope(
+                owner.queryId(), source.key().tenant(), target);
+    }
+
     /** Binds the compiled empty write to the same active statement owner and principal. */
     public void requireOwner(QuerySession session) {
         if (owner.isClosed() || session.queryAuthority().orElse(null) != owner

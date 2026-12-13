@@ -781,7 +781,8 @@ class DdlExecutorOwnershipTest {
     }
 
     private void registerManaged(String table) {
-        registry.tableControl().registrations().registerCreatedFromConnector(metadata, null,
+        registry.tableControl().registrations().registerCreatedFromConnector(metadata,
+                StatementTestSessions.connector("test_cat", "default"),
                 "test_cat", "default", table, "alice", registry.requireCurrentCatalogIdentity("test_cat"));
     }
 
