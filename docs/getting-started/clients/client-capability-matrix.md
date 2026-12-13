@@ -47,7 +47,7 @@ path exists.
 | Retained event history stages | yes | unsupported | unsupported | yes |
 | Stage import API | yes | unsupported | yes | yes |
 | Governed FILE API | yes | unsupported | yes | yes |
-| Server info and API-version discovery | unsupported | unsupported | unsupported | yes |
+| Server info and API-version discovery | yes | yes | yes | yes |
 | Configurable timeouts | yes | yes | yes | yes |
 | Retry and endpoint failover | yes | yes | yes | yes |
 | Structured error-code extraction | yes | yes | yes | yes |
@@ -76,7 +76,7 @@ declaration or branch.
 | Retained event history stages | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/DatasetClient.java:95` | — | — | `pangrova-client/pangrova-client-python/src/pangrova/dataset_history.py:70` |
 | Stage import | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:169` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/StageImportCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/stage.py` |
 | Governed FILE | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/FileClient.java:45` | — | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/FileOperationCommand.java` | `pangrova-client/pangrova-client-python/src/pangrova/files.py` |
-| Server info | — | — | — | `pangrova-client/pangrova-client-python/src/pangrova/client.py:231` |
+| Server info | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClient.java:340` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaConnection.java:87` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:141` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:239` |
 | Timeouts | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/PangrovaRestClientConfig.java:21` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/PangrovaDriver.java:168` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:207` | `pangrova-client/pangrova-client-python/src/pangrova/client.py:127` |
 | Retry and failover | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RetryableHttpExecutor.java:55` | inherited from the HTTP SDK | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/PangrovaCli.java:207` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:143` |
 | Error-code extraction | `pangrova-client/pangrova-client-http/src/main/java/org/pangrova/client/http/RestResponseHandler.java:98` | `pangrova-client/pangrova-client-jdbc/src/main/java/org/pangrova/client/jdbc/JdbcExceptions.java:14` | `pangrova-client/pangrova-client-cli/src/main/java/org/pangrova/client/cli/SqlShell.java:164` | `pangrova-client/pangrova-client-python/src/pangrova/_http.py:154` |

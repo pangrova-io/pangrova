@@ -65,6 +65,18 @@ try (Connection conn = DriverManager.getConnection(url, props);
 }
 ```
 
+### Server and driver versions
+
+`connection.getMetaData().getDatabaseProductVersion()` reads the serving
+Coordinator's build version. The numeric major and minor methods read the
+corresponding build components. A missing build version or unavailable
+numeric component raises `SQLFeatureNotSupportedException`. Driver metadata
+describes the installed JDBC driver.
+
+Use `connection.unwrap(PangrovaConnection.class).serverInfo()` to check
+the current and minimum REST API versions. This call and the database
+product methods require an open connection and a reachable Coordinator.
+
 ### Seeking inside a published Blob
 
 Use the driver extension on an open JDBC connection. Specify the catalog,

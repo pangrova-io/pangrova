@@ -129,6 +129,8 @@ public enum ClientFailureCode {
     INVALID_QUERY_STATUS_RESPONSE,
     /** A recovery receipt could not be replayed as the durable intent it claims. */
     INVALID_QUERY_RECOVERY_RESPONSE,
+    /** The advertised server identity or supported REST API range is invalid for this client. */
+    INVALID_SERVER_INFO_RESPONSE,
     /** A native catalog metadata response did not match its expected schema or row contract. */
     INVALID_CATALOG_METADATA_RESPONSE,
     /** A lineage response was not the JSON document the contract declares. */

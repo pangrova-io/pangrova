@@ -21,6 +21,14 @@ current and minimum supported versions in `api_version` and `min_api_version`.
 Version 1 is rejected on version-checked endpoints because live query responses
 require `result_disposition`.
 
+The Java HTTP SDK exposes `PangrovaRestClient.serverInfo()`. The returned
+`ServerInfo` gives the product name, optional Coordinator build version
+and supported API range. Discovery checks that the range includes this
+client. A malformed identity or incompatible range raises
+`INVALID_SERVER_INFO_RESPONSE`. The Python equivalent is
+`Client.server_info()`. Each discovery call contacts the service.
+
+
 ### Endpoints
 
 Use the service's configured HTTPS endpoint for credential-bearing requests.

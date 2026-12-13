@@ -3,6 +3,8 @@ package org.pangrova.client.http;
 import org.pangrova.client.http.constants.HttpStatusCodes;
 import org.pangrova.common.net.UriComponents;
 import org.pangrova.common.concurrency.ThreadSleeper;
+import org.pangrova.common.client.constants.ApiVersion;
+import org.pangrova.common.client.metadata.ServerInfo;
 import org.pangrova.common.client.metadata.MetadataTableIdentifier;
 import org.pangrova.common.client.metadata.MetadataTableInfo;
 import org.pangrova.client.http.authentication.ClientAuthentication;
@@ -332,6 +334,25 @@ public final class PangrovaRestClient implements QueryClient, AutoCloseable {
                     "Query cancellation response does not match its requested identity and status", status);
         }
         return expected;
+    }
+
+    /** Discover the serving Coordinator and check that it accepts this client's REST API version. */
+    public ServerInfo serverInfo() {
+        var node = get("/v1/server/info", JsonNode.class);
+        var current = node.path("api_version");
+        var min = node.path("min_api_version");
+        var name = node.path("server_name");
+        var version = node.get("server_version");
+        if (!current.isIntegralNumber() || !current.canConvertToInt()
+                || !min.isIntegralNumber() || !min.canConvertToInt()
+                || min.intValue() < 1 || min.intValue() > ApiVersion.CURRENT || current.intValue() < ApiVersion.CURRENT
+                || !name.isTextual() || name.textValue().isBlank()
+                || (version != null && (!version.isTextual() || version.textValue().isBlank()))) {
+            throw new PangrovaProtocolException(ClientFailureCode.INVALID_SERVER_INFO_RESPONSE.code(),
+                    "Invalid server identity or unsupported REST API version range", HttpStatusCodes.OK);
+        }
+        return new ServerInfo(version == null ? null : version.textValue(), current.intValue(),
+                min.intValue(), name.textValue());
     }
 
     /** Lists all catalogs (top-level namespaces) from the coordinator. */

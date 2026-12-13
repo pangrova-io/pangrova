@@ -83,6 +83,16 @@ public final class PangrovaConnection implements Connection {
         return PangrovaMediaRef.resolve(this, catalog, schema, table, column, version, rowId);
     }
 
+    /** Discover the current Coordinator's build and supported REST API range. */
+    public org.pangrova.common.client.metadata.ServerInfo serverInfo() throws SQLException {
+        checkOpen();
+        try {
+            return restClient.serverInfo();
+        } catch (org.pangrova.common.client.exception.PangrovaClientException failure) {
+            throw JdbcExceptions.toSqlException(failure);
+        }
+    }
+
     /** Opens a durable SQL session independently of this JDBC connection's lifetime. */
     public SqlSessionRevisionResponse openSqlSession(SqlSessionOpenRequest request, String idempotencyKey)
             throws SQLException {

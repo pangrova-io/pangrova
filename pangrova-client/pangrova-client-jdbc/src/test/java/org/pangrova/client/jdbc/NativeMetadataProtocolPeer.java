@@ -88,6 +88,9 @@ final class NativeMetadataProtocolPeer implements AutoCloseable {
                         identity)));
                 http = https;
             }
+            http.createContext("/v1/server/info", exchange -> reply(exchange, 200, Map.of(
+                    "server_name", "Pangrova", "server_version", "7.23.4-SNAPSHOT",
+                    "api_version", 3, "min_api_version", 2)));
             http.createContext("/v1/health", exchange -> reply(exchange, 200, Map.of("status", "healthy")));
             http.createContext("/v1/query/submit", this::submit);
             http.createContext("/v1/query/", this::request);

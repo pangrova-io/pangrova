@@ -94,6 +94,7 @@ public final class PangrovaCli {
         out.println("Authentication: --token | --token-env | --user with --password");
         out.println("Transport: --ssl --ssl-trust-store --ssl-trust-store-password");
         out.println("SQL defaults: --catalog --schema --session-property name=value (repeatable)");
+        out.println("Server discovery: --server-action info");
         out.println("Catalog metadata: --catalog-action list|schemas|tables --catalog-name --schema-name");
         out.println("Batch: --file --output --execution-receipt");
         out.println("Dataset: --dataset-action status|export (export requires --dataset-output)");
@@ -133,6 +134,12 @@ public final class PangrovaCli {
         }
         if (parsed.execution instanceof DiagnosticsRun diagnostics) {
             runDiagnostics(parsed, diagnostics.command(), out);
+            return;
+        }
+        if (parsed.execution instanceof ServerInfoRun) {
+            try (var client = createClient(parsed)) {
+                writeReceipt(client.serverInfo(), "Server info", out);
+            }
             return;
         }
         if (parsed.execution instanceof CatalogRun catalog) {
@@ -351,6 +358,13 @@ public final class PangrovaCli {
     }
 
     private static CliRun parseExecution(java.util.Map<String, String> params, java.util.Map<String, String> defaults) {
+        if (params.containsKey("--server-action")) {
+            if (!"info".equals(params.get("--server-action")) || params.keySet().stream()
+                    .anyMatch(key -> !key.equals("--server-action") && !CONNECTION_OPTIONS.contains(key))) {
+                throw new IllegalArgumentException("--server-action info accepts only connection options");
+            }
+            return new ServerInfoRun();
+        }
         var job = QueryJobCommand.parse(params, defaults);
         if (job != null) return new QueryJobRun(job);
         var file = FileOperationCommand.parse(params);
@@ -550,7 +564,7 @@ public final class PangrovaCli {
             java.util.Map<String, String> properties) {
         java.util.Map<String, String> params = new java.util.HashMap<>();
         var allowed = new java.util.HashSet<>(java.util.Set.of(
-                "--host", "--port", "--catalog", "--schema", "--query-timeout", "--session-property",
+                "--host", "--port", "--catalog", "--schema", "--query-timeout", "--session-property", "--server-action",
                 "--token", "--token-env", "--user", "--password", "--password-env", "--ssl", "--ssl-trust-store",
                 "--ssl-trust-store-password",
                 "--result-tls-root-ca", "--result-tls-certificate-chain", "--result-tls-private-key",
@@ -644,7 +658,7 @@ public final class PangrovaCli {
 
     /** Each invocation owns exactly one execution mode. */
     sealed interface CliRun permits InteractiveRun, BatchRun, SessionRun, StageRun, FileRun, QueryJobRun,
-            DatasetRun, DatasetExportRun, DiagnosticsRun, LineageRun, CatalogRun {}
+            DatasetRun, DatasetExportRun, DiagnosticsRun, LineageRun, CatalogRun, ServerInfoRun {}
 
     record InteractiveRun() implements CliRun {}
 
@@ -695,6 +709,8 @@ public final class PangrovaCli {
             java.util.Objects.requireNonNull(command, "Lineage command");
         }
     }
+
+    record ServerInfoRun() implements CliRun {}
 
     record CatalogRun(CatalogMetadataCommand command) implements CliRun {
         CatalogRun {

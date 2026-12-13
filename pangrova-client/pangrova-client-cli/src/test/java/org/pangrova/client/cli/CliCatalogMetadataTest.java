@@ -18,6 +18,22 @@ class CliCatalogMetadataTest {
     private static final String TOKEN = "catalog-cli-fixture";
 
     @Test
+    void serverDiscoveryReportsTheExactCompatibleVersionAndRefusesMixedActions() throws Exception {
+        var received = new CopyOnWriteArrayList<String>();
+        try (var fixture = new Fixture(plainServer(received, "/v1/server/info", Map.of(
+                "server_name", "Pangrova", "api_version", 4, "min_api_version", 2, "server_version", "5.7.2")))) {
+            var result = runInProcess(baseArgs(fixture, "--server-action", "info"));
+            assertThat(result.exit()).as(result.stderr()).isZero();
+            assertThat(result.stdout()).contains("\"api_version\":4", "\"server_version\":\"5.7.2\"");
+            assertThat(received).containsExactly("/v1/server/info");
+        }
+        for (var extra : List.of("--file", "--session-property", "--catalog-action")) {
+            assertThatThrownBy(() -> PangrovaCli.parseArgs(new String[]{
+                    "--server-action", "info", extra, "x=y"})).isInstanceOf(IllegalArgumentException.class);
+        }
+    }
+
+    @Test
     void listCatalogsReturnsNamesFromCoordinator() throws Exception {
         var received = new CopyOnWriteArrayList<String>();
         Map<String, Object> body = new HashMap<>();

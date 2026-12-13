@@ -49,6 +49,7 @@ verification to connect a client.
 | `--catalog <name>` | — | Default catalog |
 | `--schema <name>` | — | Default schema |
 | `--session-property <name=value>` | — | Repeat for each SQL submission property. Values may contain additional equals signs. |
+| `--server-action info` | — | Check API compatibility and print server identity as JSON. Accepts only connection options. |
 | `--catalog-action <list/schemas/tables>` | — | List visible catalogs, schemas or tables via REST |
 | `--catalog-name <name>` | — | Required for `schemas` and `tables` |
 | `--schema-name <name>` | — | Required for `tables` |
@@ -438,6 +439,13 @@ detects terminal width, with `COLUMNS` as an optional override. Below 80 columns
 the CLI switches to a compact wordmark. Color is disabled automatically for
 piped or redirected output and whenever `NO_COLOR` is set; `TERM=dumb` also
 disables it.
+
+### Server version
+
+Run `bin/pangrova-cli.sh --server-action info` with the usual connection
+options. The command exits unsuccessfully if the advertised API range
+excludes this client. The JSON includes `server_name`, `api_version`,
+`min_api_version` and, when available, `server_version`.
 
 ### SQL defaults and catalog discovery
 

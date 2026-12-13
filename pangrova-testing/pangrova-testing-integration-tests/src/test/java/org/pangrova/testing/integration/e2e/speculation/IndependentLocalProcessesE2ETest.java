@@ -60,6 +60,25 @@ class IndependentLocalProcessesE2ETest extends ContainerTestBase {
     }
 
     @Test
+    void clientsDiscoverThePackagedCoordinatorBuildAndApiRange() throws Exception {
+        var version = processes.coordinatorBuildVersion();
+        assertThat(version).isNotBlank();
+        try (var http = processes.coordinatorClientBuilder().build(); var jdbc = processes.openJdbc()) {
+            var info = http.serverInfo();
+            assertThat(info.serverName()).isEqualTo("Pangrova");
+            assertThat(info.serverVersion()).isEqualTo(version);
+            assertThat(info.apiVersion()).isEqualTo(2);
+            assertThat(info.minApiVersion()).isEqualTo(2);
+            assertThat(jdbc.unwrap(org.pangrova.client.jdbc.PangrovaConnection.class).serverInfo()).isEqualTo(info);
+            assertThat(jdbc.getMetaData().getDatabaseProductVersion()).isEqualTo(version);
+            assertThat(processes.cliServerInfo()).isEqualTo(
+                    org.pangrova.common.json.JsonMapperFactory.shared().valueToTree(info));
+        }
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) processes.verifyInstalledServerInfo(java.nio.file.Path.of(python), version);
+    }
+
+    @Test
     void twoWorkerShuffleAndGracefulWorkerRestartUseRealProcesses() throws Exception {
         try {
             exerciseTwoWorkerAndRestart();

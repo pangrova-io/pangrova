@@ -48,7 +48,7 @@ class JdbcArrayParameterTest {
         });
         server.createContext("/v1/query/ordinary-array-write/state", exchange -> respond(exchange, """
                 {"query_id":"ordinary-array-write","state":"FINISHED","result_disposition":"NONE",
-                 "version":2,"drained":true,"stats":{"rows_returned":1}}
+                 "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":1}}
                 """));
         server.start();
         try (var connection = connection(server);
@@ -131,7 +131,7 @@ class JdbcArrayParameterTest {
         });
         server.createContext("/v1/query/ordinary-binary-write/state", exchange -> respond(exchange, """
                 {"query_id":"ordinary-binary-write","state":"FINISHED","result_disposition":"NONE",
-                 "version":2,"drained":true,"stats":{"rows_returned":1}}
+                 "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":1}}
                 """));
         server.start();
         try (var connection = connection(server);

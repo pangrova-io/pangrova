@@ -985,23 +985,30 @@ final class IndependentLocalProcesses implements AutoCloseable {
         return java.sql.DriverManager.getConnection("jdbc:pangrova://127.0.0.1:" + coordinatorPort + "/spec_catalog", settings);
     }
 
-    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol) throws Exception {
-        return executeSql(sql, expectedProtocol, Duration.ofMinutes(5));
+    String coordinatorBuildVersion() throws Exception {
+        try (var jar = new java.util.jar.JarFile(artifacts.roleArtifact("coordinator").toFile())) {
+            return jar.getManifest().getMainAttributes().getValue("Implementation-Version");
+        }
     }
 
-    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout) throws Exception {
-        return executeSql(sql, expectedProtocol, queryTimeout, Map.of());
+    JsonNode cliServerInfo() throws Exception {
+        var command = cliCommand();
+        command.addAll(List.of("--server-action", "info"));
+        var log = privateFile("server-info", ".log");
+        var output = privateFile("server-info", ".json");
+        if (runCli(command, "server-info", output, log, output) != 0) {
+            throw new IllegalStateException("CLI server discovery failed: " + tail(log));
+        }
+        return JsonMapperFactory.shared().readTree(Files.readString(output));
     }
 
-    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout,
-            Map<String, String> properties) throws Exception {
-        String suffix = UUID.randomUUID().toString();
-        Path source = privateFile("query-" + suffix, ".sql");
-        Path output = workspace.resolve("query-" + suffix + ".out");
-        Path receipt = workspace.resolve("query-" + suffix + ".receipt");
-        Path log = privateFile("query-" + suffix, ".log");
-        Files.writeString(source, sql, StandardCharsets.UTF_8);
-        List<String> command = new ArrayList<>(List.of(javaExecutable.toString(), "-Xmx256m",
+    void verifyInstalledServerInfo(Path python, String version) throws Exception {
+        verifyInstalledClient(python, "server_info.py", "Server Python build=" + java.util.regex.Pattern.quote(version)
+                + " api=2 minimum=2", version);
+    }
+
+    private List<String> cliCommand() {
+        return new ArrayList<>(List.of(javaExecutable.toString(), "-Xmx256m",
                 "-XX:MaxDirectMemorySize=128m",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED",
                 "-Dpangrova.test.runtime-manifest=" + artifacts.manifestPath(),
@@ -1010,20 +1017,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "-jar", artifacts.cliJar().toString(),
                 "--host", "127.0.0.1", "--port", Integer.toString(coordinatorPort),
                 "--user", ProcessSecurityAuthority.USER,
-                "--password", ProcessSecurityAuthority.PASSWORD,
-                "--query-timeout", queryTimeout.toSeconds() + "s"));
-        properties.forEach((key, value) -> command.addAll(List.of("--session-property", key + "=" + value)));
-        if (expectedProtocol == ResultProtocol.GRPC_TLS) {
-            command.addAll(List.of("--result-tls-root-ca", tls.root().toString(),
-                    "--result-tls-certificate-chain", clientIdentity.certificateChain().toString(),
-                    "--result-tls-private-key", clientIdentity.privateKey().toString()));
-        } else if (expectedProtocol != ResultProtocol.GRPC) {
-            throw new IllegalArgumentException("Unsupported expected result protocol: " + expectedProtocol);
-        }
-        command.addAll(List.of("--file", source.toString(), "--output", output.toString(),
-                "--execution-receipt", receipt.toString()));
-        Process client = new ProcessBuilder(command).redirectErrorStream(true)
-                .redirectOutput(log.toFile()).start();
+                "--password-env", "PANGROVA_CLI_PASSWORD"));
+    }
+
+    private int runCli(List<String> command, String suffix, Path source, Path log, Path output) throws Exception {
+        var builder = new ProcessBuilder(command).redirectErrorStream(output == null);
+        builder.environment().put("PANGROVA_CLI_PASSWORD", ProcessSecurityAuthority.PASSWORD);
+        if (output != null) builder.redirectError(log.toFile());
+        Process client = builder.redirectOutput(output == null ? log.toFile() : output.toFile()).start();
         owned.add(new OwnedProcess("cli-" + suffix, client, source, log));
         LOG.info("event=local_process_spawn role=cli pid={} manifest={} manifestSha256={} "
                         + "nativeSha256={} advertisedAddress={}",
@@ -1044,9 +1045,41 @@ final class IndependentLocalProcesses implements AutoCloseable {
             preserveDiagnostics = true;
             throw interrupted;
         }
+        return client.exitValue();
+    }
+
+    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol) throws Exception {
+        return executeSql(sql, expectedProtocol, Duration.ofMinutes(5));
+    }
+
+    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout) throws Exception {
+        return executeSql(sql, expectedProtocol, queryTimeout, Map.of());
+    }
+
+    CliOutcome executeSql(String sql, ResultProtocol expectedProtocol, Duration queryTimeout,
+            Map<String, String> properties) throws Exception {
+        String suffix = UUID.randomUUID().toString();
+        Path source = privateFile("query-" + suffix, ".sql");
+        Path output = workspace.resolve("query-" + suffix + ".out");
+        Path receipt = workspace.resolve("query-" + suffix + ".receipt");
+        Path log = privateFile("query-" + suffix, ".log");
+        Files.writeString(source, sql, StandardCharsets.UTF_8);
+        var command = cliCommand();
+        command.addAll(List.of("--query-timeout", queryTimeout.toSeconds() + "s"));
+        properties.forEach((key, value) -> command.addAll(List.of("--session-property", key + "=" + value)));
+        if (expectedProtocol == ResultProtocol.GRPC_TLS) {
+            command.addAll(List.of("--result-tls-root-ca", tls.root().toString(),
+                    "--result-tls-certificate-chain", clientIdentity.certificateChain().toString(),
+                    "--result-tls-private-key", clientIdentity.privateKey().toString()));
+        } else if (expectedProtocol != ResultProtocol.GRPC) {
+            throw new IllegalArgumentException("Unsupported expected result protocol: " + expectedProtocol);
+        }
+        command.addAll(List.of("--file", source.toString(), "--output", output.toString(),
+                "--execution-receipt", receipt.toString()));
+        int exitCode = runCli(command, suffix, source, log, null);
         JsonNode record = Files.isRegularFile(receipt)
                 ? JsonMapperFactory.shared().readTree(Files.readString(receipt)) : null;
-        return new CliOutcome(client.exitValue(), Files.isRegularFile(output) ? Files.readString(output) : null,
+        return new CliOutcome(exitCode, Files.isRegularFile(output) ? Files.readString(output) : null,
                 Files.readString(log), record);
     }
 

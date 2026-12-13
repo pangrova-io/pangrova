@@ -1,4 +1,4 @@
-package org.pangrova.protocol.rest.version;
+package org.pangrova.common.client.metadata;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;

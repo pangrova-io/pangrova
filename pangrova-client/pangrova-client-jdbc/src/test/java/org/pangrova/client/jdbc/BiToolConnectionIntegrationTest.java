@@ -100,6 +100,10 @@ class BiToolConnectionIntegrationTest {
             DatabaseMetaData metaData = conn.getMetaData();
             assertThat(metaData).isNotNull();
             assertThat(metaData.getDatabaseProductName()).isEqualTo("Pangrova");
+            assertThat(metaData.getDatabaseProductVersion()).isEqualTo("7.23.4-SNAPSHOT");
+            assertThat(metaData.getDatabaseMajorVersion()).isEqualTo(7);
+            assertThat(metaData.getDatabaseMinorVersion()).isEqualTo(23);
+            assertThat(conn.unwrap(PangrovaConnection.class).serverInfo().apiVersion()).isEqualTo(3);
             assertThat(metaData.getDriverName()).isEqualTo("Pangrova JDBC Driver");
             assertThat(metaData.getURL()).contains("localhost:" + peer.port());
 
@@ -315,7 +319,7 @@ class BiToolConnectionIntegrationTest {
         });
         httpServer.createContext("/v1/query/q-update/state", exchange -> sendJsonResponse(exchange, 200, """
                 {"query_id":"q-update","state":"FINISHED","result_disposition":"NONE",
-                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                 "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":4}}
                 """));
         httpServer.start();
 
@@ -484,7 +488,7 @@ class BiToolConnectionIntegrationTest {
         });
         httpServer.createContext("/v1/query/", exchange -> sendJsonResponse(exchange, 200, """
                 {"query_id":"%s","state":"FINISHED","result_disposition":"NONE",
-                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                 "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":4}}
                 """.formatted(exchange.getRequestURI().getPath().split("/")[3])));
         httpServer.start();
 
@@ -628,7 +632,7 @@ class BiToolConnectionIntegrationTest {
         });
         httpServer.createContext("/v1/query/", exchange -> sendJsonResponse(exchange, 200, """
                 {"query_id":"%s","state":"FINISHED","result_disposition":"NONE",
-                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                 "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":4}}
                 """.formatted(exchange.getRequestURI().getPath().split("/")[3])));
         httpServer.start();
 
@@ -810,7 +814,7 @@ class BiToolConnectionIntegrationTest {
         httpServer.createContext("/v1/query/" + assignmentId + "/state", exchange -> sendJsonResponse(exchange, 200,
                 """
                 {"query_id":"%s","state":"FINISHED","result_disposition":"NONE",
-                 "version":2,"drained":true,"stats":{"rows_returned":4}}
+                 "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":4}}
                 """.formatted(assignmentId)));
         httpServer.createContext("/v1/query/", exchange -> {
             cancels.incrementAndGet();

@@ -91,7 +91,7 @@ class PangrovaStatementExecuteAndTransactionTest {
                 waitTarget.set(exchange.getRequestURI().getQuery());
                 sendJson(exchange, 200, """
                         {"query_id":"q-exec-cte","state":"FINISHED","result_disposition":"NONE",
-                         "version":2,"drained":true,"stats":{"rows_returned":4}}
+                         "version":2,"drained":true,"stats":{"rows_returned":0,"affected_rows":4}}
                         """);
             });
             AtomicInteger cancellations = registerCancelEndpoint(queryId, false);
@@ -713,25 +713,7 @@ class PangrovaStatementExecuteAndTransactionTest {
      * Registers a status endpoint that returns FINISHED with stats showing the given row count.
      */
     private void registerStatusWithStats(String queryId, int rowCount) {
-        server.createContext("/v1/query/" + queryId + "/state", exchange -> {
-            String response = """
-                    {
-                      "query_id": "%s",
-                      "state": "FINISHED",
-                      "result_disposition": "NONE",
-                      "version": 2,
-                      "drained": false,
-                      "stats": {
-                        "elapsed_time_ms": 100,
-                        "queued_time_ms": 10,
-                        "rows_returned": 0,
-                        "rows_written": %1$d,
-                        "affected_rows": %1$d
-                      }
-                    }
-                    """.formatted(queryId, rowCount);
-            sendJson(exchange, 200, response);
-        });
+        registerStatusWithCommit(queryId, rowCount, (long) rowCount);
     }
 
     /** Publishes the commit's own evidence: rows the published files carry, and maybe an affected count. */
@@ -746,6 +728,8 @@ class PangrovaStatementExecuteAndTransactionTest {
                       "drained": false,
                       "stats": {
                         "elapsed_time_ms": 100,
+                        "queued_time_ms": 10,
+                        "rows_returned": 0,
                         "rows_written": %d,
                         "affected_rows": %s
                       }
