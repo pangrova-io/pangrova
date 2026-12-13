@@ -11,6 +11,7 @@ import org.pangrova.connector.api.metadata.SourcePublicationReservation;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
 import org.pangrova.connector.api.metadata.table.TableVersionToken;
@@ -347,10 +348,7 @@ public interface LanceCompactionAuthority {
 
         /** Read-only replay: no new durable rows or provider requests are issued here. */
         public List<MaintenanceStageObjectAuthority.Recorded> reopenOriginalOutputs() {
-            objects.requireActive();
-            var recorded = List.copyOf(originalInventory.get());
-            objects.requireActive();
-            return recorded;
+            return reopenFinalOutputs(objects, originalInventory);
         }
 
         /** Match observed metadata to the same physical receipt slots before attempting original catalog CAS. */
@@ -358,29 +356,56 @@ public interface LanceCompactionAuthority {
                 CatalogObjectMembership.ExactReceipt observedTransaction) {
             Objects.requireNonNull(observedManifest);
             Objects.requireNonNull(observedTransaction);
+            return verifyMetadataPair(Optional.of(observedManifest), Optional.of(observedTransaction));
+        }
+
+        /** Reads the authoritative pair once under the live original fence. */
+        public FinalMetadataReceipts reopenVerifiedMetadata() {
+            return verifyMetadataPair(Optional.empty(), Optional.empty());
+        }
+
+        private FinalMetadataReceipts verifyMetadataPair(
+                Optional<CatalogObjectMembership.ExactReceipt> observedManifest,
+                Optional<CatalogObjectMembership.ExactReceipt> observedTransaction) {
             objects.requireActive();
             var identity = identity();
-            var verified = objects.verifiedOutputs();
+            var verified = List.copyOf(objects.verifiedOutputs());
             if (verified.size() != 2) {
                 throw new IllegalStateException("Final rewrite requires its two original verified objects");
             }
             var manifest = identity.requireObject(verified, identity.manifestUri(), observedManifest);
             var transaction = identity.requireObject(verified, identity.transactionUri(), observedTransaction);
             objects.requireActive();
-            return new FinalMetadataReceipts(reservation, identity, manifest, transaction);
+            return new FinalMetadataReceipts(reservation.base().key(), reservation.base().revision(),
+                    reservation.baseSnapshot().orElseThrow(), identity, manifest, transaction);
         }
+    }
+
+    /** Reopens the bounded original inventory under the same live slot-session fence. */
+    static List<MaintenanceStageObjectAuthority.Recorded> reopenFinalOutputs(
+            MaintenanceStageObjectAuthority.Session objects,
+            Supplier<List<MaintenanceStageObjectAuthority.Recorded>> originalInventory) {
+        objects.requireActive();
+        var recorded = List.copyOf(originalInventory.get());
+        objects.requireActive();
+        return recorded;
     }
 
     /** Evidence of the two existing receipt slots; not a confirmation that catalog CAS has run. */
     final class FinalMetadataReceipts {
-        private final SourcePublicationReservation reservation;
+        private final SourceTableKey sourceKey;
+        private final long tableRevision;
+        private final AcceptedSourceSnapshot source;
         private final FinalIdentity identity;
         private final CatalogObjectMembership.ExactReceipt manifest;
         private final CatalogObjectMembership.ExactReceipt transaction;
 
-        private FinalMetadataReceipts(SourcePublicationReservation reservation, FinalIdentity identity,
-                CatalogObjectMembership.ExactReceipt manifest, CatalogObjectMembership.ExactReceipt transaction) {
-            this.reservation = reservation;
+        private FinalMetadataReceipts(SourceTableKey sourceKey, long tableRevision, AcceptedSourceSnapshot source,
+                FinalIdentity identity, CatalogObjectMembership.ExactReceipt manifest,
+                CatalogObjectMembership.ExactReceipt transaction) {
+            this.sourceKey = sourceKey;
+            this.tableRevision = tableRevision;
+            this.source = source;
             this.identity = identity;
             this.manifest = manifest;
             this.transaction = transaction;
@@ -398,12 +423,11 @@ public interface LanceCompactionAuthority {
 
         void requireOriginal(Admission admission, AcceptedSourceSnapshotRef original) {
             var expected = admission.source();
-            if (!reservation.base().key().equals(expected.table().key())
-                    || reservation.base().revision() != expected.table().revision()
+            if (!sourceKey.equals(expected.table().key())
+                    || tableRevision != expected.table().revision()
                     || !identity.transactionId().equals(admission.plan().run().runId())
                     || !original.equals(SourceSnapshotCodec.encode(expected.reference(), original.getCatalog()))
-                    || !original.equals(SourceSnapshotCodec.encode(
-                            reservation.baseSnapshot().orElseThrow(), original.getCatalog()))) {
+                    || !original.equals(SourceSnapshotCodec.encode(source, original.getCatalog()))) {
                 throw new IllegalArgumentException("Final metadata belongs to another original maintenance run");
             }
         }
@@ -436,11 +460,12 @@ public interface LanceCompactionAuthority {
         }
 
         private CatalogObjectMembership.ExactReceipt requireObject(List<CatalogObjectMembership.ExactReceipt> all,
-                String uri, CatalogObjectMembership.ExactReceipt observed) {
+                String uri, Optional<CatalogObjectMembership.ExactReceipt> observed) {
             var receipt = all.stream().filter(value -> uri.equals(value.uri())).findFirst()
                     .orElseThrow(() -> new IllegalStateException("Missing original final metadata receipt"));
             var bound = receipt.toMembershipReceipt(new CatalogObjectMembership.Scope(scopeSha256, root));
-            if (bound.bytes() <= 0 || bound.bytes() > MAX_FINAL_METADATA_BYTES || !receipt.equals(observed)) {
+            if (bound.bytes() <= 0 || bound.bytes() > MAX_FINAL_METADATA_BYTES
+                    || (observed.isPresent() && !receipt.equals(observed.orElseThrow()))) {
                 throw new IllegalStateException("Observed final metadata differs from its original receipt");
             }
             return receipt;

@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.LongConsumer;
+import java.util.function.Supplier;
 
 /** The original COMPACT owner transfers two frozen SDK objects without granting catalog publication. */
 @Internal
@@ -40,6 +41,25 @@ public final class LanceCompactionFinalTransfer {
         void abort();
     }
 
+    /** Original task slots only; this has no source table row or catalog publication authority. */
+    record OriginalSlots(LanceCompactionAuthority.FinalIdentity identity,
+            MaintenanceStageObjectAuthority.Session objects,
+            Supplier<List<MaintenanceStageObjectAuthority.Recorded>> inventory) {
+        OriginalSlots {
+            Objects.requireNonNull(identity);
+            Objects.requireNonNull(objects);
+            Objects.requireNonNull(inventory);
+        }
+
+        static OriginalSlots from(LanceCompactionAuthority.FinalPublication publication) {
+            return new OriginalSlots(publication.identity(), publication.objects(), publication.originalInventory());
+        }
+
+        List<MaintenanceStageObjectAuthority.Recorded> reopenOriginalOutputs() {
+            return LanceCompactionAuthority.reopenFinalOutputs(objects, inventory);
+        }
+    }
+
     /** Verified uploads for independent native observation; not a catalog publication or terminal proof. */
     public record Uploaded(ExactReceipt manifest, ExactReceipt transaction) {}
 
@@ -47,7 +67,7 @@ public final class LanceCompactionFinalTransfer {
      * Keep the original two-object reservation and exact retained bytes on replay.
      * A known acknowledgement can be recovered without reading the candidate's local spool.
      */
-    static Uploaded transfer(LanceCompactionAuthority.FinalPublication publication,
+    static Uploaded transfer(OriginalSlots publication,
             ObjectStoreAccessor accessor, ObjectLocation location, FrozenMetadata metadata, Runnable checkpoint,
             ReadAccounting accounting) throws IOException {
         var recovered = recover(publication, accessor, location, checkpoint, accounting);
@@ -82,7 +102,7 @@ public final class LanceCompactionFinalTransfer {
      * Reopen a fully acknowledged pair without constructing or reading a private SDK candidate.
      * A missing or RESERVED member still needs its original, reproducible candidate bytes.
      */
-    static Optional<Uploaded> recover(LanceCompactionAuthority.FinalPublication publication,
+    static Optional<Uploaded> recover(OriginalSlots publication,
             ObjectStoreAccessor accessor, ObjectLocation location, Runnable checkpoint, ReadAccounting accounting)
             throws IOException {
         Objects.requireNonNull(accounting, "original cumulative readback budget");

@@ -50,6 +50,20 @@ class LanceCompactionFinalPublicationTest {
     }
 
     @Test
+    void recordedObserverPairUsesOneFencedReadAndCanonicalNativeOrder() {
+        var reservation = reservation();
+        var manifest = exact(reservation.manifestRelativePath(), SCOPE, MANIFEST);
+        var transaction = exact(LanceCompactionAuthority.transactionRelativePath(reservation), SCOPE, TRANSACTION);
+        var gates = new AtomicInteger();
+        var read = publication(TIME, gates, List.of(transaction, manifest)).reopenVerifiedMetadata();
+        assertThat(read.manifest()).isEqualTo(manifest);
+        assertThat(read.transaction()).isEqualTo(transaction);
+        assertThat(gates).hasValue(2);
+        assertThatThrownBy(() -> publication(TIME, gates, List.of(manifest, manifest)).reopenVerifiedMetadata())
+                .hasMessageContaining("Missing original final metadata receipt");
+    }
+
+    @Test
     void finalObserverCannotReuseTheWrongScopeDigestOrOnlyOneReceipt() {
         var reservation = reservation();
         var gates = new AtomicInteger();

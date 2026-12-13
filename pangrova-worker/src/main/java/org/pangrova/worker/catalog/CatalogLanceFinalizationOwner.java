@@ -71,6 +71,11 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         /** Transfers only the already reserved metadata slots, with reopens charged to the original I/O grant. */
         public static Produce original(LanceCompactionAuthority.FinalPublication publication,
                 ObjectStoreAccessor accessor, ObjectLocation location, Runnable current) {
+            return original(LanceCompactionFinalTransfer.OriginalSlots.from(publication), accessor, location, current);
+        }
+
+        static Produce original(LanceCompactionFinalTransfer.OriginalSlots publication,
+                ObjectStoreAccessor accessor, ObjectLocation location, Runnable current) {
             Objects.requireNonNull(publication);
             Objects.requireNonNull(accessor);
             Objects.requireNonNull(location);
