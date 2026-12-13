@@ -153,6 +153,24 @@ class NativeDatasetReadReceiptCodecTest {
                         .setScanPartition(ScanPartitionDetail.newBuilder().setAcceptedSnapshot(
                                 AcceptedSourceSnapshotRef.newBuilder().setVersion(3)))).build();
         var physical = NativeDatasetReadPlanCodec.physicalProjection(plan);
+        var compute = org.pangrova.protocol.v2.TaskRequest.newBuilder()
+                .setTaskKind(org.pangrova.protocol.v2.TaskKind.TASK_KIND_SHUFFLE_WRITE)
+                .setSubstraitPlan(plan.toByteString()).setDeadlineEpochMs(1000);
+        compute.getAttemptBuilder().setAttemptId(0).setFencingToken(1).setControlEpoch(1)
+                .getExecutionOwnerBuilder().setOwnerId("coordinator").setOwnerIncarnation("process").setFencingToken(1);
+        compute.getResourceGrantBuilder().setObjectStoreReadBytes(65536).setNativeMemoryBytes(65536);
+        compute.getExecutionOptionsBuilder().getShuffleBuilder().setPartitionCount(1)
+                .getExecutionBindingBuilder().setExecutionOwner(compute.getAttempt().getExecutionOwner());
+        assertThat(NativeDatasetReadPlanCodec.retainedExportProjection(compute.build()).requireSplit(split))
+                .containsExactlyElementsOf(physical.requireSplit(split));
+        compute.getAttemptBuilder().setAttemptId(-1);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> NativeDatasetReadPlanCodec.retainedExportProjection(compute.build()))
+                .isInstanceOf(IllegalArgumentException.class);
+        compute.getAttemptBuilder().setAttemptId(0).clearFencingToken();
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                () -> NativeDatasetReadPlanCodec.retainedExportProjection(compute.build()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThat(physical.requireSplit(split)).containsExactly("payload", "predicate", "$pangrova$row_position");
         var emitted = plan.toBuilder();
         var scan = emitted.getRelationsBuilder(0).getRootBuilder().getInputBuilder()

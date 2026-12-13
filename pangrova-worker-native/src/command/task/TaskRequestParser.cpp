@@ -680,6 +680,7 @@ void parseSchemaEvolution(
   }
 }
 
+// The common attempt validator enforces the signed range. The first durable attempt is zero.
 // This is an additional exact terminal task cohort, not a change to the
 // ordinary READ contract. The existing artifact binding validation still
 // verifies the terminal sink, original dependency vector and task authority.
@@ -687,7 +688,7 @@ bool retainedTerminalExport(const proto::TaskRequest& request) {
   if (request.task_kind() != proto::TASK_KIND_BACKGROUND_EXPORT || request.operator_bindings_size() != 1 ||
       request.execution_options().direct_result_output() || request.deadline_epoch_ms() == 0 ||
       request.resource_grant().object_store_read_bytes() == 0 || request.resource_grant().native_memory_bytes() == 0 ||
-      request.attempt().control_epoch() == 0 || request.attempt().attempt_id() == 0 ||
+      request.attempt().control_epoch() == 0 ||
       request.attempt().fencing_token() == 0 || !request.attempt().has_execution_owner()) return false;
   const auto& owner = request.attempt().execution_owner();
   const auto& binding = request.operator_bindings(0);
@@ -705,7 +706,7 @@ bool retainedComputeExport(const proto::TaskRequest& request) {
       request.execution_options().direct_result_output() || request.execution_options().has_write() ||
       request.deadline_epoch_ms() == 0 || request.resource_grant().object_store_read_bytes() == 0 ||
       request.resource_grant().object_store_write_bytes() != 0 || request.resource_grant().native_memory_bytes() == 0 ||
-      request.attempt().control_epoch() == 0 || request.attempt().attempt_id() == 0 ||
+      request.attempt().control_epoch() == 0 ||
       request.attempt().fencing_token() == 0 || !request.attempt().has_execution_owner()) return false;
   const auto& owner = request.attempt().execution_owner();
   const auto& shuffle = request.execution_options().shuffle();

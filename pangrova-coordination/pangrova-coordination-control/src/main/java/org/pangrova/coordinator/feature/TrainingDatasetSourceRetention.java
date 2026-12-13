@@ -24,7 +24,9 @@ import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
 import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.protocol.catalog.RealtimeEventHistoryAuthority;
+import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
+import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceHoldStatus;
 import org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.SourceReleaseClaim;
 import org.pangrova.ai.control.enums.TrainingDatasetReleaseAction;
@@ -380,10 +382,16 @@ final class TrainingDatasetSourceRetention {
             }
             requireServingPaimon(context.deployment());
         }
-        return context.paimon().isPresent()
+        var source = context.paimon().isPresent()
                 ? observePaimon(selector.name(), selector.snapshot(), context.paimon().orElseThrow(), selected)
                 : observe(selector.name(), selector.snapshot(), context.connector(), strategy, selected,
                         context.deployment().fingerprint());
+        // Exact partition receipt preparation is owned by the retained vector export dispatcher.
+        if (strategy == TrainingDatasetReadStrategy.MATERIALIZED && !context.materializedVector()
+                && ExactSourceReadContract.locatorKind(source.format()) == ExactSourceLocatorKind.MANIFEST_PARTITION) {
+            throw new IllegalStateException("Retained partition materialization requires a source vector");
+        }
+        return source;
     }
 
     private Source observePaimon(QualifiedTableName name, String snapshot, ObservedMetadata observation,

@@ -160,21 +160,27 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
 
     @Override
     public Set<RetainedSnapshotUse> retainedSnapshotUses(ConnectorSession session, ConnectorReadSelection selected) {
-        // The exact manifest identity is owned by Lance. A general snapshot capability
-        // or table UUID would not prove a retained Lance publication.
-        if (controlPlane.isPresent() && selected.handle() instanceof LanceTableHandle table
-                && !LanceRealtimeTableDeclaration.declared(table.properties())
-                && selected.state() == ReadSnapshotState.SNAPSHOT
-                && selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}")) {
-            return Set.of(RetainedSnapshotUse.DIRECT_READ);
+        if (!retainedRead(selected)) return Set.of();
+        var table = requireTable(session, selected.handle());
+        if (table.datasetUri().startsWith("s3://") && !LanceManagedBlobDeclaration.declared(table.properties())
+                && snapshots.hasScopedPublication(session, table, selected.sourceIdentity())) {
+            return Set.of(RetainedSnapshotUse.DIRECT_READ, RetainedSnapshotUse.MATERIALIZATION_INPUT);
         }
-        return Set.of();
+        return Set.of(RetainedSnapshotUse.DIRECT_READ);
+    }
+
+    private boolean retainedRead(ConnectorReadSelection selected) {
+        return controlPlane.isPresent() && selected.handle() instanceof LanceTableHandle table
+                && !LanceRealtimeTableDeclaration.declared(table.properties())
+                && selected.state() == ReadSnapshotState.SNAPSHOT && table.version() > 0
+                && selected.snapshotId().orElseThrow() == table.version()
+                && selected.sourceIdentity().matches("lance-v1:[0-9a-f]{64}:[0-9a-f]{64}");
     }
 
     @Override
     public Optional<org.pangrova.connector.api.metadata.AcceptedSourceSnapshot> retainedPublication(
             ConnectorSession session, ConnectorReadSelection selected) {
-        if (!retainedSnapshotUses(session, selected).contains(RetainedSnapshotUse.DIRECT_READ)) {
+        if (!retainedRead(selected)) {
             return Optional.empty();
         }
         var observed = snapshots.selectData(session, requireTable(session, selected.handle()));
@@ -202,7 +208,7 @@ public final class LanceMetadata implements ConnectorMetadata, OfficialIndexPubl
     public Optional<RetainedPartitionSource> openRetainedPartitionSource(ConnectorSession session,
             ConnectorReadSelection selected, org.pangrova.connector.api.index.SnapshotPinOwner owner,
             org.pangrova.connector.api.metadata.SplitPlanningBudget budget) {
-        if (!retainedSnapshotUses(session, selected).contains(RetainedSnapshotUse.DIRECT_READ)) {
+        if (!retainedRead(selected)) {
             return Optional.empty();
         }
         return snapshots.selectHeld(session, requireTable(session, selected.handle()), owner, budget).map(held -> {

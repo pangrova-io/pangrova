@@ -207,6 +207,13 @@ final class LanceSnapshotResolver {
         }
     }
 
+    /** Require the original scoped membership without issuing another Native partition scan. */
+    boolean hasScopedPublication(ConnectorSession session, LanceTableHandle selector, String identity) {
+        var observed = exactCatalogSelection(session, selector);
+        return observed.table().equals(selector) && observed.matchesSourceIdentity(identity)
+                && observed.publication().filter(item -> !item.exactRevisionScopeSha256().isEmpty()).isPresent();
+    }
+
     private Selection exactCatalogSelection(ConnectorSession session, LanceTableHandle selector) {
         if (!catalog.equals(selector.catalog()) || !selector.datasetUri().startsWith(warehouse + "/")) {
             throw new IllegalArgumentException("Lance snapshot belongs to another catalog or warehouse");

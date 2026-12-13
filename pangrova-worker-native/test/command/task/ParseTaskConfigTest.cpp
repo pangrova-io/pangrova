@@ -840,8 +840,7 @@ TEST(ParseTaskConfigTest, ExactSourceReceiptAndStrippedMarkerCannotEnterOrdinary
   reject();
 }
 
-TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBindingForDwio) {
-  auto request = validRequest();
+void addRetainedIcebergInput(proto::TaskRequest& request) {
   auto* input = request.add_splits();
   *input = resource::test::fixture::qualified();
   // Java ObjectLocation.forRoot and ExactSourceReadContract.attachIceberg golden.
@@ -859,6 +858,14 @@ TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBin
   settings->set_path_style_access(true);
   settings->set_access_key("fixture");
   settings->set_secret_key("fixture-secret");
+}
+
+TEST(ParseTaskConfigTest, RetainedIcebergS3ReadPreservesTheTableMemberAndTaskBindingForDwio) {
+  auto request = validRequest();
+  addRetainedIcebergInput(request);
+  auto* input = request.mutable_splits(0);
+  auto* binding = request.mutable_worker_local_storage_bindings(0);
+  auto* settings = binding->mutable_s3();
 
   const auto config = parseTaskConfig(serializeRaw(request));
   ASSERT_EQ(config.splits.size(), 1U);
@@ -2451,6 +2458,27 @@ TEST(ParseTaskConfigTest, AcceptsOnlyRelationalWorkUnitTabularExports) {
   ASSERT_EQ(vector_output.dependencies_size(), 3);
   EXPECT_EQ(vector_output.dependencies(0).version(), "123");
   EXPECT_EQ(vector_output.dependencies(1).version(), "456");
+
+  // PostgreSQL issues the first leased page at attempt zero with positive owner and task fences.
+  auto initial = vector;
+  initial.clear_splits();
+  addRetainedIcebergInput(initial);
+  initial.mutable_attempt()->set_attempt_id(0);
+  auto* retained = initial.mutable_operator_bindings(0)->mutable_output_artifact();
+  retained->set_source_id(initial.splits(0).source_id());
+  retained->set_source_snapshot(initial.splits(0).source_snapshot());
+  retained->mutable_dependencies(0)->set_id(retained->source_id());
+  retained->mutable_dependencies(0)->set_version(retained->source_snapshot());
+  retained->mutable_dependencies(1)->set_id("lake.db.secondary");
+  signDependencySet(retained);
+  EXPECT_THROW(parseTaskConfig(serializeRaw(initial)), std::runtime_error);
+  initial.mutable_resource_grant()->set_object_store_read_bytes(resource::test::fixture::kSize);
+  const auto first = parseTaskConfig(serializeRaw(initial));
+  ASSERT_EQ(first.splits.size(), 1U);
+  EXPECT_TRUE(first.splits.front().exact_source);
+  EXPECT_EQ(first.attempt_id, 0);
+  initial.mutable_attempt()->clear_fencing_token();
+  EXPECT_THROW(parseTaskConfig(serializeRaw(initial)), std::runtime_error);
 
   auto physical_locator = request;
   *physical_locator.mutable_operator_bindings(0)->mutable_output_artifact()->mutable_row_locator() =

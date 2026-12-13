@@ -478,6 +478,35 @@ final class IndependentLocalProcesses implements AutoCloseable {
         startMaintenanceOnly();
     }
 
+    Path startMixedMaterializationProbe(Map<String, String> snapshots) throws Exception {
+        var initial = acceptedWorkers.get(workerId(1)).request();
+        byte[] inventory = CapabilityInventoryCodec.decode(initial.capabilityInventory()).toByteArray();
+        stopWorkers();
+        stopCoordinator();
+        coordinator = null;
+        artifactRoot = "s3://fixture-bucket/warehouse/dataset-artifacts";
+        Path directory = enableCoordinatorQualification(
+                org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.class,
+                "pangrova.test.materialized-qualification", "mixed-materialized");
+        Files.write(directory.resolve("registered-worker.pb"), inventory);
+        org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain.write(
+                directory.resolve("preflight.json"), Map.of("roles", artifacts.manifestSha256(),
+                        "native", artifacts.nativeSha256(), "snapshots", snapshots,
+                        "worker", initial.workerId(), "inventory", LocalRuntimeArtifacts.hash(
+                                directory.resolve("registered-worker.pb"))));
+        startQueryControlPlane();
+        startSecondWorker();
+        for (var worker : acceptedWorkers.values()) {
+            var actual = CapabilityInventoryCodec.decode(worker.request().capabilityInventory()).toByteArray();
+            if (!java.util.Arrays.equals(inventory, actual)) throw new IllegalStateException("Worker inventory changed");
+        }
+        return directory;
+    }
+
+    void requireCoordinatorAlive() {
+        requireAlive(coordinator);
+    }
+
     void restartWithPhysicalVectorAcceptance(String source, String cohort, String manifest, String plan,
             List<Long> verified) throws Exception {
         var registration = acceptedWorkers.get(workerId(2)).request();
@@ -1125,6 +1154,8 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 tls.root(), shuffleMode, remoteShuffle == null ? advertisedAddress.getHostAddress() : "localhost",
                 coordinatorJdbcUrl(), security.hostLdapUrl(), indexing,
                 artifactRoot == null ? workspace.resolve("indexes") : artifactRoot)
+                + (artifactRoot != null && artifactRoot.startsWith("s3://")
+                        ? "coordinator.training-dataset.source-read.max-bytes-per-task: 67108864\n" : "")
                 + (ordinaryReceiptPort != 0 && Files.isRegularFile(ordinaryRoster())
                         ? "coordinator.task.file-custody.peer-roster: " + ordinaryRoster() + "\n" : "")
                 + (remoteShuffle == null ? "" : "coordinator.shuffle.endpoints: " + remoteShuffle.endpoint() + "\n");

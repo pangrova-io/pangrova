@@ -267,6 +267,7 @@ public final class NativeDatasetReadPlanCodec {
         }
     }
 
+    // Generation leases start at attempt zero. Control epochs and fencing tokens start at one.
     /** Exact terminal retained export, separate from the ordinary READ and intermediate compute cohorts. */
     public static PhysicalProjection terminalExportProjection(TaskRequest request) {
         var attempt = request.getAttempt();
@@ -274,7 +275,7 @@ public final class NativeDatasetReadPlanCodec {
         if (request.getTaskKind() != TaskKind.TASK_KIND_BACKGROUND_EXPORT || !request.hasAttempt()
                 || !attempt.hasExecutionOwner() || owner.getOwnerId().isBlank()
                 || owner.getOwnerIncarnation().isBlank() || owner.getFencingToken() <= 0
-                || attempt.getControlEpoch() <= 0 || attempt.getAttemptId() <= 0 || attempt.getFencingToken() <= 0
+                || attempt.getControlEpoch() <= 0 || attempt.getAttemptId() < 0 || attempt.getFencingToken() <= 0
                 || request.getDeadlineEpochMs() <= 0 || request.getResourceGrant().getObjectStoreReadBytes() <= 0
                 || request.getResourceGrant().getNativeMemoryBytes() <= 0
                 || request.getExecutionOptions().getDirectResultOutput()) {
@@ -296,7 +297,7 @@ public final class NativeDatasetReadPlanCodec {
         if (request.getTaskKind() != TaskKind.TASK_KIND_SHUFFLE_WRITE || !request.hasAttempt()
                 || !attempt.hasExecutionOwner() || owner.getOwnerId().isBlank()
                 || owner.getOwnerIncarnation().isBlank() || owner.getFencingToken() <= 0
-                || attempt.getControlEpoch() <= 0 || attempt.getAttemptId() <= 0 || attempt.getFencingToken() <= 0
+                || attempt.getControlEpoch() <= 0 || attempt.getAttemptId() < 0 || attempt.getFencingToken() <= 0
                 || request.getDeadlineEpochMs() <= 0 || request.getResourceGrant().getObjectStoreReadBytes() <= 0
                 || request.getResourceGrant().getNativeMemoryBytes() <= 0
                 || request.getResourceGrant().getObjectStoreWriteBytes() != 0

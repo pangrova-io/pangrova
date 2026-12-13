@@ -46,25 +46,29 @@ Flight checkpoint recovery work end to end.
 A materialized Dataset has an order only for the rows of its published export.
 The durable export must match the complete enrolled source-version map, every
 confirmed retention owner, the protected dispatch, and the exact output schema.
-Range reads resume within the immutable output objects; they do not concatenate
-the physical rows of the input tables. This storage contract does **not** open
-public multi-source `MATERIALIZED` creation or read leases. Those routes still
-require independent Native Worker and Flight qualification.
+Range reads resume within the immutable output objects. The Coordinator
+rechecks every retained input and its current authorization before binding
+the protected export, at scheduler restart and during publication recovery.
 
-The internal materialized qualification entry now enrolls a canonical vector of
-two to sixteen inputs through the ordinary serving catalog and the existing
-selected-snapshot MATERIALIZATION_INPUT SPI. The immutable MATERIALIZED
-definition with multiple members is private; public syntax, description,
-publication and range admission remain unqualified. Each source's current
-authorization, exact declaration and connector-retention owner is checked
-before the ordinary Native export is bound to its generic generation job.
-Restarted scheduler validation and publication reconciliation recheck every
-confirmed member, not just the canonical primary input. This is the same
-generation lifecycle used for a single-source export, not a second scheduler.
-The current ordinary connector capability limits still apply: a direct-read
-Lance declaration or a specialized Paimon snapshot metadata path does not
-authorize materialization. Actual independent Native completion and ordered
-Flight serving must qualify separately before these public gates can move.
+For a materialized vector of two to sixteen sources, the connector must
+authorize the selected snapshot for `MATERIALIZATION_INPUT`. An ordinary
+managed Lance table on versioned S3 can declare this use only for the exact
+historical table, manifest membership and storage revision scope. An empty
+table definition, unscoped membership, realtime table, managed Blob table
+or OSS selection cannot supply this declaration. A single-source export
+cannot dispatch a retained partition because only the vector scheduler
+prepares the original source receipts. The Paimon path checks its retained
+publication and enumerates the accepted files under their original owner.
+
+Private qualification and public service have separate admission rules.
+Public materialization requires an exact S3 destination, an independently
+[signed deployment](../configuration/coordinator.md#signed-dataset-deployment)
+for terminal export, intermediate compute and public range reads for the
+same format set, and a live Worker matching each role. A plan with local
+compute reads also requires a positive
+`coordinator.training-dataset.source-read.max-bytes-per-task`. The
+Coordinator checks the release, destination and compute budget before
+acquiring durable source holds. Worker selection is checked at dispatch. A private publication cannot be reopened through the ordinary API.
 
 The completed candidate's ordered output can now enter the same Native
 materialized range reader through an internal, process-selected admission

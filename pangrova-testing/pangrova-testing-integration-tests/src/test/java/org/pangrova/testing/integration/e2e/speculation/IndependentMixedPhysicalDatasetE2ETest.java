@@ -3,11 +3,16 @@ package org.pangrova.testing.integration.e2e.speculation;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.client.enums.ResultProtocol;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.json.JsonMapperFactory;
 import org.pangrova.coordinator.feature.DatasetPhysicalSplitPlan;
 import org.pangrova.filesystem.s3.object.S3ObjectStoreAccessorProvider;
+import org.pangrova.generation.api.identity.GenerationJobKey;
 import org.pangrova.persistence.catalog.postgresql.catalog.PostgresCatalogDeploymentRepository;
 import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.TaskReport;
+import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.server.coordinator.bootstrap.MaterializedDatasetQualificationMain;
 import org.pangrova.testing.integration.catalog.IcebergJdbcPublicationIntegrationTest;
 import org.pangrova.testing.integration.catalog.PaimonIssuedWorkerIntegrationTest;
 import org.pangrova.testing.testkit.ContainerTestBase;
@@ -66,7 +71,16 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"));
     }
 
+    @Test
+    void threeFormatMaterializationRetainsTheOriginalSelections() throws Exception {
+        qualify(Map.of("lake", "paimon", "ice_archive", "iceberg"), true);
+    }
+
     private void qualify(Map<String, String> wholeCatalogs) throws Exception {
+        qualify(wholeCatalogs, false);
+    }
+
+    private void qualify(Map<String, String> wholeCatalogs, boolean materialized) throws Exception {
         var expected = new ArrayList<>(LANCE_ROWS);
         wholeCatalogs.forEach((name, format) -> expected.add(7L));
         var firstTarget = new AtomicReference<URI>();
@@ -90,7 +104,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
             try {
                 wholeCatalogs.keySet().forEach(name -> processes.allowCatalog(name, "db"));
                 processes.allowCatalog("lance_physical", "default");
-                processes.enablePhysicalDatasetQualification();
+                if (!materialized) processes.enablePhysicalDatasetQualification();
                 var observeReads = new java.util.concurrent.atomic.AtomicBoolean();
                 processes.reports().mapWorkerHttpPorts(worker -> {
                     if (!observeReads.get()) return worker.httpPort();
@@ -112,6 +126,10 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 snapshots.put(PARTITION_SOURCE, Long.toString(publishLanceSource(processes, db, endpoint)));
                 observeReads.set(true);
                 processes.restartWorker("local-worker-1");
+                if (materialized) {
+                    verifyMaterialization(processes, snapshots, expected, relays);
+                    return;
+                }
                 publishDataset(processes, snapshots);
                 var api = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 String manifest = assertMetadata(api, snapshots);
@@ -162,6 +180,86 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 throw failure;
             }
         }
+    }
+
+    private static void verifyMaterialization(IndependentLocalProcesses processes, Map<String, String> snapshots,
+            List<Long> expected, List<ProcessWorkerHttpRelay> relays) throws Exception {
+        var directory = processes.startMixedMaterializationProbe(snapshots);
+        MaterializedDatasetQualificationMain.write(directory.resolve("mixed.json"),
+                new MaterializedDatasetQualificationMain.MixedInput(processes.authenticatedFixtureActor(),
+                        ProcessSecurityAuthority.TENANT, snapshots));
+        org.awaitility.Awaitility.await("private mixed export").atMost(MaterializedDatasetQualificationMain.TIMEOUT)
+                .until(() -> {
+                    processes.requireCoordinatorAlive();
+                    return java.nio.file.Files.isRegularFile(directory.resolve("full.json"));
+                });
+        var publication = JsonMapperFactory.shared().readValue(directory.resolve("published.json").toFile(),
+                MaterializedDatasetQualificationMain.MixedPublication.class);
+        var full = IndependentMaterializedDatasetE2ETest.consume(processes, directory, "full", true);
+        assertThat(full.rows()).containsExactlyInAnyOrderElementsOf(expected);
+        assertThat(full.manifest()).isEqualTo(publication.manifest());
+        var range = IndependentMaterializedDatasetE2ETest.consume(processes, directory, "range", true);
+        assertThat(range.manifest()).isEqualTo(full.manifest());
+        assertThat(range.rows()).containsExactlyElementsOf(full.rows().subList(1, expected.size() - 1));
+        String execution = new GenerationJobKey(ProcessSecurityAuthority.TENANT, publication.job()).executionId();
+        var reports = completedAttempts(processes.metadataDataSource(), publication.job(), execution);
+        var observed = new java.util.TreeMap<String, String>();
+        for (var relay : relays) {
+            for (var transfer : relay.transfers()) {
+                if (!transfer.isTaskSubmission()) continue;
+                var task = transfer.submittedTask().taskRequest();
+                if (!task.getAttempt().getQueryOrJobId().equals(execution)) continue;
+                var submitted = task.getAttempt();
+                assertThat(reports.remove(submitted.getTaskId())).isEqualTo(submitted);
+                assertThat(transfer.response().get().statusCode()).isEqualTo(200);
+                for (var split : task.getSplitsList()) {
+                    assertThat(snapshots).containsEntry(split.getSourceId(), split.getSourceSnapshot());
+                    if (PARTITION_SOURCE.equals(split.getSourceId())) {
+                        assertThat(split.getFileDetail().getScanPartition().hasExactReadReceipts()).isTrue();
+                    } else {
+                        assertThat(split.hasExactSourceRevision()).isTrue();
+                    }
+                    observed.put(split.getSourceId(), split.getSourceSnapshot());
+                }
+                org.slf4j.LoggerFactory.getLogger(IndependentMixedPhysicalDatasetE2ETest.class)
+                        .info("Private mixed export job={} generation={} task={} splits={} manifest={} rows={}",
+                                publication.job(), publication.generation(), task.getTaskKind(), task.getSplitsCount(),
+                                full.manifest(), full.rows());
+            }
+        }
+        assertThat(observed).isEqualTo(snapshots);
+        assertThat(reports).isEmpty();
+    }
+
+    private static Map<String, org.pangrova.protocol.v2.TaskAttemptId> completedAttempts(
+            DataSource db, String job, String execution) throws Exception {
+        var attempts = new HashMap<String, org.pangrova.protocol.v2.TaskAttemptId>();
+        try (var connection = db.getConnection(); var query = connection.prepareStatement("""
+                SELECT report_bytes, report_sha256, stage_id, partition_id, attempt_id, state
+                FROM artifact_build_pages WHERE tenant_id=? AND job_id=? ORDER BY stage_id, partition_id
+                """)) {
+            query.setString(1, ProcessSecurityAuthority.TENANT);
+            query.setString(2, job);
+            try (var rows = query.executeQuery()) {
+                while (rows.next()) {
+                    assertThat(rows.getString("state")).isEqualTo("SUCCEEDED");
+                    assertThat(rows.getInt("attempt_id")).isZero();
+                    byte[] bytes = rows.getBytes("report_bytes");
+                    assertThat(Sha256Digests.sha256Hex(bytes)).isEqualTo(rows.getString("report_sha256"));
+                    var report = TaskReport.parseFrom(bytes);
+                    assertThat(report.getReportOrigin()).isEqualTo(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE);
+                    var attempt = report.getAttempt();
+                    assertThat(attempt.getQueryOrJobId()).isEqualTo(execution);
+                    assertThat(attempt.getStageId()).isEqualTo(rows.getInt("stage_id"));
+                    assertThat(attempt.getPartitionId()).isEqualTo(rows.getInt("partition_id"));
+                    assertThat(attempt.getAttemptId()).isZero();
+                    assertThat(attempt.getFencingToken()).isPositive();
+                    assertThat(attempts.put(attempt.getTaskId(), attempt)).isNull();
+                }
+            }
+        }
+        assertThat(attempts).isNotEmpty();
+        return attempts;
     }
 
     private static void assertObservationState(DataSource db, Set<String> sources) throws Exception {
