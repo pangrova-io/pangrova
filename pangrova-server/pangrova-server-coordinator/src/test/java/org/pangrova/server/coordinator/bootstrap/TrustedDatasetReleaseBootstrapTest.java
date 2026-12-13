@@ -18,6 +18,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Positive fixture for the independent proof objects and the actual immutable startup composition. */
 class TrustedDatasetReleaseBootstrapTest {
@@ -60,6 +61,49 @@ class TrustedDatasetReleaseBootstrapTest {
         assertThat(new CoordinatorQueryReleasePolicies(Optional.empty(), Optional.empty(), Optional.of(role))
                 .retainedRealtimeHistory()).containsSame(role);
         assertThat(CoordinatorQueryReleasePolicies.unavailable().retainedRealtimeHistory()).isEmpty();
+    }
+
+    @Test
+    void cliRequiresAnIndependentTrustAnchorAndExactInstalledArtifacts(@TempDir Path root) throws Exception {
+        var release = new TrustedReleaseEvidence.Release("d".repeat(40), "dataset-fixture",
+                "osx-aarch64", "7", "1");
+        var fixture = new EvidenceFixture(root, release);
+        var verified = fixture.verify(TrustedReleaseRole.DATASET_PHYSICAL_VECTOR, Set.of("ICEBERG:LANCE"));
+        var accepted = verified.acceptance();
+        var key = Files.write(root.resolve("key.der"), fixture.keys.getPublic().getEncoded());
+        var signer = Signature.getInstance("Ed25519");
+        signer.initSign(fixture.keys.getPrivate());
+        signer.update(accepted.canonicalPayload());
+        var proof = Map.of("acceptance", accepted, "signature", java.util.Base64.getEncoder().encodeToString(
+                signer.sign()), "report", root.resolve(accepted.role().name()).toString());
+        var mapper = org.pangrova.common.json.JsonMapperFactory.create();
+        var deployment = mapper.createObjectNode().put("version", 1)
+                .put("workerArtifact", fixture.worker.toString()).put("nativeLibrary", fixture.nativeArtifact.toString())
+                .put("registeredWorkerInventory", fixture.inventory.toString());
+        deployment.set("release", mapper.valueToTree(release));
+        var proofs = deployment.putArray("proofs");
+        proofs.add(mapper.<com.fasterxml.jackson.databind.JsonNode>valueToTree(proof));
+        var manifest = Files.write(root.resolve("release.json"), mapper.writeValueAsBytes(deployment));
+        assertThat(DatasetReleaseDeployment.load(new String[0]).physicalVector()).isEmpty();
+        assertThatThrownBy(() -> DatasetReleaseDeployment.load(new String[]{"--dataset-release", manifest.toString()}))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> DatasetReleaseDeployment.load(new String[]{"--dataset-trust-key", key.toString(),
+                "--dataset-trust-key", key.toString(), "--dataset-release", manifest.toString()}))
+                .isInstanceOf(IllegalArgumentException.class);
+        var roles = DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator);
+        assertThat(roles.physicalVector().orElseThrow().acceptance()).isEqualTo(accepted);
+        assertThat(roles.publicMaterialized()).isEmpty();
+        assertThat(roles.policy(Optional.empty())).isPresent();
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, manifest, fixture.worker))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        var other = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        var wrongKey = Files.write(root.resolve("wrong.der"), other.getPublic().getEncoded());
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(wrongKey, manifest, fixture.coordinator))
+                .isInstanceOf(java.security.GeneralSecurityException.class);
+        proofs.add(mapper.<com.fasterxml.jackson.databind.JsonNode>valueToTree(proof));
+        Files.write(manifest, mapper.writeValueAsBytes(deployment));
+        assertThatThrownBy(() -> DatasetReleaseDeployment.verify(key, manifest, fixture.coordinator))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     private static final class EvidenceFixture {

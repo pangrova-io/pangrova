@@ -13,7 +13,7 @@ import java.util.Set;
 
 /**
  * Release-owned explicit approval, never inferred from a caller request or the private qualification flag.
- * The current bootstrap supplies unavailable until a real same-release Native cohort is qualified.
+ * The bootstrap requires independent evidence for each same-release Native cohort.
  */
 @Internal
 public final class DatasetPhysicalServingPolicy {

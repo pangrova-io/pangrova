@@ -115,10 +115,19 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
                 processes.startSecondWorker();
                 var reopened = new IndependentDatasetSnapshotE2ETest.Api(processes);
                 // The original process is absent during replay and all remaining pages.
-                processes.stopAndRestartFirstWorker(() -> resume(processes, reopened, manifest, snapshots,
-                        connector, allocated, first, original, relays));
+                var verified = new ArrayList<Long>();
+                processes.stopAndRestartFirstWorker(() -> verified.addAll(resume(processes, reopened, manifest,
+                        snapshots, connector, allocated, first, original, relays)));
                 assertThat(assertMetadata(reopened, snapshots)).isEqualTo(manifest);
                 assertSealed(db, manifest, allocated);
+                String source = System.getProperty("pangrova.e2e.dataset.test-source");
+                if (source != null) {
+                    String plan = allocated.get(0).planSha256();
+                    processes.restartWithPhysicalVectorAcceptance(source, connector, manifest, plan, verified);
+                    PhysicalVectorAcceptance.verify(processes, manifest, plan, allocated.stream()
+                            .map(DatasetPhysicalSplitPlan.Checkpoint::token).toList(), EXPECTED);
+                    assertSealed(db, manifest, allocated);
+                }
                 assertThat(processes.reports().forwardingFailures()).isEmpty();
             } catch (Exception | Error failure) {
                 failure.addSuppressed(new IllegalStateException("Mixed physical Dataset diagnostics at "
@@ -279,7 +288,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         return result.get(0);
     }
 
-    private static void resume(IndependentLocalProcesses processes, IndependentDatasetSnapshotE2ETest.Api api,
+    private static List<Long> resume(IndependentLocalProcesses processes, IndependentDatasetSnapshotE2ETest.Api api,
             String manifest, Map<String, String> snapshots, String connector,
             List<DatasetPhysicalSplitPlan.Checkpoint> allocated, IndependentPhysicalDatasetE2ETest.ObservedPage first,
             DataSplit original, List<ProcessWorkerHttpRelay> relays) throws Exception {
@@ -308,6 +317,7 @@ class IndependentMixedPhysicalDatasetE2ETest extends ContainerTestBase {
         assertThat(sourceRows.keySet()).isEqualTo(Set.of(connector, "lance"));
         assertThat(sourceRows.get(connector)).containsExactly(7L);
         assertThat(sourceRows.get("lance")).containsExactlyInAnyOrder(101L, 102L, 103L, 104L, 105L);
+        return List.copyOf(values);
     }
 
     private static void assertSealed(DataSource db, String manifest, List<DatasetPhysicalSplitPlan.Checkpoint> members)

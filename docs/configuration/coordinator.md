@@ -48,6 +48,51 @@ The service uses the existing durable query acceptance and retirement journal.
 If these prerequisites are not met, no SQL session lifecycle endpoint is
 installed; legacy request-scoped settings remain available.
 
+## Signed Dataset deployment
+
+To serve physical pages for a qualified S3 snapshot with multiple sources,
+the deployment owner supplies two separate arguments to the installed
+Coordinator process. Leave both out to start without Dataset release grants.
+
+```text
+--dataset-trust-key /etc/pangrova/acceptance.der --dataset-release /etc/pangrova/datasets.json
+```
+
+The first file is the independently provisioned Ed25519 public key in X.509
+SubjectPublicKeyInfo DER format. Keep the key under operator control, separate
+from the acceptance report. Use absolute paths. Neither SQL nor ordinary
+configuration can choose a key. The key and deployment files are each limited
+to 128 KiB.
+
+The second file is an operator-provisioned JSON object. Use the following
+fields and preserve the exact values from the installation and acceptance.
+
+| Field | Value |
+|---|---|
+| `version` | Integer `1` |
+| `release` | Object with strings `sourceCommit`, `releaseTag`, `classifier`, `ciRunId` and `ciRunAttempt` |
+| `workerArtifact` | Absolute path to the installed Worker role JAR |
+| `nativeLibrary` | Absolute path to the installed JNI library |
+| `registeredWorkerInventory` | Absolute path to the serialized capability inventory observed at Worker registration |
+| `proofs` | One entry per accepted role, with `acceptance`, `signature` and `report` |
+
+Each proof includes the absolute path to its independent report and the
+Base64 detached Ed25519 signature of `TrustedReleaseEvidence.Acceptance.canonicalPayload()`.
+The acceptance object contains `role`, `release`, `artifacts`, `acceptanceName`,
+`acceptanceSha256` and `cohorts`. Supply SHA-256 hex digests in `artifacts` for
+`coordinatorSha256`, `workerSha256`, `nativeSha256` and `inventorySha256`.
+The Coordinator hashes its own running JAR and verifies the other installed
+files and report before opening services. Missing, duplicate, mismatched or
+invalid grants fail startup.
+
+`DATASET_PHYSICAL_VECTOR` applies to exact source sets such as `ICEBERG:LANCE`
+or `LANCE:PAIMON`. Write format names in sorted order separated by a colon.
+The published version must still have retained sources, a matching live Worker
+and current read authorization. Terminal export, compute export and public
+materialized reads require separate `DATASET_TERMINAL_EXPORT`,
+`DATASET_COMPUTE_EXPORT` and `DATASET_PUBLIC_MATERIALIZED` evidence.
+A physical grant never permits an unqualified export.
+
 ## Qualified Paimon compaction
 
 The distributed Paimon COMPACT deployment is opt-in through the Coordinator role

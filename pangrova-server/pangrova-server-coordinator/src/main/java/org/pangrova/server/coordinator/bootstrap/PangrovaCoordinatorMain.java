@@ -52,7 +52,9 @@ public final class PangrovaCoordinatorMain {
             CoordinatorBootstrapConfig config = buildBootstrapConfig(pangrovaConfig);
             validateProductionInternalAuth(config);
             logSecurityPosture(pangrovaConfig);
-            CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config);
+            var datasets = DatasetReleaseDeployment.load(args);
+            CoordinatorBootstrap bootstrap = configuredBootstrap(pangrovaConfig, config, java.util.Optional.empty(),
+                    java.util.Optional.empty(), java.util.Optional.empty(), datasets);
             Runtime.getRuntime().addShutdownHook(new Thread(bootstrap::shutdown, "coordinator-shutdown"));
             bootstrap.start();
             LOG.info("event=coordinator_process_started coordinatorId={}", config.coordinatorId());

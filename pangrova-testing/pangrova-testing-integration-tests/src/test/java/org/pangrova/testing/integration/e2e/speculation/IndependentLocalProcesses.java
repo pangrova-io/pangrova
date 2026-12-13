@@ -88,6 +88,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private boolean tlsClosed;
     private MetadataStatementCounter statementCounter;
     private boolean physicalDatasetQualification;
+    private List<String> datasetReleaseArguments = List.of();
     private int ordinaryReceiptPort;
     private CoordinatorQualification coordinatorQualification;
     private String artifactRoot;
@@ -475,6 +476,16 @@ final class IndependentLocalProcesses implements AutoCloseable {
         stopWorkers();
         stopCoordinator();
         startMaintenanceOnly();
+    }
+
+    void restartWithPhysicalVectorAcceptance(String source, String connector, String manifest, String plan,
+            List<Long> verified) throws Exception {
+        var registration = acceptedWorkers.get(workerId(2)).request();
+        var inventory = CapabilityInventoryCodec.decode(registration.capabilityInventory()).toByteArray();
+        datasetReleaseArguments = PhysicalVectorAcceptance.arguments(workspace, artifacts, source, connector,
+                manifest, plan, verified, inventory);
+        physicalDatasetQualification = false;
+        restartQueryCoordinator();
     }
 
     void restartQueryCoordinator() throws Exception {
@@ -1024,6 +1035,7 @@ final class IndependentLocalProcesses implements AutoCloseable {
                 "--add-opens=java.base/java.util.concurrent=ALL-UNNAMED",
                 "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", classpath, mainClass, "--config", config.toString()));
+        if ("coordinator".equals(name)) command.addAll(datasetReleaseArguments);
         ProcessBuilder builder = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(log.toFile());
         if (stageStorage != null) stageStorage.configureEnvironment(builder.environment());
         Path nativeOssTrust = originalOssBlobTrustCa != null ? originalOssBlobTrustCa : ossQualificationCa;

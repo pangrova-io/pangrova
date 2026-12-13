@@ -279,7 +279,14 @@ record LocalRuntimeArtifacts(String coordinatorClasspath, String workerClasspath
         return matches.get(0);
     }
 
-    private static String hash(Path file) throws Exception {
+    static String classifier() { return Platform.current().classifier(); }
+
+    Path roleArtifact(String role) throws Exception {
+        var lib = manifestPath.getParent().resolve("lib");
+        return unique(jarInventory(lib), "pangrova-server-" + role + "-", ".jar");
+    }
+
+    static String hash(Path file) throws Exception {
         try (InputStream input = Files.newInputStream(file)) {
             return HexFormat.of().formatHex(digest(input));
         }
