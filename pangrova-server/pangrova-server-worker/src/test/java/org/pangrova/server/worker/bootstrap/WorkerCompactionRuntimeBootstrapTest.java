@@ -160,8 +160,7 @@ class WorkerCompactionRuntimeBootstrapTest {
                 Set.of(org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT));
         var release = new TrustedLanceFinalizationWorkerRelease(signed);
         var deployment = new LanceFinalizationReleaseDeployment.Accepted(release, "a".repeat(64))
-                .bindInstalledCatalog(
-                        (catalog, tenant) -> { throw new AssertionError("No authority lookup before startup"); }, 1);
+                .bindInstalledCatalog(1);
         var roles = new PangrovaWorkerMain.QualifiedLanceCatalogRoles(Optional.empty(), Optional.empty(),
                 Optional.of(deployment));
         var config = PangrovaConfiguration.fromYaml(Map.of(

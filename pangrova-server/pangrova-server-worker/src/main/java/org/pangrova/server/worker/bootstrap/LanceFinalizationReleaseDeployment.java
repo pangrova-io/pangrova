@@ -38,14 +38,11 @@ final class LanceFinalizationReleaseDeployment {
     }
 
     record Accepted(TrustedLanceFinalizationWorkerRelease role, String coordinatorLeafSha256) {
-        /** Compose the installed Worker catalog with the same admitted authority for both source and Native checks. */
-        LanceFinalizationWorkerRole bindInstalledCatalog(
-                java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration,
-                        String, org.pangrova.connector.api.metadata.ManagedSourceCatalog> authority,
-                int maxConcurrent) {
-            return new LanceFinalizationWorkerRole(role, authority, (channel, catalogs, accessors) -> {
+        /** Composes the installed local provider with the original Coordinator's durable task authority. */
+        LanceFinalizationWorkerRole bindInstalledCatalog(int maxConcurrent) {
+            return new LanceFinalizationWorkerRole(role, (channel, catalogs, accessors) -> {
                 var local = org.pangrova.worker.catalog.LanceFinalizationTaskClient.catalogOriginal(channel,
-                        catalogs.lanceFinalizationLocalCatalog(authority, accessors));
+                        catalogs.lanceFinalizationLocalCatalog(accessors));
                 return (certificate, command) -> {
                     LanceCoordinatorLeaf.require(certificate, coordinatorLeafSha256);
                     role.qualification().requireRole(command.role());
@@ -54,15 +51,5 @@ final class LanceFinalizationReleaseDeployment {
             }, maxConcurrent);
         }
 
-        LanceFinalizationWorkerRole bind(
-                java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration,
-                        String, org.pangrova.connector.api.metadata.ManagedSourceCatalog> authority,
-                org.pangrova.worker.catalog.LanceFinalizationTaskClient.LocalResolver local, int maxConcurrent) {
-            return new LanceFinalizationWorkerRole(role, authority, (certificate, command) -> {
-                LanceCoordinatorLeaf.require(certificate, coordinatorLeafSha256);
-                role.qualification().requireRole(command.role());
-                return local.resolve(certificate, command);
-            }, maxConcurrent);
-        }
     }
 }

@@ -2,7 +2,6 @@ package org.pangrova.worker.catalog;
 
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.connector.api.compaction.CompactionPlan;
-import org.pangrova.connector.api.metadata.SourceSnapshot;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessor;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
@@ -94,18 +93,17 @@ public final class LanceFinalizationTaskClient {
                 ? Optional.empty() : Optional.of(reply.stage().reopen(original)));
     }
 
-    /** Reopens the exact source and storage scope through the installed local catalog, not incoming JSON. */
+    /** Resolves the exact local storage scope for the authenticated original source. */
     @FunctionalInterface
     public interface LocalCatalog {
         OriginalSource open(X509Certificate coordinator, LanceFinalizationPlanContext.Expected expected)
                 throws IOException;
     }
 
-    /** Exact Worker catalog source and its locally admitted, version-aware provider accessor. */
-    public record OriginalSource(SourceSnapshot source, ObjectStoreAccessor accessor, ObjectLocation location,
+    /** Only the admitted local provider route; source authority remains with the Coordinator. */
+    public record OriginalSource(ObjectStoreAccessor accessor, ObjectLocation location,
             Runnable requireLiveRegistration) {
         public OriginalSource {
-            Objects.requireNonNull(source);
             Objects.requireNonNull(accessor);
             Objects.requireNonNull(location);
             Objects.requireNonNull(requireLiveRegistration);
@@ -119,7 +117,11 @@ public final class LanceFinalizationTaskClient {
         return (certificate, locator) -> {
             var expected = readOriginalContext(channel, locator);
             var source = local.open(certificate, expected);
-            expected.requireLocalSource(source.source());
+            if (!expected.source().exactRevisionScopeSha256().equals(source.location().revisionScopeSha256())
+                    || !source.accessor().supportsExactVersionReads()
+                    || source.accessor().storageType() != source.location().profile().type()) {
+                throw new IllegalArgumentException("Lance Worker provider differs from the exact accepted source");
+            }
             var current = source.requireLiveRegistration();
             current.run();
             CatalogLanceFinalizationOwner.Completion completion = locator.role() == Role.PRODUCER

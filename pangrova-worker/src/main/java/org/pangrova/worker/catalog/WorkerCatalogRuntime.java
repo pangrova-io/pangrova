@@ -574,13 +574,10 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
                 memory, arbitrator, workerId, tasks, resolver);
     }
 
-    /** Resolves the exact current local catalog and provider for an explicitly qualified finalization role. */
+    /** Resolves the Worker-local provider for the authenticated Coordinator's fixed source. */
     @Internal
     public LanceFinalizationTaskClient.LocalCatalog lanceFinalizationLocalCatalog(
-            java.util.function.BiFunction<org.pangrova.connector.api.metadata.SourceCatalogDeclaration, String,
-                    org.pangrova.connector.api.metadata.ManagedSourceCatalog> authorities,
             org.pangrova.worker.file.ObjectStoreAccessorFactory accessors) {
-        java.util.Objects.requireNonNull(authorities);
         java.util.Objects.requireNonNull(accessors);
         return (certificate, expected) -> {
             var request = expected.request();
@@ -599,24 +596,16 @@ public final class WorkerCatalogRuntime implements CatalogResourceResolver, Auto
             current.run();
             try (var lease = catalogs.acquirePrivateDeclaration(request.catalog(), request.tenant(), verify)) {
                 var exposed = lease.declaration();
-                var authority = authorities.apply(exposed.declaration(), request.tenant());
-                if (!(authority instanceof org.pangrova.protocol.catalog.LanceCompactionAuthority.Provider)) {
-                    throw new IllegalStateException("Original Lance Worker catalog authority is unavailable");
-                }
-                var state = authority.load(request.key()).orElseThrow(
-                        () -> new IllegalStateException("Original Lance Worker source is unavailable"));
-                var source = authority.snapshot(state);
-                expected.requireLocalSource(source);
+                var source = expected.source();
                 var storage = NativeStorageScopeResolver.create(request.catalog(), request.tenant(),
                         exposed.resolved());
-                var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.encode(
-                        source.reference(), request.catalog());
-                NativeStorageScopeResolver.requireLocation(storage, source.reference().datasetUri());
-                var location = WorkerStorageRevisionScope.sourceLocation(source.reference().datasetUri(),
+                NativeStorageScopeResolver.requireLocation(storage, source.datasetUri());
+                var accepted = org.pangrova.protocol.source.SourceSnapshotCodec.encode(source, request.catalog());
+                var location = WorkerStorageRevisionScope.sourceLocation(source.datasetUri(),
                         accepted.getExactRevisionScopeSha256(), storage);
                 var accessor = accessors.accessor(location.profile());
                 current.run();
-                return new LanceFinalizationTaskClient.OriginalSource(source, accessor, location, current);
+                return new LanceFinalizationTaskClient.OriginalSource(accessor, location, current);
             }
         };
     }
