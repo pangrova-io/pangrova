@@ -140,31 +140,21 @@ final class PaimonRetainedMowScan {
             Consumer<InternalRow> rows) throws IOException {
         var publication = accepted.accepted();
         owner.accept(publication);
+        Runnable checkpoint = () -> owner.accept(publication);
         var prepared = prepare(accepted, input, snapshot, bound, () -> {});
         for (var split : prepared.splits()) {
-            owner.accept(publication);
-            readRows(prepared.builder(), split, rows);
+            checkpoint.run();
+            readRows(prepared.builder(), split, checkpoint, rows);
         }
-        owner.accept(publication);
+        checkpoint.run();
     }
 
-    private static void readRows(ReadBuilder builder, DataSplit split, Consumer<InternalRow> rows) throws IOException {
+    private static void readRows(ReadBuilder builder, DataSplit split, Runnable checkpoint,
+            Consumer<InternalRow> rows) throws IOException {
         long physical = split.dataFiles().stream().mapToLong(DataFileMeta::rowCount).reduce(0L, Math::addExact);
-        long logical = 0;
+        long logical;
         try (var reader = builder.newRead().createReader(split)) {
-            for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
-                try {
-                    for (var row = batch.next(); row != null; row = batch.next()) {
-                        if (logical == physical || !row.getRowKind().isAdd()) {
-                            throw new IOException("Retained Paimon visible MOW rows differ from the physical bound");
-                        }
-                        rows.accept(row);
-                        logical++;
-                    }
-                } finally {
-                    batch.releaseBatch();
-                }
-            }
+            logical = PaimonRetainedLogicalRows.consume(reader, physical, checkpoint, rows);
         }
         var expected = split.mergedRowCount();
         if (expected.isPresent() && logical != expected.orElseThrow()) {

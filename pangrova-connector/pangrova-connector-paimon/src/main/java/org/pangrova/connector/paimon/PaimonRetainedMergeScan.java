@@ -92,9 +92,10 @@ final class PaimonRetainedMergeScan {
             Consumer<InternalRow> consumer) throws IOException {
         var publication = accepted.accepted();
         owner.accept(publication);
+        Runnable checkpoint = () -> owner.accept(publication);
         var verified = verify(accepted, input, snapshot, bound, () -> {});
         for (var entry : groups(verified, input, () -> {}).entrySet()) {
-            owner.accept(publication);
+            checkpoint.run();
             var files = entry.getValue().stream().map(Member::file).toList();
             int bucket = entry.getKey();
             var partition = BinaryRow.EMPTY_ROW;
@@ -103,31 +104,11 @@ final class PaimonRetainedMergeScan {
                     .withTotalBuckets(verified.table().coreOptions().bucket()).withBucketPath(path.parent().toString())
                     .withDataFiles(files).rawConvertible(false).isStreaming(false).build();
             long physical = files.stream().map(DataFileMeta::rowCount).reduce(0L, Math::addExact);
-            readLogicalRows(verified, split, physical, consumer);
-        }
-        owner.accept(publication);
-    }
-
-    private static void readLogicalRows(PaimonSnapshotCommitPolicy.FixedKeyVerified verified, DataSplit split,
-            long physical, Consumer<InternalRow> consumer) throws IOException {
-        long logical = 0;
-        try (var reader = verified.table().newReadBuilder().newRead().createReader(split)) {
-            for (var batch = reader.readBatch(); batch != null; batch = reader.readBatch()) {
-                try {
-                    for (var row = batch.next(); row != null; row = batch.next()) {
-                        // A bounded snapshot read includes the official visible add row kinds
-                        // INSERT and UPDATE_AFTER, never UPDATE_BEFORE or DELETE.
-                        if (logical == physical || !row.getRowKind().isAdd()) {
-                            throw new IOException("Retained Paimon logical group differs from its physical bound");
-                        }
-                        consumer.accept(row);
-                        logical++;
-                    }
-                } finally {
-                    batch.releaseBatch();
-                }
+            try (var reader = verified.table().newReadBuilder().newRead().createReader(split)) {
+                PaimonRetainedLogicalRows.consume(reader, physical, checkpoint, consumer);
             }
         }
+        checkpoint.run();
     }
 
     private static PaimonSnapshotCommitPolicy.FixedKeyVerified verify(PaimonAcceptedRequest accepted,
