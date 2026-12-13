@@ -13,6 +13,9 @@ if [[ "${1:-}" == --consumer ]]; then
 elif [[ "${1:-}" == --large-file ]]; then
     driver=file_consumer.py
     shift
+elif [[ "${1:-}" == --rgbd-retrieval ]]; then
+    driver=rgbd_retrieval.py
+    shift
 elif [[ "${1:-}" == --torch-rank-contract ]]; then
     driver=torch_rank_contract.py
     shift
@@ -27,6 +30,7 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
         "Large FILE gate: run.sh --large-file --version-receipt PATH --expected-sha256 HEX --max-bytes N" \
         "              --worker-origin HTTPS_ORIGIN --rss-limit-mib N --timeout-seconds N" \
         "              --deployment-evidence PATH --metrics NEW_PATH" \
+        "Isolated seeded sensor deployment: run.sh --rgbd-retrieval WORKER_ORIGINS_CSV" \
         "Local external PyTorch rank/restart gate: run.sh --torch-rank-contract" \
         "Credentials, TLS, fixture and offline PyTorch wheelhouse: see docs/getting-started/clients/python-acceptance.md."
     exit 0

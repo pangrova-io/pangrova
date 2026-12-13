@@ -630,6 +630,47 @@ writer and reader preserved every RGB pixel, millimeter depth sample, joint
 reading, action and original timestamp. The consumer stored the uint16 depth
 planes as INT32 and checked each reopened value against its source.
 
+For synchronized inertial and joint data, use
+`examples/python/rgbd_observations.py` with the same connection factory,
+FILE client, space and published manifest. The projection reads the media
+descriptor and the following columns together from each Arrow row.
+
+| Columns | Meaning |
+| --- | --- |
+| `frame_id`, `camera_id`, `label` | Unique nonnegative integer per frame in this version, camera name and sample label |
+| `action_code`, `joint_millirad` | Recorded action and joint position in milliradians |
+| `ax_mm_s2`, `ay_mm_s2`, `az_mm_s2` | Integer acceleration in millimeters per second squared |
+| `gx_mrad_s`, `gy_mrad_s`, `gz_mrad_s` | Integer angular velocity in milliradians per second |
+| `fx_mpx`, `fy_mpx`, `cx_mpx`, `cy_mpx` | Positive focal lengths and in-frame principal point in millipixels |
+
+Create an empty Lance table with `frame_id BIGINT, embedding VECTOR(4)`
+dedicated to this Dataset version. Use a unique frame ID across all cameras.
+The example below writes a single batch. Repeating an insert appends rows.
+
+```python
+from rgbd_observations import OBSERVATION_COLUMNS, insert_features, nearest_frames, observations
+from pangrova.dataset import DatasetRangeRequest
+
+table = ("lake_features", "training", "frames_v7")
+request = DatasetRangeRequest(manifest, 0, min(256, manifest.row_count), OBSERVATION_COLUMNS)
+features = {}
+with observations(connect, files, space, request) as samples:
+    for ordinal, sample in samples:
+        if sample.frame_id in features:
+            raise ValueError("duplicate frame ID")
+        features[sample.frame_id] = sample.center_feature()
+        del sample
+insert_features(client, table, features)
+query_id, matches = nearest_frames(client, table, next(iter(features.values())), 3)
+```
+
+This example requires a nonempty manifest. Each feature holds the red,
+green, blue and millimeter depth samples at the pixel containing the
+calibrated principal point. Exact L2 distance uses those four raw values
+without unit normalization. Results include the frame ID and distance.
+Use this deterministic representation to check data alignment and retrieval
+before choosing a task-specific embedding.
+
 For restartable jobs, the example's `consume_frame_range` accepts an immutable
 `DatasetRangeRequest`, its saved `DatasetRangeCheckpoint`, and a caller-owned
 transaction context manager. The transaction receives the previous and

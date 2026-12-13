@@ -960,9 +960,14 @@ final class IndependentLocalProcesses implements AutoCloseable {
     private void verifyInstalledClient(Path python, String program, String evidence, String... arguments) throws Exception {
         var script = TestProjectPaths.findProjectRoot().resolve("pangrova-client/pangrova-client-python/acceptance")
                 .resolve(program).toRealPath();
+        runInstalledClient(new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString()),
+                program, evidence, arguments);
+    }
+
+    private void runInstalledClient(ProcessBuilder builder, String program, String evidence, String... arguments)
+            throws Exception {
         Path log = privateFile("python-" + program, ".log");
-        var builder = new ProcessBuilder(python.toAbsolutePath().toString(), "-I", script.toString())
-                .redirectErrorStream(true).redirectOutput(log.toFile());
+        builder.redirectErrorStream(true).redirectOutput(log.toFile());
         builder.command().addAll(List.of(arguments));
         var env = builder.environment();
         env.keySet().removeIf(name -> name.startsWith("AWS_") || name.startsWith("OSS_")
@@ -1023,6 +1028,20 @@ final class IndependentLocalProcesses implements AutoCloseable {
         command.addAll(List.of("--result-tls-root-ca", tls.root().toString(),
                     "--result-tls-certificate-chain", clientIdentity.certificateChain().toString(),
                     "--result-tls-private-key", clientIdentity.privateKey().toString()));
+    }
+
+    void verifyRgbdObservations() throws Exception {
+        var workers = stageWorkers().stream().map(IndependentStagePilot.Worker::endpoint).toList();
+        String evidence = "RGB-D manifest=[a-f0-9]{64} digest=[a-f0-9]{64} frames=12 nearest=7 query=.+";
+        String python = System.getProperty("pangrova.e2e.dataset.python");
+        if (python != null) {
+            verifyInstalledClient(Path.of(python), "rgbd_retrieval.py", evidence, String.join(",", workers));
+            return;
+        }
+        var installer = TestProjectPaths.findProjectRoot()
+                .resolve("pangrova-client/pangrova-client-python/acceptance/run.sh").toRealPath();
+        runInstalledClient(new ProcessBuilder("bash", installer.toString(), "--rgbd-retrieval"),
+                "rgbd_retrieval.py", evidence, String.join(",", workers));
     }
 
     void verifyInstalledTaskProfile(Path python, String queryId, String expected) throws Exception {

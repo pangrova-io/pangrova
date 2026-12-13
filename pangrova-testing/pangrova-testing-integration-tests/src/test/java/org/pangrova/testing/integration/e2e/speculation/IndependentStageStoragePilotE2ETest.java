@@ -10,6 +10,7 @@ import org.pangrova.common.json.JsonMapperFactory;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.pangrova.worker.function.NativeFunctionConfig;
 import org.pangrova.client.http.enums.FileSpaceKind;
 import org.pangrova.client.http.file.FileLocation;
 import org.pangrova.client.http.file.FileSpace;
@@ -67,6 +68,24 @@ class IndependentStageStoragePilotE2ETest extends ContainerTestBase {
         var destination = new JdbcTableControlStore(db).find("lance_pilot", "default", "imported")
                 .orElseThrow();
         return new Deployment(stage.id(), destination.tableId());
+    }
+
+    @Test
+    void synchronizedRgbdObservationsReachLanceRetrieval(@org.junit.jupiter.api.io.TempDir
+            java.nio.file.Path directory) throws Exception {
+        try (var storage = new IndependentStageStorage();
+                var processes = IndependentLocalProcesses.indexed(NativeFunctionConfig.DEFAULT)) {
+            try {
+                processes.configureLocalMaterializedArtifactRoot();
+                deploy(storage, processes);
+                RgbdEpisodeFixture.publish(processes, directory);
+                processes.verifyRgbdObservations();
+            } catch (Exception | Error failure) {
+                failure.addSuppressed(new IllegalStateException(
+                        "RGB-D diagnostics retained at " + processes.retainDiagnostics()));
+                throw failure;
+            }
+        }
     }
 
     @Test
