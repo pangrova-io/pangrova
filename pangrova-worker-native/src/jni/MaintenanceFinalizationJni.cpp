@@ -6,6 +6,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -124,7 +125,9 @@ decltype(auto) invoke(JNIEnv* env, Operation body) {
   } catch (...) {
     if (!env->ExceptionCheck()) throwJniCallException(env, "Original Native Lance finalization JNI failed");
   }
-  return Result{};
+  if constexpr (!std::is_void_v<Result>) {
+    return Result{};
+  }
 }
 
 }  // namespace
