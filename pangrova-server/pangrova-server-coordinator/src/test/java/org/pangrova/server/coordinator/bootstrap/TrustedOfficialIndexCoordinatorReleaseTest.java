@@ -82,6 +82,26 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
                 .isInstanceOf(IllegalArgumentException.class).hasMessageContaining("exact S3 B-tree");
     }
 
+    @Test
+    void scalarSelectionOnlyAcceptsItsOwnSignedRegisteredReader(@TempDir Path root) throws Exception {
+        var reader = TestWorkerInfoBuilder.active("scalar-read", "worker-c", 8082, 9092);
+        var source = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
+                signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY")));
+        var role = new TrustedScalarIndexCoordinatorRelease.SelectedRead(source, (query, snapshot, predicate) ->
+                Optional.empty());
+        var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
+                reader.workerId(), reader.workerExecutionIdentity().toProto(), reader.capabilityInventory());
+        assertThat(role.matchesTarget(target, reader)).isTrue();
+        assertThat(role.matchesTarget(target, reader.withHealthState(
+                org.pangrova.scheduler.api.enums.HealthState.SUSPECT))).isFalse();
+        var producer = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
+                signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE")));
+        assertThatThrownBy(() -> new TrustedScalarIndexCoordinatorRelease.SelectedRead(producer,
+                (query, snapshot, predicate) -> Optional.empty())).isInstanceOf(IllegalArgumentException.class);
+    }
+
     private static TrustedReleaseEvidence.VerifiedRole signed(Path root, WorkerInfo worker,
             TrustedReleaseRole role, Set<String> cohorts) throws Exception {
         var release = new TrustedReleaseEvidence.Release("a".repeat(40), "index-fixture",

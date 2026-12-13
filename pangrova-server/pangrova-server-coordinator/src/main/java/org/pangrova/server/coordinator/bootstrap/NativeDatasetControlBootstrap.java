@@ -43,6 +43,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private final org.pangrova.security.api.secret.SecretResolver secrets;
     private boolean closed;
     private TrustedScalarIndexCoordinatorRelease scalarIndexRelease;
+    private TrustedScalarIndexCoordinatorRelease.SelectedRead scalarIndexReadRelease;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventPublisher realtimeEvents;
     private org.pangrova.coordinator.metadata.WorkerRealtimeEventInitializer realtimeInitializer;
     private final java.util.Map<StorageType, ExternalLanceRegistry.ReleaseAuthority> externalRegistrations =
@@ -218,6 +219,28 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Scalar index qualification requires both currently registered Workers");
         }
         scalarIndexRelease = release;
+    }
+
+    /** Preserves the original retained read resolver; only its enrolled process can supply the placement. */
+    synchronized void installScalarIndexSelectedRead(TrustedScalarIndexCoordinatorRelease.SelectedRead release,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
+        if (closed || scalarIndexReadRelease != null) {
+            throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
+        }
+        if (dependencies.workers().get().stream().noneMatch(release.reader()::matches)) {
+            throw new IllegalStateException("Scalar index read requires its currently registered Worker");
+        }
+        receiptPorts.bindPrivateScalarQualification((query, snapshot, predicate) ->
+                release.original().resolve(query, snapshot, predicate).filter(proof ->
+                        currentScalarIndexReadTargetMatches(release, proof.worker())));
+        scalarIndexReadRelease = release;
+    }
+
+    private synchronized boolean currentScalarIndexReadTargetMatches(
+            TrustedScalarIndexCoordinatorRelease.SelectedRead release,
+            org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget target) {
+        return !closed && scalarIndexReadRelease == release && dependencies.workers().get().stream()
+                .anyMatch(worker -> release.matchesTarget(target, worker));
     }
 
     synchronized boolean scalarIndexPublicationInstalled() {
