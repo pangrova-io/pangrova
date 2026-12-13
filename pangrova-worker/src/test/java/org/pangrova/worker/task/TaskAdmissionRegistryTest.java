@@ -58,6 +58,38 @@ class TaskAdmissionRegistryTest {
     }
 
     @Test
+    void recordedPlanningSealingWaitsForTheActualNativeOwner() {
+        var registry = new TaskAdmissionRegistry(3, NOW);
+        var run = java.util.UUID.randomUUID();
+        var locator = new org.pangrova.protocol.catalog.LanceRecordedPlanningCommand(1, run, "a".repeat(64));
+        var worker = new org.pangrova.protocol.execution.identity.WorkerExecutionIdentity(
+                java.util.UUID.randomUUID().toString(), java.util.UUID.randomUUID().toString());
+        var attempt = TaskAttemptId.newBuilder().setTaskId(locator.taskId()).setQueryOrJobId(run.toString())
+                .setPlanEpoch(1).setFencingToken(1).setControlEpoch(1).setWorkerExecutionIdentity(worker.toProto())
+                .setExecutionOwner(ExecutionOwnerIdentity.newBuilder().setOwnerId("owner")
+                        .setOwnerIncarnation("instance").setFencingToken(1)).build();
+        var seal = locator.seal(attempt, 2000);
+        var admitted = registry.reserveRecordedLancePlanning(seal);
+        assertThat(registry.reserveRecordedLancePlanning(seal).first()).isFalse();
+        assertThatThrownBy(() -> registry.reserveSourcePreparation(seal))
+                .hasMessageContaining("different execution owner kind");
+        admitted.admitted();
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        assertThat(registry.inFlightTaskCount()).isEqualTo(1);
+        assertThatThrownBy(() -> registry.recordedLancePlanningJoined(
+                seal, CanonicalTaskAdmissionSeals.closedWithoutOwner(seal)))
+                .hasMessageContaining("actual Native release evidence");
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).isEmpty();
+        var released = TaskReport.newBuilder().setAttempt(seal.getAttempt()).setState(TaskState.TASK_STATE_FINISHED)
+                .setReportOrigin(TaskReportOrigin.TASK_REPORT_ORIGIN_NATIVE)
+                .setExecutionDrainState(ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED).build();
+        registry.recordedLancePlanningJoined(seal, released);
+        registry.recordedLancePlanningJoined(seal, released);
+        assertThat(registry.seal(seal, true).exitReceipt(seal)).contains(released);
+        assertThat(registry.inFlightTaskCount()).isZero();
+    }
+
+    @Test
     void duplicateWaitsForSetupWhileControlCanAlreadyResolveTheOwner() throws Exception {
         var registry = new TaskAdmissionRegistry(2, NOW);
         var original = registry.reserve(request("task", 2000), "worker-task");

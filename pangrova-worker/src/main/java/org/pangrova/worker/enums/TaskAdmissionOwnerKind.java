@@ -7,5 +7,6 @@ package org.pangrova.worker.enums;
 public enum TaskAdmissionOwnerKind {
     NATIVE_EXECUTION,
     SOURCE_PREPARATION,
+    RECORDED_LANCE_PLANNING,
     SEALED_WITHOUT_OWNER
 }

@@ -65,6 +65,40 @@ final class TaskAdmissionRegistry {
                 TaskAdmissionOwnerKind.SOURCE_PREPARATION);
     }
 
+    Reservation reserveRecordedLancePlanning(TaskAdmissionSealRequest authority) {
+        CanonicalTaskAdmissionSeals.validate(authority, authority.getAttempt().getTaskId());
+        return reserve(authority.getAttempt(), authority.getDeadlineEpochMs(),
+                authority.getCanonicalRequestChecksum().getDigest().toByteArray(), "",
+                TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING);
+    }
+
+    /** Retains exit only after the synchronous private planner has actually joined and closed its Native owner. */
+    void recordedLancePlanningJoined(TaskAdmissionSealRequest authority, TaskReport receipt) {
+        TaskReport compact = CanonicalTaskAdmissionSeals.compactExecutionDrainReceipt(receipt);
+        synchronized (entries) {
+            Entry entry = entries.get(authority.getAttempt().getTaskId());
+            if (entry == null || entry.ownerKind != TaskAdmissionOwnerKind.RECORDED_LANCE_PLANNING
+                    || !entry.handedOff || !authority.getAttempt().equals(compact.getAttempt())) {
+                throw new IllegalStateException("Recorded Lance planning has no original joined owner");
+            }
+            requireSealMatch(entry, authority);
+            if (entry.drainReceipt != null) {
+                if (!entry.drainReceipt.equals(compact)) {
+                    throw new IllegalStateException("Recorded Lance planning exit receipt changed");
+                }
+                return;
+            }
+            if (compact.getExecutionDrainState()
+                    != org.pangrova.protocol.v2.ExecutionDrainState.EXECUTION_DRAIN_STATE_NATIVE_OWNER_RELEASED) {
+                throw new IllegalArgumentException("Recorded Lance planning requires actual Native release evidence");
+            }
+            entry.sealed = true;
+            closeOwnership(entry);
+            entry.drainReceipt = compact;
+            entry.drainRecordedNanos = nanoTime.getAsLong();
+        }
+    }
+
     private Reservation reserve(TaskAttemptId attempt, long deadline, byte[] digest, String workerTaskId,
                                 TaskAdmissionOwnerKind ownerKind) {
         requireUnexpired(deadline);
