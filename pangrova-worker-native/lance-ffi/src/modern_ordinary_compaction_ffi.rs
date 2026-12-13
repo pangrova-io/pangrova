@@ -17,7 +17,8 @@ use crate::{
         require_original_manifest,
         remaining_commit_time, lance_object_membership_digest, OriginalManagedObject},
     modern_read::{ReadMembership, SnapshotReadInput, SnapshotReadSession, MAX_DECODED_BYTES, MAX_PARTITION_REQUIREMENTS,
-        ordinary_compaction::{OrdinaryCompactionPlan, OrdinaryRewriteReceipt, OrdinaryRewriteStage,
+        ordinary_compaction::{ObservedOrdinaryCompaction, OrdinaryCompactionPlan, OrdinaryRewriteReceipt,
+            OrdinaryRewriteStage,
             ReopenedOrdinaryRewriteStage, ordinary_rewrite_result_relative}},
     modern_read_ffi::{ffi, runtime},
     modern_snapshot_change::FrozenSnapshotCandidate,
@@ -102,6 +103,7 @@ struct FinalReadback {
     metadata: MetadataReadBudget,
     failed: bool,
     candidate: Option<FrozenSnapshotCandidate>,
+    observation: Option<ObservedOrdinaryCompaction>,
 }
 
 struct OriginalReadRoute {
@@ -385,7 +387,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_begin_readback(
             return Err("Readback requires the exact nonempty original SDK plan".into());
         }
         task.readback = Some(FinalReadback { stages: Vec::new(), attempts: HashSet::new(),
-            metadata: MetadataReadBudget::new(task.metadata_bytes), failed: false, candidate: None });
+            metadata: MetadataReadBudget::new(task.metadata_bytes), failed: false, candidate: None, observation: None });
         Ok(0)
     })
 }
@@ -411,7 +413,8 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_reopen_stage(
         let attempt = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(attempt, 16) })
             .map_err(|error| error.to_string())?;
         let readback = task.readback.as_mut().ok_or("Original readback owner is absent")?;
-        if readback.failed || readback.candidate.is_some() || ordinal != readback.stages.len()
+        if readback.failed || readback.candidate.is_some() || readback.observation.is_some()
+            || ordinal != readback.stages.len()
             || attempt.is_nil() || readback.attempts.contains(&attempt) {
             return Err("Readback requires the next exact settled group and attempt".into());
         }
@@ -484,7 +487,7 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_prepare_final(
             .map_err(|error| error.to_string())?;
         let readback = task.readback.as_mut().ok_or("Original readback owner is absent")?;
         if transaction.is_nil() || readback.failed || readback.candidate.is_some()
-            || task.plan.task_count() == 0 || readback.stages.len() != task.plan.task_count() {
+            || readback.observation.is_some() || task.plan.task_count() == 0 || readback.stages.len() != task.plan.task_count() {
             return Err("Final rewrite requires the complete original settled group sequence".into());
         }
         let candidate_budget = readback.metadata.remaining().min(FINAL_METADATA_BYTES);
@@ -547,6 +550,125 @@ pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_final_read(
         unsafe { std::slice::from_raw_parts_mut(destination, count) }
             .copy_from_slice(bytes.get(start..end).ok_or("Final metadata range exceeds original bytes")?);
         task.active()?;
+        Ok(0)
+    })
+}
+
+#[repr(C)]
+pub(crate) struct LanceCOrdinaryRewriteObservation {
+    pub(crate) version: u64,
+    pub(crate) rows: u64,
+    pub(crate) retained: usize,
+    pub(crate) generated: usize,
+    pub(crate) source_manifest_sha256: [u8; 32],
+    pub(crate) schema_sha256: [u8; 32],
+    pub(crate) manifest_sha256: [u8; 32],
+    pub(crate) transaction_sha256: [u8; 32],
+}
+
+#[repr(C)]
+pub(crate) struct LanceCOrdinaryRewriteMember {
+    pub(crate) path_len: usize,
+    pub(crate) path: [u8; MAX_PATH],
+    pub(crate) bytes: u64,
+}
+
+/// An independent SDK reader proves the exact already written final versions. This handle must
+/// not have prepared any candidate. It reads original immutable receipts and cannot publish.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_observe_final(
+    task: *mut LanceCOrdinaryRewriteTask, intent_sha256: *const u8, transaction_uuid: *const u8,
+    timestamp_nanos: u64, receipts: *const LanceCRewriteBytes, owners: *mut LanceCJoinedReadOwner, count: usize,
+    output: *mut LanceCOrdinaryRewriteObservation,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_mut() }.ok_or("Missing original rewrite observer")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing final observation output")?;
+        task.active()?;
+        if intent_sha256.is_null() || transaction_uuid.is_null() || timestamp_nanos == 0
+            || receipts.is_null() || owners.is_null() || count != 2 {
+            return Err("Missing exact original manifest and transaction observations".into());
+        }
+        let intent = crate::write_identity::hex_digest(unsafe { std::slice::from_raw_parts(intent_sha256, 32) });
+        let transaction = uuid::Uuid::from_slice(unsafe { std::slice::from_raw_parts(transaction_uuid, 16) })
+            .map_err(|error| error.to_string())?;
+        let readback = task.readback.as_mut().ok_or("Original observer has no readback owner")?;
+        if transaction.is_nil() || readback.failed || readback.candidate.is_some() || readback.observation.is_some()
+            || task.plan.task_count() == 0 || readback.stages.len() != task.plan.task_count() {
+            return Err("Final rewrite observation requires a fresh owner and complete original settlement".into());
+        }
+        let wire = unsafe { std::slice::from_raw_parts(receipts, count) };
+        let slots = unsafe { std::slice::from_raw_parts_mut(owners, count) };
+        if slots[0].owner == slots[1].owner || slots.iter().any(|slot|
+            slot.owner.is_null() || slot.stat.is_none() || slot.read.is_none()
+                || slot.cancel.is_none() || slot.close.is_none()) {
+            return Err("Final exact metadata requires distinct complete joined owners".into());
+        }
+        let decode_object = |index: usize| {
+            let value: LanceReadObjectReceipt = unsafe { decode(&wire[index]) }?;
+            original_managed_object_for(&task.route.root, &task.route.scope, &value, task.route.provider)
+        };
+        let manifest = decode_object(0)?;
+        let txn = decode_object(1)?;
+        let root = task.route.root.as_ref();
+        let transaction_path = format!("{root}/_transactions/{}-{}.txn",
+            task.plan.descriptor().source_version, transaction.hyphenated());
+        if manifest.path.as_ref() != format!("{root}/_pangrova/prepared/{intent}.manifest")
+            || txn.path.as_ref() != transaction_path || manifest.bytes == 0 || txn.bytes == 0 {
+            return Err("Final observation paths differ from their original reservation".into());
+        }
+        let bytes = manifest.bytes.checked_add(txn.bytes).filter(|bytes| *bytes <= FINAL_METADATA_BYTES)
+            .ok_or("Final observed metadata exceeds its original extent")?;
+        let total = (wire[0].len as u64).checked_add(wire[1].len as u64)
+            .and_then(|wire_bytes| wire_bytes.checked_add(bytes)).ok_or("Final metadata extent overflow")?;
+        readback.metadata.charge(total).map_err(|error| error.to_string())?;
+        readback.failed = true;
+        let manifest_hash = manifest.sha256;
+        let txn_hash = txn.sha256;
+        let actual = task.runtime.block_on(async {
+            let manifest = open_object(&task.joined, manifest, &mut slots[0]).await?;
+            let txn = open_object(&task.joined, txn, &mut slots[1]).await?;
+            task.source.observe_ordinary_compaction(&task.plan, &readback.stages, &intent, transaction,
+                u128::from(timestamp_nanos), manifest, manifest_hash, txn, txn_hash)
+                .await.map_err(|error| error.to_string())
+        })?;
+        remaining_commit_time(task.deadline)?;
+        task.joined.require_active().map_err(|error| error.to_string())?;
+        *output = LanceCOrdinaryRewriteObservation { version: actual.version, rows: actual.rows,
+            retained: actual.retained.len(), generated: actual.generated.len(),
+            source_manifest_sha256: actual.source_manifest_sha256, schema_sha256: actual.schema_sha256,
+            manifest_sha256: actual.manifest_sha256, transaction_sha256: actual.transaction_sha256 };
+        readback.observation = Some(actual);
+        readback.failed = false;
+        Ok(0)
+    })
+}
+
+/// Official manifest membership carries locations and sizes; the original host owns exact provider receipts.
+#[no_mangle]
+pub(crate) unsafe extern "C" fn lance_ffi_ordinary_rewrite_observed_member(
+    task: *const LanceCOrdinaryRewriteTask, generated: u32, index: usize,
+    output: *mut LanceCOrdinaryRewriteMember,
+) -> i32 {
+    ffi(-1, || {
+        let task = unsafe { task.as_ref() }.ok_or("Missing original rewrite observer")?;
+        let output = unsafe { output.as_mut() }.ok_or("Missing observed member output")?;
+        task.active()?;
+        let observation = task.readback.as_ref().filter(|state| !state.failed)
+            .and_then(|state| state.observation.as_ref()).ok_or("Original final observation is absent")?;
+        let members = match generated {
+            0 => &observation.retained,
+            1 => &observation.generated,
+            _ => return Err("Unknown original observed member class".into()),
+        };
+        let member = members.get(index).ok_or("Absent original observed member")?;
+        let relative = member.relative_path.as_bytes();
+        if relative.is_empty() || relative.len() > MAX_PATH {
+            return Err("Original final observation has an unbounded member path".into());
+        }
+        let mut path = [0; MAX_PATH];
+        path[..relative.len()].copy_from_slice(relative);
+        *output = LanceCOrdinaryRewriteMember { path_len: relative.len(), path, bytes: member.bytes };
         Ok(0)
     })
 }

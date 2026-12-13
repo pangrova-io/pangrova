@@ -400,6 +400,8 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
   // fixture after the producer retired. A local callback supplies a fixture version, not cloud proof.
   std::vector<std::vector<std::vector<uint8_t>>> retained;
   retained.reserve(groups);
+  std::vector<std::vector<std::vector<uint8_t>>> settled_wires;
+  settled_wires.reserve(groups);
   auto finalizer = open();
   require(lance_ffi_ordinary_rewrite_begin_readback(finalizer.get(), summary.plan_sha256) == 0,
       "Cannot start original settled rewrite readback");
@@ -444,25 +446,71 @@ void verify_ordinary_rewrite(const std::filesystem::path& root, bool oss) {
     require(lance_ffi_ordinary_rewrite_reopen_stage(finalizer.get(), &group, original_attempt.data(),
         refs.data(), slots.value.data(), members, 8, budget) == 0, "Original retained stage readback failed");
     staged_receipts += members;
+    settled_wires.push_back(std::move(wire));
   }
   require(lance_ffi_ordinary_rewrite_prepare_final(finalizer.get(), intent.data(), attempt.data(),
       static_cast<uint64_t>(timestamp)) == 0, "Official SDK final metadata preparation failed");
+  std::vector<std::vector<uint8_t>> final_bytes, final_wires;
+  std::array<LanceCOrdinaryRewriteOutput, 2> final_objects{};
   for (size_t index = 0; index < 2; ++index) {
-    LanceCOrdinaryRewriteOutput output{};
+    auto& output = final_objects[index];
     require(lance_ffi_ordinary_rewrite_final_output(finalizer.get(), index, &output) == 0 &&
         output.bytes > 0 && output.bytes <= budget, "Missing bounded original final metadata");
     const std::string path(reinterpret_cast<const char*>(output.path), output.path_len);
     require(index == 0 ? path.starts_with("_pangrova/prepared/") : path.starts_with("_transactions/"),
         "Final metadata is not in its original reservation domain");
-    const auto bytes_to_read = static_cast<size_t>(std::min<uint64_t>(chunk.size(), output.bytes));
-    require(lance_ffi_ordinary_rewrite_final_read(finalizer.get(), index, 0, chunk.data(), bytes_to_read) == 0,
-        "Cannot stream frozen original final metadata");
+    auto& data = final_bytes.emplace_back(static_cast<size_t>(output.bytes));
+    for (size_t offset = 0; offset < data.size();) {
+      const auto extent = std::min(chunk.size(), data.size() - offset);
+      require(lance_ffi_ordinary_rewrite_final_read(finalizer.get(), index, offset, data.data() + offset, extent) == 0,
+          "Cannot stream frozen original final metadata");
+      offset += extent;
+    }
+    final_wires.push_back(settled_receipt(output, oss));
     require(lance_ffi_ordinary_rewrite_final_read(finalizer.get(), index, output.bytes, chunk.data(), 1) != 0,
         "Final metadata read must reject bytes beyond the original extent");
   }
   require(lance_ffi_ordinary_rewrite_close(finalizer.release()) == 0 &&
       closed.load() == (3 + groups) * count + staged_receipts,
       "Original readback must join each source and staged object owner exactly once");
+  auto observer = open();
+  require(lance_ffi_ordinary_rewrite_begin_readback(observer.get(), summary.plan_sha256) == 0,
+      "Cannot start independent original final observer");
+  for (size_t ordinal = 0; ordinal < groups; ++ordinal) {
+    auto original_attempt = attempt;
+    original_attempt.back() = static_cast<uint8_t>(ordinal);
+    LanceCOrdinaryRewriteGroup group{};
+    require(lance_ffi_ordinary_rewrite_group(observer.get(), ordinal, &group) == 0,
+        "Independent observer changed its admitted group");
+    std::vector<LanceCRewriteBytes> refs;
+    for (const auto& receipt : settled_wires[ordinal]) refs.push_back({receipt.data(), receipt.size()});
+    SelectedSlots slots(retained[ordinal], closed);
+    require(lance_ffi_ordinary_rewrite_reopen_stage(observer.get(), &group, original_attempt.data(),
+        refs.data(), slots.value.data(), refs.size(), 8, budget) == 0, "Independent observer changed a settled stage");
+  }
+  std::vector<LanceCRewriteBytes> final_refs;
+  for (const auto& receipt : final_wires) final_refs.push_back({receipt.data(), receipt.size()});
+  SelectedSlots final_slots(final_bytes, closed);
+  LanceCOrdinaryRewriteObservation observed{};
+  require(lance_ffi_ordinary_rewrite_observe_final(observer.get(), intent.data(), attempt.data(),
+      static_cast<uint64_t>(timestamp), final_refs.data(), final_slots.value.data(), final_refs.size(), &observed) == 0 &&
+      observed.version > 1 && observed.rows == 21 && observed.retained > 0 && observed.generated > 0,
+      "Independent SDK observation differs from the actual retained compaction");
+  require(std::equal(std::begin(observed.manifest_sha256), std::end(observed.manifest_sha256),
+      final_objects[0].sha256) && std::equal(std::begin(observed.transaction_sha256),
+      std::end(observed.transaction_sha256), final_objects[1].sha256),
+      "Independent SDK observation changed the original metadata receipts");
+  for (uint32_t generated = 0; generated < 2; ++generated) {
+    for (size_t index = 0; index < (generated == 0 ? observed.retained : observed.generated); ++index) {
+      LanceCOrdinaryRewriteMember member{};
+      require(lance_ffi_ordinary_rewrite_observed_member(observer.get(), generated, index, &member) == 0 &&
+          member.path_len > 0 && member.path_len <= sizeof(member.path) && member.bytes > 0,
+          "Independent SDK observation has an incomplete object member");
+    }
+  }
+  require(lance_ffi_ordinary_rewrite_close(observer.release()) == 0 &&
+      closed.load() == (4 + groups) * count + 2 * staged_receipts + 2,
+      "Independent observer must join all retained and final metadata callbacks");
   std::cout << "Official ordinary rewrite ABI40: replan " << groups << " groups, streamed " << output_count
       << " closed members / " << total << " bytes, joined " << closed.load() << " exact source owners\n";
 }

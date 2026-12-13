@@ -625,6 +625,24 @@ int32_t lance_ffi_ordinary_rewrite_final_output(const LanceCOrdinaryRewriteTask*
     size_t index, LanceCOrdinaryRewriteOutput* output);
 int32_t lance_ffi_ordinary_rewrite_final_read(const LanceCOrdinaryRewriteTask* task,
     size_t index, uint64_t offset, uint8_t* destination, size_t count);
+typedef struct LanceCOrdinaryRewriteObservation {
+  uint64_t version, rows;
+  size_t retained, generated;
+  uint8_t source_manifest_sha256[32], schema_sha256[32], manifest_sha256[32], transaction_sha256[32];
+} LanceCOrdinaryRewriteObservation;
+typedef struct LanceCOrdinaryRewriteMember {
+  size_t path_len;
+  uint8_t path[PANGROVA_LANCE_ORDINARY_REWRITE_MAX_PATH];
+  uint64_t bytes;
+} LanceCOrdinaryRewriteMember;
+// Fresh original readback handle only. Manifest then transaction (two immutable receipts).
+// SDK observation is separate from durable receipt reconciliation and catalog publication.
+int32_t lance_ffi_ordinary_rewrite_observe_final(LanceCOrdinaryRewriteTask* task,
+    const uint8_t* intent_sha256, const uint8_t* transaction_uuid, uint64_t timestamp_nanos,
+    const LanceCRewriteBytes* receipts, LanceCJoinedReadOwner* owners, size_t count,
+    LanceCOrdinaryRewriteObservation* output);
+int32_t lance_ffi_ordinary_rewrite_observed_member(const LanceCOrdinaryRewriteTask* task,
+    uint32_t generated, size_t index, LanceCOrdinaryRewriteMember* output);
 // Failed close retains original handle for retry. Successful close is
 // SDK-local join only; outer host task must still retire actual resources.
 int32_t lance_ffi_ordinary_rewrite_close(LanceCOrdinaryRewriteTask* task);
