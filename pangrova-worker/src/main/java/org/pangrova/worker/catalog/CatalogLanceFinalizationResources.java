@@ -1,6 +1,5 @@
 package org.pangrova.worker.catalog;
 
-import org.pangrova.connector.api.compaction.CompactionStage;
 import org.pangrova.connector.api.metadata.ManagedSourceCatalog;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
@@ -12,7 +11,6 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease;
-import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
 import org.pangrova.protocol.catalog.LanceOrdinaryRewriteGroup;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
@@ -20,9 +18,10 @@ import org.pangrova.worker.resource.memory.NodeMemoryPool;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences;
 import org.pangrova.protocol.v2.TaskAttemptId;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.security.MessageDigest;
 import java.util.HexFormat;
-import java.util.List;
 import java.util.Objects;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -192,8 +191,6 @@ final class CatalogLanceFinalizationResources {
         }
     }
 
-    record Stage(CompactionStage.Attempt attempt, MaintenanceStageObjectAuthority.Settled settled) {}
-
     @FunctionalInterface
     interface FrozenTransfer {
         void transfer(LanceFinalizationSession reader, LanceCompactionFinalJoin.Frozen frozen,
@@ -216,7 +213,8 @@ final class CatalogLanceFinalizationResources {
                     nativeScope::cancel, nativeScope::close, service::close, declaration::close);
         }
 
-        LanceCompactionFinalJoin freezeAndTransfer(List<Stage> stages, FrozenTransfer transfer) {
+        LanceCompactionFinalJoin freezeAndTransfer(CatalogLanceFinalizationOwner.StageFeed stages,
+                FrozenTransfer transfer) {
             return run(stages, reader -> {
                 reader.freeze();
                 var frozen = new LanceCompactionFinalJoin.Frozen(
@@ -228,16 +226,20 @@ final class CatalogLanceFinalizationResources {
             });
         }
 
-        LanceCompactionFinalJoin observe(List<Stage> stages, LanceCompactionAuthority.FinalMetadataReceipts metadata) {
+        LanceCompactionFinalJoin observe(CatalogLanceFinalizationOwner.StageFeed stages,
+                LanceCompactionAuthority.FinalMetadataReceipts metadata) {
             return run(stages, reader -> new LanceCompactionFinalJoin.Observation(reader.observe(metadata)));
         }
 
-        private LanceCompactionFinalJoin run(List<Stage> supplied,
+        private LanceCompactionFinalJoin run(CatalogLanceFinalizationOwner.StageFeed stages,
                 Function<LanceFinalizationSession, LanceCompactionFinalJoin.Outcome> action) {
-            var stages = List.copyOf(supplied);
             return lifetime.run(() -> {
                 nativeScope.begin();
-                for (var stage : stages) nativeScope.reopen(stage.attempt(), stage.settled());
+                try {
+                    stages.visit(requireOwned, stage -> nativeScope.reopen(stage.attempt(), stage.receipt()));
+                } catch (IOException failure) {
+                    throw new UncheckedIOException(failure);
+                }
                 var outcome = action.apply(nativeScope);
                 var reads = nativeScope.join();
                 requireOwned.run();

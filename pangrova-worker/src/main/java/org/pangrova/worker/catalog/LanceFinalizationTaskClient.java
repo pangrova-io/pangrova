@@ -11,7 +11,6 @@ import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 
 import java.io.IOException;
 import java.security.cert.X509Certificate;
-import java.util.List;
 
 import java.util.Objects;
 import java.util.Optional;
@@ -28,7 +27,7 @@ public final class LanceFinalizationTaskClient {
 
     /** Worker-local source/transfer inputs deliberately carry no journal seal. */
     public record LocalRole(FinalizationDispatch dispatch, FinalIdentity identity, SourcePrepareInvocation invocation,
-            List<CatalogLanceFinalizationOwner.Stage> stages, CatalogLanceFinalizationOwner.Completion completion,
+            CatalogLanceFinalizationOwner.Completion completion,
             Runnable requireLiveRegistration) {
         public LocalRole {
             Objects.requireNonNull(dispatch);
@@ -36,8 +35,7 @@ public final class LanceFinalizationTaskClient {
             Objects.requireNonNull(invocation);
             Objects.requireNonNull(completion);
             Objects.requireNonNull(requireLiveRegistration);
-            CatalogLanceFinalizationOwner.requireBoundedRole(dispatch, stages, completion);
-            stages = List.copyOf(stages);
+            CatalogLanceFinalizationOwner.requireRole(dispatch, completion);
         }
     }
 
@@ -83,7 +81,10 @@ public final class LanceFinalizationTaskClient {
             var seal = reply.reopen(locator, assignment);
             original.requireLiveRegistration().run();
             return new CatalogLanceFinalizationOwner.Issued(original.dispatch(), original.identity(),
-                    original.invocation(), seal, original.stages(), original.completion(),
+                    original.invocation(), seal,
+                    new LanceFinalizationStageFeed(locator, original.dispatch().admission().plan(),
+                            call -> readOriginalSettlement(channel, call, original.dispatch().admission().plan())),
+                    original.completion(),
                     original.requireLiveRegistration());
         };
     }

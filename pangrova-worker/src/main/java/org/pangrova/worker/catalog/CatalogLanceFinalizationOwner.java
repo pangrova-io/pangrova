@@ -12,7 +12,6 @@ import org.pangrova.protocol.catalog.LanceCompactionFinalCommand;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
 import org.pangrova.protocol.catalog.MaintenanceStageObjectAuthority;
-import org.pangrova.protocol.catalog.SourceExactClosureAuthority;
 import org.pangrova.protocol.v2.TaskAdmissionSealRequest;
 import org.pangrova.worker.http.endpoint.LanceFinalizationResource;
 import org.pangrova.worker.resource.memory.MemoryArbitrator;
@@ -24,9 +23,9 @@ import java.io.UncheckedIOException;
 import java.nio.channels.SeekableByteChannel;
 import java.security.cert.X509Certificate;
 import java.time.Clock;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 /** Uses Worker-local catalog and Native ownership only after a trusted host resolves the issued role. */
 @Internal
@@ -38,6 +37,12 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
     }
 
     public record Stage(CompactionStage.Attempt attempt, MaintenanceStageObjectAuthority.Settled receipt) {}
+
+    /** Single-pass exact receipts, opened only under the actual local admission and Native scope. */
+    @FunctionalInterface
+    public interface StageFeed {
+        void visit(Runnable requireCurrent, Consumer<Stage> consume) throws IOException;
+    }
 
     /** Scoped frozen bytes only: exposes neither the SDK handle nor a provider's write permission. */
     @FunctionalInterface
@@ -104,7 +109,7 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
 
     /** Resolved from the actual current issued role; no copy of this capability is accepted from network JSON. */
     public record Issued(FinalizationDispatch dispatch, LanceCompactionAuthority.FinalIdentity identity,
-            SourcePrepareInvocation invocation, TaskAdmissionSealRequest seal, List<Stage> stages,
+            SourcePrepareInvocation invocation, TaskAdmissionSealRequest seal, StageFeed stages,
             Completion completion, Runnable requireLiveRegistration) {
         public Issued {
             Objects.requireNonNull(dispatch);
@@ -113,14 +118,13 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             Objects.requireNonNull(seal);
             Objects.requireNonNull(completion);
             Objects.requireNonNull(requireLiveRegistration);
-            requireBoundedRole(dispatch, stages, completion);
-            stages = List.copyOf(stages);
+            Objects.requireNonNull(stages);
+            requireRole(dispatch, completion);
         }
     }
 
-    static void requireBoundedRole(FinalizationDispatch dispatch, List<Stage> stages, Completion completion) {
-        if (stages.isEmpty() || stages.size() > SourceExactClosureAuthority.MAX_SELECTED_MEMBERS
-                || (completion instanceof Produce) != (dispatch.lease().role() == Role.PRODUCER)) {
+    static void requireRole(FinalizationDispatch dispatch, Completion completion) {
+        if ((completion instanceof Produce) != (dispatch.lease().role() == Role.PRODUCER)) {
             throw new IllegalArgumentException("Lance finalization differs from its original bounded assigned role");
         }
     }
@@ -154,9 +158,6 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
         locator.requireSeal(issued.seal(), dispatch.lease());
         var original = new CatalogLanceFinalizationResources.Original(dispatch, issued.identity(),
                 issued.invocation(), issued.seal().getAttempt());
-        var stages = issued.stages().stream()
-                .map(stage -> new CatalogLanceFinalizationResources.Stage(stage.attempt(), stage.receipt()))
-                .toList();
         issued.requireLiveRegistration().run();
         if (dispatch.lease().role() == Role.OBSERVER) {
             var prior = observerReplies.reopen(locator, issued.seal());
@@ -177,11 +178,13 @@ public final class CatalogLanceFinalizationOwner implements LanceFinalizationRes
             current.run();
             if (issued.completion() instanceof Produce writer) {
                 return scope.freezeAndTransfer(
-                        stages, (reader, frozen, accounting) ->
+                        issued.stages(), (reader, frozen, accounting) ->
                                 writer.transfer().transfer(reader::read, frozen, accounting));
             }
-            observed = scope.observe(stages, ((Observe) issued.completion()).receipts());
+            observed = scope.observe(issued.stages(), ((Observe) issued.completion()).receipts());
             current.run();
+        } catch (UncheckedIOException failure) {
+            throw failure.getCause();
         } finally {
             scope.close();
             admission.joined();
