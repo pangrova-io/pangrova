@@ -60,7 +60,7 @@ public final class WorkerCompactionRuntimeBootstrap {
             throw new IllegalStateException("Compaction peer credential must be independently provisioned");
         }
         var stageControl = new CompactionStageChannel(settings.origin(), credential, settings.concurrent(),
-                org.pangrova.transport.http.tls.PemTlsTrust.context(settings.rootCa()));
+                stageTls(config, settings.rootCa(), planner.isPresent() || finalization.isPresent()));
         // A Native rewrite role transfers its staged output through the Worker's own object-store
         // accessors, so this deployment owns one factory and retires it with the backend.
         ObjectStoreAccessorFactory accessors;
@@ -85,6 +85,24 @@ public final class WorkerCompactionRuntimeBootstrap {
             ResourceCloser.closeAll(failure, closeDeployment);
             throw failure;
         }
+    }
+
+    static javax.net.ssl.SSLContext stageTls(PangrovaConfiguration config, Path rootCa, boolean requireWorkerIdentity) {
+        if (!requireWorkerIdentity) {
+            return org.pangrova.transport.http.tls.PemTlsTrust.context(rootCa);
+        }
+        if (!config.getBoolean(WorkerOptions.TRANSPORT_TLS_ENABLED)) {
+            throw new IllegalStateException("Qualified Lance compaction requires the original Worker TLS identity");
+        }
+        var chain = Path.of(required(config.getString(WorkerOptions.TRANSPORT_TLS_CERTIFICATE_CHAIN_PATH),
+                "Worker TLS certificate chain"));
+        var key = Path.of(required(config.getString(WorkerOptions.TRANSPORT_TLS_PRIVATE_KEY_PATH),
+                "Worker TLS private key"));
+        if (!chain.isAbsolute() || !key.isAbsolute() || !Files.isRegularFile(chain) || !Files.isRegularFile(key)) {
+            throw new IllegalArgumentException(
+                    "Qualified Lance compaction requires existing absolute Worker TLS paths");
+        }
+        return org.pangrova.transport.http.tls.PemMutualTls.context(chain, key, rootCa);
     }
 
     static Optional<Settings> read(PangrovaConfiguration config) {

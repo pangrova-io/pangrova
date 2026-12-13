@@ -43,6 +43,11 @@ installed by the Worker. Each private route is disabled without its own proof.
 
 ## Qualified compaction stage
 
+Separately qualified Lance planning and finalization Workers present their
+existing Worker transport certificate on the private Coordinator stage channel.
+The channel still uses the dedicated stage CA and the original stage peer
+credential. This does not enable a Lance role or change other stage clients.
+
 The optional JVM compaction stage is installed only for an explicitly qualified
 Worker deployment. The stage service has an independently provisioned credential
 and an explicit trust root; neither the normal cluster HTTP credential nor

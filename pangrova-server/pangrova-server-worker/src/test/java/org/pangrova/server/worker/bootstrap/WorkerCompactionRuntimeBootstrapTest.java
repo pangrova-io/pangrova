@@ -159,6 +159,58 @@ class WorkerCompactionRuntimeBootstrapTest {
         }
     }
 
+    @Test
+    void qualifiedStageChannelPresentsTheExistingWorkerCertificate(@TempDir Path root) throws Exception {
+        try (var ca = new TestTlsAuthority(root)) {
+            var coordinator = ca.issue("coordinator", "localhost", false);
+            var worker = ca.issue("registered-worker", "worker.example", false);
+            var config = PangrovaConfiguration.fromYaml(Map.of(
+                    "worker.transport.tls.enabled", "true",
+                    "worker.transport.tls.certificate-chain-path", worker.certificateChain().toString(),
+                    "worker.transport.tls.private-key-path", worker.privateKey().toString()));
+            var tls = org.pangrova.transport.http.tls.PemMutualTls.context(
+                    coordinator.certificateChain(), coordinator.privateKey(), ca.root());
+            var server = com.sun.net.httpserver.HttpsServer.create(
+                    new java.net.InetSocketAddress("127.0.0.1", 0), 1);
+            server.setHttpsConfigurator(new com.sun.net.httpserver.HttpsConfigurator(tls) {
+                @Override public void configure(com.sun.net.httpserver.HttpsParameters connection) {
+                    var parameters = tls.getDefaultSSLParameters();
+                    parameters.setNeedClientAuth(true);
+                    connection.setSSLParameters(parameters);
+                }
+            });
+            var peer = new java.util.concurrent.atomic.AtomicReference<java.security.cert.Certificate>();
+            server.createContext("/stage", request -> {
+                try {
+                    var sslSession = ((com.sun.net.httpserver.HttpsExchange) request).getSSLSession();
+                    peer.set(sslSession.getPeerCertificates()[0]);
+                    request.sendResponseHeaders(204, -1);
+                } finally {
+                    request.close();
+                }
+            });
+            server.start();
+            try {
+                var original = WorkerCompactionRuntimeBootstrap.stageTls(config, ca.root(), true);
+                var client = java.net.http.HttpClient.newBuilder().sslContext(original).build();
+                var request = java.net.http.HttpRequest.newBuilder(java.net.URI.create(
+                        "https://localhost:" + server.getAddress().getPort() + "/stage"))
+                        .timeout(java.time.Duration.ofSeconds(5)).GET().build();
+                assertThat(client.send(request, java.net.http.HttpResponse.BodyHandlers.discarding()).statusCode())
+                        .isEqualTo(204);
+                try (var input = Files.newInputStream(worker.certificateChain())) {
+                    assertThat(peer.get()).isEqualTo(java.security.cert.CertificateFactory.getInstance("X.509")
+                            .generateCertificate(input));
+                }
+                assertThatThrownBy(() -> WorkerCompactionRuntimeBootstrap.stageTls(
+                        PangrovaConfiguration.fromYaml(Map.of()), ca.root(), true))
+                        .hasMessageContaining("original Worker TLS identity");
+            } finally {
+                server.stop(0);
+            }
+        }
+    }
+
     private static LanceRecordedPlanningWorkerRole planner(Path root) throws Exception {
         var verified = TrustedOfficialIndexWorkerReleaseTest.signed(root,
                 org.pangrova.server.bootstrap.enums.TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER,
