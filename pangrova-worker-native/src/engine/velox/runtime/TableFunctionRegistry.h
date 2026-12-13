@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,11 +36,12 @@ namespace pangrova::velox {
 // read access after initialization completes.
 class TableFunctionRegistry {
  public:
-  using RowGenerator = std::function<int64_t(
+  // Writes to the unused suffix of the operator-owned buffers. A nonempty
+  // continuation identifies the next value of this same input row.
+  using RowGenerator = std::function<size_t(
       facebook::velox::vector_size_t row,
-      std::vector<int64_t>& outputValues,
-      std::vector<facebook::velox::vector_size_t>& inputRowIndices,
-      size_t maxOutput,
+      std::span<int64_t> outputValues,
+      std::span<facebook::velox::vector_size_t> inputRowIndices,
       std::optional<int64_t>& continuation)>;
   using Binder = std::function<RowGenerator(
       const facebook::velox::RowVectorPtr& input,

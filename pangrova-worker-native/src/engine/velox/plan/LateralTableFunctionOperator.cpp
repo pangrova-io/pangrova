@@ -10,7 +10,9 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/core/Expressions.h"
+#include "velox/exec/Task.h"
 #include "velox/vector/FlatVector.h"
+#include "velox/vector/LazyVector.h"
 #include "engine/velox/runtime/TableFunctionRegistry.h"
 
 // Forward declaration of globalTableFunctionRegistry (defined in RuntimeInitializer).
@@ -61,91 +63,48 @@ void LateralTableFunctionOperator::addInput(
   continuation_.reset();
 }
 
-namespace {
-
-// Build the output RowVector from collected values and replicated input columns.
-facebook::velox::RowVectorPtr buildOutputBatch(
-    const facebook::velox::RowVectorPtr& input,
-    size_t input_column_count,
-    const std::vector<int64_t>& output_values,
-    const std::vector<facebook::velox::vector_size_t>& input_row_indices,
-    const facebook::velox::RowTypePtr& output_type,
-    facebook::velox::memory::MemoryPool* pool) {
-  auto output_size =
-      static_cast<facebook::velox::vector_size_t>(output_values.size());
-
-  std::vector<facebook::velox::VectorPtr> output_columns;
-  output_columns.reserve(output_type->size());
-
-  // Replicate input columns based on input_row_indices.
-  for (size_t col = 0; col < input_column_count; ++col) {
-    auto source_vector = input->childAt(col);
-    auto replicated = facebook::velox::BaseVector::create(
-        source_vector->type(), output_size, pool);
-    for (facebook::velox::vector_size_t i = 0; i < output_size; ++i) {
-      replicated->copy(source_vector.get(), i, input_row_indices[i], 1);
-    }
-    output_columns.push_back(std::move(replicated));
-  }
-
-  // Function output column (the generated series values).
-  auto series_vector =
-      std::dynamic_pointer_cast<facebook::velox::FlatVector<int64_t>>(
-          facebook::velox::BaseVector::create(
-              facebook::velox::BIGINT(), output_size, pool));
-  auto* raw_values = series_vector->mutableRawValues();
-  for (facebook::velox::vector_size_t i = 0; i < output_size; ++i) {
-    raw_values[i] = output_values[i];
-  }
-  output_columns.push_back(std::move(series_vector));
-
-  return std::make_shared<facebook::velox::RowVector>(
-      pool,
-      output_type,
-      facebook::velox::BufferPtr(nullptr),
-      output_size,
-      std::move(output_columns));
-}
-
-}  // namespace
-
 facebook::velox::RowVectorPtr LateralTableFunctionOperator::getOutput() {
-  if (!input_) {
-    return nullptr;
-  }
-
-  auto input_size = input_->size();
-  if (current_input_row_ >= input_size) {
-    releaseInput();
-    return nullptr;
-  }
-
-  const auto max_output = static_cast<size_t>(outputBatchRows());
-  std::vector<int64_t> output_values;
-  std::vector<facebook::velox::vector_size_t> input_row_indices;
-  output_values.reserve(max_output);
-  input_row_indices.reserve(max_output);
-
-  // Process input rows using the generic RowGenerator.
-  while (output_values.size() < max_output &&
-         current_input_row_ < input_size) {
-    row_generator_(
-        current_input_row_, output_values, input_row_indices, max_output, continuation_);
-    if (!continuation_) {
-      ++current_input_row_;
+  using namespace facebook::velox;
+  if (!input_) return nullptr;
+  const auto capacity = std::min(outputBatchRows(), outputBatchRows(sizeof(int64_t) + sizeof(vector_size_t)));
+  VELOX_CHECK_GT(capacity, 0);
+  auto indices = allocateIndices(capacity, pool());
+  auto series = BaseVector::create<FlatVector<int64_t>>(BIGINT(), capacity, pool());
+  auto* values = series->mutableRawValues();
+  auto* rows = indices->asMutable<vector_size_t>();
+  vector_size_t count = 0;
+  while (count < capacity && current_input_row_ < input_->size()) {
+    if (operatorCtx_->task()->isCancelled()) {
+      throw std::runtime_error("Lateral table function task cancelled");
     }
+    // Bound work between cancellation checks even for a single huge range.
+    const auto room = std::min<size_t>(capacity - count, 1024);
+    const auto produced = row_generator_(current_input_row_, {values + count, room},
+        {rows + count, room}, continuation_);
+    VELOX_CHECK_LE(produced, room);
+    VELOX_CHECK(produced > 0 || !continuation_, "Table function made no progress");
+    count += static_cast<vector_size_t>(produced);
+    if (!continuation_) ++current_input_row_;
   }
-
-  if (output_values.empty()) {
+  if (count == 0) {
     releaseInput();
     return nullptr;
   }
 
-  auto output_type = std::dynamic_pointer_cast<const facebook::velox::RowType>(
-      outputType_);
-  return buildOutputBatch(
-      input_, input_column_count_, output_values, input_row_indices,
-      output_type, operatorCtx_->pool());
+  series->resize(count);
+  indices->setSize(count * sizeof(vector_size_t));
+  std::vector<VectorPtr> columns;
+  columns.reserve(input_column_count_ + 1);
+  for (size_t column = 0; column < input_column_count_; ++column) {
+    const auto& source = input_->childAt(column);
+    // Multiple outstanding dictionaries cannot wrap the same unloaded lazy
+    // vector. Load only when the first nonempty result needs this payload.
+    auto base = isLazyNotLoaded(*source) ? BaseVector::loadedVectorShared(source) : source;
+    columns.push_back(BaseVector::wrapInDictionary(nullptr, indices, count, std::move(base)));
+  }
+  columns.push_back(std::move(series));
+  if (current_input_row_ == input_->size()) releaseInput();
+  return std::make_shared<RowVector>(pool(), outputType_, nullptr, count, std::move(columns));
 }
 
 void LateralTableFunctionOperator::releaseInput() {

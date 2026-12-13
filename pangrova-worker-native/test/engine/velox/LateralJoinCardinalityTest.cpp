@@ -191,9 +191,13 @@ TEST(LateralJoinContinuationTest, RealTaskRetainsWideNestedRowsAcrossEmptySeries
       stops->set(i, i == 0 ? 3 : i == 1 ? 2 : 9);
       nested->setOffsetAndSize(i, i, 1);
     }
+    facebook::velox::test::VectorMaker maker(pool.get());
+    auto lazy = maker.lazyFlatVector<int64_t>(3, [](vector_size_t i) { return 100 + i; },
+        [](vector_size_t i) { return i == 2; });
     auto input = std::make_shared<RowVector>(
-        pool.get(), ROW({"id", "start", "stop", "payload"}, {VARCHAR(), INTEGER(), BIGINT(), ARRAY(BIGINT())}),
-        nullptr, 3, std::vector<VectorPtr>{labels, starts, stops, nested});
+        pool.get(), ROW({"id", "start", "stop", "payload", "extra"},
+            {VARCHAR(), INTEGER(), BIGINT(), ARRAY(BIGINT()), BIGINT()}),
+        nullptr, 3, std::vector<VectorPtr>{labels, starts, stops, nested, lazy});
     auto source = std::make_shared<core::ValuesNode>("values", std::vector<RowVectorPtr>{input});
     std::vector<core::TypedExprPtr> args{
         std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "start"),
@@ -201,7 +205,8 @@ TEST(LateralJoinContinuationTest, RealTaskRetainsWideNestedRowsAcrossEmptySeries
         std::make_shared<core::ConstantTypedExpr>(INTEGER(), variant(int32_t{1}))};
     auto plan = std::make_shared<TableFunctionNode>(
         "series", pangrova::capability::generated::pangrova_table_generate_series.id, std::move(args),
-        ROW({"id", "start", "stop", "payload", "n"}, {VARCHAR(), INTEGER(), BIGINT(), ARRAY(BIGINT()), BIGINT()}),
+        ROW({"id", "start", "stop", "payload", "extra", "n"},
+            {VARCHAR(), INTEGER(), BIGINT(), ARRAY(BIGINT()), BIGINT(), BIGINT()}),
         source);
     core::QueryConfig config(
         {{"require_function_registry_snapshot", "true"}, {"preferred_output_batch_rows", "2"},
@@ -223,9 +228,15 @@ TEST(LateralJoinContinuationTest, RealTaskRetainsWideNestedRowsAcrossEmptySeries
     ASSERT_EQ(batch->size(), index == 4 ? 1 : 2);
     DecodedVector labels(*batch->childAt(0));
     DecodedVector nested(*batch->childAt(3));
-    DecodedVector numbers(*batch->childAt(4));
+    ASSERT_EQ(batch->childAt(0)->encoding(), VectorEncoding::Simple::DICTIONARY);
+    ASSERT_EQ(batch->childAt(3)->encoding(), VectorEncoding::Simple::DICTIONARY);
+    EXPECT_EQ(batch->childAt(0)->wrapInfo(), batch->childAt(3)->wrapInfo());
+    DecodedVector extra(*batch->childAt(4));
+    DecodedVector numbers(*batch->childAt(5));
     for (vector_size_t row = 0; row < batch->size(); ++row, ++index) {
       EXPECT_EQ(numbers.valueAt<int64_t>(row), expected[index]);
+      EXPECT_EQ(extra.isNullAt(row), index >= 3);
+      if (!extra.isNullAt(row)) EXPECT_EQ(extra.valueAt<int64_t>(row), 100);
       EXPECT_EQ(labels.valueAt<StringView>(row).str(), std::string(2048, index < 3 ? 'A' : 'C'));
       const auto* array = nested.base()->as<ArrayVector>();
       ASSERT_NE(array, nullptr);
@@ -249,13 +260,13 @@ TEST(LateralJoinContinuationTest, FieldArgumentsRespectNullsTypesAndZeroStep) {
   auto mismatch = std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "input_id");
   EXPECT_THROW(bind(input, {field, mismatch}), VeloxUserError);
   auto generate = bind(input, {field, field, field});
-  std::vector<int64_t> values;
-  std::vector<vector_size_t> rows;
+  std::vector<int64_t> values(2, -1);
+  std::vector<vector_size_t> rows(2, -1);
   std::optional<int64_t> next;
-  EXPECT_THROW(generate(0, values, rows, 2, next), VeloxUserError);
-  EXPECT_THROW(generate(1, values, rows, 2, next), VeloxUserError);
-  EXPECT_TRUE(values.empty());
-  EXPECT_TRUE(rows.empty());
+  EXPECT_THROW(generate(0, values, rows, next), VeloxUserError);
+  EXPECT_THROW(generate(1, values, rows, next), VeloxUserError);
+  EXPECT_EQ(values, std::vector<int64_t>(2, -1));
+  EXPECT_EQ(rows, std::vector<vector_size_t>(2, -1));
 }
 
 TEST(LateralJoinContinuationTest, SeriesSpanningBatchesPreservesEveryInputRow) {
@@ -278,9 +289,12 @@ TEST(LateralJoinContinuationTest, SeriesSpanningBatchesPreservesEveryInputRow) {
   for (vector_size_t row = 0; row < input->size(); ++row) {
     std::optional<int64_t> continuation;
     do {
-      std::vector<int64_t> values;
-      std::vector<vector_size_t> rows;
-      generator(row, values, rows, 3, continuation);
+      std::vector<int64_t> values(3);
+      std::vector<vector_size_t> rows(3);
+      const auto count = generator(row, values, rows, continuation);
+      ASSERT_LE(count, values.size());
+      values.resize(count);
+      rows.resize(count);
       EXPECT_LE(values.size(), 3u);
       all_values.insert(all_values.end(), values.begin(), values.end());
       all_rows.insert(all_rows.end(), rows.begin(), rows.end());
@@ -319,9 +333,12 @@ TEST(LateralJoinContinuationTest, DictionaryEncodedInputFieldPreservesValues) {
   for (vector_size_t row = 0; row < input->size(); ++row) {
     std::optional<int64_t> continuation;
     do {
-      std::vector<int64_t> values;
-      std::vector<vector_size_t> rows;
-      generator(row, values, rows, 2, continuation);
+      std::vector<int64_t> values(2);
+      std::vector<vector_size_t> rows(2);
+      const auto count = generator(row, values, rows, continuation);
+      ASSERT_LE(count, values.size());
+      values.resize(count);
+      rows.resize(count);
       all_values.insert(all_values.end(), values.begin(), values.end());
     } while (continuation);
   }

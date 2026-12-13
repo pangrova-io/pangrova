@@ -421,12 +421,15 @@ TEST_F(GenerateSeriesDeterminismTest, LateralGeneratorStopsAtInt64Boundaries) {
        std::vector<std::tuple<int64_t, int64_t, int64_t, std::vector<int64_t>>>{
            {max - 1, max, 1, {max - 1, max}},
            {min + 1, min, -1, {min + 1, min}}}) {
-    std::vector<int64_t> values;
-    std::vector<vector_size_t> row_indices;
+    std::vector<int64_t> values(100);
+    std::vector<vector_size_t> row_indices(100, -1);
     std::optional<int64_t> continuation;
     auto node = buildGenerateSeriesNode(start, stop, step);
     auto generate = bind(nullptr, node->arguments());
-    const auto count = generate(0, values, row_indices, 100, continuation);
+    const auto count = generate(0, values, row_indices, continuation);
+    values.resize(count);
+    row_indices.resize(count);
+    EXPECT_EQ(row_indices, std::vector<vector_size_t>(expected.size(), 0));
     EXPECT_EQ(values, expected);
     EXPECT_EQ(count, expected.size());
     EXPECT_EQ(row_indices.size(), expected.size());

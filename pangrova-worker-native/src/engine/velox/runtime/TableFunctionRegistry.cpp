@@ -69,9 +69,10 @@ TableFunctionRegistry::RowGenerator bindGenerateSeries(
   auto first = bind(arguments[0], "start");
   auto last = bind(arguments[1], "stop");
   auto stride = arguments.size() == 3 ? bind(arguments[2], "step") : IntegerArgument{"step", 1, nullptr};
-  return [first, last, stride](vector_size_t row, std::vector<int64_t>& outputValues,
-      std::vector<vector_size_t>& inputRowIndices, size_t maxOutput,
-      std::optional<int64_t>& continuation) -> int64_t {
+  return [first, last, stride](vector_size_t row, std::span<int64_t> outputValues,
+      std::span<vector_size_t> inputRowIndices, std::optional<int64_t>& continuation) -> size_t {
+    VELOX_CHECK_EQ(outputValues.size(), inputRowIndices.size());
+    VELOX_CHECK(!outputValues.empty());
     const auto start = first.at(row);
     const auto stop = last.at(row);
     const auto step = stride.at(row);
@@ -83,12 +84,12 @@ TableFunctionRegistry::RowGenerator bindGenerateSeries(
       return 0;
     }
 
-    int64_t count = 0;
+    size_t count = 0;
     int64_t value = continuation.value_or(start);
     continuation.reset();
-    while (outputValues.size() < maxOutput) {
-      outputValues.push_back(value);
-      inputRowIndices.push_back(row);
+    while (count < outputValues.size()) {
+      outputValues[count] = value;
+      inputRowIndices[count] = row;
       ++count;
       const auto next = static_cast<__int128>(value) + step;
       if (step > 0 ? next > stop : next < stop) {
