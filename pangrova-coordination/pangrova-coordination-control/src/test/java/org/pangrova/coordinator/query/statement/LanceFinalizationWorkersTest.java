@@ -1,16 +1,19 @@
 package org.pangrova.coordinator.query.statement;
 
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.MemoryPressure;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.LanceFinalizationQualification;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.scheduler.api.enums.HealthState;
 
 import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -49,6 +52,25 @@ class LanceFinalizationWorkersTest {
                 (worker, role) -> true)).hasMessageContaining("registration has changed");
         assertThatThrownBy(() -> LanceFinalizationWorkers.requireCurrent(pair, registered,
                 (worker, role) -> role == Role.PRODUCER)).hasMessageContaining("uniquely registered Worker");
+    }
+
+    @Test
+    void trustedEnrollmentsRequireSameLiveRoleAndHaveNoRestartFallback() {
+        var producer = worker("producer", "worker-a", PRIVATE_PORT, 1, 1);
+        var observer = worker("observer", "worker-b", PRIVATE_PORT, 2, 2);
+        var live = new AtomicReference<>(List.of(producer, observer));
+        var shared = Sha256Digests.sha256Hex(producer.capabilityInventory().toByteArray());
+        var producerRole = new LanceFinalizationQualification(Role.PRODUCER, "a".repeat(64), shared);
+        var observerRole = new LanceFinalizationQualification(Role.OBSERVER, "b".repeat(64), shared);
+        var bindings = new LanceFinalizationPeerEnrollments(List.of(
+                new LanceFinalizationPeerEnrollments.Enrollment(producer, producerRole, "c".repeat(64)),
+                new LanceFinalizationPeerEnrollments.Enrollment(observer, observerRole, "d".repeat(64))), live::get);
+        var pair = bindings.select().orElseThrow();
+        bindings.requireCurrent(pair);
+        assertThat(bindings.qualifies(producer, Role.OBSERVER)).isFalse();
+        live.set(List.of(producer, worker("observer", "worker-b", PRIVATE_PORT, 2, 3)));
+        assertThat(bindings.select()).isEmpty();
+        assertThatThrownBy(() -> bindings.requireCurrent(pair)).hasMessageContaining("registered Worker");
     }
 
     private static WorkerInfo worker(String id, String host, int port, long domain, long process) {

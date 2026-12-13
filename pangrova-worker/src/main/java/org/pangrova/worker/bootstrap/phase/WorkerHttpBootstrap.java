@@ -102,7 +102,18 @@ public final class WorkerHttpBootstrap {
                 closeAfterFailure(failure, fileSpace, stageLeases, control);
                 throw failure;
             }
-            // The server owns each endpoint once constructed, including failed starts.
+            // Once constructed, the server owns the endpoint resources even on an installation failure.
+            try {
+                refs.lanceFinalization().ifPresent(role ->
+                        server.installOriginalLanceFinalization(role.endpoint(refs, config.workerId())));
+            } catch (RuntimeException | Error failure) {
+                try {
+                    server.stop();
+                } catch (Exception | Error cleanup) {
+                    if (failure != cleanup) failure.addSuppressed(cleanup);
+                }
+                throw failure;
+            }
             server.start();
             controlPort.set(server.getPort());
             refs.setHttpServer(server);

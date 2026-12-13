@@ -184,6 +184,22 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Installs one authenticated original maintenance role before the Worker can register. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedLanceFinalization(
+            org.pangrova.worker.bootstrap.ownership.WorkerLanceFinalizationDeployment deployment) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.transportSecurityConfig().copyTaskTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Lance finalization requires the original private Worker deployment");
+            }
+            refs.installLanceFinalization(deployment);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Executes the ordered startup sequence. */
     public void start() {
         lifecycle.beginStart();

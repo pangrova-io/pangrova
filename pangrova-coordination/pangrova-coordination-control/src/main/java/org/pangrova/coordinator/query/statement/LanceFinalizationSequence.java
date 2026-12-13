@@ -3,16 +3,19 @@ package org.pangrova.coordinator.query.statement;
 import org.pangrova.connector.api.compaction.CompactionMaintenance;
 import org.pangrova.connector.api.metadata.SourcePrepareInvocation;
 import org.pangrova.connector.api.metadata.SourceSnapshot;
+import org.pangrova.connector.api.metadata.SourceTableState;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority;
 import org.pangrova.protocol.catalog.LanceCompactionAuthority.FinalizationDispatch;
 import org.pangrova.protocol.catalog.LanceCompactionCatalogFormat;
 import org.pangrova.protocol.catalog.LanceCompactionFinalJoin;
 import org.pangrova.protocol.catalog.LanceCompactionFinalWorkerLease.Role;
+import org.pangrova.protocol.catalog.LanceCompactionVerifiedClosure;
 import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 
 import java.io.IOException;
 import java.net.URI;
 import java.util.Objects;
+import java.util.function.BiFunction;
 
 /** Drives only the original two durable roles; the catalog owns the only publication transaction. */
 final class LanceFinalizationSequence {
@@ -30,13 +33,20 @@ final class LanceFinalizationSequence {
     }
 
     private final LanceCompactionAuthority authority;
-    private final LanceCompactionCatalogFormat format;
+    private final BiFunction<LanceCompactionAuthority.Admission, LanceCompactionVerifiedClosure.Observed,
+            SourceTableState> replacement;
     private final PrivateDispatch dispatch;
 
     LanceFinalizationSequence(LanceCompactionAuthority authority, LanceCompactionCatalogFormat format,
             PrivateDispatch dispatch) {
+        this(authority, Objects.requireNonNull(format)::finalizationReplacement, dispatch);
+    }
+
+    LanceFinalizationSequence(LanceCompactionAuthority authority,
+            BiFunction<LanceCompactionAuthority.Admission, LanceCompactionVerifiedClosure.Observed,
+                    SourceTableState> replacement, PrivateDispatch dispatch) {
         this.authority = Objects.requireNonNull(authority);
-        this.format = Objects.requireNonNull(format);
+        this.replacement = Objects.requireNonNull(replacement);
         this.dispatch = Objects.requireNonNull(dispatch);
     }
 
@@ -60,10 +70,10 @@ final class LanceFinalizationSequence {
         // An exact replay still needs the observer's original semantic proof, not just the stored digest.
         var proof = join(observer, issuedObserver.invocation(), requireCurrent);
         var observed = (LanceCompactionFinalJoin.Observation) proof.joined().outcome();
-        var replacement = format.finalizationReplacement(observer.admission(), observed.observed());
+        var next = replacement.apply(observer.admission(), observed.observed());
         requireCurrent.run();
         return authority.adoptFinalization(new LanceCompactionAuthority.FinalizationAdoption(observer, settlements,
-                proof.joined(), proof.peerId(), proof.peer(), replacement));
+                proof.joined(), proof.peerId(), proof.peer(), next));
     }
 
     private AuthenticatedReply join(FinalizationDispatch role, SourcePrepareInvocation issued,

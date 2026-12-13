@@ -66,6 +66,18 @@ public final class WorkerComponentRefs {
             originalOssBlobReadQualification = java.util.Optional.empty();
     private java.util.Optional<org.pangrova.protocol.catalog.LanceOssSelectedReadQualification>
             originalOssSelectedQualification = java.util.Optional.empty();
+    private java.util.Optional<WorkerLanceFinalizationDeployment> lanceFinalization = java.util.Optional.empty();
+
+    public java.util.Optional<WorkerLanceFinalizationDeployment> lanceFinalization() {
+        return lanceFinalization;
+    }
+
+    /** The independently accepted role is immutable across this Worker process. */
+    public void installLanceFinalization(WorkerLanceFinalizationDeployment deployment) {
+        if (lanceFinalization.isPresent()) throw new IllegalStateException("Lance finalization already installed");
+        lanceFinalization = java.util.Optional.of(deployment);
+    }
+
     private WorkerHttpServer httpServer;
     private HeartbeatSender heartbeatSender;
     private ScheduledExecutorService heartbeatExecutor;
