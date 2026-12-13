@@ -39,9 +39,18 @@ class SelectedOssPackagedStartupTest {
                 .hasMessageContaining("role proof and original Coordinator leaf");
     }
 
+    @Test
+    void partialFinalizerFlagsRemainClosed() throws Exception {
+        assertThat(LanceFinalizationReleaseDeployment.load(new String[0])).isEmpty();
+        assertThatThrownBy(() -> LanceFinalizationReleaseDeployment.load(new String[]{
+                LanceFinalizationReleaseDeployment.TRUST, "/fixture/key.der"}))
+                .hasMessageContaining("role proof and original Coordinator leaf");
+    }
+
     @ParameterizedTest
     @EnumSource(value = TrustedReleaseRole.class, names = {
-            "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ", "LANCE_COMPACT_RECORDED_PLANNER"})
+            "LANCE_OSS_SELECTED_PARTITION_READ", "PAIMON_OSS_LOGICAL_READ", "LANCE_COMPACT_RECORDED_PLANNER",
+            "LANCE_COMPACT_FINAL_PRODUCER", "LANCE_COMPACT_FINAL_OBSERVER"})
     void childJvmBindsSignedDeploymentToItsPackagedEntrypoint(TrustedReleaseRole role, @TempDir Path directory)
             throws Exception {
         var worker = packageWorkerEntrypoint(directory);
@@ -57,6 +66,8 @@ class SelectedOssPackagedStartupTest {
             case LANCE_OSS_SELECTED_PARTITION_READ -> "LANCE:OSS:SELECTED_PARTITION_V1:" + "a".repeat(64);
             case PAIMON_OSS_LOGICAL_READ -> "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:" + "a".repeat(64);
             case LANCE_COMPACT_RECORDED_PLANNER -> LanceRecordedPlanningQualification.COHORT;
+            case LANCE_COMPACT_FINAL_PRODUCER, LANCE_COMPACT_FINAL_OBSERVER ->
+                org.pangrova.protocol.catalog.LanceFinalizationQualification.COHORT;
             default -> throw new AssertionError(role);
         };
         var acceptance = new TrustedReleaseEvidence.Acceptance(role, release, artifacts, "worker-fixture",
@@ -82,7 +93,14 @@ class SelectedOssPackagedStartupTest {
         var log = directory.resolve("worker-verifier.log");
         var java = Path.of(System.getProperty("java.home"), "bin", "java");
         boolean planner = role == TrustedReleaseRole.LANCE_COMPACT_RECORDED_PLANNER;
-        try (var ca = planner ? new TestTlsAuthority(directory) : null) {
+        boolean finalizer = role == TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER
+                || role == TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER;
+        if (!finalizer) {
+            assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedRoleDeployment
+                    .verifiedLanceFinalizationWorker(keyPath, manifest, coordinator, worker))
+                    .hasMessageContaining("Unexpected or repeated");
+        }
+        try (var ca = planner || finalizer ? new TestTlsAuthority(directory) : null) {
             var command = new ArrayList<>(List.of(java.toString(), "-cp",
                     worker + File.pathSeparator + System.getProperty("java.class.path"), StartupProbe.class.getName()));
             if (planner) {
@@ -91,6 +109,12 @@ class SelectedOssPackagedStartupTest {
                         LancePlanningReleaseDeployment.MANIFEST, manifest.toString(),
                         LancePlanningReleaseDeployment.COORDINATOR, coordinator.toString(),
                         LancePlanningReleaseDeployment.PEER, peer.certificateChain().toString()));
+            } else if (finalizer) {
+                var peer = ca.issue("coordinator", "coordinator.example", false);
+                command.addAll(List.of(LanceFinalizationReleaseDeployment.TRUST, keyPath.toString(),
+                        LanceFinalizationReleaseDeployment.MANIFEST, manifest.toString(),
+                        LanceFinalizationReleaseDeployment.COORDINATOR, coordinator.toString(),
+                        LanceFinalizationReleaseDeployment.PEER, peer.certificateChain().toString()));
             } else {
                 command.addAll(List.of("--dataset-trust-key", keyPath.toString(), "--dataset-release",
                         manifest.toString(), "--dataset-coordinator-artifact", coordinator.toString()));
@@ -103,6 +127,22 @@ class SelectedOssPackagedStartupTest {
                         .containsExactly("VERIFIED_ROLE=" + role.name());
             } finally {
                 if (process.isAlive()) process.destroyForcibly();
+            }
+            if (finalizer) {
+                var other = role == TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER
+                        ? TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER
+                        : TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER;
+                var second = new TrustedReleaseEvidence.Acceptance(other, release, artifacts, "other-worker-fixture",
+                        digest(report), Set.of(cohort));
+                signing.initSign(key.getPrivate());
+                signing.update(second.canonicalPayload());
+                var mixed = new java.util.HashMap<String, Object>(bundle);
+                mixed.put("proofs", List.of(proof, Map.of("acceptance", second, "report", report.toString(),
+                        "signature", Base64.getEncoder().encodeToString(signing.sign()))));
+                Files.write(manifest, JsonMapperFactory.create().writeValueAsBytes(mixed));
+                assertThatThrownBy(() -> org.pangrova.server.bootstrap.VerifiedRoleDeployment
+                        .verifiedLanceFinalizationWorker(keyPath, manifest, coordinator, worker))
+                        .hasMessageContaining("exactly one producer or independent observer");
             }
         }
     }
@@ -132,6 +172,9 @@ class SelectedOssPackagedStartupTest {
         public static void main(String[] args) throws Exception {
             var planner = LancePlanningReleaseDeployment.load(args);
             planner.ifPresent(proof ->
+                    System.out.println("VERIFIED_ROLE=" + proof.role().verified().acceptance().role()));
+            var finalizer = LanceFinalizationReleaseDeployment.load(args);
+            finalizer.ifPresent(proof ->
                     System.out.println("VERIFIED_ROLE=" + proof.role().verified().acceptance().role()));
             var roles = OssDatasetReleaseDeployment.load(args);
             roles.lanceSelected().ifPresent(proof -> System.out.println("VERIFIED_ROLE=" + proof.acceptance().role()));

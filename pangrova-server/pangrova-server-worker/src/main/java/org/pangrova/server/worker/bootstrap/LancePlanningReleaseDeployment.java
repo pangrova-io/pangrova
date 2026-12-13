@@ -1,16 +1,12 @@
 package org.pangrova.server.worker.bootstrap;
 
-import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.server.bootstrap.VerifiedRoleDeployment;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
 
 import java.io.IOException;
 import java.net.URISyntaxException;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
-import java.security.cert.CertificateEncodingException;
-import java.security.cert.CertificateFactory;
 import java.util.Optional;
 
 final class LancePlanningReleaseDeployment {
@@ -18,7 +14,6 @@ final class LancePlanningReleaseDeployment {
     static final String MANIFEST = "--lance-planner-release";
     static final String COORDINATOR = "--lance-planner-coordinator-artifact";
     static final String PEER = "--lance-planner-coordinator-leaf";
-    private static final int MAX_CERT_BYTES = 64 * 1024;
 
     private LancePlanningReleaseDeployment() {}
 
@@ -39,35 +34,13 @@ final class LancePlanningReleaseDeployment {
             throws IOException, GeneralSecurityException {
         var release = new TrustedLanceRecordedPlanningWorkerRelease(
                 VerifiedRoleDeployment.verifiedLancePlanner(trust, manifest, coordinator, runningWorker));
-        if (!peer.isAbsolute() || !Files.isRegularFile(peer)) {
-            throw new IOException("Expected a mounted original Coordinator planner TLS leaf");
-        }
-        try (var input = Files.newInputStream(peer)) {
-            var bytes = input.readNBytes(MAX_CERT_BYTES + 1);
-            if (bytes.length == 0 || bytes.length > MAX_CERT_BYTES) {
-                throw new IOException("Invalid original Coordinator planner TLS leaf size");
-            }
-            var entries = CertificateFactory.getInstance("X.509")
-                    .generateCertificates(new java.io.ByteArrayInputStream(bytes));
-            if (entries.size() != 1) {
-                throw new IOException("Expected exactly one original Coordinator planner TLS leaf");
-            }
-            return new Accepted(release, Sha256Digests.sha256Hex(entries.iterator().next().getEncoded()));
-        }
+        return new Accepted(release, LanceCoordinatorLeaf.read(peer));
     }
 
     record Accepted(TrustedLanceRecordedPlanningWorkerRelease role, String coordinatorLeafSha256) {
         LanceRecordedPlanningWorkerRole bind(WorkerBootstrap bootstrap) {
-            return new LanceRecordedPlanningWorkerRole(role, certificate -> {
-                try {
-                    if (!Sha256Digests.matchesSha256(certificate.getEncoded(), coordinatorLeafSha256)) {
-                        throw new IllegalStateException(
-                                "Lance planner Coordinator certificate differs from deployment");
-                    }
-                } catch (CertificateEncodingException failure) {
-                    throw new IllegalStateException("Cannot validate original Lance planner Coordinator", failure);
-                }
-            }, () -> {
+            return new LanceRecordedPlanningWorkerRole(role,
+                    certificate -> LanceCoordinatorLeaf.require(certificate, coordinatorLeafSha256), () -> {
                 var tasks = bootstrap.getTaskManager();
                 if (!bootstrap.isStarted() || tasks == null) {
                     throw new IllegalStateException("Lance planner Worker is not serving");

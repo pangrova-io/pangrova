@@ -99,6 +99,18 @@ public final class VerifiedRoleDeployment {
         return verify(key, manifest, coordinator, Optional.of(runningWorker), java.util.Set.of(role)).get(role);
     }
 
+    /** A packaged finalize Worker has exactly one independent role for the original release. */
+    public static VerifiedRole verifiedLanceFinalizationWorker(Path key, Path manifest, Path coordinator,
+            Path runningWorker) throws IOException, GeneralSecurityException {
+        var roles = verify(key, manifest, coordinator, Optional.of(runningWorker),
+                java.util.Set.of(TrustedReleaseRole.LANCE_COMPACT_FINAL_PRODUCER,
+                        TrustedReleaseRole.LANCE_COMPACT_FINAL_OBSERVER));
+        if (roles.size() != 1) {
+            throw new GeneralSecurityException("Expected exactly one producer or independent observer Worker role");
+        }
+        return roles.values().iterator().next();
+    }
+
     /** The Coordinator requires all three independently accepted Lance maintenance roles. */
     public static Map<TrustedReleaseRole, VerifiedRole> verifiedLanceCompaction(Path key, Path manifest,
             Path runningCoordinator) throws IOException, GeneralSecurityException {
