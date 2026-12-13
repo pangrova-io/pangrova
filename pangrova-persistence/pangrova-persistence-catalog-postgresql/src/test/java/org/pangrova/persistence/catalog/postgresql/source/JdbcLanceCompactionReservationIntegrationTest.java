@@ -153,7 +153,11 @@ class JdbcLanceCompactionReservationIntegrationTest {
 
     @Test
     void exactSettledEmptyLancePlanKeepsTheAcceptedHeadAndCreatesNoPublication() throws Exception {
-        var source = MigratedPostgres.create();
+        verifyEmptyLancePlan(MigratedPostgres.create());
+    }
+
+    /** Allows this journal regression to use an independently migrated PostgreSQL topology. */
+    static void verifyEmptyLancePlan(DataSource source) throws Exception {
         createOrdinarySource(source, "https://fixture.invalid");
         UUID runId = UUID.randomUUID();
         String principal = "compaction-user";
@@ -166,7 +170,10 @@ class JdbcLanceCompactionReservationIntegrationTest {
             binding = originalCatalogBinding(connection);
         }
         var physical = new TableIdentity("LANCE", "table-id", ROOT, HexFormat.of().formatHex(SHA));
-        var budget = new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET, BYTE_BUDGET, 4, BYTE_BUDGET);
+        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
+                1024, 1024, 4, 64, BYTE_BUDGET, 0);
+        var budget = new CompactionPlan.Budget(2, REFERENCE_BUDGET, 4, BYTE_BUDGET,
+                profile.nativeBytes(), 4, BYTE_BUDGET);
         var request = new CompactionPlanningRequest(run, KEY, physical, budget, binding,
                 originalSecurity(principal), owner.expiresAt().toEpochMilli());
         // Synthetic zero-group SDK observation for the JDBC terminal test; not physical Native evidence.
@@ -176,8 +183,6 @@ class JdbcLanceCompactionReservationIntegrationTest {
         var catalog = catalog(source, owner);
         var base = catalog.snapshot(catalog.load(KEY).orElseThrow());
         var retained = catalog.openPlanningSource(new LanceCompactionAuthority.PlanningAdmission(request, base));
-        var profile = new LanceOrdinaryRewriteGroup.Profile(64, 4096, 4096, 16, 4, 4096, 0, 4,
-                1024, 1024, 4, 64, BYTE_BUDGET, 0);
         verifyPlanningJournal(source, catalog, request, base, retained, profile, owner);
         var prepared = result.prepare(request, retained, profile);
         var empty = prepared.pages().get(0);
@@ -232,6 +237,10 @@ class JdbcLanceCompactionReservationIntegrationTest {
                 worker.identity());
         assertThat(original.seal()).isEqualTo(seal);
         assertThat(original.source().orderedReceipts()).isEqualTo(retained.orderedReceipts());
+        var recovered = catalog(source, owner).openAssignedPlanningSource(admission, command, profile,
+                worker.workerId(), worker.identity());
+        assertThat(recovered.seal().toByteArray()).containsExactly(seal.toByteArray());
+        assertThat(recovered.source().orderedReceipts()).isEqualTo(retained.orderedReceipts());
         var restarted = finalWorker(worker.workerId());
         assertThatThrownBy(() -> catalog.openAssignedPlanningSource(admission, command, profile,
                 restarted.workerId(), restarted.identity())).hasMessageContaining("exact registered owner");
