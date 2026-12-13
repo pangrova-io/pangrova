@@ -4,15 +4,14 @@ import com.google.protobuf.ByteString;
 import com.google.protobuf.InvalidProtocolBufferException;
 import io.substrait.proto.Plan;
 import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
 import org.pangrova.protocol.checksum.ProtocolChecksums;
-import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.task.CanonicalTaskRequests;
 import org.pangrova.protocol.v2.QualifiedLanceScalarRead;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.TaskRequest;
-import org.pangrova.worker.jni.NativeCapabilityLoader;
 import org.pangrova.worker.task.admission.WorkerAdmissionFences.CurrentOwner;
 
 import java.util.Optional;
@@ -23,12 +22,10 @@ public final class NativeScalarReadTaskQualification {
     private final CurrentOwner taskChecks;
 
     /** The private host uses the actual running Worker and its loaded Native inventory. */
-    public NativeScalarReadTaskQualification(CurrentOwner currentOwner) {
+    public NativeScalarReadTaskQualification(CurrentOwner currentOwner, LanceScalarIndexReadQualification release,
+            org.pangrova.protocol.v2.CapabilityInventory actual) {
         this.taskChecks = java.util.Objects.requireNonNull(currentOwner);
-        var actual = NativeCapabilityLoader.loadInventory().inventory();
-        if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())) {
-            throw new IllegalStateException("Scalar read requires the actual matching Native inventory");
-        }
+        java.util.Objects.requireNonNull(release).requireInventory(actual);
     }
 
     public static boolean containsScalar(TaskRequest request) {

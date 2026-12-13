@@ -86,7 +86,11 @@ final class ScalarIndexSelectedReadQualification {
         };
         var dependencies = new WorkerNativeDatasetControl.Dependencies(discovery::getActiveWorkers,
                 () -> { throw new IllegalStateException("Read does not own a write journal"); }, () -> fence, () -> 1L);
-        runtime.executor().setScalarReadQualification(new NativeScalarReadTaskQualification(tasks.currentAdmissionOwner()));
+        var actual = org.pangrova.worker.jni.NativeCapabilityLoader.loadInventory().inventory();
+        var release = new org.pangrova.protocol.catalog.LanceScalarIndexReadQualification(
+                "b".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()));
+        runtime.executor().setScalarReadQualification(
+                new NativeScalarReadTaskQualification(tasks.currentAdmissionOwner(), release, actual));
         var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
                 java.util.Optional.of(query.authority()), new OtelExecutionTraceContextFactory().capture());
         // Duplicate key across two accepted generations and a legitimate empty equality result.

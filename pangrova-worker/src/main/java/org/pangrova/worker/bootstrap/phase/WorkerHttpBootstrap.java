@@ -277,6 +277,7 @@ public final class WorkerHttpBootstrap {
                         catalogs, memory, proof)).orElse(null);
         org.pangrova.worker.dataset.NativeRealtimeHistoryControl history = null;
         org.pangrova.worker.dataset.NativeScalarIndexControl scalarIndex = null;
+        org.pangrova.worker.dataset.NativeScalarIndexReadControl scalarRead = null;
         org.pangrova.worker.dataset.NativeOfficialIndexControl officialIndex = null;
         org.pangrova.worker.dataset.NativeOfficialIndexReadControl officialRead = null;
         try {
@@ -286,6 +287,12 @@ public final class WorkerHttpBootstrap {
                 scalarIndex = new org.pangrova.worker.dataset.NativeScalarIndexControl(config.workerId(),
                         refs.taskManager(), catalogs, memory, refs.scalarIndexProof().orElseThrow(),
                         refs.scalarIndexQualification().orElseThrow(), actual);
+            }
+            if (refs.scalarReadQualification().isPresent()) {
+                var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                        refs.nativeCapabilityInventory());
+                scalarRead = new org.pangrova.worker.dataset.NativeScalarIndexReadControl(config.workerId(),
+                        refs.taskManager(), catalogs, memory, refs.scalarReadQualification().orElseThrow(), actual);
             }
             var build = refs.officialIndexQualification(
                     LanceIndexQualificationRole.BUILD);
@@ -327,10 +334,12 @@ public final class WorkerHttpBootstrap {
                             config.workerId(), refs.taskManager(), qualification,
                             org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                                     refs.nativeCapabilityInventory()))).orElse(null);
-            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary, scalarIndex, null,
+            return new NativeDatasetControlService(refs.taskManager(), catalogs, memory, ordinary,
+                    scalarIndex, scalarRead,
                     realtime, officialIndex, officialRead, ossBlobRead, history, selectedOss);
         } catch (RuntimeException | Error failure) {
-            closeAfterFailure(failure, history, officialRead, officialIndex, scalarIndex, realtime, ordinary);
+            closeAfterFailure(failure, history, officialRead, officialIndex, scalarRead, scalarIndex,
+                    realtime, ordinary);
             throw failure;
         }
     }

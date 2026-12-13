@@ -3,6 +3,7 @@ package org.pangrova.worker.dataset;
 import com.google.protobuf.InvalidProtocolBufferException;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.concurrency.ThreadSafe;
+import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
 import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 import org.pangrova.protocol.v2.LanceScalarIndexReadControlRequest;
@@ -34,7 +35,9 @@ public final class NativeScalarIndexReadControl implements AutoCloseable {
 
     /** Must be installed only by the independent scalar retained-read qualification host. */
     public NativeScalarIndexReadControl(String workerId, TaskManager tasks, WorkerCatalogRuntime catalogs,
-            AllocationListener allocation) {
+            AllocationListener allocation, LanceScalarIndexReadQualification qualification,
+            org.pangrova.protocol.v2.CapabilityInventory actual) {
+        Objects.requireNonNull(qualification).requireInventory(actual);
         if (workerId == null || workerId.isBlank()) throw new IllegalArgumentException("Actual Worker ID required");
         this.workerId = workerId;
         this.taskAuthority = new NativeDatasetTaskAuthority(tasks);

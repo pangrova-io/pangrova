@@ -298,13 +298,31 @@ public final class WorkerComponentRefs {
         scalarIndexQualification = java.util.Optional.of(role);
     }
 
+    private java.util.Optional<org.pangrova.protocol.catalog.LanceScalarIndexReadQualification>
+            scalarReadQualification = java.util.Optional.empty();
+
+    public java.util.Optional<org.pangrova.protocol.catalog.LanceScalarIndexReadQualification>
+            scalarReadQualification() {
+        return scalarReadQualification;
+    }
+
+    /** Keeps selected read separate from scalar publication on this Worker. */
+    public void installScalarReadQualification(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification role) {
+        if (scalarReadQualification.isPresent()) {
+            throw new IllegalStateException("Original scalar index read is already qualified");
+        }
+        scalarReadQualification = java.util.Optional.of(role);
+    }
+
     /** Prove the signed roles against the actual immutable inventory before registration. */
     public void requireOfficialIndexInventory() {
-        if (officialIndexQualifications.isEmpty() && scalarIndexQualification.isEmpty()) return;
+        if (officialIndexQualifications.isEmpty() && scalarIndexQualification.isEmpty()
+                && scalarReadQualification.isEmpty()) return;
         var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
                 nativeCapabilityInventory());
         officialIndexQualifications.values().forEach(role -> role.requireInventory(actual));
         scalarIndexQualification.ifPresent(role -> role.requireInventory(actual));
+        scalarReadQualification.ifPresent(role -> role.requireInventory(actual));
     }
 
     /** Stops both original status reporting and its private publication transport. */

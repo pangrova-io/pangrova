@@ -122,6 +122,16 @@ public final class WorkerTaskBootstrap {
         }
         ownership.publish(tm);
         refs.setTaskManager(tm);
+        refs.scalarReadQualification().ifPresent(role -> {
+            if (ordinaryFileOwner == null) {
+                throw new IllegalStateException("No original registered Native scalar read owner");
+            }
+            var actual = org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec.decode(
+                    refs.nativeCapabilityInventory());
+            ordinaryFileOwner.setScalarReadQualification(
+                    new org.pangrova.worker.catalog.NativeScalarReadTaskQualification(
+                            tm.currentAdmissionOwner(), role, actual));
+        });
         installOfficialIndexReadQualification(refs, ordinaryFileOwner, tm);
         installPaimonOssLogicalReadQualification(refs, ordinaryFileOwner, tm);
         refs.originalOssSelectedQualification().ifPresent(role -> {

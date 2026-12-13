@@ -4,6 +4,7 @@ import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts.ScalarQualificationResolver;
 import org.pangrova.coordinator.worker.WorkerInfo;
+import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
@@ -62,7 +63,8 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
             Objects.requireNonNull(reader);
             Objects.requireNonNull(original);
             if (reader.proof().acceptance().role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
-                    || !reader.proof().acceptance().cohorts().equals(Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY"))) {
+                    || !reader.proof().acceptance().cohorts()
+                            .equals(Set.of(LanceScalarIndexReadQualification.COHORT))) {
                 throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
             }
         }

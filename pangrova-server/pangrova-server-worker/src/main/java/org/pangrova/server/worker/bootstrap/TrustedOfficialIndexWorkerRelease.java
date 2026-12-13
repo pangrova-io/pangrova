@@ -4,6 +4,7 @@ import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.api.annotation.Internal;
 import org.pangrova.protocol.catalog.LanceOfficialIndexQualification;
 import org.pangrova.protocol.catalog.LanceScalarIndexWorkerQualification;
+import org.pangrova.protocol.catalog.LanceScalarIndexReadQualification;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
@@ -18,7 +19,14 @@ import java.util.stream.Stream;
 public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.VerifiedRole> build,
         Optional<TrustedReleaseEvidence.VerifiedRole> observe,
         Optional<TrustedReleaseEvidence.VerifiedRole> read,
-        Optional<TrustedReleaseEvidence.VerifiedRole> scalar) {
+        Optional<TrustedReleaseEvidence.VerifiedRole> scalar,
+        Optional<TrustedReleaseEvidence.VerifiedRole> scalarRead) {
+    public TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.VerifiedRole> build,
+            Optional<TrustedReleaseEvidence.VerifiedRole> observe,
+            Optional<TrustedReleaseEvidence.VerifiedRole> read, Optional<TrustedReleaseEvidence.VerifiedRole> scalar) {
+        this(build, observe, read, scalar, Optional.empty());
+    }
+
     public TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.VerifiedRole> build,
             Optional<TrustedReleaseEvidence.VerifiedRole> observe,
             Optional<TrustedReleaseEvidence.VerifiedRole> read) {
@@ -30,6 +38,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
         Objects.requireNonNull(observe);
         Objects.requireNonNull(read);
         Objects.requireNonNull(scalar);
+        Objects.requireNonNull(scalarRead);
     }
 
     /** Ordinary startup never supplies an official index qualification. */
@@ -38,7 +47,7 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
     }
 
     List<TrustedReleaseEvidence.VerifiedRole> proofs() {
-        return Stream.of(build, observe, read, scalar).flatMap(Optional::stream).toList();
+        return Stream.of(build, observe, read, scalar, scalarRead).flatMap(Optional::stream).toList();
     }
 
     Optional<LanceScalarIndexWorkerQualification> scalarQualification() {
@@ -53,6 +62,18 @@ public record TrustedOfficialIndexWorkerRelease(Optional<TrustedReleaseEvidence.
                 throw new IllegalArgumentException("Expected the original exact S3 B-tree cohort");
             }
             return new LanceScalarIndexWorkerQualification(role, acceptance.acceptanceSha256(),
+                    proof.observedArtifacts().inventorySha256());
+        });
+    }
+
+    Optional<LanceScalarIndexReadQualification> scalarReadQualification() {
+        return scalarRead.map(proof -> {
+            var acceptance = proof.acceptance();
+            if (acceptance.role() != TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ
+                    || !acceptance.cohorts().equals(Set.of(LanceScalarIndexReadQualification.COHORT))) {
+                throw new IllegalArgumentException("Expected the independent exact S3 B-tree selected-read role");
+            }
+            return new LanceScalarIndexReadQualification(acceptance.acceptanceSha256(),
                     proof.observedArtifacts().inventorySha256());
         });
     }

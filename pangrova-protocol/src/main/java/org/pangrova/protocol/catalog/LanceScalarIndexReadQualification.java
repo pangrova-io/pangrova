@@ -1,0 +1,29 @@
+package org.pangrova.protocol.catalog;
+
+import org.pangrova.common.api.annotation.Internal;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.capability.inventory.CapabilityInventoryCodec;
+import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
+import org.pangrova.protocol.v2.CapabilityInventory;
+
+/** Exact independent S3 B-tree equality read evidence, not a source grant or a publication role. */
+@Internal
+public record LanceScalarIndexReadQualification(String acceptanceEvidenceSha256, String nativeInventorySha256) {
+    public static final String COHORT = "LANCE15:S3:STABLE_ID:BTREE:EQUALITY";
+
+    public LanceScalarIndexReadQualification {
+        if (!Sha256Digests.isSha256Hex(acceptanceEvidenceSha256)
+                || !Sha256Digests.isSha256Hex(nativeInventorySha256)) {
+            throw new IllegalArgumentException("Expected accepted original S3 B-tree equality evidence");
+        }
+    }
+
+    /** Binds both scalar planner and execution to the observed current registered Native inventory. */
+    public void requireInventory(CapabilityInventory actual) {
+        CapabilityInventoryCodec.validate(actual);
+        if (!CanonicalProtocolIdentity.current().equals(actual.getProtocol())
+                || !Sha256Digests.equalSha256(nativeInventorySha256, Sha256Digests.sha256Hex(actual.toByteArray()))) {
+            throw new IllegalStateException("Scalar read acceptance belongs to another registered Native release");
+        }
+    }
+}

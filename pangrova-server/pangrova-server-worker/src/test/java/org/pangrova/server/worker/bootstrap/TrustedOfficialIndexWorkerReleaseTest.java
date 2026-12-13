@@ -22,6 +22,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Normal separate signed role composition; no Native runtime or real release signer is claimed. */
 class TrustedOfficialIndexWorkerReleaseTest {
@@ -64,6 +65,24 @@ class TrustedOfficialIndexWorkerReleaseTest {
             }
             assertThat(bootstrap.catalogResourceResolver()).isNull();
         }
+    }
+
+    @Test
+    void scalarReadProofCannotBeReplacedByPublicationOrRankedProof(@TempDir Path root) throws Exception {
+        var selected = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                Set.of(org.pangrova.protocol.catalog.LanceScalarIndexReadQualification.COHORT));
+        var read = new TrustedOfficialIndexWorkerRelease(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(selected));
+        assertThat(read.scalarReadQualification()).isPresent();
+        assertThat(read.scalarQualification()).isEmpty();
+        assertThat(read.qualifications()).isEmpty();
+        assertThat(read.proofs()).containsExactly(selected);
+        assertThat(TrustedOfficialIndexWorkerRelease.unavailable().scalarReadQualification()).isEmpty();
+        var producer = signed(root, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_BUILD,
+                Set.of("LANCE15:S3:STABLE_ID:BTREE"));
+        var wrongRole = new TrustedOfficialIndexWorkerRelease(Optional.empty(), Optional.empty(),
+                Optional.empty(), Optional.empty(), Optional.of(producer));
+        assertThatThrownBy(wrongRole::scalarReadQualification).isInstanceOf(IllegalArgumentException.class);
     }
 
     static TrustedReleaseEvidence.VerifiedRole signed(Path root, TrustedReleaseRole role,
