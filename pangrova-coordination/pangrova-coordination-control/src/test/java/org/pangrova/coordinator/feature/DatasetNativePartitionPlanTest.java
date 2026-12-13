@@ -132,6 +132,22 @@ class DatasetNativePartitionPlanTest {
         assertThat(selected.manifest().revision().versionId()).isEqualTo("manifest-v1");
         assertThat(selected.objects()).containsExactly(fixture.first, fixture.second);
         assertThat(prepared.exactObjectBytes()).isEqualTo(17);
+
+        var query = querySession();
+        var key = new org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.Key(
+                new org.pangrova.ai.control.feature.FeatureCatalogStore.TrainingDatasetId(
+                        "tenant", "lake", "db", "training"), 1);
+        var lease = org.pangrova.ai.control.feature.TrainingDatasetLifecycleStore.ReadRequest.snapshot(
+                key, "d".repeat(64), "trainer", query.queryId(), List.of("key"),
+                "coordinator", "instance", 3, expiresAt);
+        var grant = org.pangrova.protocol.v2.StageResourceGrant.newBuilder().setGrantId("grant").setCpuSlots(1)
+                .setNativeMemoryBytes(64L * 1024 * 1024).setShuffleBufferBytes(1024 * 1024)
+                .setObjectStoreReadBytes(prepared.exactObjectBytes()).build();
+        var task = DatasetReadPageTasks.nativePartition(query, prepared, grant, lease, List.of(), Instant.now())
+                .taskRequest();
+        var admitted = org.pangrova.protocol.source.LanceOssSelectedPartitionContract.requirePage(task);
+        assertThat(admitted.source().datasetUri()).isEqualTo(root);
+        assertThat(admitted.objectBytes()).isEqualTo(17);
     }
 
     @Test

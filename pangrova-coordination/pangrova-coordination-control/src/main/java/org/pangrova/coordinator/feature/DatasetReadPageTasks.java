@@ -11,6 +11,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadReceiptCodec;
 import org.pangrova.protocol.rest.task.SubmitTaskRequest;
 import org.pangrova.protocol.rest.task.TaskAttemptDescriptor;
 import org.pangrova.protocol.source.ExactSourceReadContract;
+import org.pangrova.protocol.source.LanceOssSelectedPartitionContract;
 import org.pangrova.protocol.v2.DataSplit;
 import org.pangrova.protocol.v2.ExecutionOwnerIdentity;
 import org.pangrova.protocol.v2.ResultColumnLogicalType;
@@ -40,7 +41,11 @@ final class DatasetReadPageTasks {
         if (objectBytes != page.exactObjectBytes() || 1 + selected.objects().size() != page.exactObjectCount()) {
             throw new IllegalArgumentException("Prepared partition budget differs from its selected receipt set");
         }
-        return physicalPageTask(session, page.planBytes(), split, objectBytes, grant, lease, originalTypes, now);
+        var task = physicalPageTask(session, page.planBytes(), split, objectBytes, grant, lease, originalTypes, now);
+        if (LanceOssSelectedPartitionContract.isCandidate(split)) {
+            LanceOssSelectedPartitionContract.requirePage(task.taskRequest());
+        }
+        return task;
     }
 
     static SubmitTaskRequest vector(QuerySession session, DatasetVectorPhysicalManifest.Prepared page,
