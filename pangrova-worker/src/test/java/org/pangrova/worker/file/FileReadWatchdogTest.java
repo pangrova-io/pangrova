@@ -151,6 +151,44 @@ class FileReadWatchdogTest {
     }
 
     @Test
+    void failedAlarmCancellationStillClosesProviderAndCompletesTheReadOutcome() throws IOException {
+        var alarm = new ManualFileReadAlarm();
+        var cancellation = new IllegalStateException("Alarm cancellation failed");
+        alarm.onCancel(() -> { throw cancellation; });
+        var owner = new FileReadWatchdog(alarm);
+        var closes = new AtomicInteger();
+        var input = owner.open(counted(closes), 2_000, () -> 1_000);
+
+        assertThatThrownBy(input::close).isSameAs(cancellation);
+        assertThat(closes).hasValue(1);
+        var repeated = Executors.newSingleThreadExecutor();
+        try {
+            var observer = repeated.submit(() -> { input.close(); return null; });
+            assertThatThrownBy(() -> observer.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class).hasCause(cancellation);
+        } finally {
+            repeated.shutdownNow();
+        }
+        assertThatThrownBy(owner::close).isInstanceOf(IllegalStateException.class).hasCause(cancellation);
+        assertThat(closes).hasValue(1);
+    }
+
+    @Test
+    void failedProviderCloseKeepsEarlierAlarmFailureAsSecondaryEvidence() throws IOException {
+        var alarm = new ManualFileReadAlarm();
+        var cancellation = new IllegalStateException("Alarm cancellation failed");
+        alarm.onCancel(() -> { throw cancellation; });
+        var owner = new FileReadWatchdog(alarm);
+        var providerFailure = new IOException("Provider close failed");
+        var input = owner.open(new ByteArrayInputStream(new byte[]{1}) {
+            @Override public void close() throws IOException { throw providerFailure; }
+        }, 2_000, () -> 1_000);
+        assertThatThrownBy(input::close).isSameAs(providerFailure)
+                .satisfies(failure -> assertThat(failure.getSuppressed()).containsExactly(cancellation));
+        assertThatThrownBy(owner::close).isInstanceOf(IllegalStateException.class).hasCause(providerFailure);
+    }
+
+    @Test
     void failedExpiryCleanupRemainsVisibleToReaderAndEndpointShutdown() throws IOException {
         var alarm = new ManualFileReadAlarm();
         var owner = new FileReadWatchdog(alarm);
