@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.enums.StorageType;
+import org.pangrova.connector.iceberg.read.IcebergEqualityKeyFields;
 import org.pangrova.common.file.ExactObjectRevision;
 import org.pangrova.filesystem.api.object.MultipartUpload;
 import org.pangrova.filesystem.api.object.ObjectLocation;
@@ -455,6 +456,60 @@ class IcebergRetainedFileIOTest {
     private static PositionDeleteWriter<Record> positionWriter(OutputFile output, PartitionSpec spec) throws IOException {
         return Parquet.writeDeletes(output).metricsConfig(MetricsConfig.forPositionDelete())
                 .withSpec(spec).buildPositionWriter();
+    }
+
+    @Test
+    @Timeout(90)
+    void comparesPhysicalFieldIdsAcrossOriginalDataAndRenamedDeleteFile() throws Exception {
+        try (var ca = new TestTlsAuthority(directory);
+                var wire = versionedWire(TestHttpsEndpoint.serverContext(
+                        ca.root(), ca.issue("retained-equality", "localhost", false)));
+                var provider = provider(TestHttpsEndpoint.trustContext(ca.root()))) {
+            var location = location(wire);
+            var accessor = provider.accessor(location.profile());
+            var data = directory.resolve("physical-data.parquet");
+            writeParquet(data, 41);
+            var originalData = upload(accessor, location, DATA, data);
+            var selected = new Schema(Types.NestedField.required(1, "new_id", Types.LongType.get()));
+            var deletion = directory.resolve("physical-equality.parquet");
+            try (EqualityDeleteWriter<Record> writer = Parquet.writeDeletes(
+                    org.apache.iceberg.Files.localOutput(deletion.toFile()))
+                    .withSpec(PartitionSpec.unpartitioned()).createWriterFunc(GenericParquetWriter::create)
+                    .equalityFieldIds(1).rowSchema(selected).buildEqualityWriter()) {
+                var key = GenericRecord.create(selected);
+                key.setField("new_id", 41L);
+                writer.write(key);
+            }
+            String deleteKey = "data/equality.parquet";
+            var originalDelete = upload(accessor, location, deleteKey, deletion);
+            assertThat(replace(accessor, location, deleteKey, data)).isNotEqualTo(originalDelete.versionId());
+            wire.clearRequests();
+            String dataUri = ROOT + "/" + DATA;
+            String deleteUri = ROOT + "/" + deleteKey;
+            try (var retained = IcebergRetainedFileIO.open(ROOT, location,
+                    provider(TestHttpsEndpoint.trustContext(ca.root())),
+                    Map.of(dataUri, originalData, deleteUri, originalDelete), WINDOW, 4)) {
+                var binding = IcebergEqualityKeyFields.bind(List.of(1), SCHEMA, selected);
+                var budget = new IcebergRetainedEqualityProjection.FooterBudget(65_536);
+                assertThat(IcebergRetainedEqualityProjection.read(retained, dataUri, originalData.sizeBytes(),
+                        deleteUri, originalDelete.sizeBytes(), binding, budget))
+                        .containsExactly(new IcebergRetainedEqualityProjection.PhysicalField(1, "id", "new_id"));
+                assertThat(wire.requests()).allSatisfy(request -> {
+                    var expected = request.path().endsWith(DATA) ? originalData : originalDelete;
+                    assertThat(request.query()).isEqualTo("versionId=" + expected.versionId());
+                });
+                assertThatThrownBy(() -> IcebergRetainedEqualityProjection.read(retained, dataUri,
+                        originalData.sizeBytes(), deleteUri, originalDelete.sizeBytes(), binding,
+                        new IcebergRetainedEqualityProjection.FooterBudget(1)))
+                        .isInstanceOf(IOException.class).hasMessageContaining("budget exceeded");
+                var wrong = new Schema(Types.NestedField.required(7, "id", Types.LongType.get()));
+                var wrongBinding = IcebergEqualityKeyFields.bind(List.of(7), wrong, wrong);
+                assertThatThrownBy(() -> IcebergRetainedEqualityProjection.read(retained, dataUri,
+                        originalData.sizeBytes(), deleteUri, originalDelete.sizeBytes(), wrongBinding,
+                        new IcebergRetainedEqualityProjection.FooterBudget(65_536)))
+                        .isInstanceOf(IOException.class).hasMessageContaining("Missing physical");
+            }
+        }
     }
 
     private static EqualityDeleteWriter<Record> equalityWriter(OutputFile output, PartitionSpec spec) throws IOException {
