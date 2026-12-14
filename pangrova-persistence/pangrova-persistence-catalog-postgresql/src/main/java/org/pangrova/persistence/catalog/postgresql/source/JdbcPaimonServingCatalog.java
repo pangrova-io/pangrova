@@ -5,6 +5,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.function.Predicate;
 import org.pangrova.connector.api.metadata.RetainedGenerationOutput;
 import javax.sql.DataSource;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
@@ -16,6 +17,8 @@ import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedFileRead;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonServingCatalog;
+import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
+import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource;
 
 /** Reads the same exclusive heads, publications and owner rows used by append CAS. */
 public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
@@ -25,6 +28,7 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
 
     private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
+    private final Predicate<PlacementSource> snapshotHistory;
 
     public JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment) {
         this(db, deployment, ignored -> false);
@@ -33,7 +37,14 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
     JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment,
             java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
                     paimonOssLogicalRead) {
+        this(db, deployment, paimonOssLogicalRead, ignored -> false);
+    }
+
+    JdbcPaimonServingCatalog(DataSource db, SourceCatalogDeployment deployment,
+            Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            Predicate<PlacementSource> snapshotHistory) {
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
+        this.snapshotHistory = Objects.requireNonNull(snapshotHistory);
         this.selection = new JdbcPaimonCatalogSelection(db, deployment);
         this.deployment = Objects.requireNonNull(deployment, "deployment");
         this.retained = new JdbcPaimonRetainedPublications(db);
@@ -46,6 +57,13 @@ public final class JdbcPaimonServingCatalog implements PaimonServingCatalog {
         return declaration.getCatalogName().equals(deployment.catalog())
                 && declaration.getCatalogIncarnationId().equals(deployment.incarnation())
                 && declaration.getCatalogRevision() == deployment.revision() && paimonOssLogicalRead.test(source);
+    }
+
+    @Override public boolean supportsSnapshotHistory(Selected boundary) {
+        var root = boundary.publication().root();
+        return root.deployment().equals(deployment)
+                && "s3".equals(java.net.URI.create(root.scope().tableRoot()).getScheme())
+                && snapshotHistory.test(PaimonSnapshotHistoryQualification.source(boundary));
     }
 
     @Override public Optional<Selected> select(SourceTableKey key, OptionalLong snapshot) {

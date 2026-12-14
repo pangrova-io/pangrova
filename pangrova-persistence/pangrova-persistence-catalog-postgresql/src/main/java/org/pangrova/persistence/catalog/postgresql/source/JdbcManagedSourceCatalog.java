@@ -156,6 +156,8 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
     private final org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow;
     private final java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
             paimonOssLogicalRead;
+    private final java.util.function.Predicate<
+            org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> paimonSnapshotHistory;
     private static final IcebergCompactionAdmission.FinalPublicationVerifier NO_ICEBERG_FINAL_PUBLICATION =
             (source, settlements, request) -> {
                 throw new UnsupportedOperationException("Exact Iceberg final publication SDK is not installed");
@@ -214,6 +216,31 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
             java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource>
                     paimonOssLogicalRead) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                icebergFinalVerifier, paimonMow, paimonOssLogicalRead, ignored -> false);
+    }
+
+    /** Installs independent Native read qualification on the same authoritative catalog. */
+    public JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<
+                    org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> history) {
+        this(dataSource, deployment, currentOwner, executionFence, modelAuthority, writeAuthority,
+                NO_ICEBERG_FINAL_PUBLICATION, paimonMow, paimonOssLogicalRead, history);
+    }
+
+    private JdbcManagedSourceCatalog(DataSource dataSource, SourceCatalogDeployment deployment,
+            Function<String, ExecutionAnchor> currentOwner, ExecutionTransactionFence executionFence,
+            CurrentModelAuthority modelAuthority, TableControlWriteAuthority writeAuthority,
+            IcebergCompactionAdmission.FinalPublicationVerifier icebergFinalVerifier,
+            org.pangrova.protocol.catalog.PaimonCompactionAuthority.MowQualification paimonMow,
+            java.util.function.Predicate<org.pangrova.protocol.catalog.PaimonOssLogicalReadSource> paimonOssLogicalRead,
+            java.util.function.Predicate<
+                    org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource> history) {
+        this.paimonSnapshotHistory = Objects.requireNonNull(history);
         this.paimonOssLogicalRead = Objects.requireNonNull(paimonOssLogicalRead);
         this.paimonMow = Objects.requireNonNull(paimonMow);
         this.icebergFinalVerifier = Objects.requireNonNull(icebergFinalVerifier);
@@ -277,7 +304,7 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
 
     @Override
     public org.pangrova.protocol.catalog.PaimonServingCatalog paimonServingCatalog() {
-        return new JdbcPaimonServingCatalog(dataSource, deployment, paimonOssLogicalRead);
+        return new JdbcPaimonServingCatalog(dataSource, deployment, paimonOssLogicalRead, paimonSnapshotHistory);
     }
 
     @Override

@@ -130,6 +130,34 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     }
 
     private org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalRead;
+    private org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification paimonSnapshotHistory;
+
+    synchronized void installPaimonSnapshotHistory(
+            org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification qualification,
+            org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts receiptPorts) {
+        if (closed || paimonSnapshotHistory != null) {
+            throw new IllegalStateException("Paimon snapshot history release cannot be replaced");
+        }
+        var checked = java.util.Objects.requireNonNull(qualification);
+        receiptPorts.bindPrivatePaimonSnapshotHistory(this::supportsPaimonHistoryWorker);
+        paimonSnapshotHistory = checked;
+    }
+
+    private synchronized boolean supportsPaimonHistoryWorker(
+            org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource source,
+            org.pangrova.coordinator.worker.WorkerInfo worker) {
+        return !closed && paimonSnapshotHistory != null
+                && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
+                && paimonSnapshotHistory.supports(source, worker.workerExecutionIdentity(),
+                        worker.capabilityInventory());
+    }
+
+    private synchronized boolean supportsPaimonHistorySource(
+            org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource source) {
+        return !closed && paimonSnapshotHistory != null && dependencies.workers().get().stream()
+                .anyMatch(worker -> supportsPaimonHistoryWorker(source, worker));
+    }
+
 
     /** Independently verified original catalog read role; neither Lance nor a write role is consulted. */
     synchronized void installPaimonOssLogicalRead(
@@ -627,7 +655,7 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                 new org.pangrova.persistence.query.postgresql.coordination.JdbcExecutionTransactionFence(),
                         modelAuthority,
                 CoordinatorTableWriteAuthority.create()::requireCurrent, paimonMow,
-                this::supportsPaimonOssLogicalRoot);
+                this::supportsPaimonOssLogicalRoot, this::supportsPaimonHistorySource);
     }
 
     /** Separate original-task authority. Ordinary source catalog handles retain their disabled verifier. */

@@ -949,6 +949,18 @@ public final class CoordinatorBootstrap {
         installOriginalOssBlobReadRelease(verifiedOriginalOssBlobReader(verified, worker));
     }
 
+    /** Explicit verified metadata role; ordinary Paimon admission and existing read roles remain unchanged. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installVerifiedPaimonSnapshotHistory(TrustedReleaseEvidence.VerifiedRole verified) {
+        if (!lifecycle.isRunning() || nativeDatasetControl == null
+                || verified.acceptance().role() != TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY) {
+            throw new IllegalStateException("Paimon snapshot history requires its verified original Coordinator role");
+        }
+        var proof = new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
+                verified.acceptance().cohorts(), verified.observedArtifacts().inventorySha256());
+        nativeDatasetControl.installPaimonSnapshotHistory(proof, nativeReadReceiptPorts);
+    }
+
     /** Independent verified Paimon OSS authority; default startup never supplies this read role. */
     @org.pangrova.common.api.annotation.Internal
     public void installVerifiedPaimonOssLogicalRead(TrustedReleaseEvidence.VerifiedRole verified) {
