@@ -13,12 +13,16 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
+import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableStatistics;
+import org.pangrova.connector.api.query.ConnectorQueryAuthority;
+import org.pangrova.connector.api.query.ConnectorQueryOperation;
+import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
@@ -26,17 +30,22 @@ import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonInitialSchema;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
+import org.pangrova.protocol.catalog.PaimonServingCatalog;
 import org.pangrova.protocol.catalog.enums.PaimonAcceptedRequestKind;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 
+import java.lang.reflect.Proxy;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -96,6 +105,9 @@ class PaimonRetainedCompactionPagesTest {
                             json, Sha256Digests.sha256Hex(json)),
                     new SourceCatalogDeclaration(deploy, "paimon", Map.of("metastore", "pangrova"),
                             Set.of(root.tenant())));
+            verifyServingStatistics(new PaimonAcceptedRequest(firstPublished, first.proposal(),
+                    PaimonAcceptedRequestKind.APPEND), admission.source(), admission.seed(),
+                    admission.declaration());
             var recorded = new PaimonCompactionAuthority.Recorded(admission, Instant.now());
             var authority = new PaimonStagedFileIOTest.OriginalCompactionOwner(recorded, second.receipts());
             var groupBudget = new PaimonCompactionGroupBudget(16, 16_000_000, 8, 16_000_000);
@@ -108,6 +120,69 @@ class PaimonRetainedCompactionPagesTest {
                             groupBudget, schemaBudget, () -> {});
             verifyFixedPlanPages(open, second.receipts(), planBudget, fixture);
         }
+    }
+
+    private static void verifyServingStatistics(PaimonAcceptedRequest first, PaimonAcceptedRequest current,
+            PaimonInitialSchema seed, SourceCatalogDeclaration declaration) {
+        // The local SDK fixture synthesizes its temporary path; serving sees the enrolled remote path.
+        var local = org.apache.paimon.schema.TableSchema.fromJson(seed.json());
+        var options = new HashMap<>(local.options());
+        options.put("path", first.accepted().root().scope().tableRoot());
+        String serialized = org.apache.paimon.utils.JsonSerdeUtil.toJson(local.copy(options));
+        var servingSeed = new PaimonInitialSchema(seed.fingerprint(), seed.objectUri(),
+                serialized, Sha256Digests.sha256Hex(serialized));
+        var permits = new AtomicInteger();
+        var wrongReceipt = new AtomicBoolean();
+        var pins = new HashMap<PaimonRetainedPublication, SnapshotPinOwner>();
+        var authority = new ConnectorQueryAuthority() {
+            @Override public String queryId() { return "retained-statistics"; }
+            @Override public boolean isClosed() { return false; }
+            @Override public void requireDrained() { assertThat(permits.get()).isZero(); }
+            @Override public ConnectorQueryOperation enterOperation() {
+                permits.incrementAndGet();
+                return permits::decrementAndGet;
+            }
+        };
+        var host = (PaimonServingCatalog) Proxy.newProxyInstance(PaimonServingCatalog.class.getClassLoader(),
+                new Class<?>[] {PaimonServingCatalog.class}, (ignored, method, args) -> switch (method.getName()) {
+                    case "select" -> {
+                        var version = (OptionalLong) args[1];
+                        var request = version.orElse(2) == 1 ? first : current;
+                        yield Optional.of(new PaimonServingCatalog.Selected(request.accepted(), servingSeed, declaration));
+                    }
+                    case "pin" -> {
+                        assertThat(permits.get()).isPositive();
+                        pins.put((PaimonRetainedPublication) args[0], (SnapshotPinOwner) args[1]);
+                        yield null;
+                    }
+                    case "acceptedRequest", "validate" -> {
+                        assertThat(permits.get()).isPositive();
+                        assertThat(args[1]).isEqualTo(pins.get(args[0])).isNotNull();
+                        if (method.getName().equals("validate")) yield null;
+                        yield !wrongReceipt.get() && first.accepted().equals(args[0]) ? first : current;
+                    }
+                    default -> throw new AssertionError(method);
+                });
+        var session = new ConnectorSession() {
+            @Override public String getUser() { return "reader"; }
+            @Override public Optional<String> getCatalog() { return Optional.of("lake"); }
+            @Override public Optional<String> getSchema() { return Optional.of("db"); }
+            @Override public Optional<ConnectorQueryAuthority> getQueryAuthority() { return Optional.of(authority); }
+            @Override public Map<String, String> getProperties() { return Map.of("tenant_id", "tenant"); }
+        };
+        var reads = new PaimonServingReads("lake", Map.of(), host, Optional.empty(), ignored -> {
+            throw new AssertionError("Snapshot summary cannot open an object store");
+        });
+        reads.beginQuery(authority);
+        var table = reads.getTableHandle(session, new SchemaTableName("db", "events"));
+        assertThat(reads.getTableStatistics(session, table)).isEqualTo(new TableStatistics(1024, -1));
+        assertThat(reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
+                .isEqualTo(new TableStatistics(512, -1));
+        assertThat(pins).containsOnlyKeys(first.accepted(), current.accepted());
+        wrongReceipt.set(true);
+        assertThatThrownBy(() -> reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
+                .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected publication");
+        assertThat(permits.get()).isZero();
     }
 
     private static void verifyStatistics(ObjectLocation location, PaimonSharedObjectFileIOTest.Owner fixture,

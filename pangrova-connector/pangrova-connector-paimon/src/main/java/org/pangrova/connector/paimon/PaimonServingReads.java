@@ -250,7 +250,28 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
-        return selection(session, table).statistics();
+        if (table instanceof InitialHandle initial) return readInitial(session, initial).schema().statistics();
+        var chosen = selected(session, table);
+        var query = session.getQueryAuthority();
+        var schema = org.apache.paimon.schema.TableSchema.fromJson(chosen.observed().seed().json());
+        if (query.isEmpty() || !schema.primaryKeys().isEmpty()) {
+            return chosen.schema().statistics();
+        }
+        var authority = query.orElseThrow();
+        try (var operation = authority.enterOperation()) {
+            var publication = chosen.observed().publication();
+            var owner = hold(authority, publication);
+            var accepted = host.acceptedRequest(publication, owner);
+            if (!publication.equals(accepted.accepted())) {
+                throw new IllegalStateException("Paimon statistics receipt differs from the selected publication");
+            }
+            // The original accepted request holds the SDK summary. Do not reopen the latest snapshot
+            // or use physical records as a logical count for primary-key tables.
+            var snapshot = PaimonRetainedPublicationTag.requireSnapshot(publication, accepted.original().requestWire());
+            host.validate(publication, owner);
+            Long rows = snapshot.totalRecordCount();
+            return new TableStatistics(rows == null ? -1 : rows, -1);
+        }
     }
 
     @Override public Optional<TableIdentity> getTableIdentity(ConnectorSession session, ConnectorTableHandle table) {
