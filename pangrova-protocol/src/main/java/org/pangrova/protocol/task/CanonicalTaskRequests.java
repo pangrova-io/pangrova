@@ -4,6 +4,7 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.source.ExactSourceReadContract;
 import org.pangrova.protocol.source.PaimonOssLogicalReadContract;
+import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.source.enums.ExactSourceLocatorKind;
 import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.resource.StageResourceGrants;
@@ -675,6 +676,7 @@ public final class CanonicalTaskRequests {
 
     /** The full original task contract is required for retained export stages, never the task kind alone. */
     public static void requireTaskReadersSupported(TaskRequest request) {
+        PaimonAcceptedSnapshotReadContract.requireTask(request);
         if (PaimonOssLogicalReadContract.containsCandidate(request)) {
             // Only canonical shape is checked at the network boundary. The selected Worker
             // independently verifies its installed release before lending any local credential.

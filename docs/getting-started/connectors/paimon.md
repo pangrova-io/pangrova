@@ -135,6 +135,8 @@ from the catalog's original accepted SDK request, not a mutable
 `snapshot/snapshot-N` object. The internal Native receipt reader validates the
 selected snapshot and schema, publication fingerprint, and checksum under the
 original task's catalog scope. It never opens object storage for this document.
+The Worker admits the original S3 table root, not the virtual receipt locator;
+it does not lend this route to an OSS or different catalog deployment.
 This internal read unit is not a public retained-history enumeration.
 
 For filesystem catalogs, `SHOW PARTITIONS FROM table_name` and

@@ -19,6 +19,7 @@ import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec;
 import org.pangrova.protocol.catalog.NativeDatasetReadPlanCodec.PhysicalProjection;
 import org.pangrova.protocol.v2.WriteOutputBinding;
 import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract;
 import org.pangrova.protocol.storage.ArtifactStorageAuthorityContract;
 import java.util.LinkedHashMap;
 import java.util.Optional;
@@ -210,6 +211,10 @@ public final class WorkerNativeStorageTasks {
             CatalogControlLease lease, PhysicalProjection projection) {
         for (var split : request.getSplitsList()) {
             if (split.getCatalog().equals(catalog)) {
+                if (PaimonAcceptedSnapshotReadContract.isCandidate(split)) {
+                    requirePaimonMetadataLocation(request, split, lease);
+                    continue;
+                }
                 lease.requireDatasetLocation(split.getOpaqueLocation());
                 if (split.hasFileDetail() && split.getFileDetail().hasScanPartition()) {
                     var partition = split.getFileDetail().getScanPartition();
@@ -227,6 +232,16 @@ public final class WorkerNativeStorageTasks {
                 requirePhysicalFiles(split, lease);
             }
         }
+    }
+
+    static void requirePaimonMetadataLocation(TaskRequest request, DataSplit split, CatalogControlLease lease) {
+        var tenant = request.getSecurity().getTenantId();
+        var storage = lease.storageBinding();
+        if (request.getTaskKind() != TaskKind.TASK_KIND_READ || !storage.getCatalog().equals(split.getCatalog())
+                || !storage.getTenantId().equals(tenant) || !storage.hasS3() || storage.hasOss()) {
+            throw new SecurityException("Accepted Paimon metadata requires its registered S3 catalog read lease");
+        }
+        lease.requireDatasetLocation(PaimonAcceptedSnapshotReadContract.requireRoot(split, tenant));
     }
 
     static void requireSelectedLanceRead(TaskRequest request, DataSplit split,

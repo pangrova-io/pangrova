@@ -1,6 +1,18 @@
 package org.pangrova.worker.catalog;
 
+import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.source.DataSplitProtoCodec;
+import org.pangrova.protocol.task.CanonicalTaskRequests;
+import org.pangrova.protocol.v2.Checksum;
+import org.pangrova.protocol.v2.DataSplit;
+import org.pangrova.protocol.v2.FileFormat;
+import org.pangrova.protocol.v2.FileSplitDetail;
+import org.pangrova.protocol.v2.PaimonAcceptedSnapshotMetadata;
+import org.pangrova.protocol.v2.SecurityContext;
+import org.pangrova.protocol.v2.SystemTableSplitDetail;
+import org.pangrova.protocol.v2.TaskKind;
 import org.pangrova.protocol.v2.CatalogExecutionBinding;
 import org.pangrova.protocol.v2.ObjectStoreExecutionBinding;
 import org.pangrova.protocol.v2.TaskRequest;
@@ -204,6 +216,88 @@ class NativeStorageScopeResolverTest {
         var unsupported = request.toBuilder().setOperatorBindings(0,
                 org.pangrova.protocol.v2.OperatorBinding.newBuilder().setOutputArtifact(output)).build();
         assertThrows(IllegalArgumentException.class, () -> WorkerNativeStorageTasks.prepare(unsupported, null));
+    }
+
+    @Test void acceptedPaimonMetadataRedeemsOnlyTheOriginalTableRoot() {
+        var split = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse/orders");
+        var request = acceptedPaimonRequest(split);
+        var binding = NativeStorageScopeResolver.create(split.getCatalog(), "tenant-a", s3Properties());
+        try (var lease = new CatalogControlLease(() -> {}, binding)) {
+            CanonicalTaskRequests.requireTaskReadersSupported(request);
+            WorkerNativeStorageTasks.requirePaimonMetadataLocation(request, split, lease);
+            assertThrows(IllegalArgumentException.class, () -> lease.requireDatasetLocation(split.getOpaqueLocation()));
+            var outside = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse-other/orders");
+            assertThrows(SecurityException.class,
+                    () -> WorkerNativeStorageTasks.requirePaimonMetadataLocation(acceptedPaimonRequest(outside),
+                            outside, lease));
+            var wrongTenant = acceptedPaimonMetadata("tenant-b", "s3://bucket/warehouse/orders");
+            assertThrows(IllegalArgumentException.class,
+                    () -> WorkerNativeStorageTasks.requirePaimonMetadataLocation(acceptedPaimonRequest(wrongTenant),
+                            wrongTenant, lease));
+        }
+    }
+
+    @Test void acceptedPaimonMetadataRejectsAnotherTaskOrAnAlteredReceipt() {
+        var split = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse/orders");
+        var request = acceptedPaimonRequest(split);
+        assertThrows(IllegalArgumentException.class, () -> CanonicalTaskRequests.requireTaskReadersSupported(
+                request.toBuilder().setTaskKind(TaskKind.TASK_KIND_BACKGROUND_EXPORT).build()));
+        var wrong = split.toBuilder();
+        wrong.getFileDetailBuilder().getSystemTableBuilder().getPaimonAcceptedSnapshotBuilder()
+                .setSnapshotJson(ByteString.copyFromUtf8("xx"));
+        assertThrows(IllegalArgumentException.class, () -> CanonicalTaskRequests.requireTaskReadersSupported(
+                acceptedPaimonRequest(wrong.build())));
+        wrong.getFileDetailBuilder().getSystemTableBuilder()
+                .setKind(SystemTableSplitDetail.Kind.PAIMON_SNAPSHOTS);
+        assertThrows(IllegalArgumentException.class, () -> CanonicalTaskRequests.requireTaskReadersSupported(
+                acceptedPaimonRequest(wrong.build())));
+        var storage = NativeStorageScopeResolver.create(split.getCatalog(), "tenant-a", s3Properties());
+        var differentlyResolved = storage.toBuilder().setCatalog(split.getCatalog().toBuilder()
+                .setCatalogRevision(split.getCatalog().getCatalogRevision() + 1)).build();
+        try (var lease = new CatalogControlLease(() -> {}, differentlyResolved)) {
+            assertThrows(SecurityException.class,
+                    () -> WorkerNativeStorageTasks.requirePaimonMetadataLocation(request, split, lease));
+        }
+    }
+
+    @Test void acceptedPaimonMetadataEnforcesOneAggregateBudget() {
+        var json = "{}" + " ".repeat(2 * 1024 * 1024);
+        var split = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse/orders",
+                json.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        var original = acceptedPaimonRequest(split);
+        CanonicalTaskRequests.requireTaskReadersSupported(original);
+        assertThrows(IllegalArgumentException.class, () -> CanonicalTaskRequests.requireTaskReadersSupported(
+                original.toBuilder().addSplits(split).build()));
+    }
+
+    private static TaskRequest acceptedPaimonRequest(DataSplit split) {
+        return TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ)
+                .setSecurity(SecurityContext.newBuilder().setPrincipal("reader").setTenantId("tenant-a"))
+                .addSplits(split).build();
+    }
+
+    private static DataSplit acceptedPaimonMetadata(String tenant, String tableRoot) {
+        return acceptedPaimonMetadata(tenant, tableRoot, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    }
+
+    private static DataSplit acceptedPaimonMetadata(String tenant, String tableRoot, byte[] bytes) {
+        String revision = "ba45af14-6406-41c9-9ace-875660c66e4a";
+        String fingerprint = "a".repeat(64);
+        var catalog = CATALOG.toBuilder().setConnectorProvider("paimon")
+                .setConfigurationFingerprint(Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)
+                        .setDigest(ByteString.copyFrom(new byte[32]))).build();
+        var metadata = PaimonAcceptedSnapshotMetadata.newBuilder().setTableRoot(tableRoot).setTenantId(tenant)
+                .setPublicationRevision(revision).setPublicationFingerprint(fingerprint)
+                .setSnapshotJson(ByteString.copyFrom(bytes));
+        var detail = FileSplitDetail.newBuilder().setFileFormat(FileFormat.FILE_FORMAT_METADATA_JSON)
+                .setSystemTable(SystemTableSplitDetail.newBuilder().setSnapshotId(7)
+                        .setKind(SystemTableSplitDetail.Kind.PAIMON_ACCEPTED_SNAPSHOT)
+                        .setObjectSha256(ByteString.copyFrom(Sha256Digests.sha256().digest(bytes)))
+                        .setPaimonAcceptedSnapshot(metadata)).build();
+        String locator = "paimon-receipt:" + Sha256Digests.sha256Hex(bytes);
+        return DataSplitProtoCodec.buildFileSplit(new DataSplitProtoCodec.FileSplitInput("paimon",
+                "lake.db.orders$snapshots", "paimon-publication-v1:" + revision + ":" + fingerprint,
+                locator, locator, 0, bytes.length, Map.of(), detail)).toBuilder().setCatalog(catalog).build();
     }
 
     private static HashMap<String, String> s3Properties() {
