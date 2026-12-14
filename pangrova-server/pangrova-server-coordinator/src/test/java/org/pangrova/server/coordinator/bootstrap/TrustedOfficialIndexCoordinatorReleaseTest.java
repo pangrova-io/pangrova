@@ -4,6 +4,8 @@ import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
+import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile;
 import org.pangrova.coordinator.worker.TestWorkerInfoBuilder;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
@@ -94,6 +96,16 @@ class TrustedOfficialIndexCoordinatorReleaseTest {
         var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
                 reader.workerId(), reader.workerExecutionIdentity().toProto(), reader.capabilityInventory());
         assertThat(role.matchesTarget(target, reader)).isTrue();
+        var dualReader = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,
+                signed(root, reader, TrustedReleaseRole.OFFICIAL_SCALAR_INDEX_SELECTED_READ,
+                        Set.of("LANCE15:S3:STABLE_ID:BTREE:EQUALITY_TWO:" + reader.workerId())));
+        var dual = new TrustedScalarIndexCoordinatorRelease.SelectedRead(dualReader,
+                (query, key, snapshot, predicate) -> Optional.empty());
+        var dualTarget = new ScalarReadTarget(reader.workerId(), reader.workerExecutionIdentity().toProto(),
+                reader.capabilityInventory(), ReadProfile.EXACT_TWO);
+        assertThat(dual.matchesTarget(dualTarget, reader)).isTrue();
+        assertThat(dual.matchesTarget(target, reader)).isFalse();
+        assertThat(role.matchesTarget(dualTarget, reader)).isFalse();
         assertThat(role.matchesTarget(target, reader.withHealthState(
                 org.pangrova.scheduler.api.enums.HealthState.SUSPECT))).isFalse();
         var producer = new TrustedScalarIndexCoordinatorRelease.WorkerRole(reader,

@@ -355,9 +355,11 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             throw new IllegalStateException("Original scalar index selected-read release cannot be replaced");
         }
         var cohort = org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadCohort(proof);
-        if (cohort.kind() != org.pangrova.server.bootstrap.VerifiedDatasetDeployment.ScalarReadKind.SINGLE) {
-            throw new IllegalStateException("Exact-two reads require independently observed original publication");
-        }
+        var profile = TrustedScalarIndexCoordinatorRelease.readProfile(cohort.kind());
+        int segments = switch (profile) {
+            case SINGLE -> 1;
+            case EXACT_TWO -> 2;
+        };
         var id = cohort.workerId();
         var enrolled = new EnrolledWorker(proof, roster.requirePeer(id));
         ports.bindPrivateScalarQualification((query, key, source, predicate) -> {
@@ -368,9 +370,11 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
             var owner = query.queryAuthority().orElseThrow();
             var catalog = catalogAuthority(source.deployment());
             var target = new org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget(
-                    id, role.worker().workerExecutionIdentity().toProto(), role.worker().capabilityInventory());
+                    id, role.worker().workerExecutionIdentity().toProto(),
+                    role.worker().capabilityInventory(), profile);
             return dependencies.indexReads().acquire(owner, key, source, catalog,
-                    pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), owner.queryId(), pin))
+                    pin -> catalog.pinObservedScalarIndex(key, source, predicate.fieldName(), owner.queryId(),
+                            pin, segments))
                     .map(held -> new org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts
                             .ScalarQualification(owner, held.publication(), held.pin(), held.fieldId(), target));
         });

@@ -5,8 +5,10 @@ import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.coordinator.query.execution.dispatch.dag.NativeReadReceiptPorts.ScalarQualificationResolver;
 import org.pangrova.coordinator.worker.WorkerInfo;
 import org.pangrova.protocol.catalog.NativeDatasetReadReceiptPort.ScalarReadTarget;
+import org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile;
 import org.pangrova.scheduler.api.enums.HealthState;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole;
+import org.pangrova.server.bootstrap.VerifiedDatasetDeployment;
 import org.pangrova.server.bootstrap.enums.TrustedReleaseRole;
 
 import java.util.Objects;
@@ -54,20 +56,28 @@ public record TrustedScalarIndexCoordinatorRelease(WorkerRole producer, WorkerRo
         }
     }
 
+    static ReadProfile readProfile(VerifiedDatasetDeployment.ScalarReadKind kind) {
+        return switch (kind) {
+            case SINGLE -> ReadProfile.SINGLE;
+            case EXACT_TWO -> ReadProfile.EXACT_TWO;
+        };
+    }
+
     /** Original retained-query authority and a separately signed selected-read process. */
     public record SelectedRead(WorkerRole reader, ScalarQualificationResolver original) {
         public SelectedRead {
             Objects.requireNonNull(reader);
             Objects.requireNonNull(original);
             if (!reader.worker().workerId().equals(
-                    org.pangrova.server.bootstrap.VerifiedDatasetDeployment.scalarReadWorkerId(reader.proof()))) {
+                    VerifiedDatasetDeployment.scalarReadWorkerId(reader.proof()))) {
                 throw new IllegalArgumentException("Expected an independent exact S3 B-tree selected-read role");
             }
         }
 
         /** Confirms the exact assigned registered process and inventory; does not pick a snapshot or grant a pin. */
         public boolean matchesTarget(ScalarReadTarget target, WorkerInfo current) {
-            return reader.matches(current) && current.workerId().equals(target.workerId())
+            return target.profile() == readProfile(VerifiedDatasetDeployment.scalarReadCohort(reader.proof()).kind())
+                    && reader.matches(current) && current.workerId().equals(target.workerId())
                     && current.workerExecutionIdentity().toProto().equals(target.identity())
                     && current.capabilityInventory().equals(target.inventory());
         }
