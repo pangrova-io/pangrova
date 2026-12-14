@@ -380,6 +380,12 @@ class S3ExactConditionalCreateTest {
             fixture.mode = Mode.INVALID_PAGE;
             assertThatThrownBy(() -> fixture.accessor.list(fixture.location, "schema", null, 10))
                     .hasMessageContaining("no continuation token");
+            for (Mode mode : List.of(Mode.MISSING_TERMINAL, Mode.REPEATED_CURSOR, Mode.FALSE_TERMINAL)) {
+                fixture.mode = mode;
+                assertThatThrownBy(() -> fixture.accessor.list(fixture.location, "schema", "page-2", 10))
+                        .as("directory sweep must reject %s", mode)
+                        .isInstanceOf(org.pangrova.common.exception.PangrovaException.class);
+            }
         }
     }
 
@@ -401,7 +407,8 @@ class S3ExactConditionalCreateTest {
         }
     }
 
-    private enum Mode { SUCCESS, CONFLICT, AMBIGUOUS, LOST, UNVERSIONED, MISSING_VERSION, FOREIGN_LIST, INVALID_PAGE, MUTABLE_HEAD, MISMATCHED_HEAD, ZERO_HEAD, RETRYABLE_GET, FORGED_RANGE_OK }
+    private enum Mode { SUCCESS, CONFLICT, AMBIGUOUS, LOST, UNVERSIONED, MISSING_VERSION, FOREIGN_LIST,
+        INVALID_PAGE, REPEATED_CURSOR, MISSING_TERMINAL, FALSE_TERMINAL, MUTABLE_HEAD, MISMATCHED_HEAD, ZERO_HEAD, RETRYABLE_GET, FORGED_RANGE_OK }
 
     private static final class Fixture implements AutoCloseable {
         final HttpServer server;
@@ -451,7 +458,14 @@ class S3ExactConditionalCreateTest {
                 } else if (query != null && query.contains("list-type=2")) {
                     String key = mode == Mode.FOREIGN_LIST ? "root/schema-sibling/file" : "root/schema/file";
                     send(exchange, 200, "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">"
-                            + "<IsTruncated>" + (mode == Mode.INVALID_PAGE) + "</IsTruncated>"
+                            + switch (mode) {
+                                case MISSING_TERMINAL -> "";
+                                case INVALID_PAGE -> "<IsTruncated>true</IsTruncated>";
+                                case REPEATED_CURSOR, FALSE_TERMINAL -> "<IsTruncated>"
+                                        + (mode == Mode.REPEATED_CURSOR) + "</IsTruncated>"
+                                        + "<NextContinuationToken>page-2</NextContinuationToken>";
+                                default -> "<IsTruncated>false</IsTruncated>";
+                            }
                             + "<Contents><Key>" + key + "</Key><Size>1</Size>"
                             + "<LastModified>2024-01-01T00:00:00Z</LastModified><ETag>etag</ETag>"
                             + "</Contents></ListBucketResult>");

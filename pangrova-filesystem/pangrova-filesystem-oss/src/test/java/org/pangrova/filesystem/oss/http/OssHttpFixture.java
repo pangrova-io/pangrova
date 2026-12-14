@@ -84,6 +84,7 @@ final class OssHttpFixture implements AutoCloseable {
 
     final ConcurrentLinkedQueue<ListRequest> listRequests = new ConcurrentLinkedQueue<>();
     volatile int listErrorStatus;
+    volatile String listResponse;
     volatile String lastExactGetVersion;
     final AtomicInteger puts = new AtomicInteger();
     final AtomicInteger gets = new AtomicInteger();
@@ -185,6 +186,7 @@ final class OssHttpFixture implements AutoCloseable {
         exactGets.clear();
         listRequests.clear();
         listErrorStatus = 0;
+        listResponse = null;
         lastExactGetVersion = null;
         puts.set(0);
         gets.set(0);
@@ -493,6 +495,11 @@ final class OssHttpFixture implements AutoCloseable {
         String prefix = "/test-bucket/" + params.getOrDefault("prefix", "");
         int limit = Integer.parseInt(params.getOrDefault("max-keys", "1000"));
         String token = params.get("continuation-token");
+        if (listResponse != null) {
+            listRequests.add(new ListRequest(token, limit, listResponse.getBytes(StandardCharsets.UTF_8).length));
+            send(exchange, 200, listResponse);
+            return;
+        }
         if (listErrorStatus != 0) {
             listRequests.add(new ListRequest(token, limit, 0));
             error(exchange, listErrorStatus, "ServiceUnavailable");

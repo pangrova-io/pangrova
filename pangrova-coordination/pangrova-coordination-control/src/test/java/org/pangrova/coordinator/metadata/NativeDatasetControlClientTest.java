@@ -1,5 +1,6 @@
 package org.pangrova.coordinator.metadata;
 
+import org.pangrova.common.net.BoundedHttpBodySubscriber;
 import org.pangrova.protocol.descriptor.CanonicalProtocolIdentity;
 
 import org.pangrova.coordinator.exception.NativeDatasetControlRpcException;
@@ -35,7 +36,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class NativeDatasetControlClientTest {
     @Test
     void completeResponsePreservesBytesAcrossChunks() {
-        var body = new NativeDatasetControlClient.BoundedResponse();
+        var body = new BoundedHttpBodySubscriber(NativeDatasetControlClient.MAX_RESPONSE_BYTES);
         body.onSubscribe(new Subscription());
         body.onNext(List.of(ByteBuffer.wrap(new byte[] {1, 2}), ByteBuffer.wrap(new byte[] {3})));
         body.onComplete();
@@ -44,7 +45,7 @@ class NativeDatasetControlClientTest {
 
     @Test
     void fullCanonicalEnvelopePreservesItsExactBytesAndCancelsTheNextByte() {
-        var body = new NativeDatasetControlClient.BoundedResponse();
+        var body = new BoundedHttpBodySubscriber(NativeDatasetControlClient.MAX_RESPONSE_BYTES);
         var subscription = new Subscription(); body.onSubscribe(subscription);
         byte[] first = new byte[8 * 1024 * 1024]; first[0] = 17;
         byte[] second = new byte[NativeDatasetControlClient.MAX_RESPONSE_BYTES - first.length]; second[second.length - 1] = 23;
@@ -53,7 +54,7 @@ class NativeDatasetControlClientTest {
         byte[] actual = body.getBody().toCompletableFuture().join();
         assertThat(actual).hasSize(NativeDatasetControlClient.MAX_RESPONSE_BYTES);
         assertThat(actual[0]).isEqualTo((byte) 17); assertThat(actual[actual.length - 1]).isEqualTo((byte) 23);
-        var over = new NativeDatasetControlClient.BoundedResponse();
+        var over = new BoundedHttpBodySubscriber(NativeDatasetControlClient.MAX_RESPONSE_BYTES);
         var overSubscription = new Subscription(); over.onSubscribe(overSubscription);
         over.onNext(List.of(ByteBuffer.wrap(first), ByteBuffer.wrap(second), ByteBuffer.wrap(new byte[] {1})));
         assertThat(overSubscription.cancelled).isTrue();
@@ -62,7 +63,7 @@ class NativeDatasetControlClientTest {
 
     @Test
     void oversizedResponseCancelsBeforeBuffering() {
-        var body = new NativeDatasetControlClient.BoundedResponse();
+        var body = new BoundedHttpBodySubscriber(NativeDatasetControlClient.MAX_RESPONSE_BYTES);
         var subscription = new Subscription();
         body.onSubscribe(subscription);
         body.onNext(List.of(ByteBuffer.allocate(NativeDatasetControlClient.MAX_RESPONSE_BYTES + 1)));
@@ -73,7 +74,7 @@ class NativeDatasetControlClientTest {
 
     @Test
     void transportFailureIsPreserved() {
-        var body = new NativeDatasetControlClient.BoundedResponse();
+        var body = new BoundedHttpBodySubscriber(NativeDatasetControlClient.MAX_RESPONSE_BYTES);
         var error = new java.io.IOException("connection lost");
         body.onError(error);
         assertThatThrownBy(() -> body.getBody().toCompletableFuture().join()).hasCause(error);

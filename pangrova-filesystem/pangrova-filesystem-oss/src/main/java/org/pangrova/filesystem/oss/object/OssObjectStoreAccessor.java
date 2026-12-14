@@ -438,6 +438,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
     @Override
     public FileListing list(ObjectLocation location, String prefix, String pageToken, int pageSize) {
         if (pageSize < 1 || pageSize > MAX_PAGE_SIZE) throw new IllegalArgumentException("Invalid OSS page size");
+        FileListing.requireToken(pageToken);
         String root = key(location, prefix == null ? "" : prefix);
         String scoped = root.isEmpty() ? "" : root + "/";
         // pageSize is a maximum, not a guaranteed count. A valid provider XML page
@@ -448,12 +449,12 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             try {
                 var request = ListObjectsV2Request.newBuilder().bucket(profile.bucket()).prefix(scoped)
                         .maxKeys((long) limit);
-                if (pageToken != null && !pageToken.isBlank()) request.continuationToken(pageToken);
+                if (pageToken != null) request.continuationToken(pageToken);
                 var result = client.listObjectsV2(request.build(), ONCE);
                 if (result.contents().size() > limit) {
                     throw unavailable("OSS list exceeded the requested page size", null);
                 }
-                return listedFiles(location, scoped, result);
+                return listedFiles(location, scoped, pageToken, result);
             } catch (PangrovaException failure) {
                 throw failure;
             } catch (RuntimeException failure) {
@@ -465,7 +466,8 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
         }
     }
 
-    private FileListing listedFiles(ObjectLocation location, String scoped, ListObjectsV2Result result) {
+    private FileListing listedFiles(ObjectLocation location, String scoped, String previous,
+            ListObjectsV2Result result) {
         var files = new ArrayList<FileStat>();
         String base = location.baseKey().isEmpty() ? "" : location.baseKey() + "/";
         for (var object : result.contents()) {
@@ -478,11 +480,7 @@ final class OssObjectStoreAccessor implements ObjectStoreAccessor {
             if (!key(location, path).equals(objectKey)) throw unavailable("Invalid OSS listing key", null);
             files.add(new FileStat(path, object.size(), object.lastModified(), object.eTag(), null, null, null));
         }
-        String next = Boolean.TRUE.equals(result.isTruncated()) ? result.nextContinuationToken() : null;
-        if (Boolean.TRUE.equals(result.isTruncated()) && (next == null || next.isBlank())) {
-            throw unavailable("OSS list returned no continuation token", null);
-        }
-        return new FileListing(files, next);
+        return FileListing.providerPage(files, previous, result.isTruncated(), result.nextContinuationToken());
     }
 
     @Override

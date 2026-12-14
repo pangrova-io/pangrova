@@ -95,6 +95,23 @@ class OssBoundedListingHttpTest {
     }
 
     @Test
+    void malformedPagesNeverAuthorizeACompletedDirectoryScanOrRepeatAnOpaqueCursor() throws Exception {
+        var location = location();
+        String repeated = "<NextContinuationToken>listing+cursor/1</NextContinuationToken>";
+        try (var provider = provider()) {
+            var accessor = provider.accessor(location.profile());
+            for (var fields : List.of("", "<IsTruncated>true</IsTruncated>",
+                    "<IsTruncated>false</IsTruncated>" + repeated, "<IsTruncated>true</IsTruncated>" + repeated)) {
+                http.listResponse = "<ListBucketResult>" + fields + "</ListBucketResult>";
+                assertThatThrownBy(() -> accessor.list(location, "folder", "listing+cursor/1", PAGE_ITEMS))
+                        .as("invalid fields: %s", fields).isInstanceOfSatisfying(PangrovaException.class, failure ->
+                                assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE));
+            }
+            assertThat(http.listRequests).hasSize(4);
+        }
+    }
+
+    @Test
     void ordinaryProviderFailureDoesNotReduceOrReissueThePage() throws Exception {
         var location = location();
         http.listErrorStatus = 503;

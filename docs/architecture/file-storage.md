@@ -102,7 +102,21 @@ Durability requires working file/directory force, atomic publication and advisor
 locks. LOCAL, S3 and OSS object-range transfers share the bounded response stream:
 each provider-side read consumes at most 64 KiB into the supplied buffer, and early
 close releases the owned response or local channel without consuming the rest of
-the range. LOCAL keyset listing keeps at most one page plus one lookahead key,
+the range.
+
+S3 and OSS listings require an explicit completion flag. A truncated response
+must return a nonblank opaque cursor of at most 8,192 characters that differs
+from the request cursor. An empty page can still advance the scan. A missing
+flag, a contradictory final page, or a repeated cursor fails the scan before
+the directory index can publish the page or retire unseen entries.
+
+Coordinator file operations allow 30 seconds for each Worker control response,
+including the body. Listing responses are limited to 16 MiB and 1,000 objects.
+Other control replies are limited to 64 KiB. The Coordinator validates the
+request prefix, unique relative names, lengths and the explicit next cursor
+before passing the page to SQL or directory refresh.
+
+LOCAL keyset listing keeps at most one page plus one lookahead key,
 prunes directory subtrees whose lexical key interval cannot contribute to that page,
 and computes content versions only for returned objects. The continuation key does
 not require the previous object to remain present. This avoids rescanning descendants

@@ -33,6 +33,7 @@ class WorkerFileClientTest {
     private volatile boolean fail;
     private volatile String presignResponse = "{\"url\":\"https://storage.example/a.jpg?sig=x\","
             + "\"expiresAtEpochMillis\":1234}";
+    private volatile String listReply = listingJson();
     private volatile Map<String, Object> received;
     private volatile String receivedAuth;
     private volatile String receivedMethod;
@@ -46,7 +47,7 @@ class WorkerFileClientTest {
             receivedAuth = exchange.getRequestHeaders().getFirst("X-Internal-Auth");
             received = mapper.readValue(exchange.getRequestBody().readAllBytes(), Map.class);
             int status = fail ? 503 : 200;
-            byte[] body = (fail ? "{}" : listingJson()).getBytes(StandardCharsets.UTF_8);
+            byte[] body = (fail ? "{}" : listReply).getBytes(StandardCharsets.UTF_8);
             exchange.getResponseHeaders().add("Content-Type", "application/json");
             exchange.sendResponseHeaders(status, body.length);
             exchange.getResponseBody().write(body);
@@ -94,6 +95,35 @@ class WorkerFileClientTest {
                 .containsEntry("signature", "signature-value")
                 .containsEntry("pageToken", "page-2")
                 .containsEntry("pageSize", 250);
+    }
+
+    @Test
+    void invalidWorkerPagesCannotAuthorizeDirectoryPublicationOrStageRemoval() {
+        var client = client();
+        for (String reply : java.util.List.of(
+                listingJson().replace("images/a.jpg", "images-backup/a.jpg"),
+                listingJson().replace("images/a.jpg", "images/../a.jpg"),
+                listingJson().replace("\"nextPageToken\":null", "\"nextPageToken\":\"prior\""),
+                listingJson().replace(",\"nextPageToken\":null", ""),
+                listingJson().replace("\"nextPageToken\":null", "\"nextPageToken\":false"),
+                listingJson().replace("\"files\":", "\"files\":[],\"files\":"),
+                listingJson().replace("\"size\":10", "\"size\":\"10\""),
+                listingJson() + "{}")) {
+            listReply = reply;
+            assertThatThrownBy(() -> client.list(grant(), "prior", 1))
+                    .as("Rejected page %s", reply)
+                    .isInstanceOfSatisfying(PangrovaException.class, failure ->
+                            assertThat(failure.getErrorCode()).isEqualTo(PangrovaErrorCode.FILE_STORAGE_UNAVAILABLE));
+        }
+    }
+
+    @Test
+    void rejectsDuplicateKeysAndRowsAboveTheRequestedLimit() throws Exception {
+        var file = mapper.readTree(listingJson()).path("files").get(0).toString();
+        listReply = "{\"files\":[" + file + "," + file + "],\"nextPageToken\":null}";
+        assertThatThrownBy(() -> client().list(grant(), null, 2)).isInstanceOf(PangrovaException.class);
+        listReply = "{\"files\":[" + file + "," + file.replace("a.jpg", "b.jpg") + "],\"nextPageToken\":null}";
+        assertThatThrownBy(() -> client().list(grant(), null, 1)).isInstanceOf(PangrovaException.class);
     }
 
     @Test

@@ -596,6 +596,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
         if (pageSize < 1) {
             throw new IllegalArgumentException("pageSize must be positive");
         }
+        FileListing.requireToken(pageToken);
         String keyPrefix = location.key(prefix == null ? "" : prefix);
         String rawPrefix = keyPrefix;
         final String scopedPrefix = rawPrefix.isEmpty() || rawPrefix.endsWith("/")
@@ -606,10 +607,10 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                     .expectedBucketOwner(location.profile().expectedBucketOwner())
                     .prefix(scopedPrefix)
                     .maxKeys(pageSize);
-            if (pageToken != null && !pageToken.isEmpty()) {
+            if (pageToken != null) {
                 request.continuationToken(pageToken);
             }
-            return validatedListing(location, scopedPrefix, pageSize, client.listObjectsV2(request.build()));
+            return validatedListing(location, scopedPrefix, pageSize, pageToken, client.listObjectsV2(request.build()));
         } catch (S3Exception failure) {
             throw translate("Failed to list '" + scopedPrefix + "'", failure);
         } catch (SdkException failure) {
@@ -618,7 +619,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
     }
 
     private static FileListing validatedListing(ObjectLocation location, String scopedPrefix, int pageSize,
-            ListObjectsV2Response response) {
+            String previous, ListObjectsV2Response response) {
         if (response.contents().size() > pageSize) {
             throw storageFailure("S3 list exceeded its requested page size", null);
         }
@@ -631,12 +632,7 @@ public final class S3ObjectStoreAccessor implements ObjectStoreAccessor {
                 files.add(listing(location, object));
             }
         }
-        boolean truncated = Boolean.TRUE.equals(response.isTruncated());
-        String next = truncated ? response.nextContinuationToken() : null;
-        if (truncated && (next == null || next.isBlank())) {
-            throw storageFailure("S3 list returned no continuation token", null);
-        }
-        return new FileListing(files, next);
+        return FileListing.providerPage(files, previous, response.isTruncated(), response.nextContinuationToken());
     }
 
     @Override
