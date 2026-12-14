@@ -753,8 +753,6 @@ class JvmScalarFunction final : public exec::VectorFunction {
       const auto& queryConfig = context.execCtx()->queryCtx()->queryConfig();
       auto batch = env->NewObjectArray(
           rows.countSelected(), callback.objectArrayClass, nullptr);
-      std::vector<vector_size_t> selectedRows;
-      selectedRows.reserve(rows.countSelected());
       jsize batchRow = 0;
       for (vector_size_t row : requestedRows) {
         auto arguments = env->NewObjectArray(
@@ -770,7 +768,6 @@ class JvmScalarFunction final : public exec::VectorFunction {
         }
         env->SetObjectArrayElement(batch, batchRow++, arguments);
         env->DeleteLocalRef(arguments);
-        selectedRows.push_back(row);
       }
       const auto callbackContext = queryConfig.get<std::string>(
           "pangrova.execution_callback_context", "");
@@ -791,7 +788,7 @@ class JvmScalarFunction final : public exec::VectorFunction {
             "' returned an invalid batch cardinality");
       }
       writeResults(
-          env, callback, javaResults, selectedRows, rows, context, result,
+          env, callback, javaResults, requestedRows, rows, context, result,
           expectedVectorDimension);
       env->PopLocalFrame(nullptr);
     } catch (...) {
