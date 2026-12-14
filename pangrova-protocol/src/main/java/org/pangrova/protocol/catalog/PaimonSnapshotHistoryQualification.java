@@ -18,7 +18,7 @@ import org.pangrova.protocol.v2.Checksum;
 @Internal
 public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nativeInventorySha256) {
     public static final int MAX_COHORTS = 32;
-    private static final String PREFIX = "PAIMON211:S3:ACCEPTED_HISTORY_V1:";
+    private static final String PREFIX = "PAIMON211:S3:ACCEPTED_HISTORY_V2:";
 
     public PaimonSnapshotHistoryQualification {
         cohorts = Set.copyOf(cohorts);
@@ -33,8 +33,11 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 && Sha256Digests.isSha256Hex(token.substring(PREFIX.length()));
     }
 
-    public boolean supports(PlacementSource source, WorkerExecutionIdentity worker, CapabilityInventory inventory) {
-        return worker != null && inventoryMatches(inventory) && cohorts.contains(cohort(source, worker));
+    /** A new process may reuse release evidence, never a task or its registration. */
+    public boolean supports(PlacementSource source, String workerId, WorkerExecutionIdentity worker,
+            CapabilityInventory inventory) {
+        return worker != null && inventoryMatches(inventory)
+                && cohorts.contains(cohort(source, workerId, worker.admissionDomainId()));
     }
 
     /** Require the actual installed Native inventory to match the signed release. */
@@ -69,8 +72,8 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 new QualifiedTableName(deployment.catalog(), root.schema(), root.table() + "$snapshots").toString());
     }
 
-    /** Compute the exact S3 catalog and registered Worker scope that a release may sign. */
-    public static String cohort(PlacementSource source, WorkerExecutionIdentity worker) {
+    /** Sign the persistent ownership domain, not the new incarnation created after proof verification. */
+    public static String cohort(PlacementSource source, String workerId, String admissionDomainId) {
         var catalog = source.catalog();
         var checksum = catalog.getConfigurationFingerprint();
         var location = StorageObjectScope.canonical("s3", source.tableRoot());
@@ -80,15 +83,18 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
                 || checksum.getAlgorithm() != Checksum.Algorithm.ALGORITHM_SHA256
                 || checksum.getDigest().size() != 32 || !checksum.getUnknownFields().asMap().isEmpty()
                 || source.tenant().isBlank() || location.getRawPath().length() <= 1
+                || workerId == null || workerId.isBlank()
+                || admissionDomainId == null
+                || !java.util.UUID.fromString(admissionDomainId).toString().equals(admissionDomainId)
                 || !source.relation().startsWith(catalog.getCatalogName() + ".")
                 || !source.relation().endsWith("$snapshots")) {
             throw new IllegalArgumentException("Invalid exact Paimon snapshot history cohort");
         }
         var digest = Sha256Digests.sha256();
-        for (String frame : new String[] {"pangrova-paimon-snapshot-history-v1", catalog.getCatalogName(),
+        for (String frame : new String[] {"pangrova-paimon-snapshot-history-v2", catalog.getCatalogName(),
                 catalog.getCatalogIncarnationId(), Long.toString(catalog.getCatalogRevision()),
                 HexFormat.of().formatHex(checksum.getDigest().toByteArray()), source.tenant(), source.tableRoot(),
-                source.relation(), worker.admissionDomainId(), worker.incarnationId()}) {
+                source.relation(), workerId, admissionDomainId}) {
             Sha256Digests.updateUtf8Frame(digest, frame);
         }
         return PREFIX + HexFormat.of().formatHex(digest.digest());

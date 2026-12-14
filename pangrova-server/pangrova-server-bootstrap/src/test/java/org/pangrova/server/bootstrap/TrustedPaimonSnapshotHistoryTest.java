@@ -15,11 +15,12 @@ class TrustedPaimonSnapshotHistoryTest {
         var hash = "b".repeat(64);
         var artifacts = new TrustedReleaseEvidence.Artifacts(hash, hash, hash, hash);
         var role = TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY;
-        var acceptedCohort = "PAIMON211:S3:ACCEPTED_HISTORY_V1:" + hash;
+        var acceptedCohort = "PAIMON211:S3:ACCEPTED_HISTORY_V2:" + hash;
         var accepted = new TrustedReleaseEvidence.Acceptance(role, release, artifacts,
                 "fixture-copy", hash, Set.of(acceptedCohort));
         assertThat(accepted.cohorts()).containsExactly(acceptedCohort);
-        for (String other : Set.of("PAIMON_S3", "PAIMON211:OSS:ACCEPTED_HISTORY_V1:" + hash,
+        for (String other : Set.of("PAIMON_S3", "PAIMON211:S3:ACCEPTED_HISTORY_V1:" + hash,
+                "PAIMON211:OSS:ACCEPTED_HISTORY_V2:" + hash,
                 "PAIMON211:OSS:FIXED_PK_LOGICAL_V1:" + hash)) {
             assertThatThrownBy(() -> new TrustedReleaseEvidence.Acceptance(role, release,
                     artifacts, "fixture-copy", hash, Set.of(other)))

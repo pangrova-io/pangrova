@@ -266,12 +266,13 @@ class PaimonRetainedCompactionPagesTest {
         var replacement = new WorkerExecutionIdentity(worker.admissionDomainId(), UUID.randomUUID().toString());
         var inventory = ActualNativeCatalogue.inventory();
         var qualification = new PaimonSnapshotHistoryQualification(
-                Set.of(PaimonSnapshotHistoryQualification.cohort(scope, worker)),
+                Set.of(PaimonSnapshotHistoryQualification.cohort(scope, "native-worker", worker.admissionDomainId())),
                 Sha256Digests.sha256Hex(inventory.toByteArray()));
         qualification.requireInventory(inventory);
-        assertThat(qualification.supports(scope, worker, inventory)).isTrue();
-        assertThat(qualification.supports(scope, replacement, inventory)).isFalse();
-        assertThat(qualification.supports(scope, worker, inventory.toBuilder()
+        assertThat(qualification.supports(scope, "native-worker", worker, inventory)).isTrue();
+        assertThat(qualification.supports(scope, "native-worker", replacement, inventory)).isTrue();
+        assertThat(qualification.supports(scope, "another-worker", worker, inventory)).isFalse();
+        assertThat(qualification.supports(scope, "native-worker", worker, inventory.toBuilder()
                 .setNativeEngineVersion("different-release").build())).isFalse();
 
         var source = new PaimonSnapshotHistorySplitSource(host, key, upper, authority, pins::get,

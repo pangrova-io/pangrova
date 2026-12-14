@@ -131,6 +131,17 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
 
     private org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification paimonOssLogicalRead;
     private org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification paimonSnapshotHistory;
+    private java.util.Map<String, org.pangrova.coordination.api.membership.WorkerRegistrationIdentity> historyWorkers =
+            java.util.Map.of();
+
+    synchronized void enrollPaimonHistoryWorkers(OrdinaryFileDeployment.Roster roster) {
+        if (closed || !historyWorkers.isEmpty()) {
+            throw new IllegalStateException("Paimon snapshot history roster cannot be replaced");
+        }
+        historyWorkers = roster.peers().values().stream().collect(java.util.stream.Collectors.toUnmodifiableMap(
+                org.pangrova.coordination.api.membership.WorkerRegistrationIdentity::workerId,
+                java.util.function.Function.identity()));
+    }
 
     synchronized void installPaimonSnapshotHistory(
             org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification qualification,
@@ -146,9 +157,10 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
     private synchronized boolean supportsPaimonHistoryWorker(
             org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract.PlacementSource source,
             org.pangrova.coordinator.worker.WorkerInfo worker) {
-        return !closed && paimonSnapshotHistory != null
+        var enrolled = historyWorkers.get(worker.workerId());
+        return !closed && paimonSnapshotHistory != null && enrolled != null && matchesRegisteredPeer(enrolled, worker)
                 && worker.healthState() == org.pangrova.scheduler.api.enums.HealthState.ACTIVE
-                && paimonSnapshotHistory.supports(source, worker.workerExecutionIdentity(),
+                && paimonSnapshotHistory.supports(source, worker.workerId(), worker.workerExecutionIdentity(),
                         worker.capabilityInventory());
     }
 
@@ -186,13 +198,18 @@ final class NativeDatasetControlBootstrap implements AutoCloseable {
                         .anyMatch(worker -> supportsPaimonOssLogicalWorker(source, worker));
     }
 
+    static boolean matchesRegisteredPeer(org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer,
+            org.pangrova.coordinator.worker.WorkerInfo worker) {
+        var execution = worker.workerExecutionIdentity();
+        return execution != null && peer.workerId().equals(worker.workerId())
+                && peer.admissionDomainId().equals(execution.admissionDomainId())
+                && peer.incarnationId().equals(execution.incarnationId());
+    }
+
     record EnrolledWorker(org.pangrova.server.bootstrap.TrustedReleaseEvidence.VerifiedRole verified,
             org.pangrova.coordination.api.membership.WorkerRegistrationIdentity peer) {
         boolean matches(org.pangrova.coordinator.worker.WorkerInfo worker) {
-            var execution = worker.workerExecutionIdentity();
-            return execution != null && peer.workerId().equals(worker.workerId())
-                    && peer.admissionDomainId().equals(execution.admissionDomainId())
-                    && peer.incarnationId().equals(execution.incarnationId());
+            return matchesRegisteredPeer(peer, worker);
         }
     }
 

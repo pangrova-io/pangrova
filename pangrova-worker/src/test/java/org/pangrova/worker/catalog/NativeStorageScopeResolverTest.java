@@ -287,23 +287,30 @@ class NativeStorageScopeResolverTest {
                     .placementSource(split, "tenant-a");
             var qualification = new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
                     java.util.Set.of(org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification
-                            .cohort(scope, current.workerExecutionIdentity())),
+                            .cohort(scope, "history-worker", current.workerExecutionIdentity().admissionDomainId())),
                     Sha256Digests.sha256Hex(inventory.toByteArray()));
             var task = acceptedPaimonRequest(split).toBuilder()
                     .setDeadlineEpochMs(System.currentTimeMillis() + 60_000L)
                     .setAttempt(org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId("query")
                             .setControlEpoch(5).setExecutionOwner(execution)
                             .setWorkerExecutionIdentity(current.workerExecutionIdentity().toProto())).build();
-            NativePaimonSnapshotHistoryQualification.requireAdmitted(task, current, qualification, inventory);
+            NativePaimonSnapshotHistoryQualification.requireAdmitted(
+                    task, "history-worker", current, qualification, inventory);
+            var previousWorker = current.workerExecutionIdentity().toProto().toBuilder()
+                    .setIncarnationId(java.util.UUID.randomUUID().toString());
+            var previousTask = task.toBuilder().setAttempt(task.getAttempt().toBuilder()
+                    .setWorkerExecutionIdentity(previousWorker)).build();
             assertThrows(IllegalStateException.class, () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
-                    task.toBuilder().addSplits(DataSplit.getDefaultInstance()).build(), current, qualification,
+                    previousTask, "history-worker", current, qualification, inventory));
+            assertThrows(IllegalStateException.class, () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
+                    task.toBuilder().addSplits(DataSplit.getDefaultInstance()).build(), "history-worker", current, qualification,
                     inventory));
             assertThrows(IllegalStateException.class, () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
-                    task, current, qualification, inventory.toBuilder().setNativeEngineVersion("other").build()));
+                    task, "history-worker", current, qualification, inventory.toBuilder().setNativeEngineVersion("other").build()));
             fences.observeEpoch(6);
             assertThrows(org.pangrova.worker.exception.ControlEpochFenceException.class,
                     () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
-                            task, current, qualification, inventory));
+                            task, "history-worker", current, qualification, inventory));
         } finally {
             process.closeAfterDrain(() -> {});
         }

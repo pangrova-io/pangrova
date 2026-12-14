@@ -933,6 +933,9 @@ public final class CoordinatorBootstrap {
     }
 
     void enrollDatasetWorkers(OrdinaryFileDeployment.Roster roster) {
+        if (releasePolicies.paimonSnapshotHistory().isPresent()) {
+            nativeDatasetControl.enrollPaimonHistoryWorkers(roster);
+        }
         releasePolicies.searchRead().ifPresent(proof ->
                 nativeDatasetControl.enrollSearchRead(proof, roster, nativeReadReceiptPorts));
         releasePolicies.searchPublication().ifPresent(pair -> nativeDatasetControl.enrollSearch(pair, roster));
@@ -959,17 +962,6 @@ public final class CoordinatorBootstrap {
     public void installVerifiedOriginalOssBlobRead(TrustedReleaseEvidence.VerifiedRole verified, WorkerInfo worker) {
         // The existing installation re-resolves the registered process and its admitted inventory.
         installOriginalOssBlobReadRelease(verifiedOriginalOssBlobReader(verified, worker));
-    }
-
-    /** Explicit verified metadata role; ordinary Paimon admission and existing read roles remain unchanged. */
-    @org.pangrova.common.api.annotation.Internal
-    public void installVerifiedPaimonSnapshotHistory(TrustedReleaseEvidence.VerifiedRole verified) {
-        if (!lifecycle.isRunning() || nativeDatasetControl == null
-                || verified.acceptance().role() != TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY) {
-            throw new IllegalStateException("Paimon snapshot history requires its verified original Coordinator role");
-        }
-        requirePaimonSnapshotHistoryDeployment(config);
-        nativeDatasetControl.installPaimonSnapshotHistory(paimonSnapshotHistoryProof(verified), nativeReadReceiptPorts);
     }
 
     static org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification paimonSnapshotHistoryProof(

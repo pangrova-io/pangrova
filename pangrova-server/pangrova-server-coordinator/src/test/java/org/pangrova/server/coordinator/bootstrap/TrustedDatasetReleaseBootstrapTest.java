@@ -170,12 +170,24 @@ class TrustedDatasetReleaseBootstrapTest {
     }
 
     @Test
+    void oldCustodyRegistrationCannotAuthorizeTheRestartedHistoryWorker() {
+        var worker = org.pangrova.coordinator.worker.TestWorkerInfoBuilder.active("history", "host", 8080, 9090);
+        var actor = worker.workerExecutionIdentity();
+        var enrolled = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                worker.workerId(), actor.admissionDomainId(), actor.incarnationId());
+        var retired = new org.pangrova.coordination.api.membership.WorkerRegistrationIdentity(
+                worker.workerId(), actor.admissionDomainId(), java.util.UUID.randomUUID().toString());
+        assertThat(NativeDatasetControlBootstrap.matchesRegisteredPeer(enrolled, worker)).isTrue();
+        assertThat(NativeDatasetControlBootstrap.matchesRegisteredPeer(retired, worker)).isFalse();
+    }
+
+    @Test
     void signedHistoryRoleDoesNotOpenWithoutAuthenticatedQueryControl(@TempDir Path root) throws Exception {
         var release = new TrustedReleaseEvidence.Release("f".repeat(40), "paimon-history-fixture",
                 "linux-x86_64", "9", "1");
         var fixture = new EvidenceFixture(root, release);
         var role = TrustedReleaseRole.PAIMON_SNAPSHOT_HISTORY;
-        var proof = fixture.verify(role, Set.of("PAIMON211:S3:ACCEPTED_HISTORY_V1:" + "d".repeat(64)));
+        var proof = fixture.verify(role, Set.of("PAIMON211:S3:ACCEPTED_HISTORY_V2:" + "d".repeat(64)));
         var signer = Signature.getInstance("Ed25519");
         signer.initSign(fixture.keys.getPrivate());
         signer.update(proof.acceptance().canonicalPayload());
