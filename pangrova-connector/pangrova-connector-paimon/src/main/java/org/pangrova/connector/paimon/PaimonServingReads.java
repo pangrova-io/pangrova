@@ -1,6 +1,11 @@
 package org.pangrova.connector.paimon;
 
+import org.pangrova.common.enums.PangrovaErrorCode;
 import org.pangrova.connector.api.enums.DeleteMutationMode;
+import org.pangrova.connector.api.enums.MetadataTableKind;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.enums.TableDeclarationEvidence;
+import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.enums.MergeMutationMode;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -36,6 +41,7 @@ import org.pangrova.connector.api.metadata.table.ColumnHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorReadSelection;
 import org.pangrova.connector.api.metadata.table.ConnectorTableHandle;
 import org.pangrova.connector.api.metadata.table.ConnectorTableMetadata;
+import org.pangrova.connector.api.metadata.table.ConnectorTableReadMetadata;
 import org.pangrova.connector.api.metadata.table.SchemaTableName;
 import org.pangrova.connector.api.metadata.table.TableCapabilities;
 import org.pangrova.connector.api.metadata.table.TableIdentity;
@@ -46,6 +52,7 @@ import org.pangrova.connector.api.session.ConnectorSession;
 import org.pangrova.connector.api.metadata.ExternalSourceRegistrationService;
 import org.pangrova.connector.api.transaction.ConnectorTransactionHandle;
 import org.pangrova.connector.paimon.handle.PaimonColumnHandle;
+import org.pangrova.connector.paimon.type.PaimonTypeMapper;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.filesystem.api.profile.StorageProfile;
 import org.pangrova.protocol.catalog.PaimonAppendSelection;
@@ -141,6 +148,14 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         @Override public String toString() { return "PaimonRegisteredEmptyTable"; }
     }
 
+    private record HistoryHandle(SourceTableKey table, Selected boundary) implements ConnectorTableHandle {
+        @Override public String toString() { return "PaimonAcceptedSnapshotHistory"; }
+        @Override public ConnectorTableHandle withTimeTravelSnapshot(String token) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "Explicit time travel is not supported on Paimon retained snapshot history");
+        }
+    }
+
     private String tenant(ConnectorSession session) {
         var tenant = session.getProperties().get("tenant_id");
         if (tenant == null || tenant.isBlank() || session.getUser() == null || session.getUser().isBlank()
@@ -192,6 +207,50 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
                 .orElse(null);
     }
 
+    @Override public ConnectorTableHandle getMetadataTableHandle(ConnectorSession session,
+            SchemaTableName base, MetadataTableKind kind) {
+        if (kind != MetadataTableKind.SNAPSHOTS || base.table().indexOf('$') >= 0) {
+            return ConnectorMetadata.super.getMetadataTableHandle(session, base, kind);
+        }
+        var table = new SourceTableKey(tenant(session), base);
+        return host.select(table, OptionalLong.empty())
+                .map(boundary -> qualifiedHistory(table, boundary)).orElse(null);
+    }
+
+    private HistoryHandle qualifiedHistory(SourceTableKey table, Selected boundary) {
+        var root = boundary.publication().root();
+        if (!root.tenant().equals(table.tenant()) || !catalog.equals(root.deployment().catalog())
+                || !root.schema().equals(table.table().schema()) || !root.table().equals(table.table().table())
+                || !boundary.declaration().deployment().equals(root.deployment())) {
+            throw new IllegalStateException("Paimon history does not match its authorized catalog and table");
+        }
+        if (!host.supportsSnapshotHistory(boundary)) {
+            throw new ConnectorException(PangrovaErrorCode.CONNECTOR_UNSUPPORTED_OPERATION,
+                    "The original Paimon catalog has not qualified Native snapshot history");
+        }
+        return new HistoryHandle(table, boundary);
+    }
+
+    private ConnectorReadSelection bindHistory(ConnectorSession session, HistoryHandle handle) {
+        if (!tenant(session).equals(handle.table().tenant())) {
+            throw new SecurityException("Paimon history belongs to another tenant");
+        }
+        var boundary = handle.boundary().publication();
+        var verified = host.select(handle.table(), OptionalLong.of(boundary.snapshot())).orElseThrow();
+        if (!verified.equals(handle.boundary())) {
+            throw new IllegalStateException("Paimon history changed since discovery");
+        }
+        var bound = qualifiedHistory(handle.table(), verified);
+        var base = handle.table().table();
+        var columns = PaimonTypeMapper.toPangrovaColumns(org.apache.paimon.table.system.SnapshotsTable.TABLE_TYPE);
+        var metadata = new ConnectorTableMetadata(new SchemaTableName(base.schema(), base.table() + "$snapshots"),
+                columns.stream().map(ConnectorTableMetadata.Column::name).toList(), columns, Map.of());
+        return new ConnectorReadSelection(bound, new ConnectorTableReadMetadata(metadata,
+                TableDeclarationEvidence.EXACT), TableStatistics.UNKNOWN, ReadSnapshotState.METADATA,
+                OptionalLong.empty(), "paimon-history:" + boundary.fingerprint(), Optional.empty(), Optional.empty(),
+                Optional.empty());
+    }
+
     private Handle selected(ConnectorSession session, ConnectorTableHandle table) {
         var requested = (Handle) table;
         var original = requested.observed().publication().root();
@@ -233,12 +292,19 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     private ConnectorReadSelection selection(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof HistoryHandle history) return bindHistory(session, history);
         return table instanceof InitialHandle initial ? readInitial(session, initial).schema()
                 : selected(session, table).schema();
     }
 
     @Override public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle table) {
         return selection(session, table).declaration().metadata();
+    }
+
+    @Override public ConnectorTableReadMetadata getTableReadMetadata(ConnectorSession session,
+            ConnectorTableHandle table) {
+        if (table instanceof HistoryHandle history) return bindHistory(session, history).declaration();
+        return ConnectorMetadata.super.getTableReadMetadata(session, table);
     }
 
     @Override public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle table) {
@@ -250,6 +316,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof HistoryHandle history) return bindHistory(session, history).statistics();
         if (table instanceof InitialHandle initial) return readInitial(session, initial).schema().statistics();
         var chosen = selected(session, table);
         var query = session.getQueryAuthority();
@@ -397,6 +464,7 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
     }
 
     @Override public ConnectorReadSelection bindRead(ConnectorSession session, ConnectorTableHandle table) {
+        if (table instanceof HistoryHandle history) return bindHistory(session, history);
         if (table instanceof InitialHandle initial) {
             var chosen = readInitial(session, initial);
             return chosen.schema().withHandle(chosen);
@@ -451,6 +519,10 @@ final class PaimonServingReads implements ConnectorMetadata, ConnectorSplitManag
         var authority = session.getQueryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
             validateReadBinding(session, binding);
+            if (binding.handle() instanceof HistoryHandle history) {
+                return new PaimonSnapshotHistorySplitSource(host, history.table(), history.boundary(), authority,
+                        publication -> hold(authority, publication), budget);
+            }
             if (binding.handle() instanceof InitialHandle) {
                 return ConnectorSplitSource.fixed(List.of());
             }

@@ -15,8 +15,13 @@ import org.pangrova.common.enums.StorageType;
 import org.pangrova.connector.api.compaction.CompactionPlan;
 import org.pangrova.connector.api.compaction.CompactionPlanPage;
 import org.pangrova.connector.api.enums.FileGranularity;
+import org.pangrova.connector.api.enums.MetadataTableKind;
+import org.pangrova.connector.api.enums.ReadSnapshotState;
+import org.pangrova.connector.api.exception.ConnectorException;
 import org.pangrova.connector.api.index.SnapshotPinOwner;
 import org.pangrova.connector.api.metadata.ConnectorMaintenanceRun;
+import org.pangrova.connector.api.metadata.Constraint;
+import org.pangrova.connector.api.metadata.DynamicFilter;
 import org.pangrova.connector.api.metadata.SourceCatalogDeclaration;
 import org.pangrova.connector.api.metadata.SourceCatalogDeployment;
 import org.pangrova.connector.api.metadata.SourceTableKey;
@@ -144,6 +149,8 @@ class PaimonRetainedCompactionPagesTest {
         var permits = new AtomicInteger();
         var wrongReceipt = new AtomicBoolean();
         var wrongKind = new AtomicBoolean();
+        var qualifiedHistory = new AtomicBoolean();
+        var onlyFirstPublished = new AtomicBoolean();
         var pins = new HashMap<PaimonRetainedPublication, SnapshotPinOwner>();
         var authority = new ConnectorQueryAuthority() {
             @Override public String queryId() { return "retained-statistics"; }
@@ -158,9 +165,11 @@ class PaimonRetainedCompactionPagesTest {
                 new Class<?>[] {PaimonServingCatalog.class}, (ignored, method, args) -> switch (method.getName()) {
                     case "select" -> {
                         var version = (OptionalLong) args[1];
-                        var request = version.orElse(2) == 1 ? first : current;
-                        yield Optional.of(new PaimonServingCatalog.Selected(request.accepted(), servingSeed, declaration));
+                        var request = version.orElse(onlyFirstPublished.get() ? 1 : 2) == 1 ? first : current;
+                        yield Optional.of(new PaimonServingCatalog.Selected(request.accepted(), servingSeed,
+                                snapshotCatalog));
                     }
+                    case "supportsSnapshotHistory" -> qualifiedHistory.get();
                     case "historyPage" -> {
                         assertThat(permits.get()).isPositive();
                         var boundary = (PaimonRetainedPublication) args[1];
@@ -203,6 +212,35 @@ class PaimonRetainedCompactionPagesTest {
                 .isEqualTo(new TableStatistics(512, -1));
         assertThat(pins).containsOnlyKeys(first.accepted(), current.accepted());
         verifyHistorySplits(host, authority, pins, first, current, servingSeed, snapshotCatalog);
+        var base = new SchemaTableName("db", "events");
+        assertThatThrownBy(() -> reads.getMetadataTableHandle(session, base, MetadataTableKind.SNAPSHOTS))
+                .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
+        qualifiedHistory.set(true);
+        onlyFirstPublished.set(true);
+        var history = reads.getMetadataTableHandle(session, base, MetadataTableKind.SNAPSHOTS);
+        onlyFirstPublished.set(false);
+        assertThatThrownBy(() -> history.withTimeTravelSnapshot("2"))
+                .isInstanceOf(ConnectorException.class).hasMessageContaining("time travel");
+        var binding = reads.bindRead(session, history);
+        assertThat(reads.getTableReadMetadata(session, history)).isEqualTo(binding.declaration());
+        assertThat(binding.state()).isEqualTo(ReadSnapshotState.METADATA);
+        assertThat(binding.declaration().metadata().table()).isEqualTo(new SchemaTableName("db", "events$snapshots"));
+        assertThat(reads.getColumnHandles(session, history)).containsKeys("snapshot_id", "schema_id", "commit_time");
+        var source = reads.getBoundSplits(null, session, reads, binding,
+                DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard());
+        try {
+            assertThat(source.getNextBatch(8)).singleElement().satisfies(split ->
+                    assertThat(CanonicalConnectorSplit.from(split))
+                            .isEqualTo(PaimonAcceptedSnapshot.metadataSplit(first, snapshotCatalog)));
+            assertThat(source.isFinished()).isTrue();
+        } finally {
+            source.close();
+        }
+        qualifiedHistory.set(false);
+        assertThatThrownBy(() -> reads.getBoundSplits(null, session, reads, binding,
+                DynamicFilter.ALL, Constraint.EMPTY, SplitPlanningBudget.standard()))
+                .isInstanceOf(ConnectorException.class).hasMessageContaining("not qualified");
+
         wrongReceipt.set(true);
         assertThatThrownBy(() -> reads.getTableStatistics(session, table.withTimeTravelSnapshot("1")))
                 .isInstanceOf(IllegalStateException.class).hasMessageContaining("selected publication");

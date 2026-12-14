@@ -44,6 +44,9 @@ public interface PaimonServingCatalog {
         throw new UnsupportedOperationException("Paimon retained snapshot history is unsupported");
     }
 
+    /** Exact publication qualification for the retained history lane. Ordinary reads do not qualify it. */
+    default boolean supportsSnapshotHistory(Selected boundary) { return false; }
+
     /** Independent registered Native role; original publication permissions continue to be checked separately. */
     default boolean supportsOssLogicalRead(PaimonOssLogicalReadSource source) { return false; }
 
