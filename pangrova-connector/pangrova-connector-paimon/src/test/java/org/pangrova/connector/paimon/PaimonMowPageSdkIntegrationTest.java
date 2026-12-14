@@ -136,6 +136,7 @@ class PaimonMowPageSdkIntegrationTest {
             var page = session.nextPage(CompactionPlanPage.Cursor.start(plan), () -> {});
             assertThat(page.groups()).hasSize(BUCKETS);
             assertThat(session.retainedInputs(page, page.groups().get(0), () -> {})).isNotEmpty();
+            assertThat(authority.memberLookups()).isPositive();
             verifyWorkerGroupConstruction(fixture, location, members, recorded, page.groups().get(0), limits);
             assertThat(closes).hasValue(0);
         }
@@ -181,7 +182,18 @@ class PaimonMowPageSdkIntegrationTest {
             PaimonCompactionGroupBudget budget) throws Exception {
         var admission = recorded.admission();
         var root = admission.publication().root();
-        try (var input = PaimonCatalogAppendSession.openOriginalCompact(admission.source(), members.iterator(),
+        var sourceView = new PaimonCompactionAuthority.OriginalSource() {
+            @Override public PaimonCompactionAuthority.Recorded recorded() { return recorded; }
+            @Override public void requireActive() {}
+            @Override public List<CatalogObjectMembership.Receipt> originalMembers(long start, int count) {
+                int first = Math.toIntExact(start);
+                return members.subList(first, first + count);
+            }
+            @Override public java.util.Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+                return members.stream().filter(row -> row.uri().equals(uri)).findFirst();
+            }
+        };
+        try (var input = PaimonCatalogAppendSession.openOriginalCompact(sourceView,
                 location, () -> new PaimonSharedObjectFileIOTest.Owner(fixture.storageType(), fixture.store),
                 ignored -> {}, () -> {})) {
             var parent = input.loader().load().orElseThrow();
@@ -197,6 +209,7 @@ class PaimonMowPageSdkIntegrationTest {
                     publication.membershipSha256(), publication.memberCount() - 1))).isFalse();
             var table = selected.table();
             var retained = input.io().retainedInventory();
+            assertThatThrownBy(retained::members).isInstanceOf(IllegalStateException.class);
             var source = new PaimonAppendCompactionStage.OriginalMowGroup(issued, retained, root.scope());
             var groupChecks = new AtomicInteger();
             var group = PaimonMowCompactionEffects.group(table, parent, selected.inventory(),

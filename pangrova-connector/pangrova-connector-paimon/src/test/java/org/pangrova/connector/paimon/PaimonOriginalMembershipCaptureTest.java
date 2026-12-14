@@ -96,6 +96,19 @@ class PaimonOriginalMembershipCaptureTest {
         opened.requirePublication(scope, originals.size(), digest, location, scope.tableRoot());
         assertThat(opened.findMember(first.uri()).orElseThrow().sha256()).isEqualTo(first.sha256());
         assertThatThrownBy(opened::members).isInstanceOf(IllegalStateException.class);
+        assertThat(opened.identityBytes()).isEqualTo(PaimonCatalogAppendSession.retained(
+                scope, location, originals.iterator()).identityBytes());
+        String stagedUri = scope.tableRoot() + "/staged/new-file";
+        var stagedMember = new PaimonRetainedObjects.Member(scope.namespaceId(),
+                location.exactRevision("staged/new-file", "temporary-immutable-version", 4), "a".repeat(64));
+        var candidate = opened.withStagedMembers(Map.of(stagedUri, stagedMember));
+        assertThat(candidate.findMember(stagedUri)).contains(stagedMember);
+        assertThat(candidate.findMember(first.uri())).isEqualTo(opened.findMember(first.uri()));
+        assertThat(candidate.memberCount()).isEqualTo(originals.size() + 1L);
+        assertThatThrownBy(candidate::members).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(() -> candidate.requirePublication(
+                scope, candidate.memberCount(), digest, location, scope.tableRoot()))
+                .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> PaimonRetainedObjects.capturePointLookup(scope, 1, digest, location,
                 originals.iterator(), () -> {}, key -> {
                     throw new AssertionError("No point lookups before the original membership is sealed");

@@ -477,6 +477,10 @@ class PaimonStagedFileIOTest {
             return owner.originalMembers(recorded, start, limit);
         }
 
+        @Override public Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+            return owner.originalMember(recorded, uri);
+        }
+
         @Override public void beginStage() {
             requireActive();
             if (started) throw new IllegalStateException("Original Worker stage already started");
@@ -626,6 +630,9 @@ class PaimonStagedFileIOTest {
         private final List<CatalogObjectMembership.Receipt> members;
         private boolean active = true;
         private int membersOpened;
+        private int memberLookups;
+
+        int memberLookups() { return memberLookups; }
 
         OriginalCompactionOwner(Recorded original, List<CatalogObjectMembership.Receipt> members) {
             this.original = original;
@@ -659,6 +666,14 @@ class PaimonStagedFileIOTest {
             membersOpened++;
             int first = Math.toIntExact(start);
             return members.subList(first, Math.min(members.size(), first + limit));
+        }
+
+        @Override public Optional<CatalogObjectMembership.Receipt> originalMember(Recorded owner, String uri) {
+            if (!active || !original.equals(owner)) {
+                throw new IllegalStateException("Original maintenance lease is no longer active");
+            }
+            memberLookups++;
+            return members.stream().filter(row -> row.uri().equals(uri)).findFirst();
         }
     }
 

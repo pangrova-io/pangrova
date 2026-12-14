@@ -22,6 +22,7 @@ import org.pangrova.connector.paimon.handle.PaimonTableIdentity;
 import org.pangrova.filesystem.api.object.ObjectLocation;
 import org.pangrova.filesystem.api.object.ObjectStoreAccessorProvider;
 import org.pangrova.protocol.catalog.CatalogObjectMembership;
+import org.pangrova.protocol.catalog.PaimonCompactionAuthority;
 import org.pangrova.protocol.catalog.PaimonAcceptedRequest;
 import org.pangrova.protocol.catalog.PaimonRetainedPublication;
 import org.pangrova.protocol.catalog.PaimonStagedObject;
@@ -47,6 +48,9 @@ import org.pangrova.connector.paimon.enums.IssuedMode;
  */
 @Internal
 public final class PaimonCatalogAppendSession {
+    private static final int COMPACT_MEMBER_CACHE_OBJECTS = 512;
+    private static final long COMPACT_MEMBER_CACHE_BYTES = 512L * 1024;
+
     private PaimonCatalogAppendSession() {}
 
     /** Separate per-file, aggregate disk, manifest byte, record and identity budgets. */
@@ -369,12 +373,21 @@ public final class PaimonCatalogAppendSession {
      * The durable original COMPACT ordinal cursor supplies canonical ordering.
      * Its explicit opening retains the provider until the accepted FileIO is successfully constructed.
      */
-    static AcceptedInput openOriginalCompact(PaimonAcceptedRequest accepted,
-            Iterator<CatalogObjectMembership.Receipt> originalOrdinals,
+    static AcceptedInput openOriginalCompact(PaimonCompactionAuthority.OriginalSource source,
             ObjectLocation location, Supplier<ObjectStoreAccessorProvider> openingOwner, LongConsumer reserveRead,
             Runnable checkpoint) throws IOException {
+        var accepted = source.recorded().admission().source();
+        var proof = accepted.accepted();
+        var ordinals = PaimonRetainedCompactionPlanning.originalMembers(proof.memberCount(), source, checkpoint);
+        Runnable requireOwner = () -> {
+            checkpoint.run();
+            source.requireActive();
+            checkpoint.run();
+        };
         return openAccepted(accepted, location, reserveRead, checkpoint,
-                () -> captureOrdered(accepted, originalOrdinals, location, checkpoint),
+                () -> PaimonRetainedObjects.capturePointLookup(proof.root().scope(), proof.memberCount(),
+                        proof.membershipSha256(), location, ordinals, requireOwner, source::originalMember,
+                        COMPACT_MEMBER_CACHE_OBJECTS, COMPACT_MEMBER_CACHE_BYTES),
                 factory -> factory.create(Objects.requireNonNull(openingOwner.get())));
     }
 

@@ -26,7 +26,8 @@ final class PaimonWriteStage {
 
     private final PaimonStagedObject.Plan plan;
     private final PaimonReservedObjectWriter writer;
-    private final Map<String, PaimonRetainedObjects.Member> parent;
+    private final Optional<PaimonRetainedObjects> parent;
+    private final long parentCount;
     private final Map<String, PaimonRetainedObjects.Member> outputs = new HashMap<>();
     private final long spoolLimit;
     private final Path schemaPath;
@@ -47,7 +48,8 @@ final class PaimonWriteStage {
         schemaPath = new FileSystemSchemaManager(null, new Path(plan.root().scope().tableRoot()),
                 plan.root().branch()).toSchemaPath(plan.root().schemaId());
         admitted.ifPresent(inventory -> inventory.requireScope(plan.root().scope()));
-        parent = admitted.map(PaimonRetainedObjects::members).orElseGet(Map::of);
+        parent = admitted;
+        parentCount = admitted.map(PaimonRetainedObjects::memberCount).orElse(0L);
         identityBytes = admitted.map(PaimonRetainedObjects::identityBytes).orElse(0L);
     }
 
@@ -140,18 +142,22 @@ final class PaimonWriteStage {
     boolean isSchemaDirectory(Path path) { return schemaPath.getParent().equals(path); }
     Path schemaPath() { return schemaPath; }
 
-    synchronized PaimonRetainedObjects.Member member(Path path) throws FileNotFoundException {
+    synchronized PaimonRetainedObjects.Member member(Path path) throws IOException {
         String uri = path.toString();
         var member = outputs.get(uri);
-        if (member == null) member = parent.get(uri);
+        if (member == null) member = parentMember(uri).orElse(null);
         if (member == null) {
             throw new FileNotFoundException("Not admitted by this Paimon SDK generation: " + path);
         }
         return member;
     }
 
-    private boolean contains(String uri) {
-        return parent.containsKey(uri) || outputs.containsKey(uri);
+    private Optional<PaimonRetainedObjects.Member> parentMember(String uri) throws IOException {
+        return parent.isEmpty() ? Optional.empty() : parent.orElseThrow().findMember(uri);
+    }
+
+    private boolean contains(String uri) throws IOException {
+        return outputs.containsKey(uri) || parentMember(uri).isPresent();
     }
 
     private void seal() throws IOException {
@@ -172,16 +178,14 @@ final class PaimonWriteStage {
     synchronized PaimonRetainedObjects freeze() throws IOException {
         seal();
         if (parent.isEmpty()) return new PaimonRetainedObjects(plan.root().scope(), outputs);
-        var all = new HashMap<>(parent);
-        all.putAll(outputs);
-        return new PaimonRetainedObjects(plan.root().scope(), all);
+        return parent.orElseThrow().withStagedMembers(outputs);
     }
 
-    private void add(String uri, PaimonRetainedObjects.Member member) {
+    private void add(String uri, PaimonRetainedObjects.Member member) throws IOException {
         long used = uri.getBytes(StandardCharsets.UTF_8).length + member.identityBytes();
         if (used > PaimonManifestClosure.Budget.MAX_PATH_BYTES - identityBytes
-                || parent.size() + outputs.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
-                || parent.containsKey(uri) || outputs.putIfAbsent(uri, member) != null) {
+                || parentCount + outputs.size() >= PaimonManifestClosure.Budget.MAX_OBJECTS
+                || parentMember(uri).isPresent() || outputs.putIfAbsent(uri, member) != null) {
             throw new IllegalStateException("Paimon staged append exceeds its retained object inventory");
         }
         identityBytes += used;

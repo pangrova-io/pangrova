@@ -173,11 +173,10 @@ final class PaimonRetainedCompactionPlanning implements PaimonRetainedCompaction
             source.requireActive();
             var admission = recorded.admission();
             var publication = admission.publication();
-            input = PaimonCatalogAppendSession.openOriginalCompact(admission.source(),
-                    originalMembers(publication.memberCount(), source, checkpoint), location, () -> {
-                        provider = Objects.requireNonNull(stores.get());
-                        return provider;
-                    }, workerReads == null ? ignored -> {} : workerReads, checkpoint);
+            input = PaimonCatalogAppendSession.openOriginalCompact(source, location, () -> {
+                provider = Objects.requireNonNull(stores.get());
+                return provider;
+            }, workerReads == null ? ignored -> {} : workerReads, checkpoint);
             provider = null; // The created FileIO owns the provider now.
             var snapshot = input.loader().load().orElseThrow();
             var bound = PaimonRetainedSchema.open(input.head(), publication.root().schemaFingerprint(),

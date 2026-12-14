@@ -31,6 +31,7 @@ final class PaimonRetainedObjects {
     private final CapturedPublication capturedPublication;
     private final PaimonRetainedMemberLookup points;
     private final long capturedCount;
+    private final PaimonRetainedObjects parent;
 
     PaimonRetainedObjects(CatalogObjectMembership.Scope scope, Map<String, Member> source) {
         this.scope = Objects.requireNonNull(scope);
@@ -59,6 +60,7 @@ final class PaimonRetainedObjects {
         capturedPublication = null;
         points = null;
         capturedCount = exact.size();
+        parent = null;
     }
 
     private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, ReceiptCapture capture,
@@ -70,16 +72,45 @@ final class PaimonRetainedObjects {
         this.capturedPublication = proof;
         this.points = null;
         this.capturedCount = exact.size();
+        this.parent = null;
     }
 
-    private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, long count,
+    private PaimonRetainedObjects(CatalogObjectMembership.Scope scope, long count, long bytes,
             CapturedPublication proof, PaimonRetainedMemberLookup points) {
         this.scope = scope;
         this.capturedCount = count;
         this.capturedPublication = proof;
         this.points = points;
-        this.exact = null;
-        this.identityBytes = 0;
+        this.exact = Map.of();
+        this.identityBytes = bytes;
+        this.parent = null;
+    }
+
+    /** Freeze verified new members without materializing the old snapshot's catalog receipts. */
+    private PaimonRetainedObjects(PaimonRetainedObjects parent, PaimonRetainedObjects additions) {
+        additions.requireScope(parent.scope);
+        this.scope = parent.scope;
+        this.parent = parent;
+        this.capturedCount = Math.addExact(parent.capturedCount, additions.capturedCount);
+        this.identityBytes = Math.addExact(parent.identityBytes, additions.identityBytes);
+        if (capturedCount > PaimonManifestClosure.Budget.MAX_OBJECTS
+                || identityBytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES) {
+            throw new IllegalArgumentException("Paimon staged candidate exceeds its retained inventory bound");
+        }
+        this.exact = additions.exact;
+        this.points = null;
+        this.capturedPublication = null;
+    }
+
+    PaimonRetainedObjects withStagedMembers(Map<String, Member> outputs) {
+        if (outputs.isEmpty()) return this;
+        if (points != null || parent != null) {
+            // The stage rejected all overlaps before admitting each immutable new member.
+            return new PaimonRetainedObjects(this, new PaimonRetainedObjects(scope, outputs));
+        }
+        var combined = new HashMap<>(exact);
+        combined.putAll(outputs);
+        return new PaimonRetainedObjects(scope, combined);
     }
 
     private record CapturedPublication(String route, String membership) {}
@@ -121,13 +152,26 @@ final class PaimonRetainedObjects {
 
         PaimonCatalogAppendSession.requireRetainedRoute(scope, location);
         requireOwner.run();
+        String scheme = java.net.URI.create(scope.tableRoot()).getScheme();
         var bounded = new Iterator<CatalogObjectMembership.Receipt>() {
             private long seen;
+            private long capturedBytes;
             @Override public boolean hasNext() { return rows.hasNext(); }
             @Override public CatalogObjectMembership.Receipt next() {
                 if (seen >= count) throw new IllegalArgumentException("Paimon member count exceeded");
+                var row = rows.next();
+                String uri = StorageObjectScope.object(scheme, scope.tableRoot(), row.uri());
+                if (!uri.equals(row.uri())) throw new IllegalArgumentException("Noncanonical Paimon member key");
+                String relative = uri.substring(scope.tableRoot().length() + 1);
+                var revision = location.exactRevision(relative, row.version(), row.bytes());
+                var member = new Member(row.namespaceId(), revision, row.sha256());
+                long bytes = uri.getBytes(StandardCharsets.UTF_8).length + member.identityBytes();
+                if (bytes > PaimonManifestClosure.Budget.MAX_PATH_BYTES - capturedBytes) {
+                    throw new IllegalArgumentException("Paimon original catalog member inventory exceeds its bound");
+                }
+                capturedBytes += bytes;
                 ++seen;
-                return rows.next();
+                return row;
             }
         };
         var sealed = CatalogObjectMembership.retained(scope, bounded);
@@ -136,7 +180,8 @@ final class PaimonRetainedObjects {
             throw new IllegalArgumentException("Paimon publication inventory does not match its accepted membership");
         }
         requireOwner.run();
-        return new PaimonRetainedObjects(scope, count, new CapturedPublication(location.revisionScopeSha256(), digest),
+        return new PaimonRetainedObjects(scope, count, bounded.capturedBytes,
+                new CapturedPublication(location.revisionScopeSha256(), digest),
                 new PaimonRetainedMemberLookup(scope, location, cacheObjects, cacheBytes, requireOwner, original));
     }
 
@@ -210,7 +255,7 @@ final class PaimonRetainedObjects {
             return;
         }
 
-        if (points != null) {
+        if (points != null || parent != null) {
             throw new IllegalArgumentException("Paged Paimon inventory requires its original accepted storage route");
         }
         var ordered = exact.entrySet().stream().map(entry -> {
@@ -249,14 +294,19 @@ final class PaimonRetainedObjects {
 
     /** Exact point read with no object HEAD, LIST or implicit fallback. */
     Optional<Member> findMember(String uri) throws IOException {
-        return points != null ? points.find(uri) : Optional.ofNullable(exact.get(uri));
+        if (points != null) return points.find(uri);
+        var local = Optional.ofNullable(exact.get(uri));
+        return local.isPresent() || parent == null ? local : parent.findMember(uri);
     }
 
     Map<String, Member> members() {
-        if (points != null) throw new IllegalStateException("Paged Paimon lookup cannot enumerate a full memory map");
+        if (points != null || parent != null) {
+            throw new IllegalStateException("Paged Paimon lookup cannot enumerate a full memory map");
+        }
         return exact;
     }
     long identityBytes() { return identityBytes; }
+    long memberCount() { return capturedCount; }
 
     Verified verify(ObjectStoreAccessor store, ObjectLocation location, Path path, String relative)
             throws IOException {
