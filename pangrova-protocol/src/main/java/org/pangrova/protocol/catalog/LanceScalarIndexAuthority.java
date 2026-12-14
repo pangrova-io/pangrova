@@ -89,6 +89,11 @@ public interface LanceScalarIndexAuthority {
 
     Issued issueIndex(Request request, String endpoint, byte[] authorizationScope);
     Optional<Issued> reopenIndex(LanceScalarIndexProposal proposal);
+
+    /** Do not use today's preferred read/write profile to overwrite a recorded issuance. */
+    default Optional<Issued> reopenIssuedIndex(LanceScalarIndexProposal proposal) {
+        return reopenIndex(proposal);
+    }
     Issued joinIndex(Issued issued, Prepared actual);
 
     /** Reserve every actual bounded output before its one physical submission. */

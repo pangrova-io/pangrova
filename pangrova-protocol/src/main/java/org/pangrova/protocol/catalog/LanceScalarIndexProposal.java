@@ -175,6 +175,24 @@ public record LanceScalarIndexProposal(String executionId, String principal, Sou
         return HexFormat.of().formatHex(digest.digest());
     }
 
+    /**
+     * Restore the profile of a previously issued operation without deriving it
+     * from the current release configuration. All other proposal facts stay fixed.
+     */
+    public LanceScalarIndexProposal forRecordedFingerprint(String recorded) {
+        if (Sha256Digests.equalSha256(fingerprint(), recorded)) {
+            return this;
+        }
+        if (segmentCount == 2 || (kind == SourceScalarIndexKind.BTREE && budget.indexMembers() >= 2)) {
+            var alternate = new LanceScalarIndexProposal(executionId, principal, source, target, closure, sourceData,
+                    fieldId, fieldName, indexName, kind, budget, segmentCount == 1 ? 2 : 1);
+            if (Sha256Digests.equalSha256(alternate.fingerprint(), recorded)) {
+                return alternate;
+            }
+        }
+        throw new IllegalArgumentException("Stored scalar index preparation differs from the original proposal");
+    }
+
     /** The official index and its transaction use separate deterministic IDs of the same original proposal. */
     public UUID indexId() { return uuid("pangrova-lance-scalar-index-uuid-v1"); }
 

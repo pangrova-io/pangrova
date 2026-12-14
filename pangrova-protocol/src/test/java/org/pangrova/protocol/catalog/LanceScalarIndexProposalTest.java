@@ -101,6 +101,10 @@ class LanceScalarIndexProposalTest {
         var dual = new LanceScalarIndexProposal("query", "alice", source, target, closure, data,
                 17, "id", "id_idx", SourceScalarIndexKind.BTREE, budget, 2);
         assertThat(dual.fingerprint()).isNotEqualTo(proposal.fingerprint());
+        assertThat(proposal.forRecordedFingerprint(dual.fingerprint())).isEqualTo(dual);
+        assertThat(dual.forRecordedFingerprint(proposal.fingerprint())).isEqualTo(proposal);
+        assertThat(proposal.forRecordedFingerprint(proposal.fingerprint())).isSameAs(proposal);
+        assertThatIllegalArgumentException().isThrownBy(() -> proposal.forRecordedFingerprint("1".repeat(64)));
         assertThat(dual.segmentIds()).contains(dual.indexId()).doesNotHaveDuplicates().hasSize(2);
         assertThat(dual.segmentDirectories()).isSorted();
         var configuration = Checksum.newBuilder().setAlgorithm(Checksum.Algorithm.ALGORITHM_SHA256)

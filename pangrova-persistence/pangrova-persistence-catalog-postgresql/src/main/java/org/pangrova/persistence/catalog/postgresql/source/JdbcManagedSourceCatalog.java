@@ -2262,6 +2262,18 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
                 reopenIndex(connection, proposal, owner).map(JdbcSourceMutationPreparations.IndexStored::issued));
     }
 
+    @Override public Optional<LanceScalarIndexAuthority.Issued> reopenIssuedIndex(LanceScalarIndexProposal proposal) {
+        var owner = currentOwner.apply(proposal.executionId());
+        return sourceMutationTransaction(proposal.executionId(), proposal.source(), owner, connection -> {
+            var recorded = JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId());
+            if (recorded.isEmpty()) {
+                return Optional.empty();
+            }
+            var exact = proposal.forRecordedFingerprint(recorded.orElseThrow());
+            return Optional.of(reopenIndex(connection, exact, owner).orElseThrow().issued());
+        });
+    }
+
     private Optional<JdbcSourceMutationPreparations.IndexStored> reopenIndex(Connection connection,
             LanceScalarIndexProposal proposal, ExecutionAnchor owner) throws SQLException {
         if (JdbcSourceMutationPreparations.fingerprint(connection, proposal.executionId()).isEmpty()) {

@@ -2575,7 +2575,7 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             }
             var sources = readReceiptAuthority.orElseThrow();
             var proposal = scalarIndexProposal(intent, principal.getPrincipal(), sources);
-            var existing = authority.reopenIndex(proposal);
+            var existing = authority.reopenIssuedIndex(proposal);
             LanceScalarIndexAuthority.Issued issued;
             if (existing.isPresent()) {
                 issued = existing.orElseThrow();
