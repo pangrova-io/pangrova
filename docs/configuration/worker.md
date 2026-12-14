@@ -24,6 +24,13 @@ A failed HTTP startup releases acquired endpoint resources and preserves the
 original startup exception, with cleanup failures suppressed. An unstarted Jetty
 context is stopped directly instead of attempting graceful request drain.
 
+## Paimon snapshot history
+
+For S3 snapshot history, provision the independent `PAIMON_SNAPSHOT_HISTORY`
+role described in the [Coordinator release settings](coordinator.md). The
+Worker uses the same three manifest options as the OSS routes below. It checks
+the current inventory and admission domain before accepting a history task.
+
 ## Private selected OSS Dataset reads
 
 The standalone Worker can load independently signed
