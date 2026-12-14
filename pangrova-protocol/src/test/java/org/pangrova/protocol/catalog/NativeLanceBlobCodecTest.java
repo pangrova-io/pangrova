@@ -357,6 +357,7 @@ class NativeLanceBlobCodecTest {
                 .setMetadataBudgetBytes(NativeLanceBlobCodec.MAX_METADATA_BYTES).setSecurity(security)
                 .setOriginalOssBlobOwner(org.pangrova.protocol.v2.LanceOssBlobManifestOwner.newBuilder()
                         .setExecutionId("query").setExecutionOwner(owner).setControlEpoch(1).setTarget(target)).build();
+        verifyOriginalOssLocation(snapshot, closure, selectField, bare);
         var observations = DatasetPlanPartitionReadResult.newBuilder().setSdkJoined(true)
                 .setManifestPartition(historical)
                 .setBlobField(BlobFieldReadRequirements.newBuilder().setFieldId(0)
@@ -404,6 +405,32 @@ class NativeLanceBlobCodecTest {
                 .setPlanSha256(ProtocolChecksums.sha256(plan.toByteArray()))
                 .setBlobSize(7).setRangeOffset(3).setData(ByteString.copyFromUtf8("ture")).setEof(true).build();
         NativeLanceBlobCodec.requireQualifiedOssResult(read, result);
+    }
+
+    private static void verifyOriginalOssLocation(AcceptedSourceSnapshot snapshot, AcceptedSourceClosure closure,
+            DatasetPlanPartitionReadRequest context, ScanPartitionDetail partition) {
+        var original = partition.getAcceptedSnapshot();
+        var scan = DatasetScanPartitionsRequest.newBuilder().setCatalog(context.getCatalog())
+                .setSecurity(context.getSecurity()).setDatasetUri(original.getDatasetUri())
+                .setVersion(original.getVersion()).setPhysicalSchemaSha256(original.getPhysicalSchemaSha256())
+                .setAcceptedSnapshot(original).setPageSize(1).setDeadlineEpochMs(context.getDeadlineEpochMs())
+                .setOriginalOssBlobOwner(context.getOriginalOssBlobOwner())
+                .setOriginalOssBlobLocation(org.pangrova.protocol.v2.LanceOssBlobLocationRequest.newBuilder()
+                        .setRowOrdinal(2).setExpectedRows(3).setMaxFragments(4));
+        NativeRetainedManifestScan.attachQualifiedOssBlob(scan, snapshot, closure, 4096);
+        var location = org.pangrova.protocol.v2.LanceOssBlobLocationResult.newBuilder().setRowOrdinal(2)
+                .setPhysicalOffset(2).setInspectedFragments(1).build();
+        var result = DatasetScanPartitionsResult.newBuilder().setVersion(original.getVersion())
+                .setAcceptedSnapshot(original).setManifestSha256(original.getManifestSha256())
+                .setPhysicalSchemaSha256(original.getPhysicalSchemaSha256()).setTotalPartitions(1)
+                .addPartitions(partition.toBuilder().setVisibleRows(3)).setOriginalOssBlobLocation(location)
+                .setRetainedManifest(scan.getRetainedManifest()).setRetainedMetadataReadBytes(snapshot.manifestSize())
+                .build();
+        var reply = RuntimeCommandResponse.newBuilder().setSuccess(true)
+                .setPayload(com.google.protobuf.Any.pack(result)).build();
+        var received = NativeRetainedManifestScan.observation(scan.build(), reply);
+        assertThat(received.blobLocation()).contains(location);
+        assertThat(received.consumedBytes()).isEqualTo(snapshot.manifestSize());
     }
 
     private static CatalogObjectMembership.ExactReceipt receipt(CatalogObjectMembership.Scope scope,

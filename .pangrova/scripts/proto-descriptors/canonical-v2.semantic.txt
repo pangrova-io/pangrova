@@ -5077,6 +5077,7 @@ file {
     field { name: "include_original_fields" number: 14 label: LABEL_OPTIONAL type: TYPE_BOOL json_name: "includeOriginalFields" }
     field { name: "original_oss_selected_owner" number: 15 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssSelectedPartitionPlanOwner" json_name: "originalOssSelectedOwner" }
     field { name: "delete_selection" number: 16 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceDeleteSelection" json_name: "deleteSelection" }
+    field { name: "original_oss_blob_location" number: 17 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobLocationRequest" json_name: "originalOssBlobLocation" }
   }
   message_type {
     name: "DatasetScanPartitionsResult"
@@ -5093,8 +5094,21 @@ file {
     field { name: "original_fields" number: 11 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOriginalSourceField" json_name: "originalFields" }
     field { name: "next_field_id" number: 12 label: LABEL_OPTIONAL type: TYPE_INT32 oneof_index: 1 json_name: "nextFieldId" proto3_optional: true }
     field { name: "selected_rows" number: 13 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceSelectedStableRows" json_name: "selectedRows" }
+    field { name: "original_oss_blob_location" number: 14 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".pangrova.protocol.v2.LanceOssBlobLocationResult" json_name: "originalOssBlobLocation" }
     oneof_decl { name: "_retained_metadata_read_bytes" }
     oneof_decl { name: "_next_field_id" }
+  }
+  message_type {
+    name: "LanceOssBlobLocationRequest"
+    field { name: "row_ordinal" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowOrdinal" }
+    field { name: "expected_rows" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "expectedRows" }
+    field { name: "max_fragments" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "maxFragments" }
+  }
+  message_type {
+    name: "LanceOssBlobLocationResult"
+    field { name: "row_ordinal" number: 1 label: LABEL_OPTIONAL type: TYPE_UINT64 json_name: "rowOrdinal" }
+    field { name: "physical_offset" number: 2 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "physicalOffset" }
+    field { name: "inspected_fragments" number: 3 label: LABEL_OPTIONAL type: TYPE_UINT32 json_name: "inspectedFragments" }
   }
   message_type {
     name: "LanceDeleteSelection"

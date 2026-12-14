@@ -5,9 +5,11 @@ import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
 import org.pangrova.connector.api.metadata.NativeDatasetOriginalField;
 import org.pangrova.connector.api.metadata.NativeDatasetOriginalSchema;
 import org.pangrova.connector.api.metadata.SourceRetentionIdentity;
+import org.pangrova.connector.api.metadata.SplitPlanningBudget;
 import org.pangrova.protocol.source.SourceSnapshotCodec;
 import org.pangrova.protocol.v2.DatasetScanPartitionsRequest;
 import org.pangrova.protocol.v2.DatasetScanPartitionsResult;
+import org.pangrova.protocol.v2.LanceOssBlobLocationResult;
 import org.pangrova.protocol.v2.LanceSelectedStableRows;
 import org.pangrova.protocol.v2.RuntimeCommandResponse;
 
@@ -105,6 +107,15 @@ public final class NativeRetainedManifestScan {
             }
             LanceOssSelectedReadQualification.requireOriginalOwner(request.getOriginalOssSelectedOwner());
         }
+        if (request.hasOriginalOssBlobLocation()) {
+            var location = request.getOriginalOssBlobLocation();
+            if (mode != Mode.OSS_BLOB || request.getHasCursor() || request.getAfterPartitionId() != 0
+                    || !location.getUnknownFields().asMap().isEmpty() || location.getRowOrdinal() < 0
+                    || location.getRowOrdinal() >= location.getExpectedRows() || location.getMaxFragments() <= 0
+                    || location.getMaxFragments() > SplitPlanningBudget.DEFAULT_MAX_SPLITS) {
+                throw new IllegalArgumentException("OSS Blob location needs its registered read owner and budget");
+            }
+        }
         if ((request.getIncludeOriginalFields() || request.hasDeleteSelection()) && (qualifiedOss
                 || original.exactRevisionScopeSha256().isEmpty() || !original.datasetUri().startsWith("s3://")
                 || request.getPageSize() != 1 || request.getHasCursor() || request.getAfterPartitionId() != 0)) {
@@ -161,7 +172,7 @@ public final class NativeRetainedManifestScan {
     /** Retain the field allocation boundary only alongside its joined exact revision receipt. */
     @org.pangrova.common.api.annotation.Internal
     public record Observation(long consumedBytes, Optional<NativeDatasetOriginalSchema> schema,
-            Optional<LanceSelectedStableRows> selectedRows) {}
+            Optional<LanceSelectedStableRows> selectedRows, Optional<LanceOssBlobLocationResult> blobLocation) {}
 
     /** Join the exact response, validating its requested field roster before returning any read credit. */
     @org.pangrova.common.api.annotation.Internal
@@ -171,6 +182,7 @@ public final class NativeRetainedManifestScan {
             var result = response.getPayload().unpack(DatasetScanPartitionsResult.class);
             var schema = originalSchema(request, result);
             var rows = selectedRows(request, result);
+            var location = blobLocation(request, result);
             if (request.hasRetainedManifest() != result.hasRetainedManifest() || (request.hasRetainedManifest()
                     && (!request.getRetainedManifest().equals(result.getRetainedManifest())
                     || !request.getAcceptedSnapshot().equals(result.getAcceptedSnapshot())
@@ -183,7 +195,7 @@ public final class NativeRetainedManifestScan {
                 if (result.hasRetainedMetadataReadBytes()) {
                     throw new IllegalArgumentException("Ordinary manifest discovery has no retained byte receipt");
                 }
-                return new Observation(0, schema, rows);
+                return new Observation(0, schema, rows, location);
             }
             long consumed = result.getRetainedMetadataReadBytes();
             if (!result.hasRetainedMetadataReadBytes()
@@ -191,10 +203,34 @@ public final class NativeRetainedManifestScan {
                     || consumed > request.getMetadataBudgetBytes()) {
                 throw new IllegalArgumentException("Manifest discovery lacks its actual bounded joined read receipt");
             }
-            return new Observation(consumed, schema, rows);
+            return new Observation(consumed, schema, rows, location);
         } catch (InvalidProtocolBufferException malformed) {
             throw new IllegalArgumentException("Native manifest discovery response is malformed", malformed);
         }
+    }
+
+    private static Optional<LanceOssBlobLocationResult> blobLocation(DatasetScanPartitionsRequest request,
+            DatasetScanPartitionsResult result) {
+        if (request.hasOriginalOssBlobLocation() != result.hasOriginalOssBlobLocation()) {
+            throw new IllegalArgumentException("Missing or unsolicited OSS Blob location");
+        }
+        if (!result.hasOriginalOssBlobLocation()) return Optional.empty();
+        var probe = request.getOriginalOssBlobLocation();
+        var location = result.getOriginalOssBlobLocation();
+        if (!request.hasOriginalOssBlobOwner() || !request.hasRetainedManifest()
+                || !location.getUnknownFields().asMap().isEmpty() || result.getPartitionsCount() != 1
+                || result.getHasMore() || result.getNextPartitionId() != 0
+                || location.getRowOrdinal() != probe.getRowOrdinal() || location.getInspectedFragments() <= 0
+                || location.getInspectedFragments() > probe.getMaxFragments()
+                || location.getInspectedFragments() > result.getTotalPartitions()) {
+            throw new IllegalArgumentException("OSS Blob location differs from its original bounded request");
+        }
+        var part = result.getPartitions(0);
+        if (location.getPhysicalOffset() < 0 || location.getPhysicalOffset() >= part.getPhysicalRows()
+                || !part.hasVisibleRows() || part.getVisibleRows() != part.getPhysicalRows()) {
+            throw new IllegalArgumentException("OSS Blob location is outside its original physical partition");
+        }
+        return Optional.of(location);
     }
 
     private static Optional<LanceSelectedStableRows> selectedRows(DatasetScanPartitionsRequest request,

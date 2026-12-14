@@ -691,6 +691,15 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
       "Retained partition listing requires its original manifest receipt and bounded grant");
   require(!(request.include_original_fields() && request.has_delete_selection()),
       "Schema discovery and stable row selection are separate operations");
+  if (request.has_original_oss_blob_location()) {
+    const auto& target = request.original_oss_blob_location();
+    require(retained && request.has_original_oss_blob_owner() && !request.has_original_oss_selected_owner()
+        && !request.include_original_fields() && !request.has_delete_selection()
+        && !request.has_cursor() && request.after_partition_id() == 0 && request.page_size() == 1
+        && target.row_ordinal() < target.expected_rows()
+        && target.max_fragments() > 0 && target.max_fragments() <= 100000,
+        "OSS Blob location requires its original owned first manifest and fragment budget");
+  }
   require((!request.include_original_fields() && !request.has_delete_selection()) ||
         (retained && accepted.dataset_uri().starts_with("s3://")
         && !request.has_original_oss_blob_owner() && !request.has_original_oss_selected_owner() && request.page_size() == 1
@@ -779,6 +788,20 @@ proto::DatasetScanPartitionsResult LanceDatasetPublication::scanPartitions(
     throw std::runtime_error("Dataset partition result violates the bounded manifest contract");
   }
   validateKnownFields(result);
+  require(result.has_original_oss_blob_location() == request.has_original_oss_blob_location(),
+      "OSS Blob location differs from its request");
+  if (result.has_original_oss_blob_location()) {
+    const auto& target = request.original_oss_blob_location();
+    const auto& location = result.original_oss_blob_location();
+    require(result.partitions_size() == 1 && !result.has_more() && result.next_partition_id() == 0
+        && location.row_ordinal() == target.row_ordinal() && location.inspected_fragments() > 0
+        && location.inspected_fragments() <= target.max_fragments()
+        && location.inspected_fragments() <= result.total_partitions()
+        && result.partitions(0).has_visible_rows()
+        && result.partitions(0).visible_rows() == result.partitions(0).physical_rows()
+        && location.physical_offset() < result.partitions(0).physical_rows(),
+        "OSS Blob location is not one bounded physical candidate");
+  }
   require(result.has_selected_rows() == request.has_delete_selection(),
       "Stable row observation differs from its request");
   if (result.has_selected_rows()) {

@@ -71,6 +71,9 @@ pub(crate) async fn enumerate(storage: &StorageContext, bytes: &[u8]) -> Result<
         return Err("Dataset scan differs from its accepted identity, deployment or schema".into());
     }
     let remaining = remaining_commit_time(request.deadline_epoch_ms)?;
+    if request.original_oss_blob_location.is_some() {
+        return Err("OSS Blob location requires its independent joined read owner".into());
+    }
     if request.include_original_fields && request.delete_selection.is_some() {
         return Err("Row selection cannot request a separate schema observation".into());
     }
@@ -143,7 +146,7 @@ async fn enumerate_retained(storage: &StorageContext, request: &Request) -> Resu
         has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
         accepted_snapshot: Some(reference.clone()), retained_manifest: Some(receipt.clone()),
         retained_metadata_read_bytes: Some(consumed),
-        next_field_id, selected_rows,
+        next_field_id, selected_rows, original_oss_blob_location: None,
         original_fields: original_fields.into_iter().map(|field|
             crate::canonical::pangrova::protocol::v2::LanceOriginalSourceField {
                 field_id: Some(field.field_id), name: field.name,
@@ -258,7 +261,7 @@ async fn enumerate_page(storage: &StorageContext, request: Request) -> Result<Ve
         accepted_snapshot: Some(reference.clone()),
         retained_manifest: None,
         retained_metadata_read_bytes: None,
-        original_fields: Vec::new(), next_field_id: None, selected_rows: None,
+        original_fields: Vec::new(), next_field_id: None, selected_rows: None, original_oss_blob_location: None,
     }
     .encode_to_vec())
 }

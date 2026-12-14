@@ -248,6 +248,8 @@ message DatasetScanPartitionsRequest {
   LanceOssSelectedPartitionPlanOwner original_oss_selected_owner = 15;
   // Bounded read-only selection before a separate durable mutation issuance.
   LanceDeleteSelection delete_selection = 16;
+  // Private OSS Blob owner only. Observe one physical candidate, not stable-row proof.
+  LanceOssBlobLocationRequest original_oss_blob_location = 17;
 }
 
 message DatasetScanPartitionsResult {
@@ -270,6 +272,19 @@ message DatasetScanPartitionsResult {
   // This observation is checked again on the same exact base during ADD.
   optional int32 next_field_id = 12;
   LanceSelectedStableRows selected_rows = 13;
+  LanceOssBlobLocationResult original_oss_blob_location = 14;
+}
+
+message LanceOssBlobLocationRequest {
+  uint64 row_ordinal = 1;
+  uint64 expected_rows = 2;
+  uint32 max_fragments = 3;
+}
+
+message LanceOssBlobLocationResult {
+  uint64 row_ordinal = 1;
+  uint32 physical_offset = 2;
+  uint32 inspected_fragments = 3;
 }
 
 message LanceDeleteSelection {

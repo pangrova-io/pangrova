@@ -1002,6 +1002,35 @@ impl SnapshotReadSession {
         Self::open_retained_metadata(input, metadata_budget).await?.partition_page(after, page_size)
     }
 
+    /// Resolve a physical candidate while borrowing one authenticated manifest.
+    /// The result cannot authorize a Blob read; the reader still proves the stable row.
+    pub(crate) async fn retained_blob_location(
+        input: SnapshotReadInput,
+        row: u64,
+        expected_rows: u64,
+        max_fragments: usize,
+        metadata_budget: u64,
+    ) -> Result<(ManifestPartitionPage, u32, usize)> {
+        let session = Self::open_retained_metadata(input, metadata_budget).await?;
+        let fragments = &session.manifest.fragments;
+        let (fragment, offset, inspected) = crate::fragment_page::locate_append_only_row(
+            fragments, row, expected_rows, max_fragments,
+        ).map_err(invalid)?;
+        let physical_rows = fragment.physical_rows
+            .ok_or_else(|| invalid("Selected Blob fragment lacks its original row count"))? as u64;
+        Ok((ManifestPartitionPage {
+            version: session.manifest.version,
+            manifest_sha256: session.manifest_sha256,
+            total_partitions: fragments.len(),
+            partitions: vec![ManifestPartition {
+                partition_id: fragment.id,
+                physical_rows,
+                visible_rows: Some(physical_rows),
+            }],
+            next_partition_id: None,
+        }, offset, inspected))
+    }
+
     /// Observe original top-level IDs from the same authenticated manifest and
     /// bounded first page, without assigning IDs from Arrow/declaration ordinals.
     pub(crate) async fn retained_partition_page_with_fields(

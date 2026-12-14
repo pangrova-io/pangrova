@@ -1165,9 +1165,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
             var field = authority.pinOriginalOssBlobWindow(scope, publication);
             var owner = retainedReadOwner(session, key, pin, snapshot);
             var budget = SplitPlanningBudget.standard();
-            var located = RetainedBlobPartitionLookup.locate(window.rowId(), field.rows(), budget,
-                    (after, limit) -> scanOriginalOssBlobManifest(snapshot, after, budget, query.queryId(),
-                            owner, qualified));
+            var located = locateOriginalOssBlob(snapshot, window.rowId(), field.rows(), budget,
+                    query.queryId(), owner, qualified);
             var descriptor = blobPartition(snapshot, located.page(), located.partition());
             var cell = openRetainedBlobCell(session, key, pin, snapshot, descriptor, located.offset(),
                     window.rowId(), field.id(), window.column(), Optional.of(qualified));
@@ -1520,6 +1519,32 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
     private org.pangrova.connector.api.metadata.NativeDatasetScanPage scanOriginalOssBlobManifest(
             AcceptedSourceSnapshot snapshot, OptionalLong after, SplitPlanningBudget budget,
             String execution, RetainedReadOwner original, WorkerInfo qualified) {
+        return observeOriginalOssBlobManifest(snapshot, after, budget, execution, original, qualified,
+                Optional.empty()).page();
+    }
+
+    private record OssBlobManifestObservation(org.pangrova.connector.api.metadata.NativeDatasetScanPage page,
+            Optional<org.pangrova.protocol.v2.LanceOssBlobLocationResult> location) {}
+
+    private RetainedBlobPartitionLookup.Located locateOriginalOssBlob(AcceptedSourceSnapshot snapshot,
+            long row, long rows, SplitPlanningBudget budget, String execution,
+            RetainedReadOwner original, WorkerInfo qualified) {
+        if (row < 0 || row >= rows) throw new IllegalArgumentException("Unknown stable Blob row");
+        budget.check(1);
+        var target = org.pangrova.protocol.v2.LanceOssBlobLocationRequest.newBuilder()
+                .setRowOrdinal(row).setExpectedRows(rows).setMaxFragments(budget.remainingSplits()).build();
+        var observed = observeOriginalOssBlobManifest(snapshot, OptionalLong.empty(), budget, execution,
+                original, qualified, Optional.of(target));
+        var location = observed.location().orElseThrow();
+        budget.check(location.getInspectedFragments());
+        var page = observed.page();
+        return new RetainedBlobPartitionLookup.Located(page, page.partitions().get(0), location.getPhysicalOffset());
+    }
+
+    private OssBlobManifestObservation observeOriginalOssBlobManifest(
+            AcceptedSourceSnapshot snapshot, OptionalLong after, SplitPlanningBudget budget,
+            String execution, RetainedReadOwner original, WorkerInfo qualified,
+            Optional<org.pangrova.protocol.v2.LanceOssBlobLocationRequest> location) {
         budget.check(0);
         var binding = catalogBinding();
         var closure = readReceiptAuthority.orElseThrow().acceptedExactClosure(snapshot).orElseThrow();
@@ -1542,18 +1567,19 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                             .setControlEpoch(original.epoch())
                             .setTarget(ossBlobTarget(currentOriginalReadWorker(qualified))));
             after.ifPresent(request::setAfterPartitionId);
+            location.ifPresent(request::setOriginalOssBlobLocation);
             NativeRetainedManifestScan.attachQualifiedOssBlob(request, snapshot, closure, grant);
             var scan = request.build();
             entered = true;
             var response = client.call(workerEndpoint(currentOriginalReadWorker(qualified)),
                     command(RuntimeCommandType.RUNTIME_COMMAND_TYPE_DATASET_SCAN_PARTITIONS, scan), deadline);
-            long consumed = NativeRetainedManifestScan.requireResult(scan, response);
+            var observation = NativeRetainedManifestScan.observation(scan, response);
             var page = NativeDatasetScanPages.decode(response, binding, snapshot, after, 1);
             requireOwner(original.fencer(), original.anchor(), execution);
             currentOriginalReadWorker(qualified);
-            budget.encodedMetadata().refund(Math.toIntExact(grant - consumed));
+            budget.encodedMetadata().refund(Math.toIntExact(grant - observation.consumedBytes()));
             budget.check(0);
-            return page;
+            return new OssBlobManifestObservation(page, observation.blobLocation());
         } finally {
             if (!entered) budget.encodedMetadata().refund(grant);
         }

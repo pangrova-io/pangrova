@@ -1181,7 +1181,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
     selected: bool,
 ) -> i32 {
     use crate::canonical::pangrova::protocol::v2::{DatasetScanPartitionsRequest, DatasetScanPartitionsResult,
-        ScanPartitionDetail};
+        LanceOssBlobLocationResult, ScanPartitionDetail};
     ffi(-1, || {
         let request: DatasetScanPartitionsRequest = unsafe { decode_request(bytes, len, out) }?;
         if selected {
@@ -1197,6 +1197,12 @@ unsafe fn scan_original_oss_manifest_from_joined(
                 || original.execution_id.is_empty() || original.control_epoch == 0 || original.execution_owner.is_none() {
                 return Err("Original OSS held-media scan requires its one bounded manifest page".into());
             }
+        }
+        let location = request.original_oss_blob_location.as_ref();
+        if location.is_some_and(|target| selected || request.has_cursor || request.after_partition_id != 0
+            || target.row_ordinal >= target.expected_rows || target.max_fragments == 0
+            || target.max_fragments > 100_000) {
+            return Err("OSS Blob location requires its original owned first manifest and fragment budget".into());
         }
         if request.include_original_fields || request.delete_selection.is_some()
             || (!request.has_cursor && request.after_partition_id != 0)
@@ -1220,16 +1226,30 @@ unsafe fn scan_original_oss_manifest_from_joined(
         let result = complete_command(request.deadline_epoch_ms, async {
             let result = async {
                 let source = unsafe { NativeJoinedOssSource::take(accepted, &[manifest], slots, task.clone()) }?;
-                let page = SnapshotReadSession::retained_partition_page(SnapshotReadInput {
+                let input = SnapshotReadInput {
                     membership: ReadMembership::CatalogV1 {
                         id: accepted.membership_id.clone(), schema_sha256: digest32(accepted.physical_schema_sha256.as_ref())?,
                     },
                     version: accepted.version, manifest_sha256: digest32(accepted.manifest_sha256.as_ref())?,
                     manifest: source.open(manifest).await?, dataset_root: source.root.clone(),
                     bases: HashMap::new(), objects: HashMap::new(),
-                }, request.has_cursor.then_some(request.after_partition_id),
-                    request.page_size as usize, request.metadata_budget_bytes)
-                    .await.map_err(|error| error.to_string())?;
+                };
+                let (page, location_result) = if let Some(target) = location {
+                    let (page, offset, inspected) = SnapshotReadSession::retained_blob_location(
+                        input, target.row_ordinal, target.expected_rows, target.max_fragments as usize,
+                        request.metadata_budget_bytes,
+                    ).await.map_err(|error| error.to_string())?;
+                    (page, Some(LanceOssBlobLocationResult {
+                        row_ordinal: target.row_ordinal,
+                        physical_offset: offset,
+                        inspected_fragments: u32::try_from(inspected).map_err(|_| "Blob fragment count overflow")?,
+                    }))
+                } else {
+                    (SnapshotReadSession::retained_partition_page(
+                        input, request.has_cursor.then_some(request.after_partition_id),
+                        request.page_size as usize, request.metadata_budget_bytes,
+                    ).await.map_err(|error| error.to_string())?, None)
+                };
                 let observed = Some(Checksum { algorithm: Algorithm::Sha256 as i32, digest: page.manifest_sha256.to_vec() });
                 let partitions = page.partitions.into_iter().map(|entry| ScanPartitionDetail {
                     partition_id: entry.partition_id, physical_rows: entry.physical_rows,
@@ -1242,7 +1262,7 @@ unsafe fn scan_original_oss_manifest_from_joined(
                     has_more: page.next_partition_id.is_some(), next_partition_id: page.next_partition_id.unwrap_or(0),
                     accepted_snapshot: Some(accepted.clone()), retained_manifest: Some(manifest.clone()),
                     retained_metadata_read_bytes: None, original_fields: Vec::new(), next_field_id: None,
-                    selected_rows: None,
+                    selected_rows: None, original_oss_blob_location: location_result,
                 }.encode_to_vec())
             }.await;
             task.close().await.map_err(|error| error.to_string())?;
