@@ -199,6 +199,27 @@ the production assembly and HTTP/SQL paths. Filesystem API tests load every API 
 SPI and Persistence API have separate exhaustive contract-classpath tests; no provider
 URLs are filtered out of a larger runtime classpath.
 
+## Native object transport checks
+
+On Linux or macOS, configure a development test build with
+`PANGROVA_LINK_OSS_READER=ON`. From the configured build directory run
+
+```bash
+cmake --build . --target pangrova_s3_multipart_sdk_test pangrova_s3_multipart_archive_test
+ctest --no-tests=error --output-on-failure -R '^S3Multipart(Sdk|Archive)Qualification$'
+cmake --build . --target pangrova_oss_transport_qualification
+cmake --build . --target pangrova_oss_dwio_qualification
+```
+
+The S3 tests verify signed multipart requests, completion and abort. The
+archive test also reopens the original version through the filesystem ABI.
+The fixture supplies its private CA to the C++ SDK and sets
+`PANGROVA_NATIVE_S3_CA_BUNDLE` for the packaged reader in the child process.
+The OSS tests cover signed versioned reads, uploads, readback, cancellation
+and retained Iceberg and Paimon Parquet scans. These local TLS tests use
+the real SDKs. Cloud permissions and recovery from a lost durable journal
+acknowledgement require separate deployment tests.
+
 ## Private OSS addressing qualification
 
 OSS CNAME is a bucket-bound custom DNS origin, not a virtual-hosted or path-style

@@ -806,7 +806,7 @@ if(PANGROVA_BUILD_TESTS)
   # silent regression there breaks the build long before any C++ test runs, so
   # its unit tests belong in the same `ctest` invocation as everything else.
   find_package(Python3 3.10 COMPONENTS Interpreter REQUIRED)
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT PANGROVA_PRODUCTION_BUILD)
+  if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin)$" AND NOT PANGROVA_PRODUCTION_BUILD)
     # Exercise the exact AWS SDK closure already selected for Native. The
     # standalone client fixture starts no Worker and requires no cloud account.
     add_executable(pangrova_s3_multipart_sdk_test
@@ -848,7 +848,9 @@ if(PANGROVA_BUILD_TESTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/test-tools/s3-multipart-qualification/sdk_multipart_fixture.py"
         "$<TARGET_FILE:pangrova_s3_multipart_archive_test>" --readback)
     set_tests_properties(S3MultipartArchiveQualification PROPERTIES TIMEOUT 60)
-    include(PangrovaOssQualification)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR PANGROVA_LINK_OSS_READER)
+      include(PangrovaOssQualification)
+    endif()
     if(PANGROVA_LINK_OSS_READER)
       include(PangrovaOssDwioQualification)
     endif()

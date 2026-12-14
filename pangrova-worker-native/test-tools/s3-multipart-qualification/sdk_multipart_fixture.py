@@ -208,7 +208,9 @@ def main(binary, readback):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
-            env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true", SSL_CERT_FILE=str(ca))
+            # The C++ SDK receives caFile explicitly. The packaged filesystem
+            # reader loads the deployment trust bundle once per process.
+            env = dict(os.environ, AWS_EC2_METADATA_DISABLED="true", PANGROVA_NATIVE_S3_CA_BUNDLE=str(ca))
             result = subprocess.run([binary, f"https://127.0.0.1:{server.server_port}", str(ca)],
                                     env=env, timeout=45)
             check(not server.errors, server.errors)
