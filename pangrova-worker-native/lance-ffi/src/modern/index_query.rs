@@ -734,6 +734,41 @@ pub(super) mod exact_multi_scalar_sdk_tests {
             let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
             let fragments = dataset.get_fragments();
             assert_eq!(fragments.len(), 2);
+            #[cfg(feature = "official-candidate")]
+            {
+                use object_store::ObjectStoreExt;
+                let mut original = dataset.manifest().clone();
+                original.activate_non_reusable_field_ids();
+                original.writer_feature_flags |= lance_table::feature_flags::FLAG_NON_REUSABLE_FIELD_IDS;
+                let source_intent = "d".repeat(64);
+                original.tag = Some(source_intent.clone());
+                let root = Path::from_absolute_path(&directory.0).unwrap();
+                let path = root.clone().join("_pangrova").join("prepared")
+                    .join(format!("{source_intent}.manifest"));
+                let store: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new());
+                let sdk = crate::storage_sdk::scoped_lance_store(store.clone());
+                write_manifest_file_to_path(&sdk, &mut original, None, &path, None).await.unwrap();
+                let observed = crate::control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+                let manifest = ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap();
+                let manifest_sha256: [u8; 32] = Sha256::digest(
+                    store.get(&path).await.unwrap().bytes().await.unwrap()).into();
+                let mut objects = HashMap::new();
+                for file in original.fragments.iter().flat_map(|fragment| &fragment.files) {
+                    assert!(file.base_id.is_none());
+                    let path = Path::from_iter(root.clone().join("data").parts().chain(
+                        Path::parse(&file.path).unwrap().parts()));
+                    let observed = crate::control_metadata::observe(store.as_ref(), &path, None).await.unwrap();
+                    objects.insert((None, path),
+                        ExactObject::new(store.clone(), observed, METADATA_BUDGET as usize).unwrap());
+                }
+                let source = SnapshotReadSession::open(SnapshotReadInput {
+                    membership: ReadMembership::CatalogV1 { id: source_intent,
+                        schema_sha256: legacy_digest(&Schema::from(&original.schema)).unwrap() },
+                    version: original.version, manifest_sha256, manifest, dataset_root: root,
+                    bases: HashMap::new(), objects,
+                }, MAX_QUERY_ROWS, METADATA_BUDGET, MAX_DECODED_BYTES).await.unwrap();
+                super::super::scalar_index_build::exercise_private_two_contributor_stage(&source, &directory.0).await;
+            }
             let mut segments = Vec::new();
             for fragment in &fragments {
                 segments.push(dataset.create_index_builder(&["key"], IndexType::BTree, &params)

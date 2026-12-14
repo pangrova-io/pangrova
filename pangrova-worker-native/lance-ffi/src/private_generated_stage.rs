@@ -29,10 +29,15 @@ pub(crate) fn canonical_inverted_partition_ordinal(ordinal: &str) -> bool {
 enum OutputKind {
     ManagedBlob,
     OrdinaryRewrite,
-    ScalarIndex(uuid::Uuid),
+    ScalarIndex(uuid::Uuid, Option<uuid::Uuid>),
     IvfFlatIndex(uuid::Uuid),
     InvertedIndex(uuid::Uuid),
     RealtimeInitialization,
+}
+
+fn scalar_member(relative: &str, id: uuid::Uuid) -> bool {
+    relative.strip_prefix(&format!("_indices/{}/", id.hyphenated()))
+        .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance"))
 }
 
 fn error(message: &'static str) -> object_store::Error {
@@ -95,10 +100,12 @@ impl GeneratedStageStore {
         Self::new(parent, limit, object_limit, OutputKind::OrdinaryRewrite)
     }
 
-    pub(crate) fn new_scalar_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid)
-        -> std::result::Result<Arc<Self>, String> {
-        if index.is_nil() { return Err("Scalar stage lacks its allocated index ID".into()); }
-        Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(index))
+    pub(crate) fn new_scalar_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid,
+        second: Option<uuid::Uuid>) -> std::result::Result<Arc<Self>, String> {
+        if index.is_nil() || second.is_some_and(|id| id <= index) {
+            return Err("Scalar stage lacks its canonical allocated index roster".into());
+        }
+        Self::new(parent, limit, object_limit, OutputKind::ScalarIndex(index, second))
     }
 
     pub(crate) fn new_ivf_flat_index(parent: &FsPath, limit: u64, object_limit: usize, index: uuid::Uuid)
@@ -129,7 +136,7 @@ impl GeneratedStageStore {
         let prefix = match kind {
             OutputKind::ManagedBlob => "managed-blob",
             OutputKind::OrdinaryRewrite => "ordinary-compact",
-            OutputKind::ScalarIndex(_) => "scalar-index",
+            OutputKind::ScalarIndex(..) => "scalar-index",
             OutputKind::IvfFlatIndex(_) => "ivf-flat-index",
             OutputKind::InvertedIndex(_) => "inverted-index",
             OutputKind::RealtimeInitialization => "realtime-event-init",
@@ -179,11 +186,10 @@ impl GeneratedStageStore {
             OutputKind::ManagedBlob => relative.starts_with("data/") || relative.starts_with("_blobs/"),
             OutputKind::OrdinaryRewrite => relative.strip_prefix("data/")
                 .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
-            // The approved first official full BTree build has exactly its
-            // independently allocated segment namespace, not source DATA.
-            OutputKind::ScalarIndex(index) => relative
-                .strip_prefix(&format!("_indices/{}/", index.hyphenated()))
-                .is_some_and(|name| !name.is_empty() && !name.contains('/') && name.ends_with(".lance")),
+            // Both allocated namespaces, when present, share one byte and
+            // object ledger. Neither opens the source DATA namespace.
+            OutputKind::ScalarIndex(index, second) => [Some(index), second].into_iter().flatten()
+                .any(|id| scalar_member(relative, id)),
             // Pinned official Lance15 IVF_FLAT has exactly these two files.
             // Do not let a typed vector stage write arbitrary .idx objects.
             OutputKind::RealtimeInitialization => {
@@ -266,11 +272,18 @@ impl GeneratedStageStore {
         Ok(inventory)
     }
 
-    pub(crate) fn seal_scalar_index(&self, index: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
-        if self.kind != OutputKind::ScalarIndex(index) || Arc::strong_count(&self.directory) != 1 {
+    pub(crate) fn seal_scalar_index(&self, index: uuid::Uuid, second: Option<uuid::Uuid>)
+        -> Result<BTreeMap<Path, u64>> {
+        if self.kind != OutputKind::ScalarIndex(index, second) || Arc::strong_count(&self.directory) != 1 {
             return Err(error("Scalar index has unjoined local output owners"));
         }
-        self.seal()
+        let inventory = self.seal()?;
+        for id in [Some(index), second].into_iter().flatten() {
+            if !inventory.keys().any(|path| self.relative(path).is_ok_and(|name| scalar_member(&name, id))) {
+                return Err(error("Scalar stage lacks an allocated contributor's closed members"));
+            }
+        }
+        Ok(inventory)
     }
 
     pub(crate) fn seal_ivf_flat_index(&self, index: uuid::Uuid) -> Result<BTreeMap<Path, u64>> {
