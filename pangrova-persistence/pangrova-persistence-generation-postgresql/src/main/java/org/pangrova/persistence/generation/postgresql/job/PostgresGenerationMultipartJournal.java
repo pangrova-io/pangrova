@@ -345,6 +345,27 @@ public final class PostgresGenerationMultipartJournal extends PostgresGeneration
                 row.getString("version_id"), row.getLong("size_bytes")), row.getString("readback_sha256")));
     }
 
+    static final String RECONCILIATION_REQUIRED =
+            "Original multipart transfer requires reconciliation before another attempt";
+
+    // The caller already holds the same page lock used by every journal mutation.
+    // A new fence changes the staging URI. It cannot recover the original provider outcome.
+    static boolean blocksReissue(Connection connection, PageRow page) throws SQLException {
+        if (page.kind() != GenerationPageKind.RELATIONAL_PARTITION || page.attemptId() < 0) return false;
+        try (var select = connection.prepareStatement("""
+                SELECT 1 FROM artifact_multipart_transfers
+                WHERE tenant_id=? AND job_id=? AND page_id=? AND phase NOT IN ('RESERVED', 'ABORTED')
+                LIMIT 1
+                """)) {
+            select.setString(1, page.tenantId());
+            select.setString(2, page.jobId());
+            select.setString(3, page.pageId());
+            try (var rows = select.executeQuery()) {
+                return rows.next();
+            }
+        }
+    }
+
     /**
      * The existing page-completion transaction already holds current job and
      * page locks and validated the original ordered output report. Consume

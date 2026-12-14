@@ -10,6 +10,7 @@ import org.pangrova.generation.api.enums.GenerationOutputScope;
 import org.pangrova.generation.api.execution.GenerationExecutionOwner;
 import org.pangrova.generation.api.output.GenerationOutput;
 import org.pangrova.generation.api.page.GenerationLease;
+import org.pangrova.persistence.generation.api.execution.GenerationStageExecutionStore;
 import org.pangrova.generation.api.page.GenerationPageCompletion;
 import org.pangrova.persistence.generation.postgresql.job.PostgresGenerationJobStore;
 import org.pangrova.generation.api.execution.GenerationMultipart.State;
@@ -79,6 +80,95 @@ class PostgresGenerationMultipartJournalTest {
     private static final String SNAPSHOT = "42";
     private static final String GENERATION = "g1";
     private static final String ARTIFACT = "training-dataset/" + "a".repeat(64);
+
+    @Test
+    void explicitRetryCannotReplayLostInitiation() throws Exception {
+        verifyRecoveryFence(RecoveryPath.EXPLICIT);
+    }
+
+    @Test
+    void expiredAttemptCannotReplayLostCompletion() throws Exception {
+        verifyRecoveryFence(RecoveryPath.EXPIRED);
+    }
+
+    @Test
+    void graphReissueCannotReplayLostCompletion() throws Exception {
+        verifyRecoveryFence(RecoveryPath.GRAPH);
+    }
+
+    @Test
+    void confirmedAbortCanBeReissued() throws Exception {
+        verifyRecoveryFence(RecoveryPath.ABORTED);
+    }
+
+    private enum RecoveryPath { EXPLICIT, EXPIRED, GRAPH, ABORTED }
+
+    private static void verifyRecoveryFence(RecoveryPath path) throws Exception {
+        boolean expired = path != RecoveryPath.EXPLICIT;
+        DataSource source = SharedPostgresContainer.isolatedDataSource("multipart_recovery");
+        Flyway.configure().dataSource(source).locations("classpath:db/migration").load().migrate();
+        Instant now = Instant.ofEpochMilli(System.currentTimeMillis());
+        var stores = GenerationAuthorityFixtures.artifacts();
+        var job = job(now);
+        var spec = specification(job);
+        GenerationAuthorityFixtures.provision(source, KEY.tenantId(), spec.principal(), spec.authorizationScope());
+        var builds = stores.builds(source);
+        builds.createJob(job, spec, List.of(new GenerationPage(KEY.jobId(), "page-0", 0, 0, 0,
+                GenerationPageKind.RELATIONAL_PARTITION, List.of(), List.of(), 3)));
+        var anchor = new GenerationExecutionFixtures(source).takeOwnership(KEY.tenantId(), KEY.jobId(), "coordinator", 1);
+        var lease = builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 1, Duration.ofMinutes(5), now)
+                .orElseThrow();
+        var journal = stores.multipart(source);
+        var draft = new Draft(0, "b".repeat(64), SIZE);
+        journal.reserve(lease, draft, now);
+        // No initiation has been handed out, so a new attempt is still safe.
+        assertThat(builds.retryPage(lease, now, "before initiate", now)).isTrue();
+        var issued = builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 1, Duration.ofMinutes(5), now)
+                .orElseThrow();
+        journal.reserve(issued, draft, now);
+        journal.beginInitiation(issued, 0, now);
+        if (expired) {
+            String upload = "original";
+            journal.recordUpload(issued, 0, upload, now);
+            if (path == RecoveryPath.ABORTED) {
+                journal.beginAbort(issued, 0, now);
+                journal.recordAbort(issued, 0, upload, now);
+                assertThat(builds.retryPage(issued, now, "confirmed abort", now)).isTrue();
+                assertThat(builds.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 1, Duration.ofMinutes(5), now))
+                        .hasValueSatisfying(next -> assertThat(next.attemptId()).isEqualTo(2));
+                return;
+            }
+            for (int part = 1; part <= 2; part++) {
+                journal.beginPart(issued, 0, part, now);
+                journal.recordPart(issued, 0, upload, new Part(part, draft.partSize(part), "etag-" + part), now);
+            }
+            journal.beginCompletion(issued, 0, now);
+        } else {
+            assertThat(builds.retryPage(issued, now, "lost initiation response", now)).isTrue();
+        }
+        var reopened = stores.builds(source);
+        var later = expired ? issued.expiresAt().plusSeconds(1) : now;
+        if (path == RecoveryPath.GRAPH) {
+            var claim = new GenerationStageExecutionStore.PartitionClaim(
+                    KEY, anchor, 0, 0, 0, 1, Duration.ofMinutes(5), later);
+            assertThat(stores.stages(source).preparePartition(claim, part -> part.lease())).isEmpty();
+        } else {
+            assertThat(reopened.claimNextPage(KEY.tenantId(), KEY.jobId(), anchor, 1, Duration.ofMinutes(5), later))
+                    .isEmpty();
+        }
+        assertThat(reopened.findJob(KEY.tenantId(), KEY.jobId()).orElseThrow().state())
+                .isEqualTo(GenerationJobState.FAILED);
+        try (var connection = source.getConnection();
+                var statement = connection.createStatement();
+                var rows = statement.executeQuery(
+                        "SELECT phase FROM artifact_multipart_transfers ORDER BY attempt_id")) {
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo("RESERVED");
+            assertThat(rows.next()).isTrue();
+            assertThat(rows.getString(1)).isEqualTo(expired ? "COMPLETING" : "INITIATING");
+            assertThat(rows.next()).isFalse();
+        }
+    }
 
     @Test
     void persistsOriginalMultipartMetadataAcrossRepositoryReopen() throws Exception {

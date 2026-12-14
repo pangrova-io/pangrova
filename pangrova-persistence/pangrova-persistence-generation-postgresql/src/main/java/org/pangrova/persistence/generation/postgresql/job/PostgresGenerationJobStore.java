@@ -490,6 +490,10 @@ public final class PostgresGenerationJobStore extends PostgresGenerationJobStore
             if (!matchesLiveLease(page, lease, now)) {
                 return false;
             }
+            if (PostgresGenerationMultipartJournal.blocksReissue(connection, page)) {
+                return failPageInTransaction(connection, lease,
+                        PostgresGenerationMultipartJournal.RECONCILIATION_REQUIRED, now);
+            }
             if (page.attemptId() + 1 >= page.maxAttempts()) {
                 failPageInTransaction(connection, lease, failureReason, now);
                 return true;

@@ -231,8 +231,7 @@ public final class PostgresGenerationStageExecutionStore extends PostgresGenerat
             if (page.kind() != stage.pageKind()) {
                 throw new IllegalStateException("Durable page kind differs from its graph");
             }
-            if (PostgresGenerationPageClaim.attemptsExhausted(page)) {
-                failExhaustedPage(connection, page, claim.now());
+            if (PostgresGenerationPageClaim.stopReissue(connection, page, claim.now())) {
                 return List.of();
             }
         }

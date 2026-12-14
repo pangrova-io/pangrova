@@ -423,7 +423,14 @@ ETag is not a SHA-256 proof of those bytes. Completion can proceed after a clien
 disconnect and the completed upload ID then ceases to exist. Neither latest HEAD,
 a missing upload ID, a retry of completion, nor abort of an unknown result proves
 the original outcome. Recovery must retain unresolved ownership until the exact
-generation and accepted lifecycle are proved. The generic multipart transfer SPI
+generation and accepted lifecycle are proved. The generation page owner checks
+the original multipart journal under the page lock before an explicit retry,
+expired lease takeover or graph partition reissue. A reservation before the
+initiation permit and a confirmed provider abort permit another attempt.
+Every other phase, including completion awaiting adoption, fails the page and
+job with a reconciliation reason. The original upload and part evidence remains
+in PostgreSQL. No new attempt may infer success or delete that evidence.
+The generic multipart transfer SPI
 does not by itself supply this durable Native publication authority.
 
 ## Stage import retention foundation
