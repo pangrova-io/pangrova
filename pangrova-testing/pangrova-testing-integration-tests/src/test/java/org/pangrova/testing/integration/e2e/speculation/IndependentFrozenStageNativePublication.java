@@ -29,6 +29,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Duration;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
@@ -96,6 +97,23 @@ final class IndependentFrozenStageNativePublication {
         assertThat(first.nativeClaim().workerId()).isEqualTo(worker.workerId());
         assertThat(first.nativeClaim().workerIncarnationId().toString())
                 .isEqualTo(worker.workerExecutionIdentity().incarnationId());
+        requireExactBytes(storage, scope, input, first);
+        var objectsBeforeRestart = observeOutputObjects(storage);
+        long previousCoordinator = processes.coordinatorPid();
+        processes.restartWithFrozenStageQualification(root);
+        assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
+        awaitSubmission(processes, root);
+        var replay = FrozenStagePublicationAssertions.observePublished(db, request.importId(),
+                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER);
+        assertThat(replay).isEqualTo(first);
+        requireExactBytes(storage, scope, input, replay);
+        PublishedLanceSchemaOracle.verifyStageFile(db, CATALOG, TABLE, COLUMN, storage,
+                root.resolve("reopened-stage-snapshot"), replay);
+        assertThat(observeOutputObjects(storage)).isEqualTo(objectsBeforeRestart);
+    }
+
+    private static void requireExactBytes(IndependentStageStorage storage, String scope, byte[] input,
+            FrozenStagePublicationAssertions.Published first) {
         assertThat(first.sources()).singleElement().satisfies(source -> {
             assertThat(source.provider()).isEqualToIgnoringCase("s3");
             assertThat(source.scopeSha256()).isEqualTo(scope);
@@ -103,12 +121,28 @@ final class IndependentFrozenStageNativePublication {
             assertThat(storage.objects().getObjectAsBytes(builder -> builder.bucket(storage.managedBucket())
                     .key(source.key()).versionId(source.version())).asByteArray()).containsExactly(input);
         });
-        long previousCoordinator = processes.coordinatorPid();
-        processes.restartWithFrozenStageQualification(root);
-        assertThat(processes.coordinatorPid()).isNotEqualTo(previousCoordinator);
-        awaitSubmission(processes, root);
-        assertThat(FrozenStagePublicationAssertions.observePublished(db, request.importId(),
-                ProcessSecurityAuthority.TENANT, ProcessSecurityAuthority.USER)).isEqualTo(first);
+    }
+
+    private record OutputObjects(Set<OutputRevision> versions, Set<OutputRevision> deleteMarkers) {}
+
+    private record OutputRevision(String key, String version) {}
+
+    private static OutputObjects observeOutputObjects(IndependentStageStorage storage) {
+        // The bucket is fresh and owned by this fixture; fail rather than accept a partial inventory.
+        var page = storage.objects().listObjectVersions(builder -> builder.bucket(storage.managedBucket()).maxKeys(128));
+        assertThat(page.isTruncated()).as("complete inventory for the isolated Stage output bucket").isFalse();
+        var versions = new HashSet<OutputRevision>();
+        for (var version : page.versions()) {
+            assertThat(version.versionId()).isNotBlank();
+            assertThat(versions.add(new OutputRevision(version.key(), version.versionId()))).isTrue();
+        }
+        assertThat(versions).isNotEmpty();
+        var deleteMarkers = new HashSet<OutputRevision>();
+        for (var marker : page.deleteMarkers()) {
+            assertThat(marker.versionId()).isNotBlank();
+            assertThat(deleteMarkers.add(new OutputRevision(marker.key(), marker.versionId()))).isTrue();
+        }
+        return new OutputObjects(Set.copyOf(versions), Set.copyOf(deleteMarkers));
     }
 
     private static void awaitSubmission(IndependentLocalProcesses processes, Path root) {

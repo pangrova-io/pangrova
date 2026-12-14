@@ -5,8 +5,13 @@ import com.lancedb.lance.ReadOptions;
 import com.lancedb.lance.ipc.ScanOptions;
 import com.lancedb.lance.schema.LanceField;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.BigIntVector;
+import org.apache.arrow.vector.VarCharVector;
+import org.apache.arrow.vector.complex.StructVector;
 import org.pangrova.common.crypto.Sha256Digests;
 import org.pangrova.connector.api.metadata.AcceptedSourceSnapshot;
+import org.pangrova.filesystem.api.blob.ExactManagedFileReference;
+import org.pangrova.testing.integration.control.file.FrozenStagePublicationAssertions;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.math.BigInteger;
@@ -360,14 +365,57 @@ final class PublishedLanceSchemaOracle {
         }
     }
 
+    private record SnapshotTarget(String catalog, String table, String bucket, String fingerprint) {}
+
+    static void verifyStageFile(DataSource database, String catalog, String table, String column,
+            IndependentStageStorage storage, Path root, FrozenStagePublicationAssertions.Published publication)
+            throws Exception {
+        var target = new SnapshotTarget(catalog, table, storage.managedBucket(), publication.fingerprint());
+        long version = publication.version();
+        copySnapshot(database, target, version, storage.objects(), Files.createDirectory(root));
+        assertThat(publication.sources()).hasSize(1);
+        var source = publication.sources().get(0);
+        try (var allocator = new RootAllocator(32L << 20);
+                var dataset = Dataset.open(allocator, root.toString(),
+                        new ReadOptions.Builder().setVersion(Math.toIntExact(version)).build());
+                var scan = dataset.newScan(new ScanOptions.Builder().columns(List.of(column)).batchSize(1).build());
+                var batches = scan.scanBatches()) {
+            assertThat(dataset.version()).isEqualTo(version);
+            int rows = 0;
+            while (batches.loadNextBatch()) {
+                var batch = batches.getVectorSchemaRoot();
+                if (batch.getRowCount() == 0) continue;
+                assertThat(batch.getRowCount()).isEqualTo(1);
+                assertThat(++rows).as("one FILE row in the accepted snapshot").isEqualTo(1);
+                var file = (StructVector) batch.getVector(column);
+                assertThat(file.isNull(0)).isFalse();
+                var reference = ExactManagedFileReference.parse(
+                        file.getChild("uri", VarCharVector.class).getObject(0).toString(),
+                        file.getChild("mime_type", VarCharVector.class).getObject(0).toString(),
+                        file.getChild("size", BigIntVector.class).get(0),
+                        file.getChild("checksum", VarCharVector.class).getObject(0).toString());
+                assertThat(reference.mimeType()).isEqualTo("application/octet-stream");
+                assertThat(reference.object().size()).isEqualTo(source.bytes());
+                assertThat(reference.object().checksum()).isEqualTo(source.contentSha256());
+            }
+            assertThat(rows).isEqualTo(1);
+        }
+    }
+
     private static void copySnapshot(DataSource database, String catalog, long version,
+            S3Client s3, Path root) throws Exception {
+        copySnapshot(database, new SnapshotTarget(catalog, "records", "fixture-bucket", null), version, s3, root);
+    }
+
+    private static void copySnapshot(DataSource database, SnapshotTarget target, long version,
             S3Client s3, Path root) throws Exception {
         try (var connection = database.getConnection(); var query = connection.prepareStatement("""
                 WITH published AS (
                     SELECT p.fingerprint,p.manifest_relative_path,p.manifest_sha256,p.execution_id,s.data_count
                     FROM managed_source_publications p JOIN managed_source_exact_closure_seals s USING(fingerprint)
-                    WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name='records'
+                    WHERE p.catalog_name=? AND p.schema_name='default' AND p.table_name=?
                         AND p.published_version=? AND p.state='ACCEPTED' AND p.naming_scheme='V2'
+                        AND (CAST(? AS text) IS NULL OR p.fingerprint=?)
                 ), members AS (
                     SELECT fingerprint, fingerprint AS receipt_fingerprint, manifest_relative_path AS relative_path
                     FROM published
@@ -380,8 +428,11 @@ final class PublishedLanceSchemaOracle {
                 JOIN managed_source_exact_closure_receipts r ON r.fingerprint=m.receipt_fingerprint
                     AND r.relative_path=m.relative_path AND r.provider='S3'
                 """)) {
-            query.setString(1, catalog);
-            query.setLong(2, version);
+            query.setString(1, target.catalog());
+            query.setString(2, target.table());
+            query.setLong(3, version);
+            query.setString(4, target.fingerprint());
+            query.setString(5, target.fingerprint());
             int remaining = -1;
             long budget = LIMIT;
             try (var rows = query.executeQuery()) {
@@ -397,7 +448,7 @@ final class PublishedLanceSchemaOracle {
                     String revision = rows.getString("version_id");
                     String relative = rows.getString("relative_path");
                     AcceptedSourceSnapshot.requireRelativePath(relative);
-                    try (var object = s3.getObject(r -> r.bucket("fixture-bucket").key(key).versionId(revision))) {
+                    try (var object = s3.getObject(r -> r.bucket(target.bucket()).key(key).versionId(revision))) {
                         assertThat(object.response().versionId()).isEqualTo(revision);
                         var bytes = object.readNBytes(Math.toIntExact(size) + 1);
                         assertThat(bytes).hasSize(Math.toIntExact(size));
