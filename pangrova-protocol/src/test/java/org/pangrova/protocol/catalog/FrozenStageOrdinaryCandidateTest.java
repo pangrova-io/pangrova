@@ -2,7 +2,10 @@ package org.pangrova.protocol.catalog;
 
 import com.google.protobuf.ByteString;
 import org.junit.jupiter.api.Test;
+import org.pangrova.common.crypto.Sha256Digests;
+import org.pangrova.protocol.execution.identity.WorkerExecutionIdentity;
 import org.pangrova.protocol.rest.task.OrdinaryPublicationWire;
+import org.pangrova.protocol.v2.CapabilityInventory;
 import org.pangrova.protocol.v2.FrozenStageWriteProjection;
 import org.pangrova.protocol.v2.PrepareDistributedWriteRequest;
 
@@ -39,6 +42,20 @@ final class FrozenStageOrdinaryCandidateTest {
         var recovered = candidate(original.observedStageProjection());
         assertThat(recovered.joinedSha256()).containsExactly(original.joinedSha256());
         assertThat(candidate(ByteString.EMPTY).joinedSha256()).isNotEqualTo(original.joinedSha256());
+    }
+
+    @Test
+    void finalPreparationCannotReplaceTheOriginalRegisteredWorkerInventory() {
+        var original = CapabilityInventory.newBuilder().setNativeEngineVersion("original-native").build();
+        var changed = original.toBuilder().setNativeEngineVersion("other").build();
+        var preparation = new LanceOrdinaryFileAuthority.FrozenStagePreparation(
+                FrozenStageWriteProjection.getDefaultInstance(), "worker",
+                new WorkerExecutionIdentity(java.util.UUID.randomUUID().toString(),
+                        java.util.UUID.randomUUID().toString()),
+                Sha256Digests.sha256Hex(original.toByteArray()));
+        assertThat(preparation.matchesInventory(original)).isTrue();
+        assertThat(preparation.matchesInventory(changed)).isFalse();
+        assertThat(preparation.matchesInventory(null)).isFalse();
     }
 
     private static LanceOrdinaryFinalObjects.Candidate candidate(ByteString observed) {

@@ -482,7 +482,8 @@ class StagePrivateOrchestrationIntegrationTest {
             }
         }
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
-                SELECT projection_sha256,worker_id,worker_domain,worker_incarnation,file_column,expected_rows,eligible
+                SELECT projection_sha256,worker_id,worker_domain,worker_incarnation,file_column,expected_rows,
+                       worker_inventory_sha256,eligible
                 FROM stage_frozen_native_preparation_v WHERE child_execution_id=?
                 """)) {
             query.setString(1, binding.childExecutionId());
@@ -492,6 +493,7 @@ class StagePrivateOrchestrationIntegrationTest {
                 assertThat(row.getString("worker_id")).isEqualTo(claim.workerId());
                 assertThat(row.getString("worker_domain")).isEqualTo(claim.workerAdmissionDomainId().toString());
                 assertThat(row.getString("worker_incarnation")).isEqualTo(claim.workerIncarnationId().toString());
+                assertThat(row.getString("worker_inventory_sha256")).isEqualTo(claim.workerInventorySha256());
                 assertThat(row.getString("file_column")).isEqualTo(binding.fileColumn());
                 assertThat(row.getInt("expected_rows")).isEqualTo(binding.expectedRows());
                 assertThat(row.getBoolean("eligible")).isTrue();
@@ -508,6 +510,8 @@ class StagePrivateOrchestrationIntegrationTest {
                 binding.baseVersion() + 1, "b".repeat(64), sha, "c".repeat(64));
         assertThatThrownBy(() -> store.publishFrozenWrite(id, sha, noOfficialReceipt, USER, owner))
                 .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> FrozenStagePublicationAssertions.observe(db, opened.manifest(), binding, List.of()))
+                .isInstanceOf(AssertionError.class).hasMessageContaining("expected one terminal write");
         try (var connection = db.getConnection(); var query = connection.prepareStatement("""
                 SELECT 1 FROM stage_published_exact_file_references WHERE import_id=?
                 """)) {
@@ -562,14 +566,16 @@ class StagePrivateOrchestrationIntegrationTest {
                     new WorkerHttpServer.CopyTaskTls(worker.certificateChain(), worker.privateKey(), tls.root()));
             var server = new WorkerHttpServer(config, manager, TestExchangeTransport.INSTANCE);
             var entered = new AtomicInteger();
+            var closed = new AtomicInteger();
             var active = new java.util.concurrent.atomic.AtomicReference<FrozenStageReadResource.Owner>();
-            server.installFrozenStageRead(new FrozenStageReadResource((certificate, locator) -> {
+            var endpoint = new FrozenStageReadResource((certificate, locator) -> {
                 if (!certificate.getSubjectX500Principal().getName().equals("CN=frozen-coordinator")) {
                     throw new AccessDeniedException("Unrecognized fixture coordinator");
                 }
                 entered.incrementAndGet();
                 return java.util.Objects.requireNonNull(active.get()).read(certificate, locator);
-            }, 1), () -> { });
+            }, 1);
+            server.installFrozenStageRead(endpoint, closed::incrementAndGet);
             try (var dispatcher = new RemoteTaskDispatcher(CircuitBreakerPolicy.noOp(),
                     new NoOpTracingProvider(), secret)) {
                 server.start();
@@ -615,6 +621,10 @@ class StagePrivateOrchestrationIntegrationTest {
                 return new ActualFrozenRead(issued, observed);
             } finally {
                 server.stop();
+                assertThatThrownBy(() -> server.installFrozenStageRead(endpoint, closed::incrementAndGet))
+                        .isInstanceOf(IllegalStateException.class).hasMessageContaining("unstarted");
+                server.stop();
+                assertThat(closed.get()).isOne();
             }
         }
     }

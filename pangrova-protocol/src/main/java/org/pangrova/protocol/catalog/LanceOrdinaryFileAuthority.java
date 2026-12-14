@@ -43,7 +43,18 @@ public interface LanceOrdinaryFileAuthority extends LanceSourceDefinitions.Ordin
     }
 
     record FrozenStagePreparation(org.pangrova.protocol.v2.FrozenStageWriteProjection projection,
-            String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity worker) {}
+            String workerId, org.pangrova.protocol.execution.identity.WorkerExecutionIdentity worker,
+            String inventorySha256) {
+        public FrozenStagePreparation {
+            Sha256Digests.requireSha256(inventorySha256, "frozen Stage registered Worker inventory");
+        }
+
+        /** Match observed registered capabilities, not just the stable Worker identity. */
+        public boolean matchesInventory(org.pangrova.protocol.v2.CapabilityInventory actual) {
+            return actual != null && Sha256Digests.equalSha256(inventorySha256,
+                    Sha256Digests.sha256Hex(actual.toByteArray()));
+        }
+    }
 
     /** Persist the exact original request and its selected registered Worker before dispatch. */
     org.pangrova.connector.api.metadata.SourcePrepareInvocation issueOrdinaryPreparation(

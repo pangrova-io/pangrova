@@ -1,6 +1,6 @@
 //! Exact FILE projection witness. No path resolution, new provider calls or publication authority.
-use arrow_array::{Array, Int64Array, RecordBatch, StringArray, StructArray, TimestampMicrosecondArray};
-use arrow_schema::{DataType, TimeUnit};
+use crate::frozen_stage_timestamp::FileTimestamp;
+use arrow_array::{Array, Int64Array, RecordBatch, StringArray, StructArray};
 use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_file::reader::FileReader;
@@ -103,17 +103,15 @@ impl FrozenStageRows {
         let mime = child::<StringArray>(file, "mime_type")?;
         let bytes = child::<Int64Array>(file, "size")?;
         let checksum = child::<StringArray>(file, "checksum")?;
-        let created = child::<TimestampMicrosecondArray>(file, "created_at")?;
-        if created.data_type() != &DataType::Timestamp(TimeUnit::Microsecond, None) {
-            return Err(invalid());
-        }
+        let created = FileTimestamp::from_array(file.column_by_name("created_at")
+            .ok_or_else(invalid)?.as_ref()).ok_or_else(invalid)?;
         for i in 0..batch.num_rows() {
             self.actual.push(row_digest(
                 uri.value(i),
                 mime.value(i),
                 bytes.value(i),
                 checksum.value(i),
-                created.value(i),
+                created.micros(i).ok_or_else(invalid)?,
             )?);
         }
         Ok(())

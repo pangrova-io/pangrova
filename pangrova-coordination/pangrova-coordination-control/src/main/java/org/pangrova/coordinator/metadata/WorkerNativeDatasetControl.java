@@ -2310,7 +2310,8 @@ public final class WorkerNativeDatasetControl implements NativeDatasetControlPla
                         && candidate.workerExecutionIdentity() != null
                         && stagedBy.contains(candidate.workerExecutionIdentity().toProto())
                         && frozenStage.map(stage -> stage.workerId().equals(candidate.workerId())
-                                && stage.worker().equals(candidate.workerExecutionIdentity())).orElse(true))
+                                && stage.worker().equals(candidate.workerExecutionIdentity())
+                                && stage.matchesInventory(candidate.capabilityInventory())).orElse(true))
                 .min(Comparator.comparingInt(WorkerInfo::inFlightTaskCount).thenComparing(WorkerInfo::workerId))
                 .orElseThrow(NativeDatasetWorkerUnavailableException::new);
         URI endpoint = workerEndpoint(worker);

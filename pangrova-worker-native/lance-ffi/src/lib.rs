@@ -99,6 +99,8 @@ mod modern_snapshot_change;
 #[cfg(feature = "official-candidate")]
 #[path = "frozen_stage_rows.rs"]
 mod frozen_stage_rows;
+#[cfg(feature = "official-candidate")]
+mod frozen_stage_timestamp;
 #[cfg(feature = "catalog")]
 #[cfg_attr(not(any(test, feature = "qualification")), allow(dead_code))]
 #[path = "modern/physical_file.rs"]

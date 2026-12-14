@@ -3918,8 +3918,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
             JdbcLanceOrdinaryWinners.require(c, intent, reservation);
             JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
             JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
-            original.requireFrozenStage(JdbcFrozenStagePreparation.read(c, original.executionId(),
-                    intent.tenantId(), intent.principal(), reservation, original.catalog()));
+            var frozenStage = JdbcFrozenStagePreparation.read(c, original.executionId(), intent.tenantId(),
+                    intent.principal(), reservation, original.catalog());
+            original.requireFrozenStage(frozenStage);
+            JdbcFrozenStagePreparation.requireRegisteredInventory(c, frozenStage);
             if (!original.invocationId().isEmpty()
                     || !endpoint.equals(JdbcLanceOrdinaryPreparation.registeredEndpoint(c, original))) {
                 throw new IllegalArgumentException("Ordinary preparation target differs from its registration");
@@ -3966,8 +3968,10 @@ public final class JdbcManagedSourceCatalog implements ManagedSourceCatalog, Sou
         var publication = JdbcLanceOrdinaryWinners.require(c, intent, reservation);
         JdbcLanceOrdinaryPreparation.requirePublicationOwner(c, reservation);
         JdbcLanceOrdinaryPreparation.requireOriginal(original, reservation, intent, expected);
-        original.requireFrozenStage(JdbcFrozenStagePreparation.read(c, original.executionId(),
-                intent.tenantId(), intent.principal(), reservation, original.catalog()));
+        var frozenStage = JdbcFrozenStagePreparation.read(c, original.executionId(), intent.tenantId(),
+                intent.principal(), reservation, original.catalog());
+        original.requireFrozenStage(frozenStage);
+        JdbcFrozenStagePreparation.requireRegisteredInventory(c, frozenStage);
         var issuance = JdbcSourcePreparationInvocations.requireOrdinaryCandidate(c, reservation, expected,
                 original.invocationId(), JdbcLanceOrdinaryPreparation.registeredEndpoint(c, original),
                 original.digest(), joinedCandidate);

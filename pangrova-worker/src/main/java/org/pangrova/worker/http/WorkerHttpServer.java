@@ -48,6 +48,8 @@ public final class WorkerHttpServer {
     private final ResourceConfig endpointConfig;
     private boolean originalLanceFinalizationInstalled;
     private boolean originalLancePlanningInstalled;
+    // Guarded by this: route installation ends when start or stop begins.
+    private boolean listenerLifecycleStarted;
     private AutoCloseable frozenStageReadClose;
     private final TaskResource taskResource;
     private final org.pangrova.worker.dataset.NativeDatasetControlService datasetControl;
@@ -254,7 +256,8 @@ public final class WorkerHttpServer {
     @org.pangrova.common.api.annotation.Internal
     public synchronized void installFrozenStageRead(
             org.pangrova.worker.http.endpoint.FrozenStageReadResource endpoint, AutoCloseable resources) {
-        if (!server.isStopped() || copyTaskTlsConnector == null || frozenStageReadClose != null) {
+        if (listenerLifecycleStarted || !server.isStopped()
+                || copyTaskTlsConnector == null || frozenStageReadClose != null) {
             throw new IllegalStateException("Stage FILE read requires an unstarted private Worker listener");
         }
         checkNotNull(resources, "resources must not be null");
@@ -262,8 +265,20 @@ public final class WorkerHttpServer {
         frozenStageReadClose = resources;
     }
 
+    private synchronized void beginListenerLifecycle() {
+        listenerLifecycleStarted = true;
+    }
+
+    private synchronized AutoCloseable detachFrozenStageReadOwner() {
+        listenerLifecycleStarted = true;
+        var owner = frozenStageReadClose;
+        frozenStageReadClose = null;
+        return owner;
+    }
+
     /** Starts the worker HTTP server and its connectors. */
     public void start() throws Exception {
+        beginListenerLifecycle();
         try {
             server.start();
         } catch (Exception | Error startupFailure) {
@@ -278,6 +293,8 @@ public final class WorkerHttpServer {
 
     /** Stops the server and releases endpoint resources. */
     public void stop() throws Exception {
+        // Prevent late installation, but hold the owner alive until the private listener drains.
+        var frozenStageReadOwner = detachFrozenStageReadOwner();
         Throwable failure = null;
         try {
             // Graceful drain requires a started context. A failed bind can leave the
@@ -288,7 +305,7 @@ public final class WorkerHttpServer {
             failure = stopFailure;
         }
         for (AutoCloseable endpoint : new AutoCloseable[] {
-                datasetControl, taskResource, copyStageLeases, fileSpaceClose, frozenStageReadClose}) {
+                datasetControl, taskResource, copyStageLeases, fileSpaceClose, frozenStageReadOwner}) {
             if (endpoint == null) continue;
             try {
                 endpoint.close();

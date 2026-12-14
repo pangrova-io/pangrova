@@ -270,7 +270,7 @@ async fn require_original_winner_data(root: &object_store::path::Path, winner: &
 
 /// Official initial candidate construction from existing independently reopened
 /// winning file+transaction pairs; no new provider object is written here.
-#[cfg(feature = "official-candidate")]
+#[cfg(all(test, feature = "official-candidate"))]
 pub(crate) async fn prepare_initial_from_original_winners(
     root: &object_store::path::Path,
     winners: &[OriginalInitialWinner],
@@ -358,7 +358,7 @@ pub(crate) async fn prepare_initial_with_frozen_stage_rows(
 
 /// Official APPEND and OVERWRITE aggregation of the actual independently reopened elected
 /// DATA+TRANSACTION versions. The base supplies every existing field/row ID.
-#[cfg(feature = "official-candidate")]
+#[cfg(all(test, feature = "official-candidate"))]
 pub(crate) async fn prepare_existing_from_original_winners(
     operation: crate::canonical::pangrova::protocol::v2::LanceWriteOperation,
     root: &object_store::path::Path,
@@ -483,10 +483,16 @@ pub(crate) mod initial_ordinary_tests {
     }
 
     pub(crate) async fn require_official_stage_candidate_file_projection() {
+        use arrow_array::{TimestampMicrosecondArray, TimestampNanosecondArray};
+        require_official_file_timestamp(Arc::new(TimestampMicrosecondArray::from(vec![-1, -1]))).await;
+        require_official_file_timestamp(Arc::new(TimestampNanosecondArray::from(vec![-1_000, -1_000]))).await;
+    }
+
+    async fn require_official_file_timestamp(physical_created_at: arrow_array::ArrayRef) {
         use crate::frozen_stage_rows::{FrozenStageRowExpectation, FrozenStageRows};
         use crate::modern_staged_writer::ModernStagedWriter;
-        use arrow_array::{StructArray, TimestampMicrosecondArray};
-        use arrow_schema::{Fields, TimeUnit};
+        use arrow_array::StructArray;
+        use arrow_schema::Fields;
         use lance_file::version::ConcreteFileVersion;
 
         let fields: Fields = vec![
@@ -494,7 +500,7 @@ pub(crate) mod initial_ordinary_tests {
             Field::new("mime_type", DataType::Utf8, false),
             Field::new("size", DataType::Int64, false),
             Field::new("checksum", DataType::Utf8, false),
-            Field::new("created_at", DataType::Timestamp(TimeUnit::Microsecond, None), false),
+            Field::new("created_at", physical_created_at.data_type().clone(), false),
         ].into();
         let arrow = Arc::new(ArrowSchema::new(vec![
             Field::new("file_value", DataType::Struct(fields.clone()), false),
@@ -509,7 +515,7 @@ pub(crate) mod initial_ordinary_tests {
             Arc::new(StringArray::from(vec!["application/octet-stream"; 2])),
             Arc::new(Int64Array::from(vec![15, 15])),
             Arc::new(StringArray::from(vec![checksum.as_str(); 2])),
-            Arc::new(TimestampMicrosecondArray::from(vec![-1, -1])),
+            physical_created_at,
         ], None).unwrap();
         let batch = RecordBatch::try_new(arrow.clone(), vec![Arc::new(files)]).unwrap();
         let schema = ModernStagedWriter::initial_dataset_schema(arrow.as_ref()).unwrap();

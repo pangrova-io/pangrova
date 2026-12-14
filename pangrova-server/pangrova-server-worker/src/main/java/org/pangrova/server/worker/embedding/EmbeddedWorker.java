@@ -3,6 +3,7 @@ package org.pangrova.server.worker.embedding;
 import org.pangrova.config.ConfigValidator;
 import org.pangrova.server.worker.bootstrap.WorkerConfiguration;
 import org.pangrova.server.bootstrap.TrustedReleaseEvidence;
+import org.pangrova.server.worker.bootstrap.TrustedFrozenStageReadWorkerRelease;
 import org.pangrova.config.PangrovaConfiguration;
 import org.pangrova.config.constants.WorkerOptions;
 import org.pangrova.worker.bootstrap.WorkerBootstrap;
@@ -117,6 +118,27 @@ public final class EmbeddedWorker implements AutoCloseable {
             org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
             java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance) {
+        return startQualifiedRelease(configuration, coordinatorHttpPort, originalPaimon, originalIceberg,
+                realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
+                exactStageAcceptance, java.util.Optional.empty());
+    }
+
+    /** Trusted exact preparation and readback can share this one Worker without enabling either by default. */
+    @org.pangrova.common.api.annotation.Internal
+    public static EmbeddedWorker startQualifiedRelease(PangrovaConfiguration configuration, int coordinatorHttpPort,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalPaimonRole> originalPaimon,
+            java.util.Optional<org.pangrova.worker.catalog.WorkerCatalogRuntime.OriginalIcebergRole> originalIceberg,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> realtimeHistoryAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> ossBlobReadAcceptance,
+            org.pangrova.server.worker.bootstrap.TrustedOfficialIndexWorkerRelease officialIndex,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> paimonOssLogicalReadAcceptance,
+            java.util.Optional<TrustedReleaseEvidence.VerifiedRole> exactStageAcceptance,
+            java.util.Optional<TrustedFrozenStageReadWorkerRelease.Enrollment> frozenStageRead) {
+        frozenStageRead.ifPresent(read -> {
+            if (exactStageAcceptance.filter(read.preparation()::equals).isEmpty()) {
+                throw new IllegalArgumentException("Frozen FILE Worker must install its original preparation role");
+            }
+        });
         validator().validate(configuration);
         WorkerBootstrapConfig config = buildConfig(configuration, coordinatorHttpPort);
         WorkerBootstrap bootstrap = new WorkerBootstrap(config, new LoggingAuditEventWriter());
@@ -125,6 +147,7 @@ public final class EmbeddedWorker implements AutoCloseable {
                     configuration, bootstrap, originalPaimon, originalIceberg,
                     realtimeHistoryAcceptance, ossBlobReadAcceptance, officialIndex, paimonOssLogicalReadAcceptance,
                     exactStageAcceptance);
+            frozenStageRead.ifPresent(read -> read.install(bootstrap));
             bootstrap.start();
         } catch (RuntimeException | Error failure) {
             org.pangrova.common.lifecycle.ResourceCloser.closeAll(failure, bootstrap::shutdown);
