@@ -17,7 +17,7 @@ import org.pangrova.protocol.v2.Checksum;
 /** Same-version release evidence for receipt-only Paimon metadata; never grants storage or table access. */
 @Internal
 public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nativeInventorySha256) {
-    public static final int MAX_COHORTS = 32;
+    private static final int MAX_COHORTS = 32;
     private static final String PREFIX = "PAIMON211:S3:ACCEPTED_HISTORY_V2:";
 
     public PaimonSnapshotHistoryQualification {
@@ -28,7 +28,7 @@ public record PaimonSnapshotHistoryQualification(Set<String> cohorts, String nat
         }
     }
 
-    public static boolean valid(String token) {
+    private static boolean valid(String token) {
         return token != null && token.startsWith(PREFIX)
                 && Sha256Digests.isSha256Hex(token.substring(PREFIX.length()));
     }
