@@ -617,7 +617,44 @@ pub(crate) async fn exercise_private_two_contributor_stage(source: &SnapshotRead
     assert!(matches!(tx.operation, Operation::CreateIndex { new_indices, removed_indices }
         if removed_indices.is_empty()
             && new_indices.iter().map(|index| index.uuid).eq([first, second])));
+    let storage: Arc<dyn ObjectStore> = Arc::new(object_store::local::LocalFileSystem::new());
+    let root = source.objects.root(None).unwrap().clone();
+    let mut receipts = source.objects.receipts.clone();
+    for file in stage.outputs() {
+        let mut stream = file.chunks().await.unwrap();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() { bytes.extend_from_slice(&chunk); }
+        assert_eq!(bytes.len() as u64, file.size());
+        assert_eq!(<[u8; 32]>::from(Sha256::digest(&bytes)), file.sha256);
+        let path = Path::from_iter(root.parts().chain(Path::parse(&file.relative).unwrap().parts()));
+        storage.put(&path, bytes.into()).await.unwrap();
+        let meta = crate::control_metadata::observe(storage.as_ref(), &path, None).await.unwrap();
+        assert!(receipts.insert((None, path), ExactObject::new(storage.clone(), meta, IO_CHUNK).unwrap()).is_none());
+    }
+    let transaction_path = root.clone().join("_transactions").join(stage.frozen.transaction_file.as_str());
+    storage.put(&transaction_path, stage.frozen.transaction_bytes.clone().into()).await.unwrap();
+    let tx_meta = crate::control_metadata::observe(storage.as_ref(), &transaction_path, None).await.unwrap();
+    let transaction = ExactObject::new(storage.clone(), tx_meta, IO_CHUNK).unwrap();
+    let manifest_path = root.clone().join("_pangrova").join("prepared").join(format!("{}.manifest", grant.intent));
+    storage.put(&manifest_path, stage.frozen.manifest_bytes.clone().into()).await.unwrap();
+    let manifest_meta = crate::control_metadata::observe(storage.as_ref(), &manifest_path, None).await.unwrap();
+    let exact_manifest = ExactObject::new(storage.clone(), manifest_meta, IO_CHUNK).unwrap();
+    let candidate = SnapshotReadSession::open(SnapshotReadInput {
+        membership: ReadMembership::CatalogV1 { id: grant.intent.clone(),
+            schema_sha256: legacy_digest(&source.schema()).unwrap() },
+        version: stage.frozen.version, manifest_sha256: stage.frozen.candidate_manifest_sha256,
+        manifest: exact_manifest, dataset_root: root, bases: HashMap::new(), objects: receipts,
+    }, source.row_budget, source.metadata_budget, source.decoded_budget).await.unwrap();
+    let transaction_sha = stage.frozen.transaction_sha256;
     stage.retire().unwrap();
+    drop(stage);
+    let kind = IndexBuildKind::ScalarI64;
+    assert_eq!(observe_index_candidate(source, &candidate, &transaction, transaction_sha,
+        &grant, kind, Some(second)).await.unwrap(), grant.rows);
+    assert!(observe_index_candidate(source, &candidate, &transaction, transaction_sha,
+        &grant, kind, None).await.is_err());
+    assert!(observe_index_candidate(source, &candidate, &transaction, [0; 32],
+        &grant, kind, Some(second)).await.is_err());
 
     // An individually successful first segment cannot reserve the same
     // object allowance a second time.
@@ -670,7 +707,7 @@ pub(crate) async fn observe_scalar_candidate(
     transaction_sha256: [u8; 32], grant: &ScalarBuildGrant,
 ) -> Result<u64> {
     observe_index_candidate(original, candidate, transaction, transaction_sha256,
-        grant, IndexBuildKind::ScalarI64).await
+        grant, IndexBuildKind::ScalarI64, None).await
 }
 
 pub(crate) async fn observe_official_search_candidate(
@@ -678,15 +715,20 @@ pub(crate) async fn observe_official_search_candidate(
     transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: OfficialSearchKind,
 ) -> Result<u64> {
     observe_index_candidate(original, candidate, transaction, transaction_sha256,
-        grant, IndexBuildKind::Search(kind)).await
+        grant, IndexBuildKind::Search(kind), None).await
 }
 
 async fn observe_index_candidate(
     original: &SnapshotReadSession, candidate: &SnapshotReadSession, transaction: &ExactObject,
-    transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: IndexBuildKind,
+    transaction_sha256: [u8; 32], grant: &IndexBuildGrant, kind: IndexBuildKind, second: Option<Uuid>,
 ) -> Result<u64> {
     use lance_table::transaction::Transaction;
     let fragments = original.require_index_build(grant, kind).await?;
+    if second.is_some_and(|id| id <= grant.index_uuid || id == grant.transaction_uuid
+        || !matches!(kind, IndexBuildKind::ScalarI64) || fragments.len() != 2)
+    {
+        return Err(invalid("Observed two-scalar cohort differs from its original ordered grant"));
+    }
     let base = &original.manifest;
     let manifest = &candidate.manifest;
     let expected_version = base.version.checked_add(1)
@@ -710,11 +752,23 @@ async fn observe_index_candidate(
         return Err(invalid("Observed scalar candidate does not preserve its original exact accepted base"));
     }
     let page = candidate.index_inventory_page(candidate.manifest_sha256, 0, 2).await?;
-    if page.total_segments != 1 || page.segments.len() != 1 || page.next_offset.is_some() {
-        return Err(invalid("Scalar candidate contains more than its one original index segment"));
+    let expected = [Some(grant.index_uuid), second].into_iter().flatten().collect::<Vec<_>>();
+    if page.total_segments != expected.len() || page.next_offset.is_some()
+        || !page.segments.iter().map(|index| index.uuid).eq(expected.iter().copied())
+    {
+        return Err(invalid("Observed candidate differs from its original exact index roster"));
     }
     let index = &page.segments[0];
-    require_index(index, grant, base.version, &fragments, kind)?;
+    require_frozen_index_roster(base, page.segments, grant, kind)?;
+    if second.is_some() {
+        for (segment, fragment) in page.segments.iter().zip(&fragments) {
+            if segment.fragment_bitmap.as_ref().is_none_or(|coverage|
+                coverage.len() != 1 || !coverage.contains(*fragment))
+            {
+                return Err(invalid("Observed scalar contributor differs from its assigned original fragment"));
+            }
+        }
+    }
     if manifest.writer_feature_flags != expected_writer_flags(base, index) {
         return Err(invalid("Observed official candidate writer flags differ from the actual index row domain"));
     }
@@ -736,15 +790,21 @@ async fn observe_index_candidate(
     if transaction.read_version != base.version || transaction.uuid != transaction_uuid
         || transaction.tag.as_ref() != Some(&grant.intent)
         || !matches!(&transaction.operation, Operation::CreateIndex { new_indices, removed_indices }
-            if new_indices.as_slice() == [index.clone()] && removed_indices.is_empty()) {
+            if new_indices.as_slice() == page.segments && removed_indices.is_empty()) {
         return Err(invalid("Observed scalar transaction differs from its exact original segment"));
     }
     let paths = match kind {
+        IndexBuildKind::ScalarI64 if second.is_some() => candidate.plan_scalar_contributors(
+            candidate.manifest_sha256, grant.field, 2).await?,
         IndexBuildKind::ScalarI64 => candidate.plan_indexed_i64(candidate.manifest_sha256, grant.field).await?,
         IndexBuildKind::Search(search) => candidate.plan_official_search(candidate.manifest_sha256, grant.field, search).await?,
     };
-    if paths.segment_uuid != grant.index_uuid || paths.rows != grant.rows
-        || paths.objects.len() != candidate.objects.receipts.len() {
+    let same_plan = if second.is_some() {
+        paths.scalar_contributor_uuids().eq(expected.iter().map(Uuid::as_bytes))
+    } else {
+        paths.segment_uuid == grant.index_uuid
+    };
+    if !same_plan || paths.rows != grant.rows || paths.objects.len() != candidate.objects.receipts.len() {
         return Err(invalid("Scalar candidate closure differs from the complete exact manifest dependencies"));
     }
     for required in &paths.objects {
@@ -754,6 +814,8 @@ async fn observe_index_candidate(
         }
     }
     match kind {
+        IndexBuildKind::ScalarI64 if second.is_some() => candidate.observe_scalar_i64_roster(
+            candidate.manifest_sha256, grant.field, &expected).await,
         IndexBuildKind::ScalarI64 => candidate.observe_scalar_i64_coverage(
             candidate.manifest_sha256, grant.field, grant.index_uuid).await,
         IndexBuildKind::Search(search) => candidate.observe_official_search_coverage(
