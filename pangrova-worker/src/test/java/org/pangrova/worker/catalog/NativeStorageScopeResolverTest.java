@@ -270,6 +270,45 @@ class NativeStorageScopeResolverTest {
                 original.toBuilder().addSplits(split).build()));
     }
 
+    @Test void historyQualificationRequiresTheCurrentExactWorkerAndOneOriginalScope(
+            @org.junit.jupiter.api.io.TempDir java.nio.file.Path directory) throws Exception {
+        var process = org.pangrova.common.lifecycle.ProcessIncarnationStore.open(directory);
+        try {
+            var fences = new org.pangrova.worker.task.admission.WorkerAdmissionFences(process);
+            var current = fences.currentOwner();
+            fences.requireHandshake();
+            fences.observeEpoch(5);
+            var execution = org.pangrova.protocol.v2.ExecutionOwnerIdentity.newBuilder()
+                    .setOwnerId("original-coordinator").setOwnerIncarnation("run-1").setFencingToken(3).build();
+            fences.verifyExecution("query", execution);
+            var split = acceptedPaimonMetadata("tenant-a", "s3://bucket/warehouse/orders");
+            var inventory = org.pangrova.testing.testkit.function.ActualNativeCatalogue.inventory();
+            var scope = org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract
+                    .placementSource(split, "tenant-a");
+            var qualification = new org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification(
+                    java.util.Set.of(org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification
+                            .cohort(scope, current.workerExecutionIdentity())),
+                    Sha256Digests.sha256Hex(inventory.toByteArray()));
+            var task = acceptedPaimonRequest(split).toBuilder()
+                    .setDeadlineEpochMs(System.currentTimeMillis() + 60_000L)
+                    .setAttempt(org.pangrova.protocol.v2.TaskAttemptId.newBuilder().setQueryOrJobId("query")
+                            .setControlEpoch(5).setExecutionOwner(execution)
+                            .setWorkerExecutionIdentity(current.workerExecutionIdentity().toProto())).build();
+            NativePaimonSnapshotHistoryQualification.requireAdmitted(task, current, qualification, inventory);
+            assertThrows(IllegalStateException.class, () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
+                    task.toBuilder().addSplits(DataSplit.getDefaultInstance()).build(), current, qualification,
+                    inventory));
+            assertThrows(IllegalStateException.class, () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
+                    task, current, qualification, inventory.toBuilder().setNativeEngineVersion("other").build()));
+            fences.observeEpoch(6);
+            assertThrows(org.pangrova.worker.exception.ControlEpochFenceException.class,
+                    () -> NativePaimonSnapshotHistoryQualification.requireAdmitted(
+                            task, current, qualification, inventory));
+        } finally {
+            process.closeAfterDrain(() -> {});
+        }
+    }
+
     private static TaskRequest acceptedPaimonRequest(DataSplit split) {
         return TaskRequest.newBuilder().setTaskKind(TaskKind.TASK_KIND_READ)
                 .setSecurity(SecurityContext.newBuilder().setPrincipal("reader").setTenantId("tenant-a"))

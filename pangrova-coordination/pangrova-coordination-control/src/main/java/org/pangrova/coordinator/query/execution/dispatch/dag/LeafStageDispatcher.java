@@ -478,11 +478,11 @@ final class LeafStageDispatcher {
         var tenant = input.session().tenantId();
         var history = splits.stream().filter(PaimonAcceptedSnapshotReadContract::isCandidate)
                 .map(split -> PaimonAcceptedSnapshotReadContract.placementSource(split, tenant)).distinct().toList();
-        if (splits.stream().anyMatch(PaimonOssLogicalReadContract::isCandidate)) {
-            throw new IllegalArgumentException("Paimon OSS logical tasks cannot include snapshot history splits");
+        if (history.size() != 1 || splits.stream()
+                .anyMatch(split -> !PaimonAcceptedSnapshotReadContract.isCandidate(split))) {
+            throw new IllegalArgumentException("Paimon snapshot history placement requires one original READ scope");
         }
-        return Optional.of(worker -> history.stream()
-                .allMatch(scope -> retainedReadPlacement.supportsPaimonSnapshotHistory(scope, worker)));
+        return Optional.of(worker -> retainedReadPlacement.supportsPaimonSnapshotHistory(history.get(0), worker));
     }
 
     private Optional<java.util.function.Predicate<WorkerInfo>> paimonOssLogicalPlacement(

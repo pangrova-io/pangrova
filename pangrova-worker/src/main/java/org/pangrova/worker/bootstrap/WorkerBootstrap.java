@@ -155,6 +155,23 @@ public final class WorkerBootstrap {
         }
     }
 
+    /** Installs a separate verified history role, without admitting plain Paimon reads or extra storage. */
+    @org.pangrova.common.api.annotation.Internal
+    public void installQualifiedPaimonSnapshotHistory(
+            org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification qualification) {
+        lifecycle.beginConfiguration();
+        try {
+            if (config.coordinatorUrl() == null || config.coordinatorUrl().isBlank()
+                    || config.transportSecurityConfig().fileCustodyTlsPort() == 0
+                    || !(refs.catalogResourceResolver() instanceof WorkerCatalogRuntime)) {
+                throw new IllegalStateException("Paimon snapshot history requires registered catalog control and mTLS");
+            }
+            refs.installPaimonSnapshotHistory(qualification);
+        } finally {
+            lifecycle.configured();
+        }
+    }
+
     /** Independently accepted original Paimon OSS logical owner; storage configuration is not qualification. */
     @org.pangrova.common.api.annotation.Internal
     public void installQualifiedPaimonOssLogicalRead(

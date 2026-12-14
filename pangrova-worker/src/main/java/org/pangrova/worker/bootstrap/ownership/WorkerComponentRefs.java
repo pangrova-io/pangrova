@@ -1,5 +1,6 @@
 package org.pangrova.worker.bootstrap.ownership;
 
+import org.pangrova.protocol.catalog.PaimonSnapshotHistoryQualification;
 import org.pangrova.protocol.storage.ExactStagePreparationQualification;
 import org.pangrova.protocol.catalog.enums.LanceIndexQualificationRole;
 import org.pangrova.common.concurrency.NotThreadSafe;
@@ -225,6 +226,21 @@ public final class WorkerComponentRefs {
             throw new IllegalStateException("Exact FILE preparation was already installed");
         }
         exactStagePreparation = java.util.Optional.of(role);
+    }
+
+    private java.util.Optional<PaimonSnapshotHistoryQualification> paimonSnapshotHistory =
+            java.util.Optional.empty();
+
+    public java.util.Optional<PaimonSnapshotHistoryQualification> paimonSnapshotHistory() {
+        return paimonSnapshotHistory;
+    }
+
+    /** Set the separate packaged history role before the original task executor starts. */
+    public void installPaimonSnapshotHistory(PaimonSnapshotHistoryQualification role) {
+        if (paimonSnapshotHistory.isPresent()) {
+            throw new IllegalStateException("Paimon snapshot history qualification is already installed");
+        }
+        paimonSnapshotHistory = java.util.Optional.of(role);
     }
 
     private java.util.Optional<org.pangrova.protocol.catalog.PaimonOssLogicalReadQualification> paimonOssLogicalRead =

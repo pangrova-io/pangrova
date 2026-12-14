@@ -58,6 +58,8 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
     private volatile org.pangrova.worker.catalog.NativeOfficialReadTaskQualification officialReadQualification;
     private volatile org.pangrova.worker.catalog.NativeRealtimeHistoryReadTaskQualification historyReadQualification;
     private volatile org.pangrova.worker.catalog.NativePaimonOssLogicalReadQualification paimonOssLogicalRead;
+    private volatile org.pangrova.worker.catalog.NativePaimonSnapshotHistoryQualification paimonSnapshotHistory;
+
     private volatile org.pangrova.worker.catalog.NativeLanceOssSelectedReadTask ossSelectedRead;
 
     /** Explicit private qualification only; ordinary bootstrap never installs this owner. */
@@ -95,6 +97,15 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
             throw new IllegalStateException("Original Lance OSS Dataset read is already installed");
         }
         ossSelectedRead = java.util.Objects.requireNonNull(qualification);
+    }
+
+    /** Installs the independently qualified retained history owner once. */
+    public synchronized void installPaimonSnapshotHistory(
+            org.pangrova.worker.catalog.NativePaimonSnapshotHistoryQualification qualification) {
+        if (paimonSnapshotHistory != null) {
+            throw new IllegalStateException("Paimon snapshot history qualification is already installed");
+        }
+        paimonSnapshotHistory = java.util.Objects.requireNonNull(qualification);
     }
 
     /** Installs the independent Paimon OSS logical-read role on the original executor. */
@@ -189,6 +200,12 @@ public final class NativeTaskExecutor implements TaskExecutor, AutoCloseable {
 
     private org.pangrova.protocol.v2.TaskRequest prepareLocalStorage(
             org.pangrova.protocol.v2.TaskRequest request) {
+        if (request.getSplitsList().stream().anyMatch(
+                org.pangrova.protocol.source.PaimonAcceptedSnapshotReadContract::isCandidate)) {
+            return java.util.Optional.ofNullable(paimonSnapshotHistory).orElseThrow(() ->
+                    new IllegalStateException("No qualified original Paimon snapshot history READ owner"))
+                    .prepare(request, catalogRuntime);
+        }
         if (request.getSplitsList().stream().anyMatch(
                 org.pangrova.protocol.source.LanceOssSelectedPartitionContract::isCandidate)) {
             return java.util.Optional.ofNullable(ossSelectedRead).orElseThrow(() ->
