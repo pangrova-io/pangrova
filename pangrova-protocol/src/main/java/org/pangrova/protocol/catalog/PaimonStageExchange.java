@@ -59,6 +59,18 @@ public final class PaimonStageExchange {
         }
     }
 
+    /** One original snapshot object key inside the already authenticated stage. */
+    public record MemberKey(String uri) {
+        private static final int MAX_URI_BYTES = 32_768;
+
+        public MemberKey {
+            if (uri == null || uri.isBlank()
+                    || uri.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_URI_BYTES) {
+                throw new IllegalArgumentException("Invalid original compaction member key");
+            }
+        }
+    }
+
     public record Reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String sha256) {}
 
     public record Acknowledged(PaimonStagedObject slot, ExactObjectRevision revision) {}

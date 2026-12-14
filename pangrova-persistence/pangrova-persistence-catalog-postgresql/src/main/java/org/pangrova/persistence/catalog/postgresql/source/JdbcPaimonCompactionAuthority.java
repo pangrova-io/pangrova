@@ -239,6 +239,12 @@ public final class JdbcPaimonCompactionAuthority implements PaimonHostCompaction
                 return recoveryPreparationTransaction(recorded, grant,
                         c -> JdbcPaimonAcceptedRequests.members(c, publication, start, limit));
             }
+
+            @Override public Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+                Objects.requireNonNull(uri);
+                return recoveryPreparationTransaction(recorded, grant,
+                        c -> JdbcPaimonAcceptedRequests.memberByUri(c, recorded.admission().publication(), uri));
+            }
         };
     }
 

@@ -75,6 +75,17 @@ public final class PaimonStageControlClient implements AutoCloseable {
             if (response.length > limit) throw new IllegalStateException("Original membership reply exceeded its page");
             return List.of(response);
         }
+        @Override public java.util.Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+            var response = exchange(PaimonStageOperation.MEMBER, new PaimonStageExchange.MemberKey(uri),
+                    CatalogObjectMembership.Receipt[].class);
+            if (response.length == 0) return java.util.Optional.empty();
+            var namespace = original.admission().publication().root().scope().namespaceId();
+            if (response.length != 1 || !uri.equals(response[0].uri())
+                    || !namespace.equals(response[0].namespaceId())) {
+                throw new IllegalStateException("Original member reply differs from its exact object scope");
+            }
+            return java.util.Optional.of(response[0]);
+        }
         @Override public PaimonStagedObject reserve(PaimonStagedObject.Plan plan, String uri, long bytes, String hash) {
             return exchange(PaimonStageOperation.RESERVE, new PaimonStageExchange.Reserve(plan, uri, bytes,
                     hash), PaimonStagedObject.class);

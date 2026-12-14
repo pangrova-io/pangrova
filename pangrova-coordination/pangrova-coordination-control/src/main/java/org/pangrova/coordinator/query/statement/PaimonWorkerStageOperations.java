@@ -112,6 +112,10 @@ public final class PaimonWorkerStageOperations implements AutoCloseable {
                 var page = CompactionStageFrames.read(data, PaimonStageExchange.Page.class);
                 yield stage.originalMembers(page.start(), page.limit());
             }
+            case MEMBER -> {
+                var key = CompactionStageFrames.read(data, PaimonStageExchange.MemberKey.class);
+                yield stage.originalMember(key.uri()).stream().toList();
+            }
             case BEGIN -> {
                 stage.beginStage();
                 yield true;

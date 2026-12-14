@@ -19,6 +19,7 @@ import java.util.Iterator;
 import java.util.NoSuchElementException;
 import java.util.Optional;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -61,6 +62,12 @@ final class JdbcPaimonCompactionStageReservations implements PaimonCompactionAut
         }
         // The exact task, its deadline, live run and original source are checked in this same transaction.
         return transaction(c -> JdbcPaimonAcceptedRequests.members(c, source, start, limit));
+    }
+
+    @Override public java.util.Optional<CatalogObjectMembership.Receipt> originalMember(String uri) {
+        Objects.requireNonNull(uri);
+        var publication = recorded.admission().publication();
+        return transaction(c -> JdbcPaimonAcceptedRequests.memberByUri(c, publication, uri));
     }
 
     @Override public void beginStage() {

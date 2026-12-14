@@ -31,6 +31,17 @@ class PaimonStageFrameTest {
     }
 
     @Test
+    void exactMemberKeyUsesTheSameBoundedFrame() throws IOException {
+        var key = new PaimonStageExchange.MemberKey("s3://bucket/root/metadata/原始文件");
+        var frame = CompactionStageFrames.value(key);
+        assertThat(CompactionStageFrames.read(frame, PaimonStageExchange.MemberKey.class)).isEqualTo(key);
+        assertThatThrownBy(() -> new PaimonStageExchange.MemberKey(" "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> new PaimonStageExchange.MemberKey("界".repeat(11_000)))
+                .isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void oversizedPageStopsSerializationBeforeEnumeratingTheFullResult() {
         var visited = new AtomicInteger();
         int population = 40_000;

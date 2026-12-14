@@ -339,8 +339,9 @@ final class PaimonRetainedCompactionStageProbe {
                 WorkerOptions.COMPACTION_STAGE_SPOOL_LIMIT.defaultValue(), ignored -> stores.get());
         assertThat(resources.supports(request, expected)).isTrue();
         var originalStage = authority.openIssuedStage(request);
-        assertThat(originalStage.originalMembers(0, 1))
-                .containsExactlyElementsOf(authority.originalMembers(recorded, 0, 1));
+        var firstMember = authority.originalMembers(recorded, 0, 1).get(0);
+        assertThat(originalStage.originalMembers(0, 1)).containsExactly(firstMember);
+        assertThat(originalStage.originalMember(firstMember.uri())).contains(firstMember);
         assertThatThrownBy(() -> originalStage.originalMembers(0,
                 PaimonCompactionAuthority.MAX_ORIGINAL_MEMBERS_PER_PAGE + 1))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -395,6 +396,9 @@ final class PaimonRetainedCompactionStageProbe {
         assertThat(settled.settled()).contains(List.of(receipt));
         assertThatThrownBy(() -> originalStage.originalMembers(0, 1))
                 .as("settling the original Worker must fence even a retained source membership read")
+                .isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> originalStage.originalMember(firstMember.uri()))
+                .as("settling the Worker fences the same exact URI route")
                 .isInstanceOf(RuntimeException.class);
         return new SettledStage(new CompactionMaintenance.Settlement(page, List.of(receipt)),
                 expected.attempt(), expected.catalog());
