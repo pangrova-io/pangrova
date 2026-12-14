@@ -12,6 +12,7 @@ import org.pangrova.protocol.catalog.LanceRecordedPlanningCommand;
 import org.pangrova.protocol.task.CanonicalTaskAdmissionSeals;
 import org.pangrova.protocol.v2.ExecutionDrainState;
 import org.pangrova.protocol.v2.TaskReportOrigin;
+import org.pangrova.query.api.journal.TaskStateEvent;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -20,11 +21,13 @@ import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.Consumer;
 
 /** Orders the actual original durable task, private planning and real physical exit evidence. */
 @Internal
 public final class LanceRecordedPlanningDispatch {
-    private final QueryStateJournal journal;
+    private final Consumer<List<TaskStateEvent>> appendIssuance;
+    private final JoinedTaskDrain retainDrain;
     private final TaskDispatcher taskControl;
     private final LanceRecordedPlanningClient remote;
     private final long exitWaitMillis;
@@ -32,11 +35,19 @@ public final class LanceRecordedPlanningDispatch {
     /** Uses only the existing task journal, signed private planning client and existing seal control. */
     public LanceRecordedPlanningDispatch(QueryStateJournal journal, TaskDispatcher taskControl,
             LanceRecordedPlanningClient remote, Duration exitWait) {
-        this.journal = Objects.requireNonNull(journal);
+        var original = Objects.requireNonNull(journal);
+        appendIssuance = original::appendTaskIssuancesSync;
+        retainDrain = original::retainJoinedTaskDrain;
         this.taskControl = Objects.requireNonNull(taskControl);
         this.remote = Objects.requireNonNull(remote);
         exitWaitMillis = Objects.requireNonNull(exitWait).toMillis();
         if (exitWaitMillis <= 0) throw new IllegalArgumentException("Lance planner exit wait must be bounded");
+    }
+
+    @FunctionalInterface
+    private interface JoinedTaskDrain {
+        void retain(String executionId, String taskId, String ownerIncarnation, long fencingToken,
+                String attemptSha256, byte[] receipt);
     }
 
     /** Exposes a plan only once the original issuance and actual Native exit have both been committed. */
@@ -54,7 +65,7 @@ public final class LanceRecordedPlanningDispatch {
             throw new IllegalArgumentException("Original Lance planner target differs from its durable Worker");
         }
         target.requireCurrent().run();
-        journal.appendTaskIssuancesSync(List.of(event));
+        appendIssuance.accept(List.of(event));
         // A transport failure leaves the exact durable issuance available to ordinary recovery. It is not success.
         var result = remote.prepare(target, request, retained, profile);
         retainJoined(issued);
@@ -78,7 +89,7 @@ public final class LanceRecordedPlanningDispatch {
         var compact = requireJoined(issued, exit);
         var attempt = compact.getAttempt();
         var owner = attempt.getExecutionOwner();
-        journal.retainJoinedTaskDrain(attempt.getQueryOrJobId(), attempt.getTaskId(), owner.getOwnerIncarnation(),
+        retainDrain.retain(attempt.getQueryOrJobId(), attempt.getTaskId(), owner.getOwnerIncarnation(),
                 owner.getFencingToken(), Sha256Digests.sha256Hex(attempt.toByteArray()), compact.toByteArray());
     }
 

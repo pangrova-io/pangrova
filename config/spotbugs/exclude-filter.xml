@@ -131,6 +131,11 @@
 
     <!-- Worker ownership records share built, immutable Protobuf messages; no Builder or provider is excluded. -->
     <Match>
+        <Class name="org.pangrova.coordinator.query.statement.LanceRecordedPlanningIssuance"/>
+        <Field name="seal" type="org.pangrova.protocol.v2.TaskAdmissionSealRequest"/>
+        <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>
+    </Match>
+    <Match>
         <Class name="org.pangrova.worker.catalog.CatalogLanceFinalizationOwner$Issued"/>
         <Field name="seal" type="org.pangrova.protocol.v2.TaskAdmissionSealRequest"/>
         <Bug pattern="EI_EXPOSE_REP,EI_EXPOSE_REP2"/>

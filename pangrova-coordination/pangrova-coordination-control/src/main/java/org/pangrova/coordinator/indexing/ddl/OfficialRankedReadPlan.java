@@ -120,7 +120,7 @@ public final class OfficialRankedReadPlan {
             this.sources = List.copyOf(sources);
             this.protectedFragment = java.util.Objects.requireNonNull(protectedFragment);
             output = List.copyOf(plan.getRelations(0).getRoot().getNamesList());
-            types = NativeOfficialIndexReadCodec.resultColumnTypes(plan, List.of());
+            types = List.copyOf(NativeOfficialIndexReadCodec.resultColumnTypes(plan, List.of()));
         }
 
         @Override public StagePlanMode mode() { return StagePlanMode.LIVE_QUERY; }

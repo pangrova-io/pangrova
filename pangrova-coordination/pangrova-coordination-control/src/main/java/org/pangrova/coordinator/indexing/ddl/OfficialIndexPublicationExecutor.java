@@ -27,15 +27,16 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.BiFunction;
 
 /** Original authenticated catalog write for a format-owned official index, not an Artifact index build. */
 @Internal
 public final class OfficialIndexPublicationExecutor {
-    private final CatalogRegistry catalogs;
+    private final BiFunction<String, ConnectorSession, CatalogRegistry.QueryCatalog> queryCatalogs;
     private final AccessControl access;
 
     public OfficialIndexPublicationExecutor(CatalogRegistry catalogs, AccessControl access) {
-        this.catalogs = Objects.requireNonNull(catalogs);
+        queryCatalogs = Objects.requireNonNull(catalogs)::queryCatalog;
         this.access = Objects.requireNonNull(access);
     }
 
@@ -112,7 +113,7 @@ public final class OfficialIndexPublicationExecutor {
             }
             var scope = authorize(access, Objects.requireNonNull(session.userIdentity()), table, field);
             var connector = SessionContextConverter.toConnectorSession(session, table.catalog(), table.schema());
-            var catalog = catalogs.queryCatalog(table.catalog(), connector);
+            var catalog = queryCatalogs.apply(table.catalog(), connector);
             if (!(catalog.metadata() instanceof ScalarIndexPublicationMetadata publication)) {
                 throw new UnsupportedOperationException("Catalog cannot publish format-owned B-trees");
             }
@@ -155,7 +156,7 @@ public final class OfficialIndexPublicationExecutor {
             }
             byte[] scope = authorize(access, actor, request);
             var connectorSession = SessionContextConverter.toConnectorSession(session, table.catalog(), table.schema());
-            var queryCatalog = catalogs.queryCatalog(table.catalog(), connectorSession);
+            var queryCatalog = queryCatalogs.apply(table.catalog(), connectorSession);
             var descriptor = queryCatalog.handle().getDescriptor();
             var actual = new SourceCatalogDeployment(descriptor.name(), descriptor.incarnationId(),
                     descriptor.revision());

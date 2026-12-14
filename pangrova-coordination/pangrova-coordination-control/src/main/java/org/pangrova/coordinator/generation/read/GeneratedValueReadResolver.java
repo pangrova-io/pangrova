@@ -32,19 +32,21 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
 /** Binds protected query reads to generated values of their exact SDK declaration and source snapshot. */
 public final class GeneratedValueReadResolver {
     private final GeneratedValueGenerationBindingResolver artifacts;
-    private final CatalogRegistry catalogs;
+    private final BiFunction<String, String, RetainedCatalogDeployment> sourceDeployment;
 
     /** Original query-bound format observations use the actor's existing lifecycle and deployment. */
     public GeneratedValueReadResolver(GenerationJobStore builds, GeneratedValueBuildMetadataStore metadata,
             java.util.function.Consumer<org.pangrova.generation.api.job.GenerationJob> sourceValidator,
             CatalogRegistry catalogs) {
         this.artifacts = new GeneratedValueGenerationBindingResolver(metadata, builds, sourceValidator);
-        this.catalogs = java.util.Objects.requireNonNull(catalogs);
+        var registry = java.util.Objects.requireNonNull(catalogs);
+        sourceDeployment = (catalog, tenant) -> RetainedCatalogDeployment.open(registry, catalog, tenant);
     }
 
     /** Resolves unsigned read-local templates; Native consumes objects only after exact task partitioning. */
@@ -138,7 +140,7 @@ public final class GeneratedValueReadResolver {
         var selected = source.selected;
         var authority = actor.queryAuthority().orElseThrow();
         try (var operation = authority.enterOperation()) {
-            var deployment = RetainedCatalogDeployment.open(catalogs, source.table.catalog(), actor.tenantId());
+            var deployment = sourceDeployment.apply(source.table.catalog(), actor.tenantId());
             var session = SessionContextConverter.toConnectorSession(
                     actor, source.table.catalog(), source.table.schema());
             var owned = deployment.queryCatalog(session);

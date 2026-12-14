@@ -82,15 +82,25 @@ final class LanceFinalizationPrivateClient implements LanceFinalizationSequence.
 
     private LanceFinalizationSequence.AuthenticatedReply exchange(FinalizationDispatch dispatch,
             LanceCompactionFinalCommand command, URI endpoint) throws IOException {
-        var payload = new ByteArrayOutputStream();
-        command.writeTo(payload);
+        byte[] payload;
+        try (var output = new ByteArrayOutputStream()) {
+            command.writeTo(output);
+            payload = output.toByteArray();
+        }
         long remaining = dispatch.lease().deadlineEpochMs() - clock.millis();
         if (remaining <= 0) throw new IOException("The original Lance Worker deadline elapsed");
         var request = HttpRequest.newBuilder(endpoint).timeout(Duration.ofMillis(remaining))
                 .header("Content-Type", "application/json").header("Accept", "application/json")
                 .header("X-Internal-Auth", internalAuth)
-                .POST(HttpRequest.BodyPublishers.ofByteArray(payload.toByteArray())).build();
-        var buffer = new CompactionStageFrames.FrameBuffer(CompactionStageFrames.MAX_REPLY_BYTES);
+                .POST(HttpRequest.BodyPublishers.ofByteArray(payload)).build();
+        try (var buffer = new CompactionStageFrames.FrameBuffer(CompactionStageFrames.MAX_REPLY_BYTES)) {
+            return awaitReply(dispatch, endpoint, request, remaining, buffer);
+        }
+    }
+
+    private LanceFinalizationSequence.AuthenticatedReply awaitReply(FinalizationDispatch dispatch,
+            URI endpoint, HttpRequest request, long remaining, CompactionStageFrames.FrameBuffer buffer)
+            throws IOException {
         var pending = client.sendAsync(request, response -> subscriber(response, buffer));
         try {
             var response = pending.get(remaining, TimeUnit.MILLISECONDS);
