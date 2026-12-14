@@ -56,7 +56,7 @@ final class ScalarIndexSameRunnerQualification {
             OrdinaryPublicationNativeQualification.Deployment deployment, ActualNativeTaskFixture nativeWorker,
             TaskManager producerTasks,
             LanceOrdinaryFileOwnerIntegrationTest.Original original, List<ExactReceipt> priorData,
-            List<Integer> rows, StaticCredentialsProvider credentials, Path directory) throws Exception {
+            List<Integer> rows, StaticCredentialsProvider credentials, Path directory, int segments) throws Exception {
         // These are ordinary legitimate grants on the isolated original source, not a replacement permission model.
         try (var connection = db.getConnection(); var statement = connection.createStatement()) {
             statement.execute("""
@@ -70,7 +70,7 @@ final class ScalarIndexSameRunnerQualification {
         var owner = anchors.tryAcquire(execution, "coordinator", "instance", Duration.ofMinutes(8)).orElseThrow();
         var catalog = sourceAuthority(db, original, owner);
         var proposal = OrdinaryPublicationAcceptanceProbe.scalarIndexProposal(catalog, original.output(), execution,
-                0, new LanceScalarIndexProposal.Budget(8 * MIB, 8 * MIB, 8, 4 * MIB));
+                0, new LanceScalarIndexProposal.Budget(8 * MIB, 8 * MIB, 8, 4 * MIB)).withSegmentCount(segments);
         assertThat(proposal.sourceData()).containsExactlyInAnyOrderElementsOf(priorData);
         assertThat(proposal.source().table().rows()).isEqualTo(rows.size());
         var registry = new JdbcWorkerRegistry(db);
@@ -78,7 +78,7 @@ final class ScalarIndexSameRunnerQualification {
         var registrySource = registry.getWorker(producer.id()).orElseThrow();
         String secret = UUID.randomUUID().toString();
         var observerDirectory = Files.createDirectory(directory.resolve("scalar-observer"));
-        var child = launchObserver(observerDirectory, deployment, secret);
+        var child = launchObserver(observerDirectory, deployment, secret, segments);
         try {
             ScalarIndexNativeWorkerFixture.await(observerDirectory.resolve("identity.properties"),
                     Duration.ofMinutes(2), child);
@@ -121,21 +121,30 @@ final class ScalarIndexSameRunnerQualification {
                 ScalarIndexNativeWorkerFixture.await(observerDirectory.resolve("running"), Duration.ofMinutes(2),
                         child);
                 producerWorker.start(producer.id(), producerTasks, deployment.catalogs(),
-                        producerControl.reporter(), secret, true);
+                        producerControl.reporter(), secret, true, segments);
                 var accepted = publish(catalog, proposal, owner, anchors, original, credentials, secret,
                         producerEndpoint, producerIdentity, observerEndpoint, observer, wire);
                 assertThat(accepted.reference().version()).isEqualTo(proposal.source().reference().version() + 1);
                 assertThat(accepted.table().rows()).isEqualTo(rows.size());
+                var reopened = catalog.reopenIssuedIndex(proposal.withSegmentCount(3 - segments)).orElseThrow();
+                assertThat(reopened.firstDispatch()).isFalse();
+                assertThat(reopened.request().proposal().segmentCount()).isEqualTo(segments);
+                assertThat(reopened.request().proposal().fingerprint()).isEqualTo(proposal.fingerprint());
+                assertThat(reopened.joined()).isPresent();
                 var members = new ArrayList<ExactReceipt>();
                 catalog.visitAcceptedExactMembers(accepted.reference(), members::add);
                 assertThat(members).containsAll(priorData);
                 assertThat(members).anyMatch(member -> member.uri().contains("/_indices/"));
+                for (String segment : proposal.segmentDirectories()) {
+                    assertThat(members).anyMatch(member ->
+                            member.uri().startsWith(accepted.reference().datasetUri() + "/" + segment + "/"));
+                }
                 var readOwner = anchors.tryAcquire(UUID.randomUUID().toString(), "coordinator", "instance",
                         Duration.ofMinutes(5)).orElseThrow();
                 var retainedCatalog = sourceAuthority(db, original, readOwner);
                 ScalarIndexSelectedReadQualification.verify(nativeWorker, producerTasks, registry, retainedCatalog,
                         original.descriptor(), accepted, proposal.fieldId(),
-                        new ScalarIndexSelectedReadQualification.ReadOwner(anchors, readOwner), secret, rows);
+                        new ScalarIndexSelectedReadQualification.ReadOwner(anchors, readOwner), secret, rows, segments);
                 try (var provider = new S3ObjectStoreAccessorProvider(credentials)) {
                     OrdinaryAcceptedReadQualification.verifyI64(catalog, accepted.reference(), members,
                             original.location(), provider.accessor(original.location().profile()),
@@ -202,13 +211,14 @@ final class ScalarIndexSameRunnerQualification {
     }
 
     private static Process launchObserver(Path directory, OrdinaryPublicationNativeQualification.Deployment deployment,
-            String secret) throws Exception {
+            String secret, int segments) throws Exception {
         return new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Xms128m", "-Xmx768m", "-XX:MaxDirectMemorySize=256m", "-Dio.netty.maxDirectMemory=0",
                 "--add-opens=java.base/java.nio=ALL-UNNAMED", "--add-opens=java.base/java.lang=ALL-UNNAMED",
                 "--add-opens=java.base/java.util=ALL-UNNAMED", "--add-opens=java.base/sun.nio.ch=ALL-UNNAMED",
                 "-cp", System.getProperty("java.class.path"), ScalarIndexNativeWorkerFixture.class.getName(),
-                directory.toString(), WORKER, deployment.origin(), deployment.token(), secret)
+                directory.toString(), WORKER, deployment.origin(), deployment.token(), secret, "scalar",
+                Integer.toString(segments))
                 .redirectErrorStream(true).redirectOutput(directory.resolve("observer.log").toFile()).start();
     }
 

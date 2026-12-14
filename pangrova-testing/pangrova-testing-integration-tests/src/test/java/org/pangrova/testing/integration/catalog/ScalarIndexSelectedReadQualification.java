@@ -58,14 +58,18 @@ final class ScalarIndexSelectedReadQualification {
 
     static void verify(ActualNativeTaskFixture runtime, TaskManager tasks, JdbcWorkerRegistry registry,
             JdbcManagedSourceCatalog catalog, CatalogDescriptor descriptor, SourceSnapshot accepted, int fieldId,
-            ReadOwner readOwner, String secret, List<Integer> rows) throws Exception {
+            ReadOwner readOwner, String secret, List<Integer> rows, int segments) throws Exception {
         var anchors = readOwner.anchors();
         var owner = readOwner.anchor();
         var query = new TestConnectorQuery(owner.executionId(), "alice", "tenant", Map.of());
-        var pin = new SnapshotPinOwner("index-read:" + owner.executionId(), 0, UUID.randomUUID().toString());
+        var pin = new SnapshotPinOwner("index-read:" + owner.executionId(), 0, accepted.reference().membershipId());
         var key = accepted.table().key();
         var identity = SourceRetentionIdentity.from(accepted.reference());
-        var held = catalog.pinRetainedSnapshot(key, identity, pin);
+        assertThat(catalog.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
+                3 - segments)).isEmpty();
+        assertThat(catalog.pinObservedScalarIndex(key, accepted.reference(), "id", owner.executionId(), pin,
+                segments)).contains(fieldId);
+        var held = catalog.validateRetainedSnapshot(key, identity, pin);
         assertThat(SourceRetentionIdentity.from(held.reference())).isEqualTo(identity);
 
         var discovery = new WorkerManager(Duration.ofMinutes(2).toMillis(),
@@ -87,8 +91,10 @@ final class ScalarIndexSelectedReadQualification {
         var dependencies = new WorkerNativeDatasetControl.Dependencies(discovery::getActiveWorkers,
                 () -> { throw new IllegalStateException("Read does not own a write journal"); }, () -> fence, () -> 1L);
         var actual = org.pangrova.worker.jni.NativeCapabilityLoader.loadInventory().inventory();
+        var profile = segments == 1 ? org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.SINGLE
+                : org.pangrova.protocol.catalog.NativeScalarIndexReadCodec.ReadProfile.EXACT_TWO;
         var release = new org.pangrova.protocol.catalog.LanceScalarIndexReadQualification(
-                "b".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()));
+                "b".repeat(64), org.pangrova.common.crypto.Sha256Digests.sha256Hex(actual.toByteArray()), profile);
         runtime.executor().setScalarReadQualification(
                 new NativeScalarReadTaskQualification(tasks.currentAdmissionOwner(), release, actual));
         var session = new QuerySession(owner.executionId(), Map.of("user", "alice"), null, "tenant",
@@ -97,8 +103,11 @@ final class ScalarIndexSelectedReadQualification {
         for (long value : List.of(17L, 999_999L)) {
             var plan = queryPlan(value);
             var split = ScalarIndexNativeAcceptanceProbe.select(descriptor, catalog, dependencies, worker, session,
-                    new ScalarIndexNativeAcceptanceProbe.Selection(accepted, pin, fieldId, value, plan), secret);
-            assertThat(split.getFileDetail().getLanceScalarIndex().getEqualsI64()).isEqualTo(value);
+                    new ScalarIndexNativeAcceptanceProbe.Selection(accepted, pin, fieldId, value, plan, profile),
+                    secret);
+            var selected = split.getFileDetail().getLanceScalarIndex();
+            assertThat(selected.getEqualsI64()).isEqualTo(value);
+            assertThat(selected.getContributorUuidsCount()).isEqualTo(segments == 2 ? 2 : 0);
             assertThat(split.getFileDetail().getLanceScalarIndex().getAcceptedSnapshot().getVersion())
                     .isEqualTo(accepted.reference().version());
             var request = request(runtime, owner, split, plan);

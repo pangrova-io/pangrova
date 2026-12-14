@@ -87,14 +87,20 @@ public final class S3OrdinaryPublicationNativeQualification {
                 if (args[2].startsWith("s3-official-")) {
                     verifyOfficialGenerations(db, wire, nativeWorker, directory, args[2].equals("s3-official-vector"));
                 } else {
-                    verifyGenerations(db, wire, nativeWorker, directory, "s3-index".equals(args[2]));
+                    int scalarSegments = switch (args[2]) {
+                        case "s3-index" -> 1;
+                        case "s3-index-two" -> 2;
+                        default -> 0;
+                    };
+                    verifyGenerations(db, wire, nativeWorker, directory, scalarSegments);
                 }
             }
         }
     }
 
     private static void verifyGenerations(DataSource db, S3VersionedMultipartFixture wire,
-            ActualNativeTaskFixture nativeWorker, Path directory, boolean scalar) throws Exception {
+            ActualNativeTaskFixture nativeWorker, Path directory, int scalarSegments) throws Exception {
+        boolean scalar = scalarSegments != 0;
         var process = nativeWorker.admissionIncarnation().identity();
         var worker = new LanceOrdinaryFileOwnerIntegrationTest.Worker("ordinary-s3-worker",
                 WorkerExecutionIdentity.newBuilder().setAdmissionDomainId(process.ownershipDomainId())
@@ -143,7 +149,7 @@ public final class S3OrdinaryPublicationNativeQualification {
                     verifyRead(cohort, append, first, credentials, directory.resolve("history"));
                     if (scalar) {
                         ScalarIndexSameRunnerQualification.verify(db, wire, deployment, nativeWorker, manager, append,
-                                second.members(), second.rows(), credentials, directory);
+                                second.members(), second.rows(), credentials, directory, scalarSegments);
                     }
                 }
             }
